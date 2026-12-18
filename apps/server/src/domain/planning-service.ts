@@ -13,9 +13,8 @@ import { newId, isUuid } from '../lib/ids.js';
 import { logger } from '../lib/logger.js';
 import { writeAudit } from '../lib/audit.js';
 import { appendEvent } from '../events/outbox.js';
-import { resolveActiveProvider } from '../settings/provider-service.js';
-import { assertLlmConsent } from '../privacy/consent-service.js';
-import { getLlm } from '../llm/gateway.js';
+import { preflightCapability, completeChat } from '../capabilities/gateway.js';
+import { AppError } from '../lib/errors.js';
 import { TOOL_REGISTRY, getTool } from '../policy/engine.js';
 import { actionProposalSchema, goalProposalSchema } from '@companion/contracts';
 import type { GoalProposal } from '@companion/contracts';
@@ -29,7 +28,6 @@ import {
 import {
   enforceGoalBudget,
   recordGoalUsage,
-  recordTaskUsage,
 } from './budget-service.js';
 import { getBudgetDefaults } from '../settings/proactive-service.js';
 import { proposeAction } from '../actions/gateway.js';
@@ -451,10 +449,30 @@ export async function runInterestReview(
     return { status: 'skipped', reasonCode: 'RELATIONSHIP_NOT_ACTIVE' };
   }
 
-  let provider;
   try {
-    provider = await resolveActiveProvider(tenantId);
+    await preflightCapability(
+      tenantId,
+      {
+        agentId,
+        userId,
+        taskType: 'planning',
+        source: 'interest.review',
+        correlationId: correlationId ?? null,
+      },
+      'llm.chat',
+    );
   } catch (err) {
+    if (err instanceof AppError && err.code === 'CONSENT_REQUIRED') {
+      const settled = await settleInterestReview(tenantId, interestId, now, jobId, {
+        produced: false,
+        outcome: 'denied',
+        reasonCode: 'CONSENT_REQUIRED',
+        correlationId,
+        userId,
+        agentId,
+      });
+      return { status: 'skipped', reasonCode: 'CONSENT_REQUIRED', nextAt: settled.nextAt.toISOString() };
+    }
     const settled = await settleInterestReview(tenantId, interestId, now, jobId, {
       produced: false,
       outcome: 'failure',
@@ -470,26 +488,24 @@ export async function runInterestReview(
       nextAt: settled.nextAt.toISOString(),
     };
   }
-  try {
-    await assertLlmConsent(tenantId, userId, provider);
-  } catch {
-    const settled = await settleInterestReview(tenantId, interestId, now, jobId, {
-      produced: false,
-      outcome: 'denied',
-      reasonCode: 'CONSENT_REQUIRED',
-      correlationId,
-      userId,
-      agentId,
-    });
-    return { status: 'skipped', reasonCode: 'CONSENT_REQUIRED', nextAt: settled.nextAt.toISOString() };
-  }
 
   const ctx = await loadInterestReviewContext(tenantId, agentId, userId, interest);
   const messages = buildInterestReviewMessages(ctx);
   const started = Date.now();
   let res;
   try {
-    res = await getLlm(provider).complete({ messages, taskType: 'planning', timeoutMs: 45000 });
+    res = await completeChat(
+      tenantId,
+      {
+        agentId,
+        userId,
+        taskType: 'planning',
+        usageTaskType: 'interest_review',
+        source: 'interest.review',
+        correlationId: correlationId ?? null,
+      },
+      { messages, taskType: 'planning', timeoutMs: 45000 },
+    );
   } catch (err) {
     const code = (err as { code?: string } | null)?.code ?? 'LLM_CALL_FAILED';
     const settled = await settleInterestReview(tenantId, interestId, now, jobId, {
@@ -507,17 +523,7 @@ export async function runInterestReview(
       nextAt: settled.nextAt.toISOString(),
     };
   }
-  await recordTaskUsage({
-    tenantId,
-    agentId,
-    userId,
-    providerId: provider.providerId,
-    model: res.model,
-    taskType: 'interest_review',
-    inputTokens: res.usage.inputTokens,
-    outputTokens: res.usage.outputTokens,
-    latencyMs: Date.now() - started,
-  }).catch((e) => logger.warn('记录兴趣复审用量失败', { error: e instanceof Error ? e.message : String(e) }));
+  void started;
 
   const parsed = parseInterestPlanOutput(res.text);
   if (!parsed.ok) {
@@ -805,33 +811,45 @@ export async function runGoalPlan(
     };
   }
 
-  let provider;
+  let preflightConsentDenied = false;
   try {
-    provider = await resolveActiveProvider(tenantId);
-  } catch (err) {
-    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
-    await writeAudit(db() as never, {
+    await preflightCapability(
       tenantId,
-      actorType: 'agent_runtime',
-      actorId: 'goal_planner',
-      action: 'goal.plan',
-      targetType: 'goal',
-      targetId: goalId,
-      outcome: 'failure',
-      reasonCode: 'PROVIDER_UNAVAILABLE',
-      correlationId,
-      metadata: { jobId, nextPlanAt: nextAt.toISOString() },
-    });
-    return {
-      status: 'failed',
-      reasonCode: 'PROVIDER_UNAVAILABLE',
-      error: err instanceof Error ? err.message : String(err),
-      nextAt: nextAt.toISOString(),
-    };
+      {
+        agentId,
+        userId,
+        taskType: 'planning',
+        source: 'goal.plan',
+        correlationId: correlationId ?? null,
+      },
+      'llm.chat',
+    );
+  } catch (err) {
+    if (err instanceof AppError && err.code === 'CONSENT_REQUIRED') {
+      preflightConsentDenied = true;
+    } else {
+      const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+      await writeAudit(db() as never, {
+        tenantId,
+        actorType: 'agent_runtime',
+        actorId: 'goal_planner',
+        action: 'goal.plan',
+        targetType: 'goal',
+        targetId: goalId,
+        outcome: 'failure',
+        reasonCode: 'PROVIDER_UNAVAILABLE',
+        correlationId,
+        metadata: { jobId, nextPlanAt: nextAt.toISOString() },
+      });
+      return {
+        status: 'failed',
+        reasonCode: 'PROVIDER_UNAVAILABLE',
+        error: err instanceof Error ? err.message : String(err),
+        nextAt: nextAt.toISOString(),
+      };
+    }
   }
-  try {
-    await assertLlmConsent(tenantId, userId, provider);
-  } catch {
+  if (preflightConsentDenied) {
     const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
     await writeAudit(db() as never, {
       tenantId,
@@ -853,7 +871,18 @@ export async function runGoalPlan(
   const started = Date.now();
   let res;
   try {
-    res = await getLlm(provider).complete({ messages, taskType: 'planning', timeoutMs: 45000 });
+    res = await completeChat(
+      tenantId,
+      {
+        agentId,
+        userId,
+        taskType: 'planning',
+        usageTaskType: 'goal_plan',
+        source: 'goal.plan',
+        correlationId: correlationId ?? null,
+      },
+      { messages, taskType: 'planning', timeoutMs: 45000 },
+    );
   } catch (err) {
     const code = (err as { code?: string } | null)?.code ?? 'LLM_CALL_FAILED';
     const durationMs = Date.now() - started;
@@ -889,17 +918,6 @@ export async function runGoalPlan(
     logger.warn('记录目标预算用量失败', { goalId, error: e instanceof Error ? e.message : String(e) });
     return null;
   });
-  await recordTaskUsage({
-    tenantId,
-    agentId,
-    userId,
-    providerId: provider.providerId,
-    model: res.model,
-    taskType: 'goal_plan',
-    inputTokens: res.usage.inputTokens,
-    outputTokens: res.usage.outputTokens,
-    latencyMs: durationMs,
-  }).catch(() => undefined);
 
   const parsed = parseGoalPlanOutput(res.text);
   if (!parsed.ok) {

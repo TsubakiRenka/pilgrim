@@ -10,6 +10,7 @@ import type {
 } from '@companion/contracts';
 import { api, getCsrfToken } from '../api/client';
 import { useAuth } from '../auth/auth';
+import { ModelCapabilitiesPanel } from './ModelCapabilities';
 import {
   PageHeader,
   Card,
@@ -690,6 +691,7 @@ export function Settings() {
   const [pw, setPw] = useState({ current: '', next: '', confirm: '' });
   const [pwMsg, setPwMsg] = useState<unknown>(null);
   const [pwBusy, setPwBusy] = useState(false);
+  const [tab, setTab] = useState<'models' | 'behavior' | 'plugins' | 'account'>('models');
 
   const providers = useQuery({
     queryKey: ['providers'],
@@ -799,13 +801,54 @@ export function Settings() {
   return (
     <div className="space-y-5">
       <PageHeader
-        title="模型设置"
-        description="Provider 密钥使用主密钥 AES-256-GCM（绑定租户/Provider/BaseURL 的 AAD）加密存储，界面仅显示掩码。"
+        title="模型与能力设置"
+        description="通过连接中心与能力路由管理模型服务、密钥（AES-256-GCM + AAD 加密，仅显示掩码）与数据策略。"
       />
 
-      <ProactiveSettingsCard />
-      <BudgetDefaultsCard />
+      <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2">
+        {(
+          [
+            ['models', '模型与能力'],
+            ['behavior', '伙伴行为'],
+            ['plugins', '插件与通道'],
+            ['account', '账户与兼容配置'],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setTab(key)}
+            className={`rounded-lg px-3 py-1.5 text-sm transition ${
+              tab === key
+                ? 'bg-slate-900 text-white'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
 
+      {tab === 'models' && <ModelCapabilitiesPanel />}
+
+      {tab === 'behavior' && (
+        <>
+          <ProactiveSettingsCard />
+          <BudgetDefaultsCard />
+        </>
+      )}
+
+      {tab === 'plugins' && (
+        <Card className="space-y-2">
+          <div className="text-base font-semibold text-slate-800">插件与通道</div>
+          <p className="text-sm text-slate-500">
+            插件宿主、沙箱、声明式工具接入与第三方 IM 通道将在后续阶段提供。当前版本已固化插件清单/输入信封/观察候选/输出调用契约，并预留连接类型与路由。
+          </p>
+        </Card>
+      )}
+
+      {tab === 'account' && (
+        <>
       <Card className="space-y-4">
         <ErrorText error={error} />
         {saved && (
@@ -937,6 +980,8 @@ export function Settings() {
         </Button>
         <div className="text-xs text-slate-400">当前登录用户：{me?.user.username}</div>
       </Card>
+        </>
+      )}
     </div>
   );
 }

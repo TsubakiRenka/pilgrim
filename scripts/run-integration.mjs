@@ -1096,6 +1096,165 @@ async function main() {
     }
   }
 
+  // ---------- 5.8) M7：输入输出插件标准与能力中心（连接/路由/能力网关） ----------
+  {
+    const tenantId = me.data.tenantId;
+    const caps = await apiCall('GET', '/capabilities');
+    assert(caps.ok && caps.data.items?.length === 5, `GET /capabilities 应返回 5 项能力：${caps.status} ${JSON.stringify(caps.data)}`);
+    const llmCap = caps.data.items.find((c) => c.capabilityKey === 'llm.chat');
+    assert(
+      llmCap?.configured && llmCap?.available && llmCap.defaultRoute?.connectionKey === 'fake',
+      `setup 后 llm.chat 应有 fake 默认路由：${JSON.stringify(llmCap)}`,
+    );
+
+    const conns = await apiCall('GET', '/connections');
+    assert(conns.ok, `GET /connections 失败：${conns.status} ${JSON.stringify(conns.data)}`);
+    const fakeConn = conns.data.items.find((c) => c.connectionKey === 'fake');
+    assert(
+      fakeConn && fakeConn.hasSecret === false && fakeConn.declaredCapabilities.includes('llm.chat'),
+      `旧 Provider 迁移未生成 fake 连接：${JSON.stringify(fakeConn)}`,
+    );
+
+    // 同步能力调用：fake 适配器的 llm.chat / embedding / audio.synthesize。
+    const invLlm = await apiCall('POST', '/capabilities/llm.chat/invoke', {
+      input: { messages: [{ role: 'user', content: 'ping' }] },
+    });
+    assert(
+      invLlm.ok && typeof invLlm.data.output?.text === 'string' && invLlm.data.meta?.connectionKey === 'fake',
+      `llm.chat 能力调用失败：${invLlm.status} ${JSON.stringify(invLlm.data)}`,
+    );
+    const invEmb = await apiCall('POST', '/capabilities/embedding/invoke', {
+      input: { texts: ['能力中心测试', '第二段'] },
+    });
+    assert(
+      invEmb.ok && invEmb.data.output?.vectors?.length === 2 && invEmb.data.output?.dimensions > 0,
+      `embedding 能力调用失败：${invEmb.status} ${JSON.stringify(invEmb.data)}`,
+    );
+    // 连接 CRUD + 测试。
+    const cKey = `m7-fake-${Date.now()}`;
+    const createConn = await apiCall('POST', '/connections', {
+      connectionKey: cKey,
+      displayName: 'M7 测试连接',
+      kind: 'model_api',
+      adapter: 'fake',
+      authType: 'none',
+      declaredCapabilities: ['llm.chat', 'embedding', 'vision.analyze', 'audio.transcribe', 'audio.synthesize'],
+      config: {},
+      dataPolicy: { processingLocation: 'local_only', allowPrivateNetwork: false },
+      enabled: true,
+    });
+    assert(createConn.ok && createConn.data?.id && createConn.data.version === 1, `创建连接失败：${createConn.status} ${JSON.stringify(createConn.data)}`);
+    const m7ConnId = createConn.data.id;
+    const testConn = await apiCall('POST', `/connections/${m7ConnId}/test`, {});
+    assert(testConn.ok && testConn.data?.ok === true, `测试连接失败：${testConn.status} ${JSON.stringify(testConn.data)}`);
+    const updConn = await apiCall('PUT', `/connections/${m7ConnId}`, {
+      displayName: 'M7 测试连接（已更新）',
+      expectedVersion: 1,
+    });
+    assert(updConn.ok && updConn.data?.version === 2, `更新连接失败：${updConn.status} ${JSON.stringify(updConn.data)}`);
+    const staleConn = await apiCall('PUT', `/connections/${m7ConnId}`, {
+      displayName: '过期版本更新',
+      expectedVersion: 1,
+    });
+    assert(staleConn.status === 409, `过期版本更新应返回 409：${staleConn.status} ${JSON.stringify(staleConn.data)}`);
+
+    // 路由 CRUD + 默认切换 + 能力调用走新连接。
+    const routeRes = await apiCall('POST', '/capability-routes', {
+      routeName: 'M7 图像理解路由',
+      capabilityKey: 'vision.analyze',
+      primaryConnectionId: m7ConnId,
+      primaryModel: 'fake-vision',
+      fallbackChain: [],
+      constraints: {},
+      isDefault: true,
+      enabled: true,
+    });
+    assert(routeRes.ok && routeRes.data?.id, `创建能力路由失败：${routeRes.status} ${JSON.stringify(routeRes.data)}`);
+    const m7RouteId = routeRes.data.id;
+    const invVision = await apiCall('POST', '/capabilities/vision.analyze/invoke', {
+      input: { image: { mimeType: 'image/png', dataBase64: 'aGVsbG8=' }, prompt: '描述图片' },
+    });
+    assert(
+      invVision.ok && typeof invVision.data.output?.text === 'string' && invVision.data.meta?.connectionKey === cKey,
+      `vision.analyze 能力调用未命中新路由：${invVision.status} ${JSON.stringify(invVision.data)}`,
+    );
+
+    const audioRouteRes = await apiCall('POST', '/capability-routes', {
+      routeName: 'M7 语音合成路由',
+      capabilityKey: 'audio.synthesize',
+      primaryConnectionId: m7ConnId,
+      primaryModel: 'fake-tts',
+      fallbackChain: [],
+      constraints: {},
+      isDefault: true,
+      enabled: true,
+    });
+    assert(audioRouteRes.ok && audioRouteRes.data?.id, `创建语音合成路由失败：${audioRouteRes.status} ${JSON.stringify(audioRouteRes.data)}`);
+    const m7AudioRouteId = audioRouteRes.data.id;
+    const invSynth = await apiCall('POST', '/capabilities/audio.synthesize/invoke', {
+      input: { text: '能力中心语音测试' },
+    });
+    assert(
+      invSynth.ok && typeof invSynth.data.output?.audioBase64 === 'string' && invSynth.data.output.audioBase64.length > 0 &&
+        invSynth.data.meta?.connectionKey === cKey,
+      `audio.synthesize 能力调用失败：${invSynth.status} ${JSON.stringify(invSynth.data)}`,
+    );
+    const caps2 = await apiCall('GET', '/capabilities');
+    const visionCap = caps2.data.items.find((c) => c.capabilityKey === 'vision.analyze');
+    assert(
+      visionCap?.available && visionCap.defaultRoute?.id === m7RouteId && visionCap.defaultRoute?.connectionKey === cKey,
+      `能力状态未反映新默认路由：${JSON.stringify(visionCap)}`,
+    );
+    const audioCap = caps2.data.items.find((c) => c.capabilityKey === 'audio.synthesize');
+    assert(
+      audioCap?.available && audioCap.defaultRoute?.id === m7AudioRouteId,
+      `能力状态未反映语音合成默认路由：${JSON.stringify(audioCap)}`,
+    );
+
+    // 被路由引用的连接不可删除；删除路由后可删除连接。
+    const delInUse = await apiCall('DELETE', `/connections/${m7ConnId}`);
+    assert(
+      delInUse.status === 409 && delInUse.data?.error?.code === 'CONNECTION_IN_USE',
+      `引用中的连接应返回 409 CONNECTION_IN_USE：${delInUse.status} ${JSON.stringify(delInUse.data)}`,
+    );
+    const delAudioRoute = await apiCall('DELETE', `/capability-routes/${m7AudioRouteId}`);
+    assert(delAudioRoute.ok, `删除语音合成路由失败：${delAudioRoute.status} ${JSON.stringify(delAudioRoute.data)}`);
+    const delRoute = await apiCall('DELETE', `/capability-routes/${m7RouteId}`);
+    assert(delRoute.ok, `删除路由失败：${delRoute.status} ${JSON.stringify(delRoute.data)}`);
+    const delConn = await apiCall('DELETE', `/connections/${m7ConnId}`);
+    assert(delConn.ok, `删除连接失败：${delConn.status} ${JSON.stringify(delConn.data)}`);
+
+    // 私有网络策略校验：allowPrivateNetwork 必须与 local_only 同时使用。
+    const badConn = await apiCall('POST', '/connections', {
+      connectionKey: `m7-bad-${Date.now()}`,
+      displayName: '非法私有网络连接',
+      kind: 'model_api',
+      adapter: 'openai_compatible',
+      baseUrl: 'http://192.168.1.10/v1',
+      authType: 'none',
+      declaredCapabilities: ['llm.chat'],
+      config: {},
+      dataPolicy: { processingLocation: 'approved_cloud', allowPrivateNetwork: true },
+      enabled: true,
+    });
+    assert(badConn.status === 400, `非法私有网络连接应返回 400：${badConn.status} ${JSON.stringify(badConn.data)}`);
+
+    // 会话记账应带 connection_id 与 capability_key。
+    const { pathToFileURL } = await import('node:url');
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+    try {
+      const usage = await pool.query(
+        `SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1 AND capability_key='llm.chat' AND connection_id IS NOT NULL`,
+        [tenantId],
+      );
+      assert(usage.rows[0].n >= 1, '会话 usage_records 未记录 connection_id/capability_key');
+    } finally {
+      await pool.end();
+    }
+    void pathToFileURL;
+  }
+
   // ---------- 6) 导出（按类型、可下载）FIX-19/22 ----------
   const expCreate = await apiCall('POST', '/privacy/exports', { types: ['memories', 'conversations'] });
   assert(expCreate.status === 202 && expCreate.data.id, `导出请求应返回 202：${expCreate.status} ${JSON.stringify(expCreate.data)}`);
@@ -1130,7 +1289,7 @@ async function main() {
   assert(!dlAfter.ok, '删除后历史导出文件仍可下载');
 
   // ---------- 8) 已删除消息不可导出（FIX-22 校验） ----------
-  console.log('[integration] 通过：setup/login、SSE 与幂等、行动提案→同意→执行/幂等/冲突、Worker outbox/Job、M5.6 反馈闭环（记忆候选+Goal evidence+重复消费幂等）与反思生成（proposed/去重/非法输出进死信+审计）、M6 受控自主性（主动设置/默认预算/调度状态、主动消息门控与幂等、goal.plan 提案与预算阻断、interest.review 提案与无效输出审计）、导出下载、删除传播与回执。');
+  console.log('[integration] 通过：setup/login、SSE 与幂等、行动提案→同意→执行/幂等/冲突、Worker outbox/Job、M5.6 反馈闭环（记忆候选+Goal evidence+重复消费幂等）与反思生成（proposed/去重/非法输出进死信+审计）、M6 受控自主性（主动设置/默认预算/调度状态、主动消息门控与幂等、goal.plan 提案与预算阻断、interest.review 提案与无效输出审计）、M7 能力中心（连接/路由/能力状态、fake 连接迁移、同步能力调用、连接 CRUD/版本冲突/引用 409、私有网络策略、用量 connection_id/capability_key）、导出下载、删除传播与回执。');
   cleanup();
   process.exit(0);
 }

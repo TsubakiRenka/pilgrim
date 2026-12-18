@@ -12,10 +12,9 @@ import {
   findAssistantReply,
 } from '../domain/chat-service.js';
 import { buildConversationContext } from '../context/builder.js';
-import { resolveActiveProvider } from '../settings/provider-service.js';
-import { assertLlmConsent } from '../privacy/consent-service.js';
+import { preflightCapability, streamChatCapability, type CapabilityCallMeta } from '../capabilities/gateway.js';
+import type { Usage } from '../llm/gateway.js';
 import { requestDeletion } from '../privacy/deletion-service.js';
-import { getLlm } from '../llm/gateway.js';
 import { proposeAction, parseActionProposals } from '../actions/gateway.js';
 import { maybeEnqueueSessionReflection } from '../domain/reflection-service.js';
 import { getLatestProactiveMessage } from '../domain/proactive-service.js';
@@ -127,11 +126,11 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
 
     // 1) 外部依赖检查在写消息/写出 SSE 响应头之前完成，便于 CONSENT_REQUIRED 等走统一 JSON 错误体，
     //    且未授权失败时不会落库用户消息（前端可用同一 clientMessageId 重试）。
-    const provider = await resolveActiveProvider(auth.tenantId);
-    await assertLlmConsent(auth.tenantId, auth.userId, {
-      kind: provider.kind,
-      providerId: provider.providerId,
-    });
+    const routeMeta = await preflightCapability(
+      auth.tenantId,
+      { userId: auth.userId, agentId: auth.agentId, taskType: 'conversation', source: 'chat' },
+      'llm.chat',
+    );
 
     // 2) 归属校验 + 幂等写用户消息（事务；同 clientMessageId 重试/并发返回既有消息）。
     const { message: userMessage, duplicate } = await addUserMessage(
@@ -206,28 +205,31 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     raw.on('close', onClose);
 
     let full = '';
-    let usage: Awaited<ReturnType<ReturnType<typeof getLlm>['complete']>>['usage'] | null = null;
+    let usage: Usage | null = null;
     let finishReason = 'stop';
-    let model = provider.chatModel ?? 'default';
+    let model = routeMeta.model;
+    let currentMeta: CapabilityCallMeta = routeMeta;
     let streamError: { code: string; message: string; retryable: boolean } | null = null;
     let lastConsentCheck = Date.now();
 
     try {
-      const llm = getLlm(provider);
-      for await (const chunk of llm.streamChat({
-        messages: context.messages,
-        signal: controller.signal,
-        taskType: 'conversation',
-      })) {
+      const handle = await streamChatCapability(
+        auth.tenantId,
+        { userId: auth.userId, agentId: auth.agentId, taskType: 'conversation', source: 'chat', correlationId: req.correlationId },
+        { messages: context.messages, taskType: 'conversation', signal: controller.signal },
+      );
+      for await (const chunk of handle.stream) {
         if (controller.signal.aborted) break;
+        const mNow = handle.current();
+        if (mNow) {
+          currentMeta = mNow;
+          if (mNow.model) model = mNow.model;
+        }
         // FIX-15：流式过程中周期性复查同意；撤销后立即中止且不落库助手消息。
         if (Date.now() - lastConsentCheck >= 1200) {
           lastConsentCheck = Date.now();
           try {
-            await assertLlmConsent(auth.tenantId, auth.userId, {
-              kind: provider.kind,
-              providerId: provider.providerId,
-            });
+            await handle.assertConsent();
           } catch (err) {
             controller.abort('consent_revoked');
             streamError = {
@@ -246,6 +248,8 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           usage = chunk.usage;
           finishReason = chunk.finishReason;
           model = chunk.model;
+          const mDone = handle.current();
+          if (mDone) currentMeta = mDone;
         } else if (chunk.type === 'error') {
           if (controller.signal.aborted) break;
           streamError = { code: chunk.code, message: chunk.message, retryable: chunk.retryable };
@@ -295,7 +299,9 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           replyToMessageId: String(userMessage.id),
           content: full,
           contextPackageId: context.contextPackageId,
-          provider: provider.providerId,
+          provider: currentMeta.connectionKey,
+          connectionId: currentMeta.connectionId,
+          capabilityKey: 'llm.chat',
           model,
           usage,
           finishReason,
@@ -364,7 +370,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       duplicate: savedDuplicate,
       cancelled: false,
       assistantMessageId,
-      provider: provider.providerId,
+      provider: currentMeta.connectionKey,
       model,
       usage,
       finishReason,

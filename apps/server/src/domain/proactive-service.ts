@@ -7,7 +7,6 @@ import { z } from 'zod';
 import { query, withTransaction } from '../db/pool.js';
 import { now as clockNow } from '../lib/clock.js';
 import { isUuid, newId } from '../lib/ids.js';
-import { logger } from '../lib/logger.js';
 import { writeAudit } from '../lib/audit.js';
 import { appendEvent } from '../events/outbox.js';
 import {
@@ -19,11 +18,9 @@ import {
   getProactiveSettings,
   normalizeProactiveSettings,
 } from '../settings/proactive-service.js';
-import { resolveActiveProvider } from '../settings/provider-service.js';
-import { assertLlmConsent } from '../privacy/consent-service.js';
-import { getLlm } from '../llm/gateway.js';
+import { preflightCapability, completeChat } from '../capabilities/gateway.js';
+import { AppError } from '../lib/errors.js';
 import { buildProactiveMessages } from '../llm/prompts/proactive.js';
-import { recordTaskUsage } from './budget-service.js';
 import type { ProactiveSettings } from '@companion/contracts';
 
 export interface ProactiveOutcome {
@@ -221,16 +218,23 @@ export async function runProactiveMessage(
     return { status: 'duplicate', messageId: String(existed.rows[0].aggregate_id) };
   }
 
-  let provider;
   try {
-    provider = await resolveActiveProvider(tenantId);
+    await preflightCapability(
+      tenantId,
+      {
+        agentId,
+        userId,
+        taskType: 'proactive',
+        source: 'proactive.message',
+        correlationId: correlationId ?? null,
+      },
+      'llm.chat',
+    );
   } catch (err) {
+    if (err instanceof AppError && err.code === 'CONSENT_REQUIRED') {
+      return skip('CONSENT_REQUIRED');
+    }
     return fail('PROVIDER_UNAVAILABLE', err instanceof Error ? err.message : String(err));
-  }
-  try {
-    await assertLlmConsent(tenantId, userId, provider);
-  } catch {
-    return skip('CONSENT_REQUIRED');
   }
 
   // 选取最近会话；没有则创建一个新会话（不主动发起外部副作用）。
@@ -287,22 +291,23 @@ export async function runProactiveMessage(
   const started = Date.now();
   let res;
   try {
-    res = await getLlm(provider).complete({ messages, taskType: 'proactive', timeoutMs: 30000 });
+    res = await completeChat(
+      tenantId,
+      {
+        agentId,
+        userId,
+        taskType: 'proactive',
+        usageTaskType: 'proactive_message',
+        source: 'proactive.message',
+        correlationId: correlationId ?? null,
+      },
+      { messages, taskType: 'proactive', timeoutMs: 30000 },
+    );
   } catch (err) {
     const code = (err as { code?: string } | null)?.code ?? 'LLM_CALL_FAILED';
     return fail(code, err instanceof Error ? err.message : String(err));
   }
-  await recordTaskUsage({
-    tenantId,
-    agentId,
-    userId,
-    providerId: provider.providerId,
-    model: res.model,
-    taskType: 'proactive_message',
-    inputTokens: res.usage.inputTokens,
-    outputTokens: res.usage.outputTokens,
-    latencyMs: Date.now() - started,
-  }).catch((e) => logger.warn('记录主动消息用量失败', { error: e instanceof Error ? e.message : String(e) }));
+  void started;
 
   const content = parseProactiveOutput(res.text);
   if (!content) return fail('INVALID_PROACTIVE_OUTPUT', '主动消息输出不是合法 JSON 或为空/超长');

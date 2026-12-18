@@ -2,6 +2,7 @@ import { loadConfig } from './config.js';
 import { runMigrations } from './db/migrate.js';
 import { closePool } from './db/pool.js';
 import { startWorker } from './jobs/worker.js';
+import { migrateLegacyProviderConnections } from './connections/legacy-migration.js';
 import { logger } from './lib/logger.js';
 // 注册 memory.extract / deletion.propagate / data.export 等业务任务处理器。
 import './jobs/handlers.js';
@@ -14,6 +15,15 @@ async function main() {
       error: err instanceof Error ? err.message : String(err),
     });
   });
+
+  try {
+    const migratedTenants = await migrateLegacyProviderConnections();
+    if (migratedTenants > 0) logger.info('worker 连接中心旧 Provider 迁移完成', { tenants: migratedTenants });
+  } catch (err) {
+    logger.warn('worker 连接中心迁移失败（API 启动时仍会尝试）', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 
   const handle = await startWorker();
 

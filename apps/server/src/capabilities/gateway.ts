@@ -1,0 +1,946 @@
+import type pg from 'pg';
+import { query } from '../db/pool.js';
+import { AppError } from '../lib/errors.js';
+import { writeAudit } from '../lib/audit.js';
+import { newId } from '../lib/ids.js';
+import { findActiveConsent } from '../privacy/consent-service.js';
+import {
+  decryptConnectionSecret,
+  buildConnectionAuthRequest,
+  adapterSupportsCapability,
+  type ConnectionRecord,
+} from '../connections/connection-service.js';
+import { getCapabilityDescriptor, estimateTokensFromText, type TokenUsage } from './registry.js';
+import { getLlm, type ChatMessage, type StreamChunk } from '../llm/gateway.js';
+import type { ResolvedProvider } from '../settings/provider-service.js';
+import { getCapabilityRouteRow, type CapabilityRouteRecord } from '../capability-routes/route-service.js';
+
+export interface CapabilityCallContext {
+  agentId?: string | null;
+  userId?: string | null;
+  correlationId?: string | null;
+  /** llm.chat 任务类型，用于路由解析与 Prompt/Fake 分支。 */
+  taskType?: string;
+  /** 覆盖写入 usage_records.task_type（保持旧统计口径，如 interest_review）。 */
+  usageTaskType?: string;
+  source?: string;
+  goalId?: string | null;
+  pluginInstanceId?: string | null;
+  routeId?: string | null;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export interface CapabilityCallMeta {
+  capabilityKey: string;
+  connectionId: string;
+  connectionKey: string;
+  adapter: string;
+  model: string;
+  taskType: string | null;
+  routeId: string | null;
+  fallbackUsed: boolean;
+}
+
+export interface CapabilityCallResult<T = unknown> {
+  output: T;
+  meta: CapabilityCallMeta;
+}
+
+export interface CapabilityStreamHandle {
+  stream: AsyncIterable<StreamChunk>;
+  current(): CapabilityCallMeta | null;
+  assertConsent(): Promise<void>;
+}
+
+type Candidate = {
+  connectionId: string;
+  model: string | null;
+  params: Record<string, unknown>;
+};
+
+type RouteRow = CapabilityRouteRecord;
+
+function normalizeFallback(raw: unknown): Candidate[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((x) => x && typeof x === 'object' && typeof (x as Record<string, unknown>).connectionId === 'string')
+    .map((x) => {
+      const o = x as Record<string, unknown>;
+      return {
+        connectionId: String(o.connectionId),
+        model: typeof o.model === 'string' && o.model ? o.model : null,
+        params: (o.params && typeof o.params === 'object' ? o.params : {}) as Record<string, unknown>,
+      };
+    });
+}
+
+function candidatesFromRoute(route: RouteRow): Candidate[] {
+  const primary: Candidate = {
+    connectionId: route.primary_connection_id,
+    model: route.primary_model,
+    params: route.primary_params ?? {},
+  };
+  return [primary, ...normalizeFallback(route.fallback_chain)];
+}
+
+export async function resolveCapabilityRoute(
+  tenantId: string,
+  capabilityKey: string,
+  taskType?: string | null,
+  routeId?: string | null,
+): Promise<RouteRow> {
+  if (routeId) {
+    const row = await getCapabilityRouteRow(tenantId, routeId);
+    if (!row) throw new AppError('ROUTE_NOT_CONFIGURED', '指定的能力路由不存在或已删除');
+    if (row.capability_key !== capabilityKey) {
+      throw AppError.validation('路由绑定的能力与调用能力不一致');
+    }
+    if (!row.enabled) throw new AppError('ROUTE_NOT_CONFIGURED', '指定的能力路由已停用');
+    return row;
+  }
+  const wantedTask = capabilityKey === 'llm.chat' ? (taskType ?? null) : null;
+  if (wantedTask) {
+    const { rows } = await query<RouteRow>(
+      `SELECT * FROM capability_routes
+       WHERE tenant_id=$1 AND capability_key=$2 AND task_type=$3 AND is_default=true
+         AND enabled=true AND deleted_at IS NULL
+       ORDER BY updated_at DESC LIMIT 1`,
+      [tenantId, capabilityKey, wantedTask],
+    );
+    if (rows[0]) return rows[0];
+  }
+  const { rows } = await query<RouteRow>(
+    `SELECT * FROM capability_routes
+     WHERE tenant_id=$1 AND capability_key=$2 AND task_type IS NULL AND is_default=true
+       AND enabled=true AND deleted_at IS NULL
+     ORDER BY updated_at DESC LIMIT 1`,
+    [tenantId, capabilityKey],
+  );
+  if (!rows[0]) {
+    throw new AppError(
+      'ROUTE_NOT_CONFIGURED',
+      `尚未为能力 ${capabilityKey} 配置可用的默认路由，请前往「设置 → 模型与能力」配置`,
+    );
+  }
+  return rows[0];
+}
+
+async function loadConnectionForCandidate(
+  tenantId: string,
+  connectionId: string,
+): Promise<ConnectionRecord> {
+  const { rows } = await query<ConnectionRecord>(
+    `SELECT * FROM connections WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL`,
+    [tenantId, connectionId],
+  );
+  const conn = rows[0];
+  if (!conn) throw new AppError('CONNECTION_NOT_FOUND', '路由指向的连接不存在或已归档', { retryable: true });
+  return conn;
+}
+
+function connectionDeclaresCapability(conn: ConnectionRecord, capabilityKey: string): boolean {
+  const declared = Array.isArray(conn.declared_capabilities) ? (conn.declared_capabilities as string[]) : [];
+  return declared.includes(capabilityKey) && adapterSupportsCapability(conn.adapter, capabilityKey);
+}
+
+function normalizeModel(conn: ConnectionRecord, capabilityKey: string, candidateModel: string | null): string {
+  if (candidateModel?.trim()) return candidateModel.trim();
+  const cfg = (conn.config ?? {}) as Record<string, unknown>;
+  if (capabilityKey === 'llm.chat') {
+    if (typeof cfg.chatModel === 'string' && cfg.chatModel) return cfg.chatModel;
+    return conn.adapter === 'fake' ? 'fake-deterministic' : 'default';
+  }
+  if (capabilityKey === 'embedding') {
+    if (typeof cfg.embeddingModel === 'string' && cfg.embeddingModel) return cfg.embeddingModel;
+    return conn.adapter === 'fake' ? 'fake-embedding' : '';
+  }
+  if (typeof cfg.defaultModel === 'string' && cfg.defaultModel) return cfg.defaultModel;
+  if (capabilityKey === 'vision.analyze') return conn.adapter === 'fake' ? 'fake-vision' : 'default';
+  if (capabilityKey === 'audio.transcribe') return conn.adapter === 'fake' ? 'fake-audio-transcribe' : 'default';
+  return conn.adapter === 'fake' ? 'fake-audio-synth' : 'default';
+}
+
+function toResolvedProvider(conn: ConnectionRecord, capabilityKey: string, model: string): ResolvedProvider {
+  const secret = decryptConnectionSecret(conn.tenant_id, conn);
+  return {
+    providerId: conn.connection_key,
+    kind: conn.adapter === 'fake' ? 'fake' : 'openai_compatible',
+    baseUrl: conn.base_url,
+    chatModel: capabilityKey === 'llm.chat' ? model : null,
+    embeddingModel: capabilityKey === 'embedding' ? model || null : null,
+    apiKey: secret,
+    config: conn.config ?? {},
+  };
+}
+
+function dataPolicyOf(conn: ConnectionRecord): { processingLocation: string } {
+  const dp = (conn.data_policy ?? {}) as Record<string, unknown>;
+  return { processingLocation: String(dp.processingLocation ?? 'approved_cloud') };
+}
+
+export async function assertCapabilityConsent(
+  tenantId: string,
+  userId: string | null | undefined,
+  conn: ConnectionRecord,
+  capabilityKey: string,
+): Promise<void> {
+  if (conn.adapter === 'fake') return;
+  const desc = getCapabilityDescriptor(capabilityKey);
+  if (!desc) throw new AppError('CAPABILITY_NOT_FOUND', '未知能力');
+  const location = dataPolicyOf(conn).processingLocation;
+  if (location === 'local_only') return;
+  if (!userId) {
+    throw new AppError('CONSENT_REQUIRED', '缺少用户上下文，无法校验云端处理同意');
+  }
+  const consent = await findActiveConsent(tenantId, userId, desc.consentScope, {
+    cloud: true,
+    providerId: conn.connection_key,
+    dataCategories: desc.dataCategories,
+  });
+  if (!consent) {
+    throw new AppError(
+      'CONSENT_REQUIRED',
+      `调用云端能力 ${desc.title} 前，需要先授予绑定连接 ${conn.display_name}（${conn.connection_key}）的「${desc.consentScope}」同意。`,
+    );
+  }
+}
+
+function assertPolicyConstraints(
+  conn: ConnectionRecord,
+  route: RouteRow,
+  capabilityKey: string,
+): void {
+  const desc = getCapabilityDescriptor(capabilityKey);
+  if (!desc) throw new AppError('CAPABILITY_NOT_FOUND', '未知能力');
+  const constraints = (route.constraints ?? {}) as Record<string, unknown>;
+  const allowed = constraints.allowedProcessingLocations;
+  if (Array.isArray(allowed) && allowed.length > 0) {
+    const loc = dataPolicyOf(conn).processingLocation;
+    if (!allowed.includes(loc)) {
+      throw new AppError(
+        'POLICY_DENIED',
+        `路由策略不允许处理位置 ${loc}（连接 ${conn.connection_key}）`,
+      );
+    }
+  }
+}
+
+async function auditAttemptFailure(
+  tenantId: string,
+  ctx: CapabilityCallContext,
+  capabilityKey: string,
+  route: RouteRow,
+  conn: ConnectionRecord | null,
+  candidate: Candidate,
+  err: AppError,
+  attemptIndex: number,
+): Promise<void> {
+  try {
+    await writeAudit({ query: ((text: string, params?: unknown[]) => query(text, params)) as pg.Pool['query'] }, {
+      tenantId,
+      actorType: 'system',
+      actorId: 'capability_gateway',
+      action: 'capability.call.failed',
+      targetType: 'capability',
+      targetId: capabilityKey,
+      outcome: 'failure',
+      reasonCode: err.code,
+      correlationId: ctx.correlationId ?? null,
+      metadata: {
+        capabilityKey,
+        routeId: route.id,
+        connectionId: candidate.connectionId,
+        connectionKey: conn?.connection_key ?? null,
+        model: candidate.model,
+        taskType: ctx.taskType ?? null,
+        source: ctx.source ?? null,
+        attempt: attemptIndex + 1,
+        retryable: err.retryable,
+      },
+    });
+  } catch {
+    // 审计失败不阻断主调用链；不得记录任何密钥/原始响应。
+  }
+}
+
+function isFallbackAllowedError(err: unknown): boolean {
+  return err instanceof AppError && err.retryable === true;
+}
+
+async function checkCandidate(
+  tenantId: string,
+  ctx: CapabilityCallContext,
+  route: RouteRow,
+  capabilityKey: string,
+  candidate: Candidate,
+): Promise<ConnectionRecord> {
+  const conn = await loadConnectionForCandidate(tenantId, candidate.connectionId);
+  if (!conn.enabled) {
+    throw new AppError('CONNECTION_DISABLED', `连接 ${conn.display_name} 已停用`, { retryable: true });
+  }
+  if (!connectionDeclaresCapability(conn, capabilityKey)) {
+    throw new AppError('CAPABILITY_NOT_FOUND', `连接 ${conn.display_name} 未声明或适配器不支持能力 ${capabilityKey}`);
+  }
+  assertPolicyConstraints(conn, route, capabilityKey);
+  await assertCapabilityConsent(tenantId, ctx.userId, conn, capabilityKey);
+  return conn;
+}
+
+/* ---------- adapter 调用 ---------- */
+
+async function callOpenAiVision(
+  conn: ConnectionRecord,
+  model: string,
+  input: { image: { mimeType: string; dataBase64: string }; prompt: string; detail?: string; maxOutputTokens?: number },
+  timeoutMs: number,
+): Promise<{ output: unknown }> {
+  const secret = decryptConnectionSecret(conn.tenant_id, conn);
+  const base = (conn.base_url ?? '').replace(/\/+$/, '');
+  const { url, headers } = buildConnectionAuthRequest(conn, secret, `${base}/chat/completions`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model,
+        max_tokens: input.maxOutputTokens,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: input.prompt },
+              {
+                type: 'image_url',
+                image_url: { url: `data:${input.image.mimeType};base64,${input.image.dataBase64}`, detail: input.detail ?? 'auto' },
+              },
+            ],
+          },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => undefined);
+      throw new AppError('PROVIDER_UNAVAILABLE', `视觉服务调用失败（${res.status}）`, { retryable: res.status === 429 || res.status >= 500 });
+    }
+    const json = (await res.json()) as {
+      choices?: { message?: { content?: string }; finish_reason?: string }[];
+      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+    };
+    const text = json.choices?.[0]?.message?.content ?? '';
+    const usage: TokenUsage = json.usage
+      ? {
+          inputTokens: json.usage.prompt_tokens ?? 0,
+          outputTokens: json.usage.completion_tokens ?? 0,
+          totalTokens: json.usage.total_tokens ?? 0,
+          estimated: false,
+        }
+      : {
+          inputTokens: estimateTokensFromText(input.prompt) + estimateTokensFromText(input.image.dataBase64.slice(0, 2048)),
+          outputTokens: estimateTokensFromText(text),
+          totalTokens: 0,
+          estimated: true,
+        };
+    if (usage.totalTokens === 0) usage.totalTokens = usage.inputTokens + usage.outputTokens;
+    return { output: { text, model, usage } };
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    const aborted = err instanceof Error && (err.name === 'AbortError' || controller.signal.aborted);
+    throw new AppError(aborted ? 'PROVIDER_TIMEOUT' : 'PROVIDER_UNAVAILABLE', aborted ? '视觉服务响应超时' : '无法连接视觉服务', { retryable: true });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callOpenAiTranscribe(
+  conn: ConnectionRecord,
+  model: string,
+  input: { audio: { mimeType: string; dataBase64: string }; language?: string },
+  timeoutMs: number,
+): Promise<{ output: unknown }> {
+  const secret = decryptConnectionSecret(conn.tenant_id, conn);
+  const base = (conn.base_url ?? '').replace(/\/+$/, '');
+  const { url, headers } = buildConnectionAuthRequest(conn, secret, `${base}/audio/transcriptions`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const form = new FormData();
+    const bytes = Buffer.from(input.audio.dataBase64, 'base64');
+    form.append('file', new Blob([bytes], { type: input.audio.mimeType }), 'audio');
+    form.append('model', model);
+    if (input.language) form.append('language', input.language);
+    const res = await fetch(url, { method: 'POST', headers, body: form, signal: controller.signal });
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => undefined);
+      throw new AppError('PROVIDER_UNAVAILABLE', `语音转写服务调用失败（${res.status}）`, { retryable: res.status === 429 || res.status >= 500 });
+    }
+    const json = (await res.json()) as { text?: string };
+    const text = typeof json.text === 'string' ? json.text : '';
+    const inputTokens = Math.max(1, Math.ceil(bytes.length / 4));
+    const outputTokens = estimateTokensFromText(text);
+    return {
+      output: {
+        text,
+        model,
+        usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, estimated: true },
+      },
+    };
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    const aborted = err instanceof Error && (err.name === 'AbortError' || controller.signal.aborted);
+    throw new AppError(aborted ? 'PROVIDER_TIMEOUT' : 'PROVIDER_UNAVAILABLE', aborted ? '语音转写响应超时' : '无法连接语音转写服务', { retryable: true });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callOpenAiSynthesize(
+  conn: ConnectionRecord,
+  model: string,
+  input: { text: string; voice?: string; format?: 'mp3' | 'wav' | 'opus' | 'aac'; speed?: number },
+  timeoutMs: number,
+): Promise<{ output: unknown }> {
+  const secret = decryptConnectionSecret(conn.tenant_id, conn);
+  const base = (conn.base_url ?? '').replace(/\/+$/, '');
+  const { url, headers } = buildConnectionAuthRequest(conn, secret, `${base}/audio/speech`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model,
+        input: input.text,
+        voice: input.voice ?? 'alloy',
+        response_format: input.format ?? 'mp3',
+        speed: input.speed ?? 1,
+      }),
+    });
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => undefined);
+      throw new AppError('PROVIDER_UNAVAILABLE', `语音合成服务调用失败（${res.status}）`, { retryable: res.status === 429 || res.status >= 500 });
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    const format = input.format ?? 'mp3';
+    const mimeMap: Record<string, string> = { mp3: 'audio/mpeg', wav: 'audio/wav', opus: 'audio/ogg', aac: 'audio/aac' };
+    const inputTokens = estimateTokensFromText(input.text);
+    const outputTokens = Math.max(1, Math.ceil(buf.length / 4));
+    return {
+      output: {
+        audioBase64: buf.toString('base64'),
+        mimeType: mimeMap[format] ?? 'audio/mpeg',
+        model,
+        usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, estimated: true },
+      },
+    };
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    const aborted = err instanceof Error && (err.name === 'AbortError' || controller.signal.aborted);
+    throw new AppError(aborted ? 'PROVIDER_TIMEOUT' : 'PROVIDER_UNAVAILABLE', aborted ? '语音合成响应超时' : '无法连接语音合成服务', { retryable: true });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function invokeAdapter(
+  conn: ConnectionRecord,
+  capabilityKey: string,
+  model: string,
+  input: Record<string, unknown>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  if (conn.adapter === 'fake') {
+    const usageFor = (inText: string, outText: string): TokenUsage => {
+      const inputTokens = estimateTokensFromText(inText);
+      const outputTokens = estimateTokensFromText(outText);
+      return { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, estimated: true };
+    };
+    if (capabilityKey === 'llm.chat') {
+      const provider = toResolvedProvider(conn, capabilityKey, model);
+      const res = await getLlm(provider).complete({
+        messages: input.messages as ChatMessage[],
+        taskType: input.taskType as string | undefined,
+        timeoutMs,
+        signal,
+      });
+      return { text: res.text, finishReason: res.finishReason, model, usage: res.usage };
+    }
+    if (capabilityKey === 'embedding') {
+      const provider = toResolvedProvider(conn, capabilityKey, model);
+      const llm = getLlm(provider);
+      const texts = input.texts as string[];
+      const vectors: number[][] = [];
+      for (const t of texts) {
+        const e = await llm.embed(t, signal);
+        vectors.push(e.embedding);
+      }
+      const inText = texts.join('\n');
+      const usage = usageFor(inText, '');
+      return { vectors, model, dimensions: vectors[0]?.length ?? 0, usage };
+    }
+    if (capabilityKey === 'vision.analyze') {
+      const prompt = String(input.prompt ?? '');
+      const text = `（演示视觉模型）已分析图片内容。提示：${prompt.slice(0, 80)}`;
+      return { text, model, usage: usageFor(prompt, text) };
+    }
+    if (capabilityKey === 'audio.transcribe') {
+      const text = '（演示语音转写）这是一段示例音频的转写文本。';
+      return { text, model, usage: usageFor('audio', text) };
+    }
+    if (capabilityKey === 'audio.synthesize') {
+      const text = String(input.text ?? '');
+      const fmt = typeof input.format === 'string' ? input.format : 'mp3';
+      const mimeMap: Record<string, string> = { mp3: 'audio/mpeg', wav: 'audio/wav', opus: 'audio/ogg', aac: 'audio/aac' };
+      const audioBase64 = Buffer.from(`fake-audio:${text}`, 'utf8').toString('base64');
+      return {
+        audioBase64,
+        mimeType: mimeMap[fmt] ?? 'audio/mpeg',
+        model,
+        usage: usageFor(text, 'fake-audio'),
+      };
+    }
+    throw new AppError('CAPABILITY_NOT_FOUND', 'fake 适配器不支持该能力');
+  }
+
+  if (conn.adapter === 'openai_compatible') {
+    if (capabilityKey === 'llm.chat') {
+      const provider = toResolvedProvider(conn, capabilityKey, model);
+      const res = await getLlm(provider).complete({
+        messages: input.messages as ChatMessage[],
+        taskType: input.taskType as string | undefined,
+        timeoutMs,
+        signal,
+      });
+      return { text: res.text, finishReason: res.finishReason, model, usage: res.usage };
+    }
+    if (capabilityKey === 'embedding') {
+      const provider = toResolvedProvider(conn, capabilityKey, model);
+      const llm = getLlm(provider);
+      const texts = input.texts as string[];
+      const vectors: number[][] = [];
+      let usedModel = model;
+      for (const t of texts) {
+        const e = await llm.embed(t, signal);
+        vectors.push(e.embedding);
+        usedModel = e.model;
+      }
+      const inTokens = texts.reduce((acc, t) => acc + estimateTokensFromText(t), 0);
+      const usage: TokenUsage = { inputTokens: inTokens, outputTokens: 0, totalTokens: inTokens, estimated: true };
+      return { vectors, model: usedModel, dimensions: vectors[0]?.length ?? 0, usage };
+    }
+    if (capabilityKey === 'vision.analyze') {
+      return callOpenAiVision(
+        conn,
+        model,
+        input as { image: { mimeType: string; dataBase64: string }; prompt: string; detail?: string; maxOutputTokens?: number },
+        timeoutMs,
+      );
+    }
+    if (capabilityKey === 'audio.transcribe') {
+      return callOpenAiTranscribe(
+        conn,
+        model,
+        input as { audio: { mimeType: string; dataBase64: string }; language?: string },
+        timeoutMs,
+      );
+    }
+    if (capabilityKey === 'audio.synthesize') {
+      return callOpenAiSynthesize(
+        conn,
+        model,
+        input as { text: string; voice?: string; format?: 'mp3' | 'wav' | 'opus' | 'aac'; speed?: number },
+        timeoutMs,
+      );
+    }
+  }
+  throw new AppError('CAPABILITY_NOT_FOUND', `适配器 ${conn.adapter} 不支持能力 ${capabilityKey}`);
+}
+
+async function recordCapabilityUsage(args: {
+  tenantId: string;
+  ctx: CapabilityCallContext;
+  capabilityKey: string;
+  meta: CapabilityCallMeta;
+  usage: TokenUsage;
+  latencyMs: number;
+  inputTokensFallback?: number;
+  outputTokensFallback?: number;
+}): Promise<void> {
+  const { tenantId, ctx, capabilityKey, meta, usage } = args;
+  const inputTokens = Math.max(0, Math.floor(usage.inputTokens || args.inputTokensFallback || 0));
+  const outputTokens = Math.max(0, Math.floor(usage.outputTokens || args.outputTokensFallback || 0));
+  const totalTokens = Math.max(inputTokens + outputTokens, Math.floor(usage.totalTokens || 0));
+  const taskType =
+    ctx.usageTaskType ?? ctx.taskType ?? (capabilityKey === 'llm.chat' ? 'conversation' : capabilityKey);
+  try {
+    await query(
+      `INSERT INTO usage_records(
+         id, tenant_id, agent_id, user_id, provider_id, connection_id, capability_key,
+         model, task_type, input_tokens, output_tokens, total_tokens, latency_ms, usage_estimated
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+      [
+        newId(),
+        tenantId,
+        ctx.agentId ?? null,
+        ctx.userId ?? null,
+        meta.connectionKey,
+        meta.connectionId,
+        capabilityKey,
+        meta.model,
+        taskType,
+        inputTokens,
+        outputTokens,
+        totalTokens,
+        Math.max(0, Math.round(args.latencyMs)),
+        usage.estimated,
+      ],
+    );
+  } catch {
+    // 用量落库失败不影响已完成的模型调用结果。
+  }
+}
+
+function extractUsage(output: unknown): TokenUsage {
+  if (output && typeof output === 'object') {
+    const u = (output as Record<string, unknown>).usage;
+    if (u && typeof u === 'object') {
+      const row = u as Record<string, unknown>;
+      const inputTokens = Number(row.inputTokens ?? 0) || 0;
+      const outputTokens = Number(row.outputTokens ?? 0) || 0;
+      const totalTokens = Number(row.totalTokens ?? 0) || inputTokens + outputTokens;
+      return { inputTokens, outputTokens, totalTokens, estimated: row.estimated !== false };
+    }
+  }
+  return { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimated: true };
+}
+
+/**
+ * 统一能力调用：输入 Schema 校验 → 路由解析 → 逐候选连接/声明/数据策略/同意检查 →
+ * adapter 调用 → 输出校验 → 绑定连接维度用量记录；仅可重试错误且未输出时回退。
+ */
+export async function callCapability<T = unknown>(
+  tenantId: string,
+  ctx: CapabilityCallContext,
+  capabilityKey: string,
+  input: unknown,
+  opts: { recordUsage?: boolean } = {},
+): Promise<CapabilityCallResult<T>> {
+  const desc = getCapabilityDescriptor(capabilityKey);
+  if (!desc) throw new AppError('CAPABILITY_NOT_FOUND', `未知能力：${capabilityKey}`);
+  const parsedInput = desc.inputZod.safeParse(input);
+  if (!parsedInput.success) {
+    throw new AppError(
+      'CAPABILITY_INPUT_INVALID',
+      `能力 ${capabilityKey} 输入参数不合法：${parsedInput.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
+    );
+  }
+  const route = await resolveCapabilityRoute(tenantId, capabilityKey, ctx.taskType, ctx.routeId);
+  const candidates = candidatesFromRoute(route);
+  const timeoutMs =
+    ctx.timeoutMs ??
+    (typeof (route.constraints as Record<string, unknown>)?.timeoutMs === 'number'
+      ? Number((route.constraints as Record<string, unknown>).timeoutMs)
+      : undefined) ??
+    desc.timeoutMs;
+  let lastErr: AppError | null = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i]!;
+    let conn: ConnectionRecord | null = null;
+    try {
+      conn = await checkCandidate(tenantId, ctx, route, capabilityKey, candidate);
+      const model = normalizeModel(conn, capabilityKey, candidate.model);
+      const started = Date.now();
+      const rawOutput = await invokeAdapter(
+        conn,
+        capabilityKey,
+        model,
+        parsedInput.data as Record<string, unknown>,
+        timeoutMs,
+        ctx.signal,
+      );
+      const parsedOutput = desc.outputZod.safeParse(rawOutput);
+      if (!parsedOutput.success) {
+        throw new AppError(
+          'CAPABILITY_OUTPUT_INVALID',
+          `能力 ${capabilityKey} 输出格式不合法：${parsedOutput.error.issues.map((x) => x.path.join('.')).join(', ')}`,
+        );
+      }
+      const output = parsedOutput.data as T;
+      const meta: CapabilityCallMeta = {
+        capabilityKey,
+        connectionId: conn.id,
+        connectionKey: conn.connection_key,
+        adapter: conn.adapter,
+        model,
+        taskType: ctx.taskType ?? null,
+        routeId: route.id,
+        fallbackUsed: i > 0,
+      };
+      const usage = extractUsage(output);
+      if (opts.recordUsage !== false) {
+        await recordCapabilityUsage({
+          tenantId,
+          ctx,
+          capabilityKey,
+          meta,
+          usage,
+          latencyMs: Date.now() - started,
+          inputTokensFallback: estimateTokensFromText(JSON.stringify(parsedInput.data)).valueOf(),
+          outputTokensFallback: estimateTokensFromText(JSON.stringify(output)).valueOf(),
+        });
+      }
+      return { output, meta };
+    } catch (err) {
+      const appErr =
+        err instanceof AppError
+          ? err
+          : new AppError('PROVIDER_UNAVAILABLE', err instanceof Error ? err.message : '能力调用失败', { retryable: true });
+      lastErr = appErr;
+      await auditAttemptFailure(tenantId, ctx, capabilityKey, route, conn, candidate, appErr, i);
+      const canFallback = i < candidates.length - 1 && isFallbackAllowedError(appErr);
+      if (!canFallback) {
+        if (i > 0 && appErr.code === 'CONNECTION_DISABLED' && lastErr) throw appErr;
+        throw appErr;
+      }
+    }
+  }
+  throw lastErr ?? new AppError('CONNECTION_DISABLED', '没有可用连接', { retryable: false });
+}
+
+/** 前置检查：解析默认路由并验证首个可用候选（不发起实际模型调用）。 */
+export async function preflightCapability(
+  tenantId: string,
+  ctx: CapabilityCallContext,
+  capabilityKey: string,
+  inputSample?: unknown,
+): Promise<CapabilityCallMeta> {
+  const desc = getCapabilityDescriptor(capabilityKey);
+  if (!desc) throw new AppError('CAPABILITY_NOT_FOUND', `未知能力：${capabilityKey}`);
+  if (inputSample !== undefined) {
+    const parsed = desc.inputZod.safeParse(inputSample);
+    if (!parsed.success) throw new AppError('CAPABILITY_INPUT_INVALID', '能力输入参数不合法');
+  }
+  const route = await resolveCapabilityRoute(tenantId, capabilityKey, ctx.taskType, ctx.routeId);
+  const candidates = candidatesFromRoute(route);
+  let lastErr: AppError | null = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i]!;
+    try {
+      const conn = await checkCandidate(tenantId, ctx, route, capabilityKey, candidate);
+      const model = normalizeModel(conn, capabilityKey, candidate.model);
+      return {
+        capabilityKey,
+        connectionId: conn.id,
+        connectionKey: conn.connection_key,
+        adapter: conn.adapter,
+        model,
+        taskType: ctx.taskType ?? null,
+        routeId: route.id,
+        fallbackUsed: i > 0,
+      };
+    } catch (err) {
+      const appErr =
+        err instanceof AppError
+          ? err
+          : new AppError('CONNECTION_DISABLED', err instanceof Error ? err.message : '连接不可用', { retryable: true });
+      lastErr = appErr;
+      if (!(appErr.code === 'CONNECTION_DISABLED' && appErr.retryable) || i >= candidates.length - 1) {
+        throw appErr;
+      }
+    }
+  }
+  throw lastErr ?? new AppError('ROUTE_NOT_CONFIGURED', '没有可用连接');
+}
+
+export async function completeChat(
+  tenantId: string,
+  ctx: CapabilityCallContext,
+  args: {
+    messages: ChatMessage[];
+    taskType?: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    maxOutputTokens?: number;
+    temperature?: number;
+  },
+): Promise<{ text: string; finishReason: string; model: string; usage: TokenUsage; meta: CapabilityCallMeta }> {
+  const result = await callCapability<{
+    text: string;
+    finishReason: string;
+    model: string;
+    usage: TokenUsage;
+  }>(
+    tenantId,
+    { ...ctx, taskType: args.taskType ?? ctx.taskType, signal: args.signal, timeoutMs: args.timeoutMs ?? ctx.timeoutMs },
+    'llm.chat',
+    {
+      messages: args.messages,
+      taskType: args.taskType ?? ctx.taskType,
+      maxOutputTokens: args.maxOutputTokens,
+      temperature: args.temperature,
+    },
+  );
+  return { ...result.output, meta: result.meta };
+}
+
+export async function embedText(
+  tenantId: string,
+  ctx: CapabilityCallContext,
+  text: string,
+): Promise<{
+  embedding: number[];
+  model: string;
+  usage: TokenUsage;
+  meta: CapabilityCallMeta;
+}> {
+  const result = await callCapability<{
+    vectors: number[][];
+    model: string;
+    dimensions: number;
+    usage: TokenUsage;
+  }>(tenantId, ctx, 'embedding', { texts: [text] });
+  return {
+    embedding: result.output.vectors[0] ?? [],
+    model: result.output.model,
+    usage: result.output.usage,
+    meta: result.meta,
+  };
+}
+
+/**
+ * 聊天流式能力调用：首个 delta 之前允许在可重试错误上回退；一旦输出过 token 不再回退。
+ * 流式调用的用量由调用方（recordAssistantMessage）在保存助手消息时记账，避免重复与取消时虚记。
+ */
+export async function streamChatCapability(
+  tenantId: string,
+  ctx: CapabilityCallContext,
+  args: { messages: ChatMessage[]; taskType?: string; signal?: AbortSignal; timeoutMs?: number },
+): Promise<CapabilityStreamHandle> {
+  const desc = getCapabilityDescriptor('llm.chat')!;
+  const inputParsed = desc.inputZod.safeParse({
+    messages: args.messages,
+    taskType: args.taskType ?? ctx.taskType,
+  });
+  if (!inputParsed.success) throw new AppError('CAPABILITY_INPUT_INVALID', '对话输入参数不合法');
+  const taskType = args.taskType ?? ctx.taskType ?? 'conversation';
+  const route = await resolveCapabilityRoute(tenantId, 'llm.chat', taskType, ctx.routeId);
+  const candidates = candidatesFromRoute(route);
+  const timeoutMs =
+    args.timeoutMs ??
+    (typeof (route.constraints as Record<string, unknown>)?.timeoutMs === 'number'
+      ? Number((route.constraints as Record<string, unknown>).timeoutMs)
+      : undefined) ??
+    desc.timeoutMs;
+  let currentMeta: CapabilityCallMeta | null = null;
+  let currentConn: ConnectionRecord | null = null;
+
+  async function* run(): AsyncGenerator<StreamChunk> {
+    let lastErr: AppError | null = null;
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i]!;
+      let conn: ConnectionRecord | null = null;
+      try {
+        conn = await checkCandidate(tenantId, ctx, route, 'llm.chat', candidate);
+        const model = normalizeModel(conn, 'llm.chat', candidate.model);
+        const meta: CapabilityCallMeta = {
+          capabilityKey: 'llm.chat',
+          connectionId: conn.id,
+          connectionKey: conn.connection_key,
+          adapter: conn.adapter,
+          model,
+          taskType,
+          routeId: route.id,
+          fallbackUsed: i > 0,
+        };
+        currentMeta = meta;
+        currentConn = conn;
+        const provider = toResolvedProvider(conn, 'llm.chat', model);
+        const llm = getLlm(provider);
+        let emittedDelta = false;
+        try {
+          for await (const chunk of llm.streamChat({
+            messages: args.messages,
+            taskType,
+            signal: args.signal,
+            timeoutMs,
+          })) {
+            if (chunk.type === 'error') {
+              const err = new AppError(
+                (chunk.code as AppError['code']) || 'PROVIDER_UNAVAILABLE',
+                chunk.message,
+                { retryable: chunk.retryable },
+              );
+              throw err;
+            }
+            if (chunk.type === 'delta') {
+              emittedDelta = true;
+              yield chunk;
+            } else if (chunk.type === 'done') {
+              const finalMeta = { ...meta, model: model || chunk.model };
+              currentMeta = finalMeta;
+              yield { ...chunk, model: finalMeta.model };
+              return;
+            }
+          }
+          // 流意外结束（无 done/error）：
+          if (!emittedDelta) {
+            throw new AppError('PROVIDER_UNAVAILABLE', '模型流式响应意外结束', { retryable: true });
+          }
+          const u: TokenUsage = {
+            inputTokens: 1,
+            outputTokens: 1,
+            totalTokens: 2,
+            estimated: true,
+          };
+          yield { type: 'done', usage: u, model, finishReason: 'stop' };
+          return;
+        } catch (streamErr) {
+          const appErr =
+            streamErr instanceof AppError
+              ? streamErr
+              : new AppError('PROVIDER_UNAVAILABLE', streamErr instanceof Error ? streamErr.message : '模型流式调用失败', {
+                  retryable: true,
+                });
+          lastErr = appErr;
+          await auditAttemptFailure(tenantId, ctx, 'llm.chat', route, conn, candidate, appErr, i);
+          if (!emittedDelta && i < candidates.length - 1 && appErr.retryable) {
+            continue;
+          }
+          yield { type: 'error', code: appErr.code, message: appErr.message, retryable: appErr.retryable };
+          return;
+        }
+      } catch (err) {
+        const appErr =
+          err instanceof AppError
+            ? err
+            : new AppError('PROVIDER_UNAVAILABLE', err instanceof Error ? err.message : '模型连接不可用', { retryable: true });
+        lastErr = appErr;
+        await auditAttemptFailure(tenantId, ctx, 'llm.chat', route, conn, candidate, appErr, i);
+        const canFallback = i < candidates.length - 1 && appErr.retryable === true;
+        if (canFallback) continue;
+        yield { type: 'error', code: appErr.code, message: appErr.message, retryable: appErr.retryable };
+        return;
+      }
+    }
+    const err = lastErr ?? new AppError('ROUTE_NOT_CONFIGURED', '没有可用的对话连接');
+    yield { type: 'error', code: err.code, message: err.message, retryable: err.retryable };
+  }
+
+  return {
+    stream: run(),
+    current: () => currentMeta,
+    assertConsent: async () => {
+      if (!currentMeta || !currentConn) return;
+      await assertCapabilityConsent(tenantId, ctx.userId, currentConn, 'llm.chat');
+    },
+  };
+}

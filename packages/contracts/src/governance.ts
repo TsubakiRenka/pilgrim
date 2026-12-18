@@ -2,6 +2,8 @@ import { z } from 'zod';
 
 export const consentScopes = [
   'cloud.llm',
+  'cloud.vision',
+  'cloud.audio',
   'web.fetch',
   'memory.processing',
   'data.export',

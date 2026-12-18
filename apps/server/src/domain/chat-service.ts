@@ -270,6 +270,8 @@ export async function recordAssistantMessage(input: {
   content: string;
   contextPackageId: string | null;
   provider: string;
+  connectionId?: string | null;
+  capabilityKey?: string | null;
   model: string;
   usage: {
     inputTokens: number;
@@ -323,15 +325,17 @@ export async function recordAssistantMessage(input: {
 
     await client.query(
       `INSERT INTO usage_records(
-         id, tenant_id, agent_id, user_id, provider_id, model, task_type,
+         id, tenant_id, agent_id, user_id, provider_id, connection_id, capability_key, model, task_type,
          input_tokens, output_tokens, total_tokens
-       ) VALUES ($1,$2,$3,$4,$5,$6,'conversation',$7,$8,$9)`,
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'conversation',$9,$10,$11)`,
       [
         newId(),
         input.tenantId,
         input.agentId,
         input.userId,
         input.provider,
+        input.connectionId ?? null,
+        input.capabilityKey ?? 'llm.chat',
         input.model,
         input.usage.inputTokens,
         input.usage.outputTokens,

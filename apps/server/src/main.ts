@@ -2,6 +2,7 @@ import { loadConfig } from './config.js';
 import { runMigrations } from './db/migrate.js';
 import { closePool } from './db/pool.js';
 import { buildApp } from './http/app.js';
+import { migrateLegacyProviderConnections } from './connections/legacy-migration.js';
 import { logger } from './lib/logger.js';
 
 async function main() {
@@ -16,6 +17,16 @@ async function main() {
       error: err instanceof Error ? err.message : String(err),
     });
     process.exit(1);
+  }
+
+  // M7-A / 0013：旧 Provider -> 连接中心的一次性数据迁移（每租户幂等，已有连接不覆盖）。
+  try {
+    const migratedTenants = await migrateLegacyProviderConnections();
+    if (migratedTenants > 0) logger.info('连接中心旧 Provider 迁移完成', { tenants: migratedTenants });
+  } catch (err) {
+    logger.error('连接中心旧 Provider 迁移失败', {
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 
   const app = await buildApp();

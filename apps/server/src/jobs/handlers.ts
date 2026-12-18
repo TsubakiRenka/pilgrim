@@ -1,9 +1,7 @@
 import { z } from 'zod';
 import { registerJobHandler, registerEventConsumer, NonRetryableError, type EventRow } from './worker.js';
 import { query, withTransaction } from '../db/pool.js';
-import { resolveActiveProvider } from '../settings/provider-service.js';
-import { assertLlmConsent } from '../privacy/consent-service.js';
-import { getLlm } from '../llm/gateway.js';
+import { completeChat, embedText } from '../capabilities/gateway.js';
 import { createMemoryCandidate } from '../domain/proposal-service.js';
 import { propagateDeletion } from '../privacy/deletion-service.js';
 import { runExport, cleanupExpiredExports } from '../privacy/export-service.js';
@@ -77,21 +75,6 @@ registerJobHandler('memory.extract', async (job) => {
   const conv = ctx.rows[0];
   if (!conv) throw new NonRetryableError('会话不存在或已删除');
 
-  const provider = await resolveActiveProvider(job.tenant_id);
-  // 云端提取同样需要绑定该 Provider 的 cloud.llm 同意；未授权时跳过（不重试、不报错刷屏）。
-  try {
-    await assertLlmConsent(job.tenant_id, conv.user_id, {
-      kind: provider.kind,
-      providerId: provider.providerId,
-    });
-  } catch (err) {
-    if (err instanceof AppError && err.code === 'CONSENT_REQUIRED') {
-      logger.info('跳过记忆提取：缺少模型同意', { conversationId: payload.conversationId });
-      return;
-    }
-    throw err;
-  }
-
   const messages = await query<{ role: string; content: string }>(
     `SELECT role, content FROM messages
      WHERE conversation_id=$1 AND tenant_id=$2 AND deleted_at IS NULL
@@ -103,20 +86,39 @@ registerJobHandler('memory.extract', async (job) => {
     .map((m) => `${m.role}: ${m.content.slice(0, 1000)}`)
     .join('\n');
 
-  const llm = getLlm(provider);
-  const result = await llm.complete({
-    taskType: 'memory_extraction',
-    messages: [
+  let result;
+  try {
+    result = await completeChat(
+      job.tenant_id,
       {
-        role: 'system',
-        content:
-          '你是记忆提取器。从对话中提取值得长期保存的用户事实、偏好、关系信息。' +
-          '只输出 JSON：{"memories":[{"content":"...","memoryType":"preference|semantic|episodic|procedural|relationship"}]}，' +
-          '没有值得保存的内容时输出 {"memories":[]}。不要输出其他文字。',
+        agentId: conv.agent_id,
+        userId: conv.user_id,
+        taskType: 'memory_extraction',
+        usageTaskType: 'memory_extraction',
+        source: 'memory.extract',
+        correlationId: null,
       },
-      { role: 'user', content: transcript },
-    ],
-  });
+      {
+        taskType: 'memory_extraction',
+        messages: [
+          {
+            role: 'system',
+            content:
+              '你是记忆提取器。从对话中提取值得长期保存的用户事实、偏好、关系信息。' +
+              '只输出 JSON：{"memories":[{"content":"...","memoryType":"preference|semantic|episodic|procedural|relationship"}]}，' +
+              '没有值得保存的内容时输出 {"memories":[]}。不要输出其他文字。',
+          },
+          { role: 'user', content: transcript },
+        ],
+      },
+    );
+  } catch (err) {
+    if (err instanceof AppError && err.code === 'CONSENT_REQUIRED') {
+      logger.info('跳过记忆提取：缺少模型同意', { conversationId: payload.conversationId });
+      return;
+    }
+    throw err;
+  }
 
   const candidates = parseMemories(result.text);
   if (candidates.length === 0) return;
@@ -142,34 +144,43 @@ registerJobHandler('memory.extract', async (job) => {
 registerJobHandler('memory.embed', async (job) => {
   const memoryId = String(job.payload.memoryId ?? '');
   if (!memoryId) throw new NonRetryableError('memory.embed 缺少 memoryId');
-  const mem = await query<{ id: string; content: string; status: string }>(
-    `SELECT id, content, status FROM memory_records
+  const mem = await query<{ id: string; content: string; status: string; agent_id: string | null; user_id: string | null }>(
+    `SELECT id, content, status, agent_id, user_id FROM memory_records
      WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL AND status <> 'tombstoned'`,
     [memoryId, job.tenant_id],
   );
   const row = mem.rows[0];
   if (!row) return; // 已被删除/墓碑：幂等跳过
 
-  const provider = await resolveActiveProvider(job.tenant_id);
-  if (provider.kind === 'openai_compatible' && !provider.embeddingModel) {
-    logger.info('当前 Provider 未配置嵌入模型，跳过嵌入', { memoryId });
-    return;
-  }
-  const llm = getLlm(provider);
   let embedding: number[];
   let model: string;
+  let connectionKey: string;
   try {
-    if (provider.kind === 'fake') {
-      model = 'fake-embedding';
-      embedding = (await llm.embed(row.content)).embedding;
-    } else {
-      const res = await llm.embed(row.content);
-      embedding = res.embedding;
-      model = res.model;
-    }
+    const res = await embedText(
+      job.tenant_id,
+      {
+        agentId: row.agent_id,
+        userId: row.user_id,
+        taskType: 'embedding',
+        usageTaskType: 'embedding',
+        source: 'memory.embed',
+        correlationId: null,
+      },
+      row.content,
+    );
+    embedding = res.embedding;
+    model = res.model;
+    connectionKey = res.meta.connectionKey;
   } catch (err) {
-    if (err instanceof AppError && err.code === 'EXPIRED') {
-      logger.info('同意已撤销，跳过嵌入', { memoryId });
+    if (
+      err instanceof AppError &&
+      (err.code === 'EXPIRED' ||
+        err.code === 'CONSENT_REQUIRED' ||
+        err.code === 'ROUTE_NOT_CONFIGURED' ||
+        err.code === 'CONNECTION_DISABLED' ||
+        err.code === 'CONNECTION_NOT_FOUND')
+    ) {
+      logger.info('缺少可用嵌入路由/同意，跳过嵌入', { memoryId, code: err.code });
       return;
     }
     throw err;
@@ -191,7 +202,7 @@ registerJobHandler('memory.embed', async (job) => {
        VALUES ($1,$2,$3,$4,$5,1536,$6::vector)
        ON CONFLICT (memory_id, model) DO UPDATE SET
          embedding=EXCLUDED.embedding, provider_id=EXCLUDED.provider_id`,
-      [newId(), job.tenant_id, memoryId, provider.providerId, model, vec],
+      [newId(), job.tenant_id, memoryId, connectionKey, model, vec],
     );
     await writeAudit(client, {
       tenantId: job.tenant_id,

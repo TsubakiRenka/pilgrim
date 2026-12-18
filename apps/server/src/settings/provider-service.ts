@@ -7,6 +7,10 @@ import { isBlockedIp, normalizeIp } from '../policy/ssrf.js';
 import { findActiveConsent } from '../privacy/consent-service.js';
 import { writeAudit } from '../lib/audit.js';
 import { appendEvent } from '../events/outbox.js';
+import {
+  syncActiveProviderRoutes,
+  syncLegacyProviderConnection,
+} from '../connections/legacy-migration.js';
 
 export interface ProviderView {
   id: string;
@@ -235,6 +239,23 @@ export async function upsertProvider(
       ],
     );
 
+    // 旧 API 兼容层：同步镜像到连接中心；若当前 Provider 正是激活 Provider，同时更新默认路由。
+    await syncLegacyProviderConnection(client, tenantId, rows[0]!);
+    const activeRes = await client.query<{ value: unknown }>(
+      `SELECT value FROM app_settings WHERE tenant_id=$1 AND key='active_provider_id'`,
+      [tenantId],
+    );
+    const av = activeRes.rows[0]?.value;
+    const activeKey =
+      typeof av === 'string'
+        ? av
+        : av && typeof av === 'object' && 'providerId' in (av as Record<string, unknown>)
+          ? String((av as Record<string, unknown>).providerId)
+          : getConfig().DEFAULT_PROVIDER_ID;
+    if (activeKey === providerId) {
+      await syncActiveProviderRoutes(client, tenantId, providerId);
+    }
+
     await writeAudit(client, {
       tenantId,
       actorType: 'user',
@@ -302,6 +323,15 @@ export async function setActiveProvider(
        ON CONFLICT (tenant_id, key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`,
       [tenantId, JSON.stringify(providerId)],
     );
+    if (providerId === 'fake') {
+      await client.query(
+        `INSERT INTO provider_configs(id, tenant_id, provider_id, display_name, kind, enabled, config)
+         VALUES ($1,$2,'fake','内置演示模型（离线）','fake',true,'{}')
+         ON CONFLICT (tenant_id, provider_id) DO NOTHING`,
+        [newId(), tenantId],
+      );
+    }
+    await syncActiveProviderRoutes(client, tenantId, providerId);
     await writeAudit(client, {
       tenantId,
       actorType: 'user',
@@ -395,5 +425,6 @@ export async function ensureDefaultProvider(tenantId: string): Promise<void> {
        ON CONFLICT (tenant_id, provider_id) DO NOTHING`,
       [newId(), tenantId],
     );
+    await syncActiveProviderRoutes(client, tenantId, getConfig().DEFAULT_PROVIDER_ID);
   });
 }

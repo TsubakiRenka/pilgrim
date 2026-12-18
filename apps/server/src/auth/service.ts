@@ -9,6 +9,7 @@ import {
 import { AppError } from '../lib/errors.js';
 import { writeAudit } from '../lib/audit.js';
 import { getConfig } from '../config.js';
+import { seedConnectionCenterForTenant } from '../connections/legacy-migration.js';
 
 export interface AuthUser {
   id: string;
@@ -122,6 +123,8 @@ export async function setup(
        ON CONFLICT (tenant_id, provider_id) DO NOTHING`,
       [newId(), tenantId],
     );
+    // 连接中心：为新租户初始化 fake 连接与默认 llm.chat / embedding 路由（幂等）。
+    await seedConnectionCenterForTenant(client, tenantId);
     await client.query(
       `INSERT INTO identity_snapshots(id, tenant_id, agent_id, version, display_name, invariants)
        VALUES ($1,$2,$3,1,$4,$5::jsonb)

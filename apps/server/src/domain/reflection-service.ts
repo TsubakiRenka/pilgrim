@@ -10,9 +10,7 @@ import { isUuid, newId } from '../lib/ids.js';
 import { sha256Hex, stableStringify } from '../lib/crypto.js';
 import { writeAudit } from '../lib/audit.js';
 import { appendEvent } from '../events/outbox.js';
-import { resolveActiveProvider } from '../settings/provider-service.js';
-import { assertLlmConsent } from '../privacy/consent-service.js';
-import { getLlm } from '../llm/gateway.js';
+import { preflightCapability, completeChat } from '../capabilities/gateway.js';
 import { buildReflectionMessages, type ReflectionContext } from '../llm/prompts/reflection.js';
 import { createProposal } from './proposal-service.js';
 import { enqueueJob } from '../jobs/queue.js';
@@ -327,25 +325,39 @@ export async function generateReflection(
   correlationId?: string | null,
   jobId?: string | null,
 ): Promise<GenerateReflectionResult> {
-  const provider = await resolveActiveProvider(tenantId);
+  let preflight;
   try {
-    await assertLlmConsent(tenantId, userId, {
-      kind: provider.kind,
-      providerId: provider.providerId,
-    });
+    preflight = await preflightCapability(
+      tenantId,
+      { agentId, userId, taskType: 'reflection', source: 'reflection', correlationId: correlationId ?? null },
+      'llm.chat',
+    );
   } catch (err) {
     if (err instanceof AppError && err.code === 'CONSENT_REQUIRED') {
       return { status: 'skipped_consent' };
     }
     throw err;
   }
+  let providerConnectionKey = preflight.connectionKey;
 
   const ctx = await loadReflectionContext(tenantId, agentId, userId, conversationId);
   const messages = buildReflectionMessages(ctx);
-  const llm = getLlm(provider);
   let result: { text: string };
   try {
-    result = await llm.complete({ taskType: 'reflection', messages, timeoutMs: 45_000 });
+    const out = await completeChat(
+      tenantId,
+      {
+        agentId,
+        userId,
+        taskType: 'reflection',
+        usageTaskType: 'reflection',
+        source: 'reflection',
+        correlationId: correlationId ?? null,
+      },
+      { taskType: 'reflection', messages, timeoutMs: 45_000 },
+    );
+    providerConnectionKey = out.meta.connectionKey;
+    result = { text: out.text };
   } catch (err) {
     await auditReflection(tenantId, agentId, userId, correlationId ?? null, 'failure', {
       trigger,
@@ -360,7 +372,7 @@ export async function generateReflection(
       trigger,
       errorCode,
       error: error.slice(0, 500),
-      providerId: provider.providerId,
+      providerId: providerConnectionKey,
     });
     return { status: 'invalid', error };
   };
@@ -437,7 +449,7 @@ export async function generateReflection(
         conversationId: conversationId ?? null,
         proposalCount: created.length,
         duplicate: parsed.items.length - created.length,
-        providerId: provider.providerId,
+        providerId: providerConnectionKey,
         jobId: jobId ?? null,
       },
     });
