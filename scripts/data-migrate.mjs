@@ -12,7 +12,7 @@
  *   v03-semantic-reclassify-v1（需 0023 迁移；缺失时标记 skipped）
  */
 import pg from 'pg';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const { Client } = pg;
@@ -229,29 +229,139 @@ async function semanticReclassify(client, tenantId, dryRun, migrationId) {
     return { migrationId, scanned: 0, processed: 0, failed: 0, skipped: true, reason: 'knowledge_engine_not_installed' };
   }
   const { rows } = await client.query(
-    `SELECT id, content, provenance_type FROM memory_records
-     WHERE tenant_id=$1 AND memory_type='semantic' AND status IN ('candidate','validated','active')
-       AND (provenance_type='external_source' OR provenance_source IN ('external_web','external_file'))
-       AND deleted_at IS NULL
-     ORDER BY id`,
-    [tenantId],
+    `SELECT m.id, m.tenant_id, m.agent_id, m.user_id, m.content, m.provenance_type,
+            m.provenance_source, m.visibility_scope, m.retention_class, m.confidence,
+            m.source_refs, m.evidence_refs
+     FROM memory_records m
+     WHERE m.tenant_id=$1 AND m.memory_type='semantic' AND m.status IN ('candidate','validated','active')
+       AND (m.provenance_type='external_source' OR m.provenance_source IN ('external_web','external_file'))
+       AND m.deleted_at IS NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM data_migration_items dmi
+         WHERE dmi.migration_id=$2 AND dmi.tenant_id=$1 AND dmi.item_type='memory_records'
+           AND dmi.item_id=m.id::text AND dmi.status='completed'
+       )
+     ORDER BY m.id`,
+    [tenantId, migrationId],
   );
+  const sha256 = (s) => createHash('sha256').update(String(s), 'utf8').digest('hex');
+  const visMap = { private: 'user', internal: 'agent', shared: 'tenant', public: 'public', group: 'agent' };
   let processed = 0;
   let failed = 0;
   for (const row of rows) {
     try {
       if (!dryRun) {
         await client.query(`BEGIN`);
-        // 外部来源语义记忆只迁移到 knowledge candidate；原记忆 retracted/superseded 保留，不双写 active。
-        const itemId = row.id;
+        // 外部来源语义记忆迁移到 knowledge candidate + evidence；原记忆 superseded，不双写 active。
+        const content = String(row.content ?? '').trim();
+        let sourceId = null;
+        const srcRefs = Array.isArray(row.source_refs) ? row.source_refs : [];
+        for (const ref of srcRefs) {
+          const m = /^source:([0-9a-f-]{36})$/i.exec(String(ref));
+          if (m) {
+            const found = await client.query(`SELECT id FROM external_sources WHERE tenant_id=$1 AND id=$2`, [tenantId, m[1]]);
+            if (found.rows[0]) {
+              sourceId = found.rows[0].id;
+              break;
+            }
+          }
+        }
+        const contentHash = sha256(content.replace(/\s+/g, ' ').trim());
+        if (!sourceId) {
+          const existing = await client.query(
+            `SELECT id FROM external_sources WHERE tenant_id=$1 AND agent_id=$2 AND content_hash=$3 AND owner_user_id=$4 AND deleted_at IS NULL LIMIT 1`,
+            [tenantId, row.agent_id, contentHash, row.user_id],
+          );
+          if (existing.rows[0]) {
+            sourceId = existing.rows[0].id;
+          } else {
+            sourceId = randomUUID();
+            const legacySource = row.provenance_source === 'external_file' ? 'external_file' : 'external_web';
+            const rawVis = visMap[row.visibility_scope] ?? 'user';
+                const srcVis = rawVis === 'user' && !row.user_id ? 'agent' : rawVis;
+                await client.query(
+              `INSERT INTO external_sources(
+                 id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, title,
+                 fetched_at, content_hash, permitted_excerpt, summary, provenance_source,
+                 provenance_processing, visibility_scope, retention_class, source_status
+               ) VALUES ($1,$2,$3,$4,'system','other','历史外部语义记忆（迁移）',now(),$5,$6,$7,$8,'["parsed"]'::jsonb,$9,$10,'available')`,
+              [
+                sourceId,
+                tenantId,
+                row.agent_id,
+                row.user_id ?? null,
+                contentHash,
+                content.slice(0, 500),
+                content.slice(0, 300),
+                legacySource,
+                srcVis,
+                row.retention_class ?? 'standard',
+              ],
+            );
+          }
+        }
+        const itemId = randomUUID();
+        const evId = randomUUID();
+        const dedupeKey = `k:${sha256(content.toLowerCase()).slice(0, 48)}`;
+        const existingItem = await client.query(
+          `SELECT id FROM knowledge_items WHERE tenant_id=$1 AND agent_id=$2 AND dedupe_key=$3 AND deleted_at IS NULL LIMIT 1`,
+          [tenantId, row.agent_id, dedupeKey],
+        );
+        let finalItemId = itemId;
+        if (existingItem.rows[0]) {
+          finalItemId = existingItem.rows[0].id;
+        } else {
+          const provSource = row.provenance_source === 'external_file' ? 'external_file' : 'external_web';
+          const rawVis = visMap[row.visibility_scope] ?? 'user';
+          const visScope = rawVis === 'user' && !row.user_id ? 'agent' : rawVis;
+          await client.query(
+            `INSERT INTO knowledge_items(
+               id, tenant_id, agent_id, user_id, owner_user_id, version, knowledge_type, statement,
+               summary, epistemic_status, confidence, evidence_refs, relation_refs, visibility_scope,
+               retention_class, provenance_source, provenance_processing, dedupe_key,
+               validation_rule_version
+             ) VALUES ($1,$2,$3,$4,$5,1,'fact',$6,$7,'candidate',$8,'[]'::jsonb,'[]'::jsonb,$9,$10,$11,'["parsed","inferred"]'::jsonb,$12,'v03-d11-1')`,
+            [
+              itemId,
+              tenantId,
+              row.agent_id,
+              row.user_id ?? null,
+              row.user_id ?? null,
+              content.slice(0, 2000),
+              content.slice(0, 500),
+              Number(row.confidence ?? 0.5),
+              visScope,
+              row.retention_class ?? 'standard',
+              provSource,
+              dedupeKey,
+            ],
+          );
+        }
+        await client.query(
+          `INSERT INTO knowledge_evidence(
+             id, tenant_id, knowledge_item_id, external_source_id, evidence_role, excerpt_ref,
+             excerpt_hash, locator, independence_group, source_reliability, extracted_at, created_at
+           ) VALUES ($1,$2,$3,$4,'supports',$5,$6,'历史语义记忆','sha:' || $7, NULL, now(), now())
+           ON CONFLICT DO NOTHING`,
+          [evId, tenantId, finalItemId, sourceId, content.slice(0, 500), sha256(content.replace(/\s+/g, ' ').trim().slice(0, 1000)), contentHash],
+        );
+        // 将 evidence_refs 统一重算为证据表中实际存在的 ID，避免重复迁移累积悬空引用。
+        await client.query(
+          `UPDATE knowledge_items k
+           SET evidence_refs = COALESCE((SELECT jsonb_agg(e.id::text) FROM knowledge_evidence e WHERE e.knowledge_item_id=k.id), '[]'::jsonb)
+           WHERE k.id=$1 AND k.tenant_id=$2`,
+          [finalItemId, tenantId],
+        );
         await client.query(
           `UPDATE memory_records SET status='superseded', updated_at=now(), version=version+1
            WHERE tenant_id=$1 AND id=$2 AND status IN ('candidate','validated','active')`,
-          [tenantId, itemId],
+          [tenantId, row.id],
         );
         await recordItem(client, migrationId, tenantId, 'memory_records', row.id, 'completed', null, {
           ruleVersion: RULE_VERSION,
           action: 'external_semantic_reclassified_to_knowledge',
+          knowledgeItemId: finalItemId,
+          externalSourceId: sourceId,
         });
         await client.query(`COMMIT`);
       }

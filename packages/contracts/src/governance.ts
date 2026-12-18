@@ -101,6 +101,8 @@ export const exportTypes = [
   'consents',
   'goals',
   'observations',
+  'knowledge',
+  'external_sources',
 ] as const;
 export type ExportType = (typeof exportTypes)[number];
 

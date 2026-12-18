@@ -170,6 +170,8 @@ export function Privacy() {
               <option value="conversation">全部对话</option>
               <option value="observation">全部观察记录</option>
               <option value="goal">全部目标</option>
+              <option value="knowledge">全部知识项</option>
+              <option value="external_source">全部外部来源（含知识重算）</option>
               <option value="all">上述全部数据</option>
             </Select>
           </Field>

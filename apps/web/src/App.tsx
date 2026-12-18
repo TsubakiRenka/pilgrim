@@ -15,6 +15,7 @@ import Proposals from './pages/Proposals';
 import { Consents, Actions } from './pages/Governance';
 import { Privacy, Audit, Ops, Settings } from './pages/System';
 import Plugins from './pages/Plugins';
+import KnowledgeBase from './pages/KnowledgeBase';
 
 function Shell({ children }: { children: React.ReactNode }) {
   return (
@@ -144,6 +145,14 @@ export default function App() {
           }
         />
 
+        <Route
+          path="/knowledge"
+          element={
+            <Shell>
+              <KnowledgeBase />
+            </Shell>
+          }
+        />
         <Route
           path="/plugins"
           element={

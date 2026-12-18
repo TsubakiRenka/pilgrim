@@ -16,6 +16,8 @@ const configSchema = z.object({
   DEFAULT_PROVIDER_ID: z.string().default('fake'),
   EMBEDDING_DIM: z.coerce.number().int().positive().default(1536),
   CONTEXT_TOKEN_BUDGET: z.coerce.number().int().positive().default(12000),
+  /** D-14：会话知识区默认预算比例（conversation 12%；research 固定不低于 25%）。 */
+  KNOWLEDGE_CONTEXT_BUDGET_RATIO: z.coerce.number().min(0.02).max(0.3).default(0.12),
   WEB_FETCH_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
   WEB_FETCH_MAX_BYTES: z.coerce.number().int().positive().default(2097152),
   WEB_FETCH_MAX_CONCURRENCY: z.coerce.number().int().positive().default(2),

@@ -13,8 +13,9 @@ import {
   tombstoneMemoryInTx,
   tombstoneAllMemoriesForUserInTx,
 } from '../domain/memory-service.js';
+import { recomputeAfterSourceDeletion } from '../knowledge/validation.js';
 
-const CATEGORIES = ['memory', 'conversation', 'observation', 'goal'] as const;
+const CATEGORIES = ['memory', 'conversation', 'observation', 'goal', 'knowledge', 'external_source'] as const;
 const ALLOWED_CATEGORIES = [...CATEGORIES, 'agent'] as const;
 type Category = (typeof ALLOWED_CATEGORIES)[number];
 
@@ -140,6 +141,8 @@ interface Counts {
   channelBindings: number;
   agentEvents: number;
   settingsKeys: number;
+  knowledge: number;
+  externalSources: number;
 }
 
 /**
@@ -196,6 +199,8 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         channelBindings: number;
         agentEvents: number;
         settingsKeys: number;
+        knowledge: number;
+        externalSources: number;
       } = {
         memories: 0,
         observations: 0,
@@ -209,6 +214,8 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         channelBindings: 0,
         agentEvents: 0,
         settingsKeys: 0,
+        knowledge: 0,
+        externalSources: 0,
       };
       const exportFiles: string[] = [];
       const nowIso = new Date().toISOString();
@@ -285,6 +292,43 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
              WHERE tenant_id=$1 AND agent_id=$2 AND deleted_at IS NULL`,
             [tenantId, aid],
           );
+          // 知识引擎：清除该伙伴的知识项与外部来源（含证据/关系/向量），避免残留 active 可检索内容。
+          await client.query(
+            `DELETE FROM knowledge_embeddings WHERE tenant_id=$1 AND knowledge_item_id IN
+               (SELECT id FROM knowledge_items WHERE tenant_id=$1 AND agent_id=$2)`,
+            [tenantId, aid],
+          );
+          await client.query(
+            `DELETE FROM knowledge_relations WHERE tenant_id=$1 AND
+               (from_knowledge_id IN (SELECT id FROM knowledge_items WHERE tenant_id=$1 AND agent_id=$2)
+                OR to_knowledge_id IN (SELECT id FROM knowledge_items WHERE tenant_id=$1 AND agent_id=$2))`,
+            [tenantId, aid],
+          );
+          await client.query(
+            `DELETE FROM knowledge_evidence WHERE tenant_id=$1 AND
+               (knowledge_item_id IN (SELECT id FROM knowledge_items WHERE tenant_id=$1 AND agent_id=$2)
+                OR external_source_id IN (SELECT id FROM external_sources WHERE tenant_id=$1 AND agent_id=$2))`,
+            [tenantId, aid],
+          );
+          const kn = await client.query(
+            `UPDATE knowledge_items
+             SET statement='[已删除]', summary=NULL, subject=NULL, predicate=NULL, object=NULL,
+                 conditions='[]'::jsonb, limitations='[]'::jsonb, domain_tags='[]'::jsonb,
+                 evidence_refs='[]'::jsonb, relation_refs='[]'::jsonb,
+                 epistemic_status='retracted', deleted_at=now(), version=version+1, updated_at=now()
+             WHERE tenant_id=$1 AND agent_id=$2 AND (deleted_at IS NULL OR statement <> '[已删除]')`,
+            [tenantId, aid],
+          );
+          counts.knowledge += kn.rowCount ?? 0;
+          const exs = await client.query(
+            `UPDATE external_sources
+             SET title='[已删除]', canonical_url=NULL, summary=NULL, permitted_excerpt=NULL,
+                 raw_object_ref=NULL, content_hash=NULL, last_error=NULL,
+                 source_status='deleted', deleted_at=now(), updated_at=now()
+             WHERE tenant_id=$1 AND agent_id=$2 AND (deleted_at IS NULL OR source_status <> 'deleted')`,
+            [tenantId, aid],
+          );
+          counts.externalSources += exs.rowCount ?? 0;
           const ctx = await client.query(
             `DELETE FROM context_packages WHERE tenant_id=$1 AND agent_id=$2`,
             [tenantId, aid],
@@ -498,6 +542,206 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         }
       }
 
+      // ---- 4.4) 知识项删除（tombstone + 删除向量/关系/证据 + 失效待审批提案）----
+      if (types.includes('knowledge')) {
+        const targetRes = bulk
+          ? await client.query<{ id: string }>(
+              `SELECT id FROM knowledge_items
+               WHERE tenant_id=$1 AND (user_id=$2 OR owner_user_id=$2) AND deleted_at IS NULL
+               ORDER BY id FOR UPDATE`,
+              [tenantId, userId],
+            )
+          : await client.query<{ id: string }>(
+              `SELECT id FROM knowledge_items
+               WHERE tenant_id=$1 AND (user_id=$2 OR owner_user_id=$2) AND id = ANY($3::uuid[]) AND deleted_at IS NULL
+               ORDER BY id FOR UPDATE`,
+              [tenantId, userId, ids],
+            );
+        for (const kn of targetRes.rows) {
+          await client.query(`DELETE FROM knowledge_embeddings WHERE tenant_id=$1 AND knowledge_item_id=$2`, [tenantId, kn.id]);
+          await client.query(
+            `DELETE FROM knowledge_relations WHERE tenant_id=$1 AND (from_knowledge_id=$2 OR to_knowledge_id=$2)`,
+            [tenantId, kn.id],
+          );
+          await client.query(`DELETE FROM knowledge_evidence WHERE tenant_id=$1 AND knowledge_item_id=$2`, [tenantId, kn.id]);
+          const upd = await client.query(
+            `UPDATE knowledge_items
+             SET statement='[已删除]', summary=NULL, subject=NULL, predicate=NULL, object=NULL,
+                 conditions='[]'::jsonb, limitations='[]'::jsonb, domain_tags='[]'::jsonb,
+                 evidence_refs='[]'::jsonb, relation_refs='[]'::jsonb,
+                 epistemic_status='retracted', deleted_at=now(), version=version+1, updated_at=now()
+             WHERE id=$1 AND tenant_id=$2
+             RETURNING version`,
+            [kn.id, tenantId],
+          );
+          const nextVersion = Number(upd.rows[0]?.version ?? 1);
+          // 待审批的反思提案若依赖已删除知识，标记为拒绝/需重验，不能继续基于已删内容生成变更。
+          await client.query(
+            `UPDATE reflection_proposals
+             SET state='rejected', proposed_patch='{}'::jsonb, updated_at=now()
+             WHERE tenant_id=$1 AND user_id=$2 AND state='pending'
+               AND (evidence_refs ? $3 OR proposed_patch::text LIKE '%' || $3 || '%')`,
+            [tenantId, userId, kn.id],
+          );
+          await appendEvent(client, {
+            tenantId,
+            userId,
+            eventType: 'knowledge.deletion_completed',
+            aggregateType: 'knowledge_item',
+            aggregateId: kn.id,
+            aggregateVersion: nextVersion,
+            idempotencyKey: `knowledge-deleted:${kn.id}`,
+            payload: { itemId: kn.id, reason: 'user_data_deleted' },
+          });
+          counts.knowledge += 1;
+        }
+      }
+
+      // ---- 4.45) 外部来源删除（清空正文/摘要/excerpt + 删证据 + 重算受影响知识项）----
+      if (types.includes('external_source')) {
+        const srcRes = bulk
+          ? await client.query<{ id: string; raw_object_ref: string | null }>(
+              `SELECT id, raw_object_ref FROM external_sources
+               WHERE tenant_id=$1 AND owner_user_id=$2 AND deleted_at IS NULL
+               ORDER BY id FOR UPDATE`,
+              [tenantId, userId],
+            )
+          : await client.query<{ id: string; raw_object_ref: string | null }>(
+              `SELECT id, raw_object_ref FROM external_sources
+               WHERE tenant_id=$1 AND owner_user_id=$2 AND id = ANY($3::uuid[]) AND deleted_at IS NULL
+               ORDER BY id FOR UPDATE`,
+              [tenantId, userId, ids],
+            );
+        const sourceIds = srcRes.rows.map((r) => r.id);
+        if (sourceIds.length > 0) {
+          const affectedRes = await client.query<{ knowledge_item_id: string }>(
+            `SELECT DISTINCT knowledge_item_id FROM knowledge_evidence
+             WHERE tenant_id=$1 AND external_source_id = ANY($2::uuid[])`,
+            [tenantId, sourceIds],
+          );
+          const affectedIds = affectedRes.rows.map((r) => r.knowledge_item_id);
+          const removedEv = await client.query(
+            `DELETE FROM knowledge_evidence WHERE tenant_id=$1 AND external_source_id = ANY($2::uuid[])`,
+            [tenantId, sourceIds],
+          );
+          const mediaIds = srcRes.rows
+            .map((r) => (r.raw_object_ref && r.raw_object_ref.startsWith('media:') ? r.raw_object_ref.slice(6) : null))
+            .filter((x): x is string => !!x);
+          if (mediaIds.length > 0) {
+            await client.query(
+              `UPDATE media_objects SET deleted_at=now() WHERE tenant_id=$1 AND id = ANY($2::uuid[]) AND deleted_at IS NULL`,
+              [tenantId, mediaIds],
+            );
+          }
+          for (const sid of sourceIds) {
+            const upd = await client.query(
+              `UPDATE external_sources
+               SET title='[已删除]', canonical_url=NULL, summary=NULL, permitted_excerpt=NULL,
+                   raw_object_ref=NULL, content_hash=NULL, last_error=NULL,
+                   source_status='deleted', deleted_at=now(), updated_at=now()
+               WHERE id=$1 AND tenant_id=$2`,
+              [sid, tenantId],
+            );
+            void upd;
+            await appendEvent(client, {
+              tenantId,
+              userId,
+              eventType: 'knowledge.deletion_completed',
+              aggregateType: 'external_source',
+              aggregateId: sid,
+              aggregateVersion: 1,
+              idempotencyKey: `external-source-deleted:${sid}`,
+              payload: { sourceId: sid, affectedKnowledgeCount: affectedIds.length },
+            });
+            counts.externalSources += 1;
+          }
+          // 重算受影响知识项：无证据 → retracted；仍有支持 → supported/conflicted；保留冲突双方。
+          for (const kid of affectedIds) {
+            const itemRes = await client.query<{
+              id: string;
+              version: number;
+              epistemic_status: string;
+              agent_id: string;
+              owner_user_id: string | null;
+            }>(`SELECT id, version, epistemic_status, agent_id, owner_user_id FROM knowledge_items WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL FOR UPDATE`, [
+              kid,
+              tenantId,
+            ]);
+            const item = itemRes.rows[0];
+            if (!item) continue;
+            const evRows = await client.query<{
+              id: string;
+              evidence_role: string;
+              independence_group: string | null;
+              excerpt_hash: string | null;
+            }>(
+              `SELECT e.id, e.evidence_role, e.independence_group, e.excerpt_hash
+               FROM knowledge_evidence e JOIN external_sources s ON s.id=e.external_source_id
+               WHERE e.tenant_id=$1 AND e.knowledge_item_id=$2 AND s.deleted_at IS NULL AND s.source_status='available'`,
+              [tenantId, kid],
+            );
+            const recomputed = recomputeAfterSourceDeletion(
+              evRows.rows.map((e) => ({
+                role: e.evidence_role as 'supports' | 'refutes' | 'qualifies' | 'context',
+                independenceGroup: e.independence_group,
+                excerptHash: e.excerpt_hash,
+              })),
+            );
+            const supportGroups = { size: recomputed.independentSupportCount };
+            const refuteGroups = { size: recomputed.independentRefuteCount };
+            const target = recomputed.status;
+            if (target === 'retracted') {
+              await client.query(`DELETE FROM knowledge_embeddings WHERE tenant_id=$1 AND knowledge_item_id=$2`, [tenantId, kid]);
+            }
+            const nextVersion = Number(item.version) + 1;
+            await client.query(
+              `UPDATE knowledge_items
+               SET epistemic_status=$2, version=$3, evidence_refs=$4::jsonb, last_validated_at=now(), updated_at=now()
+               WHERE id=$1 AND tenant_id=$5`,
+              [kid, target, nextVersion, JSON.stringify(evRows.rows.map((e) => e.id)), tenantId],
+            );
+            await appendEvent(client, {
+              tenantId,
+              userId,
+              agentId: item.agent_id,
+              eventType: 'knowledge.deletion_completed',
+              aggregateType: 'knowledge_item',
+              aggregateId: kid,
+              aggregateVersion: nextVersion,
+              idempotencyKey: `knowledge-recomputed-after-source-delete:${kid}:v${nextVersion}`,
+              payload: {
+                itemId: kid,
+                fromStatus: item.epistemic_status,
+                toStatus: target,
+                independentSupportCount: supportGroups.size,
+                independentRefuteCount: refuteGroups.size,
+                removedEvidenceRows: removedEv.rowCount ?? 0,
+              },
+            });
+          }
+          // 更新探索记忆 source_refs：移除被删来源引用；若已无任何来源则转 retracted。
+          const mems = await client.query<{ id: string; version: number; source_refs: unknown }>(
+            `SELECT id, version, source_refs FROM memory_records
+             WHERE tenant_id=$1 AND user_id=$2 AND deleted_at IS NULL AND status <> 'tombstoned'
+               AND source_refs ?| $3::text[]`,
+            [tenantId, userId, sourceIds],
+          );
+          for (const m of mems.rows) {
+            const refs = Array.isArray(m.source_refs)
+              ? m.source_refs.filter((x): x is string => typeof x === 'string' && !sourceIds.includes(x))
+              : [];
+            await client.query(
+              `UPDATE memory_records
+               SET source_refs=$4::jsonb,
+                   status=CASE WHEN jsonb_array_length($4::jsonb)=0 THEN 'retracted' ELSE status END,
+                   version=version+1, updated_at=now()
+               WHERE id=$1 AND tenant_id=$2 AND version=$3`,
+              [m.id, tenantId, m.version, JSON.stringify(refs)],
+            );
+          }
+        }
+      }
+
       // ---- 4.5) 删除观察时保守撤回仅以这些观察为来源的记忆（A6 补充）----
       if (deletedObservationIds.size > 0) {
         const obsIds = [...deletedObservationIds];
@@ -532,7 +776,11 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
 
       // ---- 5) 派生数据：上下文包与导出 ----
       const touchesDerived =
-        types.includes('conversation') || types.includes('memory') || types.includes('observation');
+        types.includes('conversation') ||
+        types.includes('memory') ||
+        types.includes('observation') ||
+        types.includes('knowledge') ||
+        types.includes('external_source');
       if (touchesDerived) {
         // A6：定向/按类删除同样会让上下文包保留被删记录的引用，统一脱敏该用户全部未脱敏的上下文包。
         const packs = await client.query(
@@ -546,8 +794,10 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         if (types.includes('memory') || bulk) exportCats.add('memories');
         if (types.includes('conversation') || bulk) exportCats.add('conversations');
         if (types.includes('observation') || bulk) exportCats.add('observations');
+        if (types.includes('knowledge') || bulk) exportCats.add('knowledge');
+        if (types.includes('external_source') || bulk) exportCats.add('external_sources');
         if (bulk && hasAll) {
-          for (const c of ['profile', 'identity', 'memories', 'conversations', 'consents', 'goals', 'observations']) {
+          for (const c of ['profile', 'identity', 'memories', 'conversations', 'consents', 'goals', 'observations', 'knowledge', 'external_sources']) {
             exportCats.add(c);
           }
         }
@@ -722,6 +972,30 @@ async function verifyNoRemaining(
         [...p],
       );
       await count(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`, [...p]);
+      await count(
+        `SELECT count(*)::int AS n FROM knowledge_items
+         WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])
+           AND (deleted_at IS NULL OR statement <> '[已删除]' OR epistemic_status <> 'retracted')`,
+        [...p],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM knowledge_embeddings e
+         JOIN knowledge_items k ON k.id=e.knowledge_item_id
+         WHERE k.tenant_id=$1 AND k.agent_id = ANY($2::uuid[])`,
+        [...p],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM external_sources
+         WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])
+           AND (deleted_at IS NULL OR source_status <> 'deleted' OR title <> '[已删除]' OR canonical_url IS NOT NULL OR summary IS NOT NULL)`,
+        [...p],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM knowledge_evidence e
+         JOIN external_sources s ON s.id=e.external_source_id
+         WHERE s.tenant_id=$1 AND s.agent_id = ANY($2::uuid[])`,
+        [...p],
+      );
       await count(`SELECT count(*)::int AS n FROM agent_events WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`, [...p]);
       await count(`SELECT count(*)::int AS n FROM channel_agent_bindings WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`, [...p]);
       await count(
@@ -808,6 +1082,46 @@ async function verifyNoRemaining(
         [tenantId, userId, ids],
       );
     }
+  }
+  if (types.includes('knowledge')) {
+    const scopeParams = bulk ? [tenantId, userId] : [tenantId, userId, ids];
+    const idClause = bulk ? '' : ' AND k.id = ANY($3::uuid[])';
+    await count(
+      `SELECT count(*)::int AS n FROM knowledge_items k
+       WHERE k.tenant_id=$1 AND (k.user_id=$2 OR k.owner_user_id=$2)${idClause}
+         AND (k.deleted_at IS NULL OR k.statement <> '[已删除]' OR k.evidence_refs <> '[]'::jsonb)`,
+      scopeParams,
+    );
+    await count(
+      `SELECT count(*)::int AS n FROM knowledge_embeddings e
+       JOIN knowledge_items k ON k.id=e.knowledge_item_id
+       WHERE k.tenant_id=$1 AND (k.user_id=$2 OR k.owner_user_id=$2)${idClause.replace('k.id', 'k.id')}`,
+      scopeParams,
+    );
+    await count(
+      `SELECT count(*)::int AS n FROM knowledge_relations r
+       JOIN knowledge_items k ON k.id=r.from_knowledge_id OR k.id=r.to_knowledge_id
+       WHERE k.tenant_id=$1 AND (k.user_id=$2 OR k.owner_user_id=$2)${idClause.replace('k.id', 'k.id')}
+         AND k.deleted_at IS NOT NULL`,
+      scopeParams,
+    ).catch(() => undefined);
+  }
+  if (types.includes('external_source')) {
+    const scopeParams = bulk ? [tenantId, userId] : [tenantId, userId, ids];
+    const idClause = bulk ? '' : ' AND id = ANY($3::uuid[])';
+    await count(
+      `SELECT count(*)::int AS n FROM external_sources
+       WHERE tenant_id=$1 AND owner_user_id=$2${idClause}
+         AND (deleted_at IS NULL OR source_status <> 'deleted' OR title <> '[已删除]'
+              OR canonical_url IS NOT NULL OR summary IS NOT NULL OR permitted_excerpt IS NOT NULL OR raw_object_ref IS NOT NULL)`,
+      scopeParams,
+    );
+    await count(
+      `SELECT count(*)::int AS n FROM knowledge_evidence e
+       JOIN external_sources s ON s.id=e.external_source_id
+       WHERE s.tenant_id=$1 AND s.owner_user_id=$2${bulk ? '' : ' AND s.id = ANY($3::uuid[])'}`,
+      scopeParams,
+    );
   }
   return remaining;
 }

@@ -40,6 +40,7 @@ const NAV: { group: string; items: { to: string; label: string; icon: string }[]
       { to: '/audit', label: '审计日志', icon: '📜' },
       { to: '/ops', label: '运维与用量', icon: '📊' },
       { to: '/settings', label: '模型与能力', icon: '🧩' },
+      { to: '/knowledge', label: '知识与来源', icon: '📚' },
       { to: '/plugins', label: '插件管理', icon: '🔌' },
     ],
   },

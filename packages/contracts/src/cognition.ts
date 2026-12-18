@@ -213,7 +213,7 @@ export const proposalReviewSchema = z.object({
 });
 
 export const deletionScopeSchema = z.object({
-  types: z.array(z.enum(['memory', 'conversation', 'observation', 'goal', 'all'])).min(1),
+  types: z.array(z.enum(['memory', 'conversation', 'observation', 'goal', 'knowledge', 'external_source', 'all'])).min(1),
   ids: z.array(z.string().uuid()).optional(),
   /** 显式按所选类型全量删除该用户自己的数据（无 ids 时必须为 true 或 types 含 'all'）。 */
   all: z.boolean().optional(),

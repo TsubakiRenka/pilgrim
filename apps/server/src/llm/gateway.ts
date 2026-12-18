@@ -109,6 +109,9 @@ class FakeLlm implements LlmPort {
     if (taskType === 'planning') {
       return FakeLlm.plan(messages);
     }
+    if (taskType === 'knowledge_extract') {
+      return FakeLlm.extractKnowledge(messages);
+    }
     if (taskType === 'proactive') {
       return FakeLlm.proactive(messages);
     }
@@ -154,6 +157,58 @@ class FakeLlm implements LlmPort {
       }
     }
     return JSON.stringify({ memories: candidates.slice(0, 3) });
+  }
+
+  /** v0.3 Phase 4：确定性知识抽取（仅本地演示/集成测试用），逐字 excerpt 必须来自来源文本。 */
+  private static extractKnowledge(messages: ChatMessage[]): string {
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+    const text = lastUser?.content ?? '';
+    if (text.includes('[SIMULATE_KNOWLEDGE_INVALID]')) {
+      return '这不是合法的知识抽取 JSON 输出';
+    }
+    const m = /<<<SOURCE_TEXT_BEGIN>>>([\s\S]*?)<<<SOURCE_TEXT_END>>>/.exec(text);
+    const source = (m?.[1] ?? '').trim();
+    if (!source) return JSON.stringify({ items: [] });
+    const sentences = source
+      .split(/[。！？!?\n]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 6)
+      .slice(0, 3);
+    if (sentences.length === 0) return JSON.stringify({ items: [] });
+    if (text.includes('[SIMULATE_KNOWLEDGE_NO_EVIDENCE]')) {
+      return JSON.stringify({
+        items: [{ statement: sentences[0], knowledgeType: 'fact', confidence: 0.5, evidenceRole: 'supports' }],
+      });
+    }
+    const items = sentences.map((s) => {
+      const excerpt = s.slice(0, 100);
+      return {
+        statement: s.slice(0, 200),
+        knowledgeType: 'fact',
+        subject: '来源摘录',
+        predicate: '陈述',
+        object: excerpt,
+        summary: s.slice(0, 120),
+        conditions: [],
+        limitations: [],
+        domainTags: ['自动抽取'],
+        confidence: 0.6,
+        evidenceRole: 'supports',
+        excerpt,
+        locator: '正文',
+      };
+    });
+    if (source.includes('[CONTRADICT]')) {
+      const first = items[0]!;
+      items.push({
+        ...first,
+        evidenceRole: 'refutes',
+        excerpt: first.excerpt,
+        statement: first.statement,
+        summary: first.summary,
+      });
+    }
+    return JSON.stringify({ items });
   }
 
   /** M5.6：确定性反思提案，仅引用提示中 EVIDENCE_IDS 的第一条证据，便于集成测试。 */

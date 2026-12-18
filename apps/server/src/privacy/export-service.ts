@@ -17,6 +17,8 @@ export const EXPORT_TYPES = [
   'consents',
   'goals',
   'observations',
+  'knowledge',
+  'external_sources',
 ] as const;
 export type ExportType = (typeof EXPORT_TYPES)[number];
 
@@ -53,6 +55,11 @@ export function selectExportSections(
   if (want.has('consents')) out.consents = sections.consents ?? [];
   if (want.has('goals')) out.goals = sections.goals ?? [];
   if (want.has('observations')) out.observations = sections.observations ?? [];
+  if (want.has('knowledge')) {
+    out.knowledge = sections.knowledge ?? [];
+    out.knowledgeEvidence = sections.knowledgeEvidence ?? [];
+  }
+  if (want.has('external_sources')) out.externalSources = sections.externalSources ?? [];
   return out;
 }
 
@@ -232,6 +239,50 @@ async function collectData(tenantId: string, userId: string, types: ExportType[]
         [tenantId, userId],
       ).then((r) => {
         sections.observations = r.rows;
+      }),
+    );
+  }
+  if (want.has('knowledge')) {
+    tasks.push(
+      query(
+        `SELECT id, agent_id, knowledge_type, subject, predicate, object, statement, summary,
+                conditions, limitations, domain_tags, epistemic_status, confidence, evidence_refs,
+                relation_refs, visibility_scope, provenance_source, provenance_processing,
+                dedupe_key, last_validated_at, validation_rule_version, version, created_at, updated_at
+         FROM knowledge_items
+         WHERE tenant_id=$1 AND (user_id=$2 OR owner_user_id=$2) AND deleted_at IS NULL`,
+        [tenantId, userId],
+      ).then((r) => {
+        sections.knowledge = r.rows;
+      }),
+    );
+    tasks.push(
+      query(
+        `SELECT e.id, e.knowledge_item_id, e.external_source_id, e.evidence_role,
+                CASE WHEN s.deleted_at IS NULL AND s.source_status <> 'deleted' THEN e.excerpt_ref ELSE NULL END AS excerpt_ref,
+                e.excerpt_hash, e.locator, e.independence_group, e.source_reliability, e.extracted_at
+         FROM knowledge_evidence e
+         JOIN knowledge_items k ON k.id=e.knowledge_item_id
+         JOIN external_sources s ON s.id=e.external_source_id
+         WHERE e.tenant_id=$1 AND (k.user_id=$2 OR k.owner_user_id=$2)
+           AND k.deleted_at IS NULL AND s.deleted_at IS NULL AND s.source_status <> 'deleted'`,
+        [tenantId, userId],
+      ).then((r) => {
+        sections.knowledgeEvidence = r.rows;
+      }),
+    );
+  }
+  if (want.has('external_sources')) {
+    tasks.push(
+      query(
+        `SELECT id, agent_id, source_type, canonical_url, title, author_public_ref, published_at,
+                fetched_at, content_hash, permitted_excerpt, summary, visibility_scope,
+                retention_class, source_status, provenance_source, provenance_processing, created_at, updated_at
+         FROM external_sources
+         WHERE tenant_id=$1 AND owner_user_id=$2 AND deleted_at IS NULL AND source_status <> 'deleted'`,
+        [tenantId, userId],
+      ).then((r) => {
+        sections.externalSources = r.rows;
       }),
     );
   }

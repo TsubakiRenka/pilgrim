@@ -15,6 +15,12 @@ import { writeAudit } from '../lib/audit.js';
 import { AppError } from '../lib/errors.js';
 import { newId, isUuid } from '../lib/ids.js';
 import { logger } from '../lib/logger.js';
+import { collectSourceForJob } from '../knowledge/source-service.js';
+import {
+  embedKnowledgeForJob,
+  extractKnowledgeForJob,
+  validateKnowledgeForJob,
+} from '../knowledge/knowledge-service.js';
 
 interface ExtractPayload {
   conversationId?: string;
@@ -379,6 +385,55 @@ registerJobHandler('memory.decay.daily', async (job) => {
     ran: res.ran,
     changed: res.changed,
     date: res.date,
+  });
+});
+
+// ---------------- Knowledge Engine（v0.3 Phase 4） ----------------
+
+registerJobHandler('source.collect_readonly', async (job) => {
+  const payload = job.payload as {
+    sourceId?: string;
+    url?: string;
+    mediaId?: string;
+    actorUserId?: string;
+    correlationId?: string | null;
+  };
+  if (!payload.sourceId || !isUuid(payload.sourceId)) {
+    throw new NonRetryableError('source.collect_readonly 缺少合法 sourceId');
+  }
+  await collectSourceForJob(job.tenant_id, payload.sourceId, payload);
+});
+
+registerJobHandler('knowledge.extract', async (job) => {
+  const payload = job.payload as {
+    sourceId?: string;
+    observationId?: string;
+    actorUserId?: string | null;
+    correlationId?: string | null;
+  };
+  if (!payload.sourceId || !payload.observationId) {
+    throw new NonRetryableError('knowledge.extract 缺少 sourceId/observationId');
+  }
+  const result = await extractKnowledgeForJob(job.tenant_id, payload);
+  if (result.invalid) {
+    throw new NonRetryableError('知识抽取模型输出不是合法 JSON，已放弃该来源抽取');
+  }
+});
+
+registerJobHandler('knowledge.validate', async (job) => {
+  await validateKnowledgeForJob(job.tenant_id, job.payload as {
+    sourceId?: string;
+    itemIds?: string[];
+    actorUserId?: string | null;
+    correlationId?: string | null;
+  });
+});
+
+registerJobHandler('knowledge.embed', async (job) => {
+  await embedKnowledgeForJob(job.tenant_id, job.payload as {
+    itemIds?: string[];
+    actorUserId?: string | null;
+    correlationId?: string | null;
   });
 });
 

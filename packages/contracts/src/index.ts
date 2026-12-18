@@ -6,3 +6,4 @@ export * from './governance.js';
 export * from './events.js';
 export * from './capabilities.js';
 export * from './partners.js';
+export * from './knowledge.js';

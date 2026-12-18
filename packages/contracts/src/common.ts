@@ -73,3 +73,15 @@ export const provenanceTypes = [
 ] as const;
 
 export type ProvenanceType = (typeof provenanceTypes)[number];
+
+export const provenanceSources = [
+  'user_input',
+  'external_web',
+  'external_file',
+  'device_telemetry',
+  'tool_result',
+  'system_generated',
+  'plugin',
+] as const;
+export const provenanceProcessingValues = ['parsed', 'normalized', 'inferred', 'summarized', 'translated'] as const;
+export const epistemicStatuses = ['asserted', 'observed', 'extracted', 'inferred'] as const;

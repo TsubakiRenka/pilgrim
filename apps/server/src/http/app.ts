@@ -14,6 +14,7 @@ import partnerRoutes from './routes-partners.js';
 import opsRoutes from './routes-ops.js';
 import mediaRoutes from './routes-media.js';
 import pluginRoutes from './routes-plugins.js';
+import knowledgeRoutes from './routes-knowledge.js';
 
 export async function buildApp() {
   const config = getConfig();
@@ -117,6 +118,7 @@ export async function buildApp() {
       await api.register(capabilityRoutes);
       await api.register(mediaRoutes);
       await api.register(pluginRoutes);
+await api.register(knowledgeRoutes);
       await api.register(partnerRoutes);
       await api.register(opsRoutes);
     },

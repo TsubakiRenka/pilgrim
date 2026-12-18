@@ -206,7 +206,7 @@ describe('导出与删除范围（FIX-05/19/22）', () => {
     const bulk = normalizeDeletionScope({ types: ['memory'], all: true });
     expect(bulk).toEqual({ types: ['memory'], ids: [], bulk: true });
     const allTypes = normalizeDeletionScope({ types: ['all'] });
-    expect(allTypes.types).toEqual(['memory', 'conversation', 'observation', 'goal']);
+    expect(allTypes.types).toEqual(['memory', 'conversation', 'observation', 'goal', 'knowledge', 'external_source']);
     expect(allTypes.bulk).toBe(true);
     const targeted = normalizeDeletionScope({ types: ['conversation'], ids: ['00000000-0000-0000-0000-000000000001'] });
     expect(targeted.bulk).toBe(false);
@@ -228,6 +228,8 @@ describe('导出与删除范围（FIX-05/19/22）', () => {
       'conversation',
       'observation',
       'goal',
+      'knowledge',
+      'external_source',
     ]);
   });
 });
