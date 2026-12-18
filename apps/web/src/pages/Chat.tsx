@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, postSse, ApiError } from '../api/client';
+import { api, postSse, uploadFormData, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { Badge, Button, Empty, Spinner, StatusBadge } from '../components/ui';
 
@@ -10,12 +10,27 @@ interface Conversation {
   title: string;
   updatedAt?: string;
 }
+interface MessageAttachment {
+  mediaId: string;
+  mimeType: string;
+  kind: string;
+  sizeBytes?: number;
+  url?: string;
+  durationMs?: number;
+}
 interface Message {
   id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
   meta?: Record<string, unknown>;
   createdAt?: string;
+}
+interface UploadedMedia {
+  mediaId: string;
+  kind: string;
+  mimeType: string;
+  name: string;
+  previewUrl?: string;
 }
 interface ConversationPayload {
   conversation: Conversation;
@@ -52,6 +67,9 @@ export default function Chat() {
   const [stopping, setStopping] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [proposals, setProposals] = useState<ActionProposalNotice[]>([]);
+  const [attached, setAttached] = useState<UploadedMedia[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const pendingCmidRef = useRef<string | null>(null);
   const pendingConvRef = useRef<string | null>(null);
@@ -105,35 +123,91 @@ export default function Chat() {
     await qc.invalidateQueries({ queryKey: ['conversation', agentId] });
   };
 
+  const uploadFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0 || !conversationId) return;
+    const remaining = 4 - attached.length;
+    if (remaining <= 0) {
+      setSendError('一条消息最多携带 4 个附件');
+      return;
+    }
+    const picked = Array.from(files).slice(0, remaining);
+    if (files.length > remaining) setSendError(`最多 4 个附件，已忽略多余的 ${files.length - remaining} 个文件`);
+    setUploading(true);
+    try {
+      for (const file of picked) {
+        const form = new FormData();
+        form.append('file', file, file.name);
+        const res = await uploadFormData<{ media: { mediaId: string; kind: string; mimeType: string } }>(
+          `/media?retentionClass=session&conversationId=${encodeURIComponent(conversationId)}`,
+          form,
+        );
+        const m = res.media;
+        setAttached((cur) => [
+          ...cur,
+          {
+            mediaId: m.mediaId,
+            kind: m.kind,
+            mimeType: m.mimeType,
+            name: file.name,
+            previewUrl: m.kind === 'image' ? URL.createObjectURL(file) : undefined,
+          },
+        ]);
+      }
+    } catch (err) {
+      const code = err instanceof ApiError ? err.code : '';
+      if (code === 'MEDIA_TOO_LARGE') setSendError('附件超过大小或时长限制（图片≤10MB，音频≤25MB且≤60秒，文件≤20MB）。');
+      else if (code === 'MEDIA_UNSUPPORTED') setSendError('不支持的文件类型（仅 jpeg/png/webp/gif、m4a/wav/mp3/ogg、pdf/txt/md/docx）。');
+      else setSendError(err instanceof Error ? err.message : '附件上传失败');
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const removeAttachment = (mediaId: string) => {
+    setAttached((cur) => {
+      const hit = cur.find((a) => a.mediaId === mediaId);
+      if (hit?.previewUrl) URL.revokeObjectURL(hit.previewUrl);
+      return cur.filter((a) => a.mediaId !== mediaId);
+    });
+  };
+
+  const mediaIdsKey = attached.map((a) => a.mediaId).join(',');
   const send = async () => {
     const content = draft.trim();
-    if (!content || !conversationId || busy) return;
+    if ((!content && attached.length === 0) || !conversationId || busy || uploading) return;
+    const pendingKey = `${content}|${mediaIdsKey}`;
     if (
       !pendingCmidRef.current ||
       pendingConvRef.current !== conversationId ||
-      pendingContentRef.current !== content
+      pendingContentRef.current !== pendingKey
     ) {
       pendingCmidRef.current = newClientMessageId();
       pendingConvRef.current = conversationId;
-      pendingContentRef.current = content;
+      pendingContentRef.current = pendingKey;
     }
     const cmid = pendingCmidRef.current;
+    const mediaIds = attached.map((a) => a.mediaId);
     setDraft('');
     setSendError(null);
     setProposals([]);
-    setPendingUser(content);
+    setPendingUser(content || (attached.some((a) => a.kind === 'image') ? '发送了图片附件' : '发送了语音/文件附件'));
     setStreaming('');
     setBusy(true);
     try {
       const finalData = await postSse(
         `/agents/${agentId}/conversation/messages`,
-        { content, clientMessageId: cmid },
+        { content, clientMessageId: cmid, ...(mediaIds.length ? { mediaIds } : {}) },
         {
           onEvent: (event, data) => {
             if (event === 'delta' && data?.text) {
               setStreaming((s) => s + data.text);
             } else if (event === 'action_proposal' && data) {
               setProposals((cur) => [...cur, data as ActionProposalNotice]);
+            } else if (event === 'media_observation' && data?.failures?.length) {
+              setSendError(
+                `部分附件未能理解：${(data.failures as { message?: string }[]).map((f) => f.message).filter(Boolean).join('；')}`,
+              );
             }
           },
         },
@@ -146,6 +220,8 @@ export default function Chat() {
         pendingCmidRef.current = null;
         pendingConvRef.current = null;
         pendingContentRef.current = null;
+        for (const a of attached) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+        setAttached([]);
       }
       await refreshConversation();
     } catch (err) {
@@ -214,8 +290,11 @@ export default function Chat() {
             {items.map((m) => (
               <MessageBubble
                 key={m.id}
+                id={m.id}
                 role={m.role}
                 content={m.content}
+                attachments={Array.isArray(m.meta?.attachments) ? (m.meta!.attachments as MessageAttachment[]) : []}
+                hasObservation={Array.isArray(m.meta?.observationRefs) && (m.meta!.observationRefs as unknown[]).length > 0}
                 proactive={m.meta?.proactive === true}
               />
             ))}
@@ -259,10 +338,50 @@ export default function Chat() {
       )}
 
       <div className="border-t border-slate-100 p-3">
+        {attached.length > 0 && (
+          <div className="mb-2 flex flex-wrap gap-2">
+            {attached.map((a) => (
+              <div key={a.mediaId} className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs">
+                {a.kind === 'image' && a.previewUrl ? (
+                  <img src={a.previewUrl} alt={a.name} className="h-10 w-10 rounded object-cover" />
+                ) : (
+                  <span>{a.kind === 'audio' ? '🎵' : '📎'}</span>
+                )}
+                <span className="max-w-[140px] truncate text-slate-600">{a.name}</span>
+                <button
+                  type="button"
+                  onClick={() => removeAttachment(a.mediaId)}
+                  className="text-slate-400 hover:text-rose-600"
+                  aria-label={`移除附件 ${a.name}`}
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         <div className="flex items-end gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            className="hidden"
+            accept="image/jpeg,image/png,image/webp,image/gif,audio/mpeg,audio/wav,audio/mp4,audio/ogg,.m4a,.mp3,.wav,.ogg,.pdf,.txt,.md,.docx"
+            multiple
+            onChange={(e) => void uploadFiles(e.target.files)}
+          />
+          <button
+            type="button"
+            className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-lg border border-slate-300 text-lg text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+            title="添加图片 / 语音 / 文件（最多 4 个）"
+            aria-label="添加附件"
+            disabled={!conversationId || busy || uploading || attached.length >= 4}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            {uploading ? '…' : '📎'}
+          </button>
           <textarea
             className="max-h-32 min-h-[44px] flex-1 resize-none rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
-            placeholder={conversationId ? '输入消息，Enter 发送，Shift+Enter 换行' : '正在准备对话…'}
+            placeholder={conversationId ? '输入消息，Enter 发送，Shift+Enter 换行（可附带图片/语音）' : '正在准备对话…'}
             value={draft}
             disabled={!conversationId}
             onChange={(e) => setDraft(e.target.value)}
@@ -278,7 +397,7 @@ export default function Chat() {
               停止
             </Button>
           ) : (
-            <Button onClick={send} disabled={!draft.trim() || !conversationId}>
+            <Button onClick={send} disabled={(!draft.trim() && attached.length === 0) || !conversationId || uploading}>
               发送
             </Button>
           )}
@@ -289,17 +408,69 @@ export default function Chat() {
 }
 
 function MessageBubble({
+  id,
   role,
   content,
   streaming,
   proactive,
+  attachments,
+  hasObservation,
 }: {
+  id?: string;
   role: string;
   content: string;
   streaming?: boolean;
   proactive?: boolean;
+  attachments?: MessageAttachment[];
+  hasObservation?: boolean;
 }) {
   const isUser = role === 'user';
+  const [ttsBusy, setTtsBusy] = useState(false);
+  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [ttsError, setTtsError] = useState<string | null>(null);
+
+  const speak = async () => {
+    if (!id || ttsBusy) return;
+    setTtsBusy(true);
+    setTtsError(null);
+    try {
+      const proposed = await api.post<{ request: { id: string; state: string }; policy: { decision: string } }>(
+        '/actions/proposals',
+        {
+          toolName: 'voice.speak',
+          arguments: { text: content.slice(0, 5000), messageId: id },
+          rationale: '用户明确点击消息气泡的朗读按钮',
+        },
+      );
+      if (proposed.request.state === 'denied') {
+        setTtsError('策略拒绝了朗读请求');
+        return;
+      }
+      let actionId = proposed.request.id;
+      if (proposed.request.state === 'proposed') {
+        const confirmed = await api.post<{ request: { id: string; state: string }; argsHash: string; expectedVersion: number }>(
+          `/actions/${actionId}/confirm`,
+          { argsHash: (proposed as unknown as { argsHash?: string }).argsHash ?? '', expectedVersion: 1 },
+        );
+        if (confirmed?.request?.id) actionId = confirmed.request.id;
+      }
+      const executed = await api.post<{
+        result?: { status?: string; outputSummary?: { summary?: { mediaId?: string }; mediaId?: string }; errorCode?: string };
+      }>(`/actions/${actionId}/execute`, {}, { 'Idempotency-Key': `tts-${id}-${Date.now()}` });
+      const mediaId =
+        executed.result?.outputSummary?.summary?.mediaId ?? executed.result?.outputSummary?.mediaId ?? null;
+      if (executed.result?.status === 'succeeded' && mediaId) {
+        setAudioUrl(`/api/media/${mediaId}`);
+      } else {
+        setTtsError(executed.result?.errorCode ? `语音生成失败（${executed.result.errorCode}）` : '语音生成失败，请检查语音能力连接');
+      }
+    } catch (err) {
+      setTtsError(err instanceof Error ? err.message : '朗读失败');
+    } finally {
+      setTtsBusy(false);
+    }
+  };
+
   return (
     <div className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
       <div
@@ -314,8 +485,55 @@ function MessageBubble({
             <Badge tone="violet">主动关心</Badge>
           </div>
         )}
+        {hasObservation && (
+          <div className="mb-1">
+            <Badge tone="amber">含模型推断观察（非事实）</Badge>
+          </div>
+        )}
+        {attachments && attachments.length > 0 && (
+          <div className="mb-2 space-y-1.5">
+            {attachments.map((a) => (
+              <div key={a.mediaId}>
+                {a.kind === 'image' ? (
+                  <a href={`/api/media/${a.mediaId}`} target="_blank" rel="noreferrer">
+                    <img
+                      src={`/api/media/${a.mediaId}`}
+                      alt="用户上传的图片"
+                      className="max-h-56 max-w-full rounded-lg border border-white/20 object-contain"
+                    />
+                  </a>
+                ) : a.kind === 'audio' ? (
+                  <audio controls src={`/api/media/${a.mediaId}`} className="max-w-full" />
+                ) : (
+                  <a
+                    href={`/api/media/${a.mediaId}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="underline underline-offset-2"
+                  >
+                    📎 查看附件
+                  </a>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
         {content}
         {streaming && <span className="ml-0.5 inline-block animate-pulse">▍</span>}
+        {!isUser && role === 'assistant' && id && !streaming && content.trim() && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => void speak()}
+              disabled={ttsBusy}
+              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-500 hover:bg-white disabled:opacity-50"
+            >
+              {ttsBusy ? '生成语音…' : '🔊 朗读'}
+            </button>
+            {ttsError && <span className="text-rose-600">{ttsError}</span>}
+            {audioUrl && <audio controls autoPlay src={audioUrl} className="h-8 max-w-[220px]" />}
+          </div>
+        )}
       </div>
     </div>
   );

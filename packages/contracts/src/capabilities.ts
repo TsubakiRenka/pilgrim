@@ -300,6 +300,50 @@ export const pluginManifestSchema = z
   });
 export type PluginManifest = z.infer<typeof pluginManifestSchema>;
 
+/** 媒体引用（对外只暴露元数据，不暴露服务器存储路径）。 */
+export const mediaRefSchema = z.object({
+  mediaId: z.string().uuid(),
+  mimeType: z.string().min(1).max(120),
+  sizeBytes: z.number().int().positive(),
+  kind: z.enum(['image', 'audio', 'video', 'file']),
+  sha256: z.string().min(16).max(128),
+  durationMs: z.number().int().nonnegative().optional(),
+});
+export type MediaRef = z.infer<typeof mediaRefSchema>;
+
+export const pluginApproveSchema = z.object({
+  approvedPermissions: z.record(z.string(), z.unknown()).optional(),
+});
+export const pluginCreateInstanceSchema = z.object({
+  installationId: z.string().uuid(),
+  instanceKey: z.string().trim().min(1).max(120).regex(/^[a-z0-9][a-z0-9_-]*$/),
+  displayName: z.string().trim().min(1).max(120),
+  config: z.record(z.string(), z.unknown()).optional().default({}),
+  platformBinding: z.record(z.string(), z.unknown()).optional().default({}),
+  enabled: z.boolean().optional().default(false),
+});
+export const pluginUpdateInstanceSchema = z.object({
+  expectedVersion: z.number().int().positive(),
+  displayName: z.string().trim().min(1).max(120).optional(),
+  config: z.record(z.string(), z.unknown()).optional(),
+  platformBinding: z.record(z.string(), z.unknown()).optional(),
+  enabled: z.boolean().optional(),
+});
+export const pluginBindingsSchema = z.object({
+  bindings: z
+    .array(
+      z.object({
+        capabilityKey: capabilityKeyIdentifierSchema,
+        routeId: z.string().uuid().nullable(),
+      }),
+    )
+    .max(20),
+});
+export const pluginInstallRequestSchema = z.object({
+  source: z.enum(['builtin', 'upload']).default('upload'),
+  pluginId: z.string().trim().min(1).max(100).optional(),
+});
+
 /** 能力调用信封（插件/网关→宿主能力调用）。 */
 export const capabilityCallEnvelopeSchema = z.object({
   envelopeId: z.string().uuid(),

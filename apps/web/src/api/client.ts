@@ -93,6 +93,21 @@ async function safeJson(res: Response) {
   }
 }
 
+export async function uploadFormData<T = unknown>(path: string, form: FormData): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (activeAgentId) headers['X-Agent-Id'] = activeAgentId;
+  if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+  const res = await fetch(`/api${path}`, {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    body: form,
+  });
+  const body = await safeJson(res);
+  if (!res.ok) throw new ApiError(res.status, body);
+  return body as T;
+}
+
 export const api = {
   get: <T = unknown>(path: string) => request<T>(path),
   post: <T = unknown>(path: string, body?: unknown, extraHeaders?: Record<string, string>) =>

@@ -3,6 +3,7 @@ import { runMigrations } from './db/migrate.js';
 import { closePool } from './db/pool.js';
 import { buildApp } from './http/app.js';
 import { migrateLegacyProviderConnections } from './connections/legacy-migration.js';
+import { seedFirstPartyPlugins, startPluginHealthLoop, stopAllPlugins, stopPluginHealthLoop } from './plugins/manager.js';
 import { logger } from './lib/logger.js';
 
 async function main() {
@@ -29,6 +30,17 @@ async function main() {
     });
   }
 
+  // v0.3 Phase 3：内置第一方插件幂等 seed + 健康巡检（失败不阻断 API 启动）。
+  try {
+    const seeded = await seedFirstPartyPlugins();
+    if (seeded > 0) logger.info('内置插件初始化完成', { instances: seeded });
+    startPluginHealthLoop();
+  } catch (err) {
+    logger.warn('内置插件初始化失败（API 继续启动）', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
   const app = await buildApp();
   const port = Number(process.env.PORT ?? 3000);
   await app.listen({ port, host: '0.0.0.0' });
@@ -36,6 +48,8 @@ async function main() {
 
   const shutdown = async (signal: string) => {
     logger.info('收到退出信号，关闭 API', { signal });
+    stopPluginHealthLoop();
+    await stopAllPlugins().catch(() => undefined);
     await app.close().catch(() => undefined);
     await closePool().catch(() => undefined);
     process.exit(0);

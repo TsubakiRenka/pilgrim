@@ -1,0 +1,229 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { mkdir } from 'node:fs/promises';
+import { newId } from '../lib/ids.js';
+import { AppError } from '../lib/errors.js';
+
+export interface HostRpcRequest {
+  method: string;
+  params: Record<string, unknown>;
+}
+
+export type HostRpcHandler = (req: HostRpcRequest) => Promise<unknown>;
+
+export interface PluginProcessOptions {
+  command: string;
+  args: string[];
+  cwd: string;
+  dataDir: string;
+  token?: string;
+  env?: Record<string, string>;
+  onHostRequest?: HostRpcHandler;
+  maxConcurrentCalls?: number;
+}
+
+interface PendingCall {
+  resolve: (v: unknown) => void;
+  reject: (e: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+/**
+ * 单个插件子进程（stdio 换行 JSON-RPC 2.0）。
+ * 只暴露白名单环境变量；不传递任何数据库/主密钥/模型密钥。
+ */
+export class PluginProcess {
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private pending = new Map<string, PendingCall>();
+  private inFlight = 0;
+  private queue: Array<() => void> = [];
+  private stopping = false;
+  readonly token: string;
+  readonly maxConcurrentCalls: number;
+  lastError: string | null = null;
+
+  constructor(private readonly opts: PluginProcessOptions) {
+    this.token = opts.token ?? newId();
+    this.maxConcurrentCalls = Math.max(1, Math.min(32, opts.maxConcurrentCalls ?? 4));
+  }
+
+  get running(): boolean {
+    return !!this.child && this.child.exitCode === null && !this.child.killed;
+  }
+
+  async start(initializeParams: Record<string, unknown>, timeoutMs = 10_000): Promise<unknown> {
+    if (this.running) throw new AppError('PLUGIN_ALREADY_EXISTS', '插件进程已在运行');
+    this.stopping = false;
+    await mkdir(this.opts.dataDir, { recursive: true });
+    const baseEnv: Record<string, string> = {
+      NODE_ENV: process.env.NODE_ENV ?? 'production',
+      PLUGIN_INSTANCE_TOKEN: this.token,
+      PLUGIN_DATA_DIR: this.opts.dataDir,
+    };
+    if (this.opts.command === 'node') {
+      baseEnv.PATH = process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin';
+    }
+    const child = spawn(this.opts.command, this.opts.args, {
+      cwd: this.opts.cwd,
+      env: { ...baseEnv, ...(this.opts.env ?? {}) },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    }) as ChildProcessWithoutNullStreams;
+    this.child = child;
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on('line', (line) => void this.onLine(line));
+    child.stderr.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8').trim();
+      if (text) this.lastError = text.slice(0, 500);
+    });
+    child.on('exit', (code, signal) => {
+      this.lastError = `插件进程退出 code=${code ?? 'null'} signal=${signal ?? 'null'}`;
+      for (const p of this.pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(new AppError('PROVIDER_UNAVAILABLE', this.lastError, { retryable: true }));
+      }
+      this.pending.clear();
+      this.inFlight = 0;
+      this.queue = [];
+      if (this.child === child) this.child = null;
+    });
+    child.on('error', (err) => {
+      this.lastError = err.message;
+      for (const p of this.pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(new AppError('PROVIDER_UNAVAILABLE', `插件进程错误：${err.message}`, { retryable: true }));
+      }
+      this.pending.clear();
+    });
+    return this.request('initialize', initializeParams, timeoutMs);
+  }
+
+  private async onLine(line: string): Promise<void> {
+    if (!line.trim()) return;
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== 'object') return;
+    // 宿主请求的响应
+    if (msg.id !== undefined && typeof msg.method !== 'string') {
+      const p = this.pending.get(String(msg.id));
+      if (!p) return;
+      this.pending.delete(String(msg.id));
+      clearTimeout(p.timer);
+      if (msg.error && typeof msg.error === 'object') {
+        const e = msg.error as Record<string, unknown>;
+        p.reject(new AppError('PROVIDER_UNAVAILABLE', String(e.message ?? '插件错误'), { retryable: false }));
+      } else {
+        p.resolve(msg.result);
+      }
+      return;
+    }
+    if (typeof msg.method !== 'string') return;
+    const method = msg.method;
+    const params = (msg.params && typeof msg.params === 'object' ? msg.params : {}) as Record<string, unknown>;
+    const id = msg.id;
+    if (method === 'log' || method === 'healthReport') return; // 已脱敏日志/健康上报：不信任插件内容入审计原文
+    if (id === undefined) return;
+    try {
+      if (!this.opts.onHostRequest) throw new AppError('POLICY_DENIED', '插件无权调用宿主能力');
+      const result = await this.opts.onHostRequest({ method, params });
+      this.write({ jsonrpc: '2.0', id, result: result ?? {} });
+    } catch (err) {
+      const e = err as AppError;
+      this.write({
+        jsonrpc: '2.0',
+        id,
+        error: { code: e?.code ?? 'HOST_ERROR', message: e instanceof Error ? e.message : '宿主调用失败' },
+      });
+    }
+  }
+
+  private write(obj: unknown): void {
+    if (!this.child || !this.running) return;
+    try {
+      this.child.stdin.write(`${JSON.stringify(obj)}\n`);
+    } catch {
+      /* 管道关闭 */
+    }
+  }
+
+  private async acquire(): Promise<void> {
+    if (this.inFlight < this.maxConcurrentCalls) {
+      this.inFlight++;
+      return;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new AppError('PROVIDER_TIMEOUT', '插件并发已满', { retryable: true })), 30_000);
+      this.queue.push(() => {
+        clearTimeout(timer);
+        this.inFlight++;
+        resolve();
+      });
+    });
+  }
+
+  private release(): void {
+    this.inFlight = Math.max(0, this.inFlight - 1);
+    const next = this.queue.shift();
+    if (next) next();
+  }
+
+  async request(method: string, params: Record<string, unknown> = {}, timeoutMs = 60_000): Promise<unknown> {
+    if (!this.running) throw new AppError('PROVIDER_UNAVAILABLE', '插件实例未运行', { retryable: true });
+    await this.acquire();
+    try {
+      if (!this.running) throw new AppError('PROVIDER_UNAVAILABLE', '插件实例未运行', { retryable: true });
+      const id = newId();
+      return await new Promise<unknown>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new AppError('PROVIDER_TIMEOUT', `插件调用超时：${method}`, { retryable: true }));
+        }, Math.max(50, timeoutMs));
+        timer.unref?.();
+        this.pending.set(id, { resolve, reject, timer });
+        this.write({ jsonrpc: '2.0', id, method, params });
+      });
+    } finally {
+      this.release();
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (!this.child || this.stopping) {
+      this.child?.kill('SIGKILL');
+      return;
+    }
+    this.stopping = true;
+    const child = this.child;
+    try {
+      await this.request('shutdown', {}, 1500);
+    } catch {
+      /* 超时/断开继续强杀 */
+    }
+    await new Promise<void>((resolve) => {
+      if (!this.running) return resolve();
+      const killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* noop */
+        }
+        resolve();
+      }, 3500);
+      child.once('exit', () => {
+        clearTimeout(killTimer);
+        resolve();
+      });
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        clearTimeout(killTimer);
+        resolve();
+      }
+    });
+    this.child = null;
+  }
+}

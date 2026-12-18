@@ -14,6 +14,7 @@ RUN npm ci --no-audit --no-fund --registry=https://registry.npmmirror.com
 COPY tsconfig.base.json ./
 COPY packages ./packages
 COPY apps ./apps
+COPY plugins ./plugins
 RUN npm run build
 
 FROM manifests AS prod-deps
@@ -41,6 +42,8 @@ COPY --from=build /app/packages/contracts/dist ./packages/contracts/dist
 COPY --from=build /app/apps/server/package.json ./apps/server/package.json
 COPY --from=build /app/apps/server/dist ./apps/server/dist
 COPY --from=build /app/apps/server/migrations ./apps/server/migrations
+# 第一方插件与内嵌 SDK（运行时由插件宿主以受控子进程启动）。
+COPY --from=build /app/plugins ./plugins
 
 RUN mkdir -p /data && chown -R 10001:10001 /data /app
 USER app

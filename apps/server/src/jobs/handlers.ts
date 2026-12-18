@@ -231,6 +231,16 @@ registerJobHandler('data.export', async (job) => {
 });
 
 /** FIX-22：过期导出清理（schedulerTick 每日按租户入队）。 */
+registerJobHandler('media.cleanup', async (job) => {
+  const { cleanupExpiredMedia, purgeMediaObject } = await import('../media/media-service.js');
+  const mediaId = typeof job.payload.mediaId === 'string' ? job.payload.mediaId : null;
+  if (mediaId) {
+    await purgeMediaObject(job.tenant_id, mediaId);
+    return;
+  }
+  await cleanupExpiredMedia(200);
+});
+
 registerJobHandler('privacy.export_cleanup', async (job) => {
   const tenantId = String(job.payload.tenantId ?? job.tenant_id);
   const count = await cleanupExpiredExports(tenantId);

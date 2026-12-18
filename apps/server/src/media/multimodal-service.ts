@@ -1,0 +1,359 @@
+import type { MediaRef } from '@companion/contracts';
+import { query, withTransaction } from '../db/pool.js';
+import { newId } from '../lib/ids.js';
+import { AppError } from '../lib/errors.js';
+import { writeAudit } from '../lib/audit.js';
+import { callCapability } from '../capabilities/gateway.js';
+import { readOwnedMedia } from './media-service.js';
+import { findEnabledInstanceByProvider, processWithInstance } from '../plugins/manager.js';
+
+export interface ProcessedObservation {
+  id: string;
+  mediaId: string;
+  modality: 'image' | 'audio';
+  observationType: string;
+  content: string;
+  label: string;
+}
+
+export interface ChatAttachment {
+  mediaId: string;
+  mimeType: string;
+  kind: string;
+  sizeBytes: number;
+  sha256: string;
+  durationMs?: number;
+  retentionClass: string;
+  url: string;
+}
+
+export interface ProcessedChatMedia {
+  attachments: ChatAttachment[];
+  observations: ProcessedObservation[];
+  transcripts: Array<{ mediaId: string; text: string }>;
+  failures: Array<{ mediaId: string; code: string; message: string }>;
+  suggestedContent: string | null;
+  transcriptionOf: string | null;
+}
+
+const VISION_PROMPT = '请客观描述这张图片中可见的内容，不猜测未显示的信息。';
+const MAX_BASE64_INPUT = 28 * 1024 * 1024;
+
+async function callVisionDirect(
+  tenantId: string,
+  ctx: { agentId: string; userId: string; correlationId?: string | null },
+  mimeType: string,
+  buffer: Buffer,
+): Promise<{ text: string; model: string | null }> {
+  const res = await callCapability<{ text: string; model: string }>(
+    tenantId,
+    { agentId: ctx.agentId, userId: ctx.userId, taskType: 'conversation', source: 'chat.vision', correlationId: ctx.correlationId ?? null },
+    'vision.analyze',
+    { image: { mimeType, dataBase64: buffer.toString('base64') }, prompt: VISION_PROMPT },
+  );
+  return { text: res.output.text, model: res.output.model ?? res.meta.model ?? null };
+}
+
+async function callTranscribeDirect(
+  tenantId: string,
+  ctx: { agentId: string; userId: string; correlationId?: string | null },
+  mimeType: string,
+  buffer: Buffer,
+): Promise<{ text: string; model: string | null }> {
+  const res = await callCapability<{ text: string; model: string }>(
+    tenantId,
+    { agentId: ctx.agentId, userId: ctx.userId, taskType: 'conversation', source: 'chat.audio', correlationId: ctx.correlationId ?? null },
+    'audio.transcribe',
+    { audio: { mimeType, dataBase64: buffer.toString('base64') } },
+  );
+  return { text: res.output.text, model: res.output.model ?? res.meta.model ?? null };
+}
+
+async function persistObservation(input: {
+  tenantId: string;
+  agentId: string;
+  userId: string;
+  conversationId: string;
+  mediaId: string;
+  modality: 'image' | 'audio';
+  observationType: string;
+  text: string;
+  model: string | null;
+  retentionClass: string;
+  consentRef: string | null;
+}): Promise<ProcessedObservation> {
+  const id = newId();
+  const label =
+    input.modality === 'image'
+      ? `[图片理解|模型推断|基于 media:${input.mediaId}]`
+      : `[语音转写|模型推断|基于 media:${input.mediaId}]`;
+  await withTransaction(async (client) => {
+    await client.query(
+      `INSERT INTO observations(
+         id, tenant_id, agent_id, user_id, session_id, modality, observation_type, content,
+         provenance_type, source_ref, confidence, observed_at, privacy_scope, retention_class,
+         consent_ref, raw_object_ref, provenance_source, provenance_processing, epistemic_status,
+         visibility_scope, owner_user_id
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'inference',$9,0.6,now(),'agent_local',$10,$11,$12,
+                 'system_generated','["inferred"]'::jsonb,'inferred','private',$4)`,
+      [
+        id,
+        input.tenantId,
+        input.agentId,
+        input.userId,
+        input.conversationId,
+        input.modality,
+        input.observationType,
+        JSON.stringify({ text: input.text, mediaId: input.mediaId, model: input.model }),
+        input.mediaId,
+        input.retentionClass,
+        input.consentRef,
+        input.mediaId,
+      ],
+    );
+    await writeAudit(client, {
+      tenantId: input.tenantId,
+      actorType: 'system',
+      actorId: 'multimodal',
+      action: 'media.process',
+      targetType: 'observation',
+      targetId: id,
+      outcome: 'success',
+      metadata: {
+        modality: input.modality,
+        mediaId: input.mediaId,
+        observationType: input.observationType,
+        provenance: 'inferred',
+      },
+    });
+  });
+  return {
+    id,
+    mediaId: input.mediaId,
+    modality: input.modality,
+    observationType: input.observationType,
+    content: input.text,
+    label,
+  };
+}
+
+/**
+ * 多模态消息前处理：媒体归属 → 第一方插件/能力网关 → Observation（模型推断）→ 返回上下文片段。
+ * 单个附件失败不阻断整条消息，但会写入失败列表与审计，绝不伪造 Observation。
+ */
+export async function processChatMedia(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  conversationId: string,
+  mediaIds: string[],
+  correlationId?: string | null,
+): Promise<ProcessedChatMedia> {
+  const result: ProcessedChatMedia = {
+    attachments: [],
+    observations: [],
+    transcripts: [],
+    failures: [],
+    suggestedContent: null,
+    transcriptionOf: null,
+  };
+  if (!mediaIds.length) return result;
+
+  const visionInstance = await findEnabledInstanceByProvider(
+    tenantId,
+    (m) => m.kind === 'input_processor' && m.requires.capabilities.some((c) => c.key === 'vision.analyze'),
+  );
+  const audioInstance = await findEnabledInstanceByProvider(
+    tenantId,
+    (m) => m.kind === 'input_processor' && m.requires.capabilities.some((c) => c.key === 'audio.transcribe'),
+  );
+
+  for (const mediaId of mediaIds) {
+    let row: Record<string, unknown>;
+    let buffer: Buffer;
+    let mimeType: string;
+    try {
+      const loaded = await readOwnedMedia(tenantId, userId, mediaId, agentId);
+      row = loaded.row;
+      buffer = loaded.buffer;
+      mimeType = loaded.mimeType;
+      result.attachments.push({
+        mediaId,
+        mimeType,
+        kind: String(row.kind),
+        sizeBytes: Number(row.size_bytes),
+        sha256: String(row.sha256),
+        ...(row.duration_ms !== null && row.duration_ms !== undefined ? { durationMs: Number(row.duration_ms) } : {}),
+        retentionClass: String(row.retention_class),
+        url: `/api/media/${mediaId}`,
+      });
+    } catch (err) {
+      const e = err instanceof AppError ? err : null;
+      result.failures.push({
+        mediaId,
+        code: e?.code ?? 'MEDIA_NOT_FOUND',
+        message: err instanceof Error ? err.message : '媒体不可用',
+      });
+      continue;
+    }
+
+    // 未绑定会话的媒体，绑定到当前会话（便于后续保留期/删除传播）。
+    if (!row.conversation_id) {
+      await query(
+        `UPDATE media_objects SET conversation_id=$3 WHERE id=$1 AND tenant_id=$2 AND conversation_id IS NULL`,
+        [mediaId, tenantId, conversationId],
+      ).catch(() => undefined);
+    }
+
+    const kind = String(row.kind);
+    if (kind !== 'image' && kind !== 'audio') continue;
+    if (buffer.length > MAX_BASE64_INPUT) {
+      result.failures.push({ mediaId, code: 'MEDIA_TOO_LARGE', message: '附件过大，无法进行多模态理解' });
+      continue;
+    }
+    const mediaRef: MediaRef = {
+      mediaId,
+      mimeType,
+      sizeBytes: buffer.length,
+      kind: kind as 'image' | 'audio',
+      sha256: String(row.sha256),
+      ...(row.duration_ms !== null && row.duration_ms !== undefined ? { durationMs: Number(row.duration_ms) } : {}),
+    };
+
+    try {
+      let out: { observationType: string; content: string; model: string | null };
+      if (kind === 'image') {
+        if (visionInstance) {
+          const processed = await processWithInstance(tenantId, visionInstance.instanceId, {
+            mediaRef,
+            modality: 'image',
+            hints: {},
+          });
+          out = {
+            observationType: processed.observationType,
+            content: processed.content,
+            model: processed.model ?? null,
+          };
+        } else {
+          const direct = await callVisionDirect(tenantId, { agentId, userId, correlationId }, mimeType, buffer);
+          out = { observationType: 'vision_description', content: direct.text, model: direct.model };
+        }
+      } else {
+        if (audioInstance) {
+          const processed = await processWithInstance(tenantId, audioInstance.instanceId, {
+            mediaRef,
+            modality: 'audio',
+            hints: {},
+          });
+          out = {
+            observationType: processed.observationType,
+            content: processed.content,
+            model: processed.model ?? null,
+          };
+        } else {
+          const direct = await callTranscribeDirect(tenantId, { agentId, userId, correlationId }, mimeType, buffer);
+          out = { observationType: 'transcript', content: direct.text, model: direct.model };
+        }
+      }
+      const obs = await persistObservation({
+        tenantId,
+        agentId,
+        userId,
+        conversationId,
+        mediaId,
+        modality: kind,
+        observationType: out.observationType,
+        text: out.content,
+        model: out.model,
+        retentionClass: String(row.retention_class),
+        consentRef: row.consent_ref ? String(row.consent_ref) : null,
+      });
+      result.observations.push(obs);
+      if (kind === 'audio') {
+        result.transcripts.push({ mediaId, text: out.content });
+        if (!result.transcriptionOf) result.transcriptionOf = mediaId;
+      }
+    } catch (err) {
+      const e = err instanceof AppError ? err : null;
+      const failure = {
+        mediaId,
+        code: e?.code ?? 'PROVIDER_UNAVAILABLE',
+        message: err instanceof Error ? err.message.slice(0, 200) : '附件理解失败',
+      };
+      result.failures.push(failure);
+      await withTransaction(async (client) => {
+        await writeAudit(client, {
+          tenantId,
+          actorType: 'system',
+          actorId: 'multimodal',
+          action: 'media.process',
+          targetType: 'media_object',
+          targetId: mediaId,
+          outcome: 'failure',
+          reasonCode: failure.code,
+          correlationId: correlationId ?? null,
+          metadata: { modality: kind, mediaId },
+        });
+      }).catch(() => undefined);
+    }
+  }
+
+  if (result.transcripts.length > 0) {
+    result.suggestedContent = result.transcripts.map((t) => t.text).join('\n');
+  } else if (result.attachments.some((a) => a.kind === 'image')) {
+    result.suggestedContent = '请查看我发送的图片。';
+  } else if (result.attachments.length > 0) {
+    result.suggestedContent = '我发送了一个附件。';
+  }
+  return result;
+}
+
+/** 显式转写（POST /api/media/:id/transcribe 的可选重试入口）。 */
+export async function transcribeOwnedMedia(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  mediaId: string,
+  correlationId?: string | null,
+) {
+  const { row, buffer, mimeType } = await readOwnedMedia(tenantId, userId, mediaId, agentId);
+  if (String(row.kind) !== 'audio') throw new AppError('MEDIA_UNSUPPORTED', '仅音频可转写');
+  const convId = row.conversation_id ? String(row.conversation_id) : null;
+  const audioInstance = await findEnabledInstanceByProvider(
+    tenantId,
+    (m) => m.kind === 'input_processor' && m.requires.capabilities.some((c) => c.key === 'audio.transcribe'),
+  );
+  let out: { observationType: string; content: string; model: string | null };
+  if (audioInstance) {
+    const p = await processWithInstance(tenantId, audioInstance.instanceId, {
+      mediaRef: { mediaId, mimeType, sizeBytes: buffer.length, kind: 'audio', sha256: String(row.sha256) },
+      modality: 'audio',
+      hints: {},
+    });
+    out = { observationType: p.observationType, content: p.content, model: p.model ?? null };
+  } else {
+    const d = await callTranscribeDirect(tenantId, { agentId, userId, correlationId }, mimeType, buffer);
+    out = { observationType: 'transcript', content: d.text, model: d.model };
+  }
+  if (convId) {
+    const obs = await persistObservation({
+      tenantId,
+      agentId,
+      userId,
+      conversationId: convId,
+      mediaId,
+      modality: 'audio',
+      observationType: out.observationType,
+      text: out.content,
+      model: out.model,
+      retentionClass: String(row.retention_class),
+      consentRef: row.consent_ref ? String(row.consent_ref) : null,
+    });
+    return { observation: obs, text: out.content };
+  }
+  return {
+    observation: null,
+    text: out.content,
+    provenance: { provenanceSource: 'system_generated', epistemicStatus: 'inferred' },
+  };
+}

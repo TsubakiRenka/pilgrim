@@ -46,6 +46,31 @@ const fetchArgsSchema = z.object({
   url: z.string().url().max(2048),
 });
 
+const voiceArgsSchema = z.object({
+  text: z.string().trim().min(1).max(5000),
+  messageId: z.string().uuid().optional(),
+  voice: z.string().max(80).optional(),
+  format: z.enum(['mp3', 'wav', 'opus', 'aac']).optional(),
+});
+
+async function executeVoice(args: Record<string, unknown>, ctx?: ToolExecuteContext): Promise<unknown> {
+  if (!ctx?.tenantId || !ctx.userId || !ctx.agentId) {
+    throw new Error('缺少执行主体上下文，无法生成语音');
+  }
+  const { voiceSpeak } = await import('../voice/voice-service.js');
+  const parsed = voiceArgsSchema.parse(args);
+  return voiceSpeak({
+    tenantId: ctx.tenantId,
+    userId: ctx.userId,
+    agentId: ctx.agentId,
+    text: parsed.text,
+    messageId: parsed.messageId ?? null,
+    voice: parsed.voice,
+    format: parsed.format,
+    correlationId: ctx.correlationId ?? null,
+  });
+}
+
 /** 服务端硬编码工具白名单；模型文本不能注册或选择白名单外工具。 */
 export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
   'web.fetch_readonly': {
@@ -62,6 +87,20 @@ export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
         audit: ctx,
       });
     },
+  },
+  'communication.voice': {
+    name: 'communication.voice',
+    impactLevel: 'local_reversible',
+    description: '把文本合成为语音并保存为可播放媒体（本地可逆；显式点击朗读可用约束放行，模型主动发起需确认）',
+    parameters: voiceArgsSchema,
+    execute: executeVoice,
+  },
+  'voice.speak': {
+    name: 'voice.speak',
+    impactLevel: 'local_reversible',
+    description: '朗读回复文本（communication.voice 的别名）',
+    parameters: voiceArgsSchema,
+    execute: executeVoice,
   },
 };
 

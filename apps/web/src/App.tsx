@@ -14,6 +14,7 @@ import {
 import Proposals from './pages/Proposals';
 import { Consents, Actions } from './pages/Governance';
 import { Privacy, Audit, Ops, Settings } from './pages/System';
+import Plugins from './pages/Plugins';
 
 function Shell({ children }: { children: React.ReactNode }) {
   return (
@@ -143,6 +144,14 @@ export default function App() {
           }
         />
 
+        <Route
+          path="/plugins"
+          element={
+            <Shell>
+              <Plugins />
+            </Shell>
+          }
+        />
         <Route path="/" element={<Navigate to="/chat" replace />} />
         <Route path="*" element={<Navigate to="/chat" replace />} />
       </Routes>

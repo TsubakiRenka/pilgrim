@@ -11,7 +11,9 @@ import {
   addUserMessage,
   recordAssistantMessage,
   findAssistantReply,
+  findUserMessageByClientId,
 } from '../domain/chat-service.js';
+import { processChatMedia } from '../media/multimodal-service.js';
 import { buildConversationContext } from '../context/builder.js';
 import { preflightCapability, streamChatCapability, type CapabilityCallMeta } from '../capabilities/gateway.js';
 import type { Usage } from '../llm/gateway.js';
@@ -208,13 +210,65 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       'llm.chat',
     );
 
-    // 2) 归属校验 + 幂等写用户消息（事务；同 clientMessageId 重试/并发返回既有消息）。
+    // 2) 幂等检查 + 多模态前处理（先上传→consent/能力→Observation，再写消息与上下文）。
+    const mediaIds = body.mediaIds ?? [];
+    const existingUserMsg = body.clientMessageId
+      ? await findUserMessageByClientId(auth.tenantId, conversationId, body.clientMessageId)
+      : null;
+    let processed: Awaited<ReturnType<typeof processChatMedia>> | null = null;
+    let messageContent = body.content;
+    if (existingUserMsg) {
+      const existingMeta = (existingUserMsg.meta ?? {}) as Record<string, unknown>;
+      const existingMedia = Array.isArray(existingMeta.mediaIds) ? existingMeta.mediaIds.map(String) : [];
+      if (body.content && body.content !== String(existingUserMsg.content)) {
+        throw AppError.conflict('IDEMPOTENCY_CONFLICT', '同一 clientMessageId 的内容不一致');
+      }
+      if (mediaIds.length && (existingMedia.length !== mediaIds.length || mediaIds.some((m) => !existingMedia.includes(m)))) {
+        throw AppError.conflict('IDEMPOTENCY_CONFLICT', '同一 clientMessageId 的附件不一致');
+      }
+      messageContent = String(existingUserMsg.content);
+    } else {
+      if (mediaIds.length > 0) {
+        processed = await processChatMedia(
+          auth.tenantId,
+          agentId,
+          auth.userId,
+          conversationId,
+          mediaIds,
+          req.correlationId ?? null,
+        );
+      }
+      if (!messageContent) {
+        messageContent = processed?.suggestedContent ?? '';
+      }
+      if (!messageContent.trim()) {
+        throw AppError.validation('消息不能为空：请填写文本或上传可识别的附件');
+      }
+    }
+
+    // 3) 归属校验 + 幂等写用户消息（事务；同 clientMessageId 重试/并发返回既有消息）。
+    const userMeta: Record<string, unknown> = {};
+    if (processed) {
+      if (processed.attachments.length > 0) userMeta.attachments = processed.attachments;
+      if (processed.observations.length > 0) {
+        userMeta.observationRefs = processed.observations.map((o) => ({
+          id: o.id,
+          mediaId: o.mediaId,
+          modality: o.modality,
+          observationType: o.observationType,
+        }));
+      }
+      if (processed.transcriptionOf && messageContent === processed.suggestedContent) {
+        userMeta.transcriptionOf = processed.transcriptionOf;
+      }
+      if (processed.failures.length > 0) userMeta.mediaFailures = processed.failures;
+    }
     const { message: userMessage, duplicate } = await addUserMessage(
       auth.tenantId,
       agentId,
       auth.userId,
       conversationId,
-      { content: body.content, clientMessageId: body.clientMessageId ?? null },
+      { content: messageContent, clientMessageId: body.clientMessageId ?? null, mediaIds, meta: userMeta, sourceChannel: 'web' },
       req.correlationId,
     );
 
@@ -234,6 +288,8 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           agentId,
           userId: auth.userId,
           conversationId,
+          currentObservations: processed?.observations ?? [],
+          mediaFailures: processed?.failures ?? [],
         });
 
     reply.hijack();
@@ -255,7 +311,22 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       }
     };
 
-    send('message.created', { userMessageId: userMessage.id });
+    send('message.created', { userMessageId: userMessage.id, content: messageContent });
+    if (processed && (processed.attachments.length > 0 || processed.failures.length > 0)) {
+      // 新增 SSE 事件：旧客户端可忽略未知事件，不影响既有协议。
+      send('media_observation', {
+        attachments: processed.attachments,
+        observations: processed.observations.map((o) => ({
+          id: o.id,
+          mediaId: o.mediaId,
+          modality: o.modality,
+          observationType: o.observationType,
+          label: o.label,
+        })),
+        failures: processed.failures,
+        transcriptionOf: processed.transcriptionOf,
+      });
+    }
 
     if (existingReply) {
       send('done', {

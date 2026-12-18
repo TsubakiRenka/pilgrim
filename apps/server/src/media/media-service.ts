@@ -1,0 +1,366 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { getConfig } from '../config.js';
+import { query, withTransaction } from '../db/pool.js';
+import { AppError } from '../lib/errors.js';
+import { writeAudit } from '../lib/audit.js';
+import { enqueueJob } from '../jobs/queue.js';
+import type { MediaRef } from '@companion/contracts';
+
+export const MEDIA_LIMITS = {
+  image: 10 * 1024 * 1024,
+  audio: 25 * 1024 * 1024,
+  file: 20 * 1024 * 1024,
+  audioMaxDurationMs: 60_000,
+} as const;
+
+const MIME_EXT: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'audio/mp4': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/mpeg': 'mp3',
+  'audio/wav': 'wav',
+  'audio/ogg': 'ogg',
+  'application/pdf': 'pdf',
+  'text/plain': 'txt',
+  'text/markdown': 'md',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+};
+
+export interface SniffedMedia {
+  kind: 'image' | 'audio' | 'file';
+  mimeType: string;
+  ext: string;
+}
+
+function startsWith(buf: Buffer, bytes: number[], offset = 0): boolean {
+  if (buf.length < offset + bytes.length) return false;
+  for (let i = 0; i < bytes.length; i++) {
+    if (buf[offset + i] !== bytes[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Magic-byte 嗅探（绝不信任客户端声明的 Content-Type）。
+ * 返回 null 表示不支持或伪装文件。
+ */
+export function sniffMedia(buf: Buffer, filename = ''): SniffedMedia | null {
+  if (!buf.length) return null;
+  // 图片
+  if (startsWith(buf, [0xff, 0xd8, 0xff])) return { kind: 'image', mimeType: 'image/jpeg', ext: 'jpg' };
+  if (startsWith(buf, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) {
+    return { kind: 'image', mimeType: 'image/png', ext: 'png' };
+  }
+  if (startsWith(buf, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) || startsWith(buf, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61])) {
+    return { kind: 'image', mimeType: 'image/gif', ext: 'gif' };
+  }
+  if (startsWith(buf, [0x52, 0x49, 0x46, 0x46]) && buf.length >= 12 && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return { kind: 'image', mimeType: 'image/webp', ext: 'webp' };
+  }
+  // 音频
+  if (startsWith(buf, [0x52, 0x49, 0x46, 0x46]) && buf.length >= 12 && buf.subarray(8, 12).toString('ascii') === 'WAVE') {
+    return { kind: 'audio', mimeType: 'audio/wav', ext: 'wav' };
+  }
+  if (startsWith(buf, [0x4f, 0x67, 0x67, 0x53])) return { kind: 'audio', mimeType: 'audio/ogg', ext: 'ogg' };
+  if (startsWith(buf, [0x49, 0x44, 0x33])) return { kind: 'audio', mimeType: 'audio/mpeg', ext: 'mp3' };
+  if (buf.length >= 2 && buf[0] === 0xff && (buf[1]! & 0xe0) === 0xe0) {
+    return { kind: 'audio', mimeType: 'audio/mpeg', ext: 'mp3' };
+  }
+  if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = buf.subarray(8, 12).toString('ascii');
+    if (/^(M4A|M4B|mp4|isom)/.test(brand)) return { kind: 'audio', mimeType: 'audio/mp4', ext: 'm4a' };
+  }
+  // 文档（Phase 4 来源解析）
+  if (startsWith(buf, [0x25, 0x50, 0x44, 0x46])) return { kind: 'file', mimeType: 'application/pdf', ext: 'pdf' };
+  if (startsWith(buf, [0x50, 0x4b, 0x03, 0x04])) {
+    // 仅接受内部含 word/ 的 docx；普通 zip 不接受。
+    if (buf.includes(Buffer.from('word/document.xml'))) {
+      return {
+        kind: 'file',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        ext: 'docx',
+      };
+    }
+    return null;
+  }
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.txt') || lower.endsWith('.md')) {
+    // 文本必须是合法 UTF-8 且不含 NUL / 控制字节（防伪装脚本/二进制）。
+    if (buf.includes(0)) return null;
+    const text = buf.toString('utf8');
+    if (Buffer.from(text, 'utf8').length === buf.length && !/[\u0000-\u0008\u000e-\u001f]/.test(text)) {
+      return lower.endsWith('.md')
+        ? { kind: 'file', mimeType: 'text/markdown', ext: 'md' }
+        : { kind: 'file', mimeType: 'text/plain', ext: 'txt' };
+    }
+  }
+  return null;
+}
+
+/** 粗略 WAV 时长（仅用于 60s 音频上限；其它格式交给能力/后续探测）。 */
+export function estimateWavDurationMs(buf: Buffer): number | null {
+  if (buf.length < 44) return null;
+  if (buf.subarray(0, 4).toString('ascii') !== 'RIFF' || buf.subarray(8, 12).toString('ascii') !== 'WAVE') return null;
+  const byteRate = buf.readUInt32LE(28);
+  if (!byteRate) return null;
+  let offset = 12;
+  while (offset + 8 <= buf.length) {
+    const id = buf.subarray(offset, offset + 4).toString('ascii');
+    const size = buf.readUInt32LE(offset + 4);
+    if (id === 'data') return Math.round((size / byteRate) * 1000);
+    offset += 8 + size + (size % 2);
+  }
+  return null;
+}
+
+export function mediaRoot(): string {
+  return join(getConfig().DATA_DIR, 'media');
+}
+
+export function resolveStoragePath(storagePath: string): string {
+  // storage_path 仅由服务端生成（tenantId/fileName），禁止用户输入拼接。
+  return join(mediaRoot(), storagePath);
+}
+
+function toMediaRef(row: Record<string, unknown>): MediaRef & {
+  retentionClass: string;
+  conversationId: string | null;
+  createdAt: unknown;
+  sourceChannel: string | null;
+  consentRef: string | null;
+} {
+  return {
+    mediaId: String(row.id),
+    mimeType: String(row.mime),
+    sizeBytes: Number(row.size_bytes),
+    kind: String(row.kind) as MediaRef['kind'],
+    sha256: String(row.sha256),
+    ...(row.duration_ms !== null && row.duration_ms !== undefined ? { durationMs: Number(row.duration_ms) } : {}),
+    retentionClass: String(row.retention_class),
+    conversationId: row.conversation_id ? String(row.conversation_id) : null,
+    createdAt: row.created_at,
+    sourceChannel: row.source_channel ? String(row.source_channel) : null,
+    consentRef: row.consent_ref ? String(row.consent_ref) : null,
+  };
+}
+
+const MEDIA_COLUMNS =
+  'id, tenant_id, agent_id, user_id, conversation_id, kind, mime, size_bytes, sha256, storage_path, retention_class, consent_ref, source_channel, duration_ms, metadata, created_at, deleted_at';
+
+export interface UploadMediaInput {
+  tenantId: string;
+  agentId: string;
+  userId: string;
+  conversationId?: string | null;
+  buffer: Buffer;
+  filename?: string;
+  retentionClass?: 'ephemeral' | 'session' | 'standard' | 'user_managed';
+  consentRef?: string | null;
+  sourceChannel?: string | null;
+  /** 服务端生成音频（TTS）时已知真实时长/格式。 */
+  trustedKind?: 'image' | 'audio' | 'file';
+  trustedMime?: string;
+  durationMs?: number | null;
+  metadata?: Record<string, unknown>;
+  correlationId?: string | null;
+  retentionMaxBytes?: number;
+}
+
+export async function storeMedia(input: UploadMediaInput) {
+  const sniffed = sniffMedia(input.buffer, input.filename ?? '');
+  if (!sniffed) {
+    throw new AppError('MEDIA_UNSUPPORTED', '不支持的文件类型或文件内容与扩展名不符');
+  }
+  if (input.trustedKind && sniffed.kind !== input.trustedKind) {
+    throw new AppError('MEDIA_UNSUPPORTED', '生成媒体类型校验失败');
+  }
+  const limit = MEDIA_LIMITS[sniffed.kind];
+  if (input.buffer.length > (input.retentionMaxBytes ?? limit)) {
+    throw new AppError('MEDIA_TOO_LARGE', `文件超出大小限制（最大 ${Math.round(limit / 1024 / 1024)}MB）`);
+  }
+  if (sniffed.kind === 'audio') {
+    const duration = input.durationMs ?? estimateWavDurationMs(input.buffer);
+    if (duration !== null && duration !== undefined && duration > MEDIA_LIMITS.audioMaxDurationMs) {
+      throw new AppError('MEDIA_TOO_LARGE', '音频时长超过 60 秒限制');
+    }
+  }
+  if (input.conversationId) {
+    const conv = await query(
+      `SELECT id FROM conversations WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4 AND deleted_at IS NULL`,
+      [input.conversationId, input.tenantId, input.agentId, input.userId],
+    );
+    if (!conv.rows[0]) throw AppError.notFound('对话不存在');
+  }
+  const id = randomUUID();
+  const sha256 = createHash('sha256').update(input.buffer).digest('hex');
+  const storagePath = `${input.tenantId}/${id}.${sniffed.ext}`;
+  const fullPath = resolveStoragePath(storagePath);
+  await mkdir(dirname(fullPath), { recursive: true });
+  await writeFile(fullPath, input.buffer, { mode: 0o600 });
+
+  const durationMs =
+    input.durationMs ?? (sniffed.kind === 'audio' ? estimateWavDurationMs(input.buffer) : null);
+  const retentionClass = input.retentionClass ?? 'session';
+  try {
+    const row = await withTransaction(async (client) => {
+      const inserted = await client.query(
+        `INSERT INTO media_objects(
+           id, tenant_id, agent_id, user_id, conversation_id, kind, mime, size_bytes, sha256,
+           storage_path, retention_class, consent_ref, source_channel, duration_ms, metadata
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+         RETURNING ${MEDIA_COLUMNS}`,
+        [
+          id,
+          input.tenantId,
+          input.agentId,
+          input.userId,
+          input.conversationId ?? null,
+          sniffed.kind,
+          sniffed.mimeType,
+          input.buffer.length,
+          sha256,
+          storagePath,
+          retentionClass,
+          input.consentRef ?? null,
+          input.sourceChannel ?? 'web',
+          durationMs,
+          JSON.stringify(input.metadata ?? {}),
+        ],
+      );
+      await writeAudit(client, {
+        tenantId: input.tenantId,
+        actorType: 'user',
+        actorId: input.userId,
+        action: 'media.upload',
+        targetType: 'media_object',
+        targetId: id,
+        outcome: 'success',
+        correlationId: input.correlationId ?? null,
+        metadata: { kind: sniffed.kind, mime: sniffed.mimeType, sizeBytes: input.buffer.length, retentionClass },
+      });
+      return inserted.rows[0]!;
+    });
+    return toMediaRef(row);
+  } catch (err) {
+    await unlink(fullPath).catch(() => undefined);
+    throw err;
+  }
+}
+
+export async function getOwnedMedia(tenantId: string, userId: string, mediaId: string, agentId?: string | null) {
+  const params: unknown[] = [tenantId, mediaId, userId];
+  let sql = `SELECT ${MEDIA_COLUMNS} FROM media_objects WHERE tenant_id=$1 AND id=$2 AND user_id=$3 AND deleted_at IS NULL`;
+  if (agentId) {
+    params.push(agentId);
+    sql += ` AND agent_id=$${params.length}`;
+  }
+  const { rows } = await query(sql, params);
+  if (!rows[0]) throw new AppError('MEDIA_NOT_FOUND', '媒体不存在或已删除');
+  return rows[0] as Record<string, unknown>;
+}
+
+export async function getOwnedMediaRef(
+  tenantId: string,
+  userId: string,
+  mediaId: string,
+  agentId?: string | null,
+) {
+  const row = await getOwnedMedia(tenantId, userId, mediaId, agentId);
+  return toMediaRef(row);
+}
+
+export async function readOwnedMedia(tenantId: string, userId: string, mediaId: string, agentId?: string | null) {
+  const row = await getOwnedMedia(tenantId, userId, mediaId, agentId);
+  let buffer: Buffer;
+  try {
+    buffer = await readFile(resolveStoragePath(String(row.storage_path)));
+  } catch {
+    throw new AppError('MEDIA_NOT_FOUND', '媒体文件已不可用');
+  }
+  return { row, buffer, mimeType: String(row.mime), kind: String(row.kind) };
+}
+
+export async function listMedia(tenantId: string, agentId: string, userId: string, limit = 50) {
+  const { rows } = await query(
+    `SELECT ${MEDIA_COLUMNS} FROM media_objects
+     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL
+     ORDER BY created_at DESC, id DESC LIMIT $4`,
+    [tenantId, agentId, userId, Math.min(200, Math.max(1, limit))],
+  );
+  return rows.map((r) => toMediaRef(r as Record<string, unknown>));
+}
+
+export async function deleteMedia(
+  tenantId: string,
+  userId: string,
+  mediaId: string,
+  correlationId?: string | null,
+) {
+  const row = await getOwnedMedia(tenantId, userId, mediaId);
+  await withTransaction(async (client) => {
+    await client.query(
+      `UPDATE media_objects SET deleted_at=now() WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`,
+      [mediaId, tenantId],
+    );
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'user',
+      actorId: userId,
+      action: 'media.delete',
+      targetType: 'media_object',
+      targetId: mediaId,
+      outcome: 'success',
+      correlationId: correlationId ?? null,
+      metadata: { kind: String(row.kind) },
+    });
+    await enqueueJob(client, {
+      tenantId,
+      jobType: 'media.cleanup',
+      idempotencyKey: `media-delete:${mediaId}`,
+      payload: { mediaId, tenantId, reason: 'delete' },
+      aggregateId: mediaId,
+    });
+  });
+  return { ok: true, mediaId };
+}
+
+/** 物理清理已墓碑的对象；幂等。 */
+export async function purgeMediaObject(tenantId: string, mediaId: string): Promise<boolean> {
+  const { rows } = await query(
+    `SELECT id, storage_path, deleted_at FROM media_objects WHERE tenant_id=$1 AND id=$2`,
+    [tenantId, mediaId],
+  );
+  const row = rows[0];
+  if (!row) return false;
+  if (!row.deleted_at) {
+    await query(`UPDATE media_objects SET deleted_at=now() WHERE id=$1 AND tenant_id=$2`, [mediaId, tenantId]);
+  }
+  await unlink(resolveStoragePath(String(row.storage_path))).catch(() => undefined);
+  return true;
+}
+
+/** 清理过期的 ephemeral（1h）与 session（7d）媒体，返回数量。 */
+export async function cleanupExpiredMedia(limit = 200): Promise<{ cleaned: number }> {
+  const { rows } = await query(
+    `SELECT tenant_id, id FROM media_objects
+     WHERE (deleted_at IS NOT NULL) OR (
+       deleted_at IS NULL AND (
+         (retention_class='ephemeral' AND created_at < now() - interval '1 hour')
+         OR (retention_class='session' AND created_at < now() - interval '7 days')
+       )
+     )
+     ORDER BY created_at ASC LIMIT $1`,
+    [limit],
+  );
+  let cleaned = 0;
+  for (const row of rows) {
+    await purgeMediaObject(String(row.tenant_id), String(row.id));
+    cleaned++;
+  }
+  return { cleaned };
+}

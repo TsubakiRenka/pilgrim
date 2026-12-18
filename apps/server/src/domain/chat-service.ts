@@ -182,6 +182,21 @@ export async function getRecentMessages(
   }[];
 }
 
+/** 按 clientMessageId 查询已存在的用户消息（多模态前处理前用于幂等跳过）。 */
+export async function findUserMessageByClientId(
+  tenantId: string,
+  conversationId: string,
+  clientMessageId: string,
+) {
+  const { rows } = await query(
+    `SELECT ${MSG_COLUMNS} FROM messages
+     WHERE tenant_id=$1 AND conversation_id=$2 AND client_message_id=$3 AND deleted_at IS NULL
+     LIMIT 1`,
+    [tenantId, conversationId, clientMessageId],
+  );
+  return rows[0] ? (camelRow(rows[0]) as Record<string, unknown>) : null;
+}
+
 export interface AddUserMessageResult {
   message: Record<string, unknown>;
   duplicate: boolean;
@@ -198,7 +213,13 @@ export async function addUserMessage(
   agentId: string,
   userId: string,
   conversationId: string,
-  input: { content: string; clientMessageId?: string | null },
+  input: {
+    content: string;
+    clientMessageId?: string | null;
+    mediaIds?: string[];
+    meta?: Record<string, unknown>;
+    sourceChannel?: string;
+  },
   correlationId?: string,
 ): Promise<AddUserMessageResult> {
   return withTransaction(async (client) => {
@@ -241,12 +262,17 @@ export async function addUserMessage(
       payload: { conversationId, messageId, contentLength: input.content.length },
     });
 
+    const messageMeta: Record<string, unknown> = {
+      ...(input.meta ?? {}),
+      sourceChannel: input.sourceChannel ?? 'web',
+      ...(input.mediaIds?.length ? { mediaIds: input.mediaIds } : {}),
+    };
     const inserted = await client.query(
-      `INSERT INTO messages(id, tenant_id, conversation_id, role, content, meta, client_message_id)
-       VALUES ($1,$2,$3,'user',$4,'{}'::jsonb,$5)
+      `INSERT INTO messages(id, tenant_id, conversation_id, role, content, meta, client_message_id, visibility_scope, owner_user_id, source_channel)
+       VALUES ($1,$2,$3,'user',$4,$5::jsonb,$6,'private',$7,'web')
        ON CONFLICT (conversation_id, client_message_id) WHERE client_message_id IS NOT NULL DO NOTHING
        RETURNING ${MSG_COLUMNS}`,
-      [messageId, tenantId, conversationId, input.content, cmid],
+      [messageId, tenantId, conversationId, input.content, JSON.stringify(messageMeta), cmid, userId],
     );
     if (!inserted.rows[0]) {
       // 并发插入命中唯一索引：返回已落库的那一条（不重复写 observation）。
@@ -265,8 +291,10 @@ export async function addUserMessage(
     await client.query(
       `INSERT INTO observations(
          id, tenant_id, agent_id, user_id, session_id, modality, observation_type,
-         content, provenance_type, source_ref, observed_at, event_id
-       ) VALUES ($1,$2,$3,$4,$5,'text','chat.user_message',$6,'user_assertion',$7,now(),$8)`,
+         content, provenance_type, source_ref, observed_at, event_id, privacy_scope,
+         provenance_source, provenance_processing, epistemic_status, visibility_scope, owner_user_id
+       ) VALUES ($1,$2,$3,$4,$5,'text','chat.user_message',$6,'user_assertion',$7,now(),$8,'agent_local',
+                 'user_input','["normalized"]'::jsonb,'asserted','private',$4)`,
       [
         newId(),
         tenantId,

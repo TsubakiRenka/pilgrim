@@ -4,10 +4,22 @@ export const createConversationSchema = z.object({
   title: z.string().trim().min(1).max(120).optional(),
 });
 
-export const sendMessageSchema = z.object({
-  content: z.string().trim().min(1, '消息不能为空').max(20000),
-  clientMessageId: z.string().min(1).max(128),
-});
+export const sendMessageSchema = z
+  .object({
+    content: z.string().trim().max(20000).optional().default(''),
+    clientMessageId: z.string().min(1).max(128),
+    /** 先通过 POST /api/media 上传，再随消息发送（最多 4 个）。 */
+    mediaIds: z.array(z.string().uuid()).max(4, '最多携带 4 个附件').optional(),
+  })
+  .superRefine((v, ctx) => {
+    const hasMedia = Array.isArray(v.mediaIds) && v.mediaIds.length > 0;
+    if (!v.content && !hasMedia) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['content'], message: '消息不能为空' });
+    }
+    if (v.mediaIds && new Set(v.mediaIds).size !== v.mediaIds.length) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['mediaIds'], message: '附件不能重复' });
+    }
+  });
 
 export const conversationDTO = z.object({
   id: z.string().uuid(),
@@ -72,5 +84,6 @@ export const CHAT_SSE_EVENTS = [
   'error',
   'cancelled',
   'action_proposal',
+  'media_observation',
 ] as const;
 export type ChatSseEvent = (typeof CHAT_SSE_EVENTS)[number];

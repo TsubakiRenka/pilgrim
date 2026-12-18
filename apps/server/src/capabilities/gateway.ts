@@ -521,12 +521,32 @@ async function invokeAdapter(
     }
     if (capabilityKey === 'audio.synthesize') {
       const text = String(input.text ?? '');
-      const fmt = typeof input.format === 'string' ? input.format : 'mp3';
-      const mimeMap: Record<string, string> = { mp3: 'audio/mpeg', wav: 'audio/wav', opus: 'audio/ogg', aac: 'audio/aac' };
-      const audioBase64 = Buffer.from(`fake-audio:${text}`, 'utf8').toString('base64');
+      // 生成合法的短 WAV（固定低频提示音），使媒体 magic-byte 校验与播放链路真实可用。
+      const sampleRate = 8000;
+      const durationMs = 120;
+      const samples = Math.round((sampleRate * durationMs) / 1000);
+      const dataSize = samples * 2;
+      const wav = Buffer.alloc(44 + dataSize);
+      wav.write('RIFF', 0, 'ascii');
+      wav.writeUInt32LE(36 + dataSize, 4);
+      wav.write('WAVE', 8, 'ascii');
+      wav.write('fmt ', 12, 'ascii');
+      wav.writeUInt32LE(16, 16);
+      wav.writeUInt16LE(1, 20);
+      wav.writeUInt16LE(1, 22);
+      wav.writeUInt32LE(sampleRate, 24);
+      wav.writeUInt32LE(sampleRate * 2, 28);
+      wav.writeUInt16LE(2, 32);
+      wav.writeUInt16LE(16, 34);
+      wav.write('data', 36, 'ascii');
+      wav.writeUInt32LE(dataSize, 40);
+      for (let i = 0; i < samples; i++) {
+        const sample = Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 3000);
+        wav.writeInt16LE(sample, 44 + i * 2);
+      }
       return {
-        audioBase64,
-        mimeType: mimeMap[fmt] ?? 'audio/mpeg',
+        audioBase64: wav.toString('base64'),
+        mimeType: 'audio/wav',
         model,
         usage: usageFor(text, 'fake-audio'),
       };

@@ -12,6 +12,8 @@ import governanceRoutes from './routes-governance.js';
 import capabilityRoutes from './routes-capabilities.js';
 import partnerRoutes from './routes-partners.js';
 import opsRoutes from './routes-ops.js';
+import mediaRoutes from './routes-media.js';
+import pluginRoutes from './routes-plugins.js';
 
 export async function buildApp() {
   const config = getConfig();
@@ -27,6 +29,10 @@ export async function buildApp() {
   });
 
   await app.register(cookie);
+  // 媒体/插件上传：multipart 以原始 Buffer 交给路由内极简解析器（不落临时文件）。
+  app.addContentTypeParser('multipart/form-data', { parseAs: 'buffer' }, (_req, body, done) => {
+    done(null, body);
+  });
 
   // 每个请求生成/透传 correlation id，并回写响应头（A5：仅透传合法 UUID，其余重新生成）。
   app.addHook('onRequest', async (req, reply) => {
@@ -109,6 +115,8 @@ export async function buildApp() {
       await api.register(cognitionRoutes);
       await api.register(governanceRoutes);
       await api.register(capabilityRoutes);
+      await api.register(mediaRoutes);
+      await api.register(pluginRoutes);
       await api.register(partnerRoutes);
       await api.register(opsRoutes);
     },

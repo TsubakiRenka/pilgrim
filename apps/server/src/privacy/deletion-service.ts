@@ -268,6 +268,11 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
               [tenantId, convIds],
             );
             counts.conversations += convUpd.rowCount ?? 0;
+            await client.query(
+              `UPDATE media_objects SET deleted_at=now()
+               WHERE tenant_id=$1 AND conversation_id = ANY($2::uuid[]) AND deleted_at IS NULL`,
+              [tenantId, convIds],
+            );
           }
           const obs = await client.query(
             `UPDATE observations SET content='{}'::jsonb, deleted_at=now()
@@ -275,6 +280,11 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             [tenantId, aid],
           );
           counts.observations += obs.rowCount ?? 0;
+          await client.query(
+            `UPDATE media_objects SET deleted_at=now()
+             WHERE tenant_id=$1 AND agent_id=$2 AND deleted_at IS NULL`,
+            [tenantId, aid],
+          );
           const ctx = await client.query(
             `DELETE FROM context_packages WHERE tenant_id=$1 AND agent_id=$2`,
             [tenantId, aid],
@@ -423,6 +433,14 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
           );
           counts.observations += obs.rowCount ?? 0;
           for (const r of obs.rows) deletedObservationIds.add(r.id);
+          await client.query(
+            `UPDATE media_objects SET deleted_at=now()
+             WHERE tenant_id=$1 AND id IN (
+               SELECT (raw_object_ref)::uuid FROM observations
+               WHERE tenant_id=$1 AND session_id = ANY($2::uuid[]) AND raw_object_ref IS NOT NULL
+             ) AND deleted_at IS NULL`,
+            [tenantId, convIds],
+          ).catch(() => undefined);
 
           const convs = await client.query(
             `UPDATE conversations SET title='[已删除]', deleted_at=now(), updated_at=now()
@@ -430,6 +448,11 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             [tenantId, userId, convIds],
           );
           counts.conversations += convs.rowCount ?? 0;
+          await client.query(
+            `UPDATE media_objects SET deleted_at=now()
+             WHERE tenant_id=$1 AND user_id=$2 AND conversation_id = ANY($3::uuid[]) AND deleted_at IS NULL`,
+            [tenantId, userId, convIds],
+          );
         }
       }
 

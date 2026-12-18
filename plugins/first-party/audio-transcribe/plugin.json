@@ -1,0 +1,23 @@
+{
+  "manifestVersion": 1,
+  "id": "audio-transcribe",
+  "name": "语音转写（第一方）",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "kind": "input_processor",
+  "description": "调用 audio.transcribe 能力把用户上传的音频转写为文本观察（模型推断）。",
+  "entry": { "type": "process", "command": "node", "args": ["dist/index.js"] },
+  "requires": { "capabilities": [{ "key": "audio.transcribe", "schemaVersion": "1" }] },
+  "permissions": {
+    "capabilities": ["audio.transcribe"],
+    "network": false,
+    "storage": "plugin",
+    "maxConcurrentCalls": 2,
+    "maxExecutionMs": 90000
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": { "language": { "type": "string", "default": "" } }
+  },
+  "limits": { "timeoutMs": 90000 }
+}
