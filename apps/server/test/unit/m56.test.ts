@@ -41,7 +41,7 @@ describe('M5.6 反馈摘要（脱敏/截断/映射）', () => {
     );
     expect(fb.memoryType).toBe('procedural');
     expect(fb.provenanceType).toBe('tool_result');
-    expect(fb.confidence).toBeLessThanOrEqual(0.5);
+    expect(fb.confidence).toBeCloseTo(0.35, 5);
     expect(fb.content).toContain('web.fetch_readonly');
     expect(fb.content).toContain('执行成功');
     expect(fb.evidenceRefs).toEqual([UUID2]);

@@ -155,6 +155,8 @@ export async function createMemoryCandidate(
     provenanceType?: string;
     /** M5.6：来源引用（如反馈闭环写入 actionId），用于按来源幂等检索。 */
     sourceRefs?: string[];
+    /** 候选置信度（0..1，默认 0.5）；反馈闭环传入 0.35。 */
+    confidence?: number;
   },
 ): Promise<{ id: string; conflicted: boolean } | null> {
   const dedupeKey = dedupeKeyOf(input.content);
@@ -189,11 +191,15 @@ export async function createMemoryCandidate(
 
   const id = newId();
   const status = conflicting.length > 0 ? 'conflicted' : 'candidate';
+  const confidence =
+    typeof input.confidence === 'number' && Number.isFinite(input.confidence)
+      ? Math.min(1, Math.max(0, input.confidence))
+      : 0.5;
   await client.query(
     `INSERT INTO memory_records(
        id, tenant_id, agent_id, user_id, memory_type, status, content,
        provenance_type, source_refs, evidence_refs, confidence, importance, dedupe_key
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,0.5,$12)`,
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
     [
       id,
       input.tenantId,
@@ -205,6 +211,7 @@ export async function createMemoryCandidate(
       input.provenanceType ?? 'agent_inference',
       JSON.stringify(input.sourceRefs ?? []),
       JSON.stringify(input.evidenceRefs ?? []),
+      confidence,
       0.5,
       dedupeKey,
     ],

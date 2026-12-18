@@ -421,7 +421,13 @@ async function main() {
     const fbActionId = fbProp.data.request.id;
     assert(fbProp.data.request.goalId === goalId, `action_requests.goal_id 未回显：${JSON.stringify(fbProp.data.request)}`);
 
-    const fbExec = await apiCall('POST', `/actions/${fbActionId}/execute`, {}, { 'Idempotency-Key': `it-fb-${Date.now()}` });
+    const fbCorr = randomUUID();
+    const fbExec = await apiCall(
+      'POST',
+      `/actions/${fbActionId}/execute`,
+      {},
+      { 'Idempotency-Key': `it-fb-${Date.now()}`, 'x-correlation-id': fbCorr },
+    );
     assert(fbExec.ok, `M5.6 执行关联动作失败 ${fbExec.status} ${JSON.stringify(fbExec.data)}`);
     const fbState = fbExec.data?.request?.state;
     assert(['succeeded', 'failed'].includes(fbState), `M5.6 动作未进入终态：${JSON.stringify(fbExec.data?.request)}`);
@@ -461,7 +467,7 @@ async function main() {
       assert(fbMem.memory_type === 'procedural', `反馈记忆类型应为 procedural，实际=${fbMem.memory_type}`);
       assert(fbMem.provenance_type === 'tool_result', `反馈记忆来源应为 tool_result，实际=${fbMem.provenance_type}`);
       assert(fbMem.status === 'candidate', `反馈记忆应为 candidate，实际=${fbMem.status}`);
-      assert(Number(fbMem.confidence) <= 0.5, `反馈记忆应为低置信度，实际=${fbMem.confidence}`);
+      assert(Math.abs(Number(fbMem.confidence) - 0.35) < 0.001, `反馈记忆置信度应为 0.35，实际=${fbMem.confidence}`);
       assert(Array.isArray(fbMem.source_refs) && fbMem.source_refs.includes(fbActionId), '反馈记忆 source_refs 缺少 actionId');
       assert(Array.isArray(fbMem.evidence_refs) && fbMem.evidence_refs.includes(fbResultId), '反馈记忆 evidence_refs 缺少 resultId');
 
@@ -484,10 +490,16 @@ async function main() {
       );
       assert((goalEv.rowCount ?? 0) >= 1, '缺少 goal.evidence_added 事件');
       const fbAudit = await pool.query(
-        `SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='feedback.apply' AND target_id=$2`,
+        `SELECT correlation_id FROM audit_records WHERE tenant_id=$1 AND action='feedback.apply' AND target_id=$2`,
         [tenantId, fbActionId],
       );
       assert((fbAudit.rowCount ?? 0) >= 1, '缺少 feedback.apply 审计记录');
+      assert(fbAudit.rows[0]?.correlation_id === fbCorr, `feedback.apply 审计 correlation_id 丢失：期望 ${fbCorr}，实际 ${fbAudit.rows[0]?.correlation_id}`);
+      const fbAppliedEv = await pool.query(
+        `SELECT correlation_id FROM events WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='feedback.applied'`,
+        [tenantId, fbActionId],
+      );
+      assert(fbAppliedEv.rows[0]?.correlation_id === fbCorr, `feedback.applied 事件 correlation_id 丢失：期望 ${fbCorr}，实际 ${fbAppliedEv.rows[0]?.correlation_id}`);
 
       // 重复消费同一 action 的 feedback.apply Job（不同幂等键）：不得重复写记忆或重复追加 evidence。
       const dupJobId = randomUUID();
@@ -601,6 +613,17 @@ async function main() {
           [me.data.tenantId, badGen.data.jobId],
         );
         assert((dl.rowCount ?? 0) >= 1, '非法反思 Job 未写入死信表');
+        const genEv = await pool.query(
+          `SELECT aggregate_type, aggregate_id, aggregate_version FROM events
+           WHERE tenant_id=$1 AND idempotency_key=$2`,
+          [me.data.tenantId, `reflection-generated:${gen1.data.jobId}`],
+        );
+        assert(
+          genEv.rows[0]?.aggregate_type === 'reflection_job' &&
+            genEv.rows[0]?.aggregate_id === gen1.data.jobId &&
+            genEv.rows[0]?.aggregate_version === 1,
+          `reflection.generated 事件聚合/幂等键不符合预期：${JSON.stringify(genEv.rows[0])}`,
+        );
       } finally {
         await pool.end();
       }

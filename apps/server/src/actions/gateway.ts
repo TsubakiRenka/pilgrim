@@ -970,6 +970,7 @@ export async function executeAction(
           goalId: action.goal_id ?? null,
           agentId: action.agent_id,
           userId: action.user_id,
+          correlationId: actor.correlationId ?? null,
         },
         aggregateId: actionId,
         partitionKey: `action:${actionId}`,

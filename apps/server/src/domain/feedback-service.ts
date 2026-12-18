@@ -199,6 +199,7 @@ export async function applyActionFeedback(
       evidenceRefs: feedback.evidenceRefs,
       provenanceType: feedback.provenanceType,
       sourceRefs: [actionId],
+      confidence: feedback.confidence,
     });
 
     // Goal 关联：优先 Job payload 携带的 goalId，其次 action_requests.goal_id。

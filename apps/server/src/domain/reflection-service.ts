@@ -143,19 +143,53 @@ export function reflectionIdempotencyKey(
   return `reflection:${hash}`;
 }
 
-/** 证据必须存在且未删除/未 tombstone。 */
-export async function evidenceExists(tenantId: string, id: string): Promise<boolean> {
+/**
+ * 证据必须存在、未删除/未 tombstone，且属于当前租户 + Agent + 用户作用域：
+ * - messages 经 conversations 校验 agent_id/user_id；
+ * - memory_records/goals/observations 校验 agent_id，并要求 user_id 为当前用户或 Agent 级 NULL；
+ * - action_requests 校验 user_id，action_results 经 action_requests 校验 agent_id/user_id。
+ */
+export async function evidenceExists(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  id: string,
+): Promise<boolean> {
   if (!isUuid(id)) return false;
   const { rows } = await query<{ found: boolean }>(
     `SELECT (
-       EXISTS (SELECT 1 FROM messages WHERE id=$2 AND tenant_id=$1 AND deleted_at IS NULL)
-       OR EXISTS (SELECT 1 FROM memory_records WHERE id=$2 AND tenant_id=$1 AND deleted_at IS NULL AND status <> 'tombstoned')
-       OR EXISTS (SELECT 1 FROM goals WHERE id=$2 AND tenant_id=$1 AND deleted_at IS NULL)
-       OR EXISTS (SELECT 1 FROM observations WHERE id=$2 AND tenant_id=$1 AND deleted_at IS NULL)
-       OR EXISTS (SELECT 1 FROM action_requests WHERE id=$2 AND tenant_id=$1)
-       OR EXISTS (SELECT 1 FROM action_results WHERE id=$2 AND tenant_id=$1)
+       EXISTS (
+         SELECT 1 FROM messages m
+         JOIN conversations c ON c.id = m.conversation_id AND c.tenant_id = m.tenant_id
+         WHERE m.id=$4 AND m.tenant_id=$1 AND m.deleted_at IS NULL
+           AND c.agent_id=$2 AND c.user_id=$3 AND c.deleted_at IS NULL
+       )
+       OR EXISTS (
+         SELECT 1 FROM memory_records
+         WHERE id=$4 AND tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL)
+           AND deleted_at IS NULL AND status <> 'tombstoned'
+       )
+       OR EXISTS (
+         SELECT 1 FROM goals
+         WHERE id=$4 AND tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL)
+           AND deleted_at IS NULL
+       )
+       OR EXISTS (
+         SELECT 1 FROM observations
+         WHERE id=$4 AND tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL)
+           AND deleted_at IS NULL
+       )
+       OR EXISTS (
+         SELECT 1 FROM action_requests
+         WHERE id=$4 AND tenant_id=$1 AND agent_id=$2 AND user_id=$3
+       )
+       OR EXISTS (
+         SELECT 1 FROM action_results ar
+         JOIN action_requests a ON a.id = ar.action_request_id AND a.tenant_id = ar.tenant_id
+         WHERE ar.id=$4 AND ar.tenant_id=$1 AND a.agent_id=$2 AND a.user_id=$3
+       )
      ) AS found`,
-    [tenantId, id],
+    [tenantId, agentId, userId, id],
   );
   return rows[0]?.found === true;
 }
@@ -211,11 +245,11 @@ export async function loadReflectionContext(
       `SELECT m.id, m.role, m.content
        FROM messages m
        JOIN conversations c ON c.id=m.conversation_id
-       WHERE m.tenant_id=$1 AND c.user_id=$2
+       WHERE m.tenant_id=$1 AND c.user_id=$2 AND c.agent_id=$4
          AND m.deleted_at IS NULL AND c.deleted_at IS NULL
          AND ($3::uuid IS NULL OR m.conversation_id=$3::uuid)
        ORDER BY m.created_at DESC LIMIT 10`,
-      [tenantId, userId, conversationId ?? null],
+      [tenantId, userId, conversationId ?? null, agentId],
     ),
   ]);
 
@@ -291,6 +325,7 @@ export async function generateReflection(
   trigger: 'manual' | 'session',
   conversationId?: string | null,
   correlationId?: string | null,
+  jobId?: string | null,
 ): Promise<GenerateReflectionResult> {
   const provider = await resolveActiveProvider(tenantId);
   try {
@@ -340,7 +375,7 @@ export async function generateReflection(
 
   const refs = [...new Set(parsed.items.flatMap((it) => it.evidenceRefs))];
   for (const ref of refs) {
-    const exists = await evidenceExists(tenantId, ref);
+    const exists = await evidenceExists(tenantId, agentId, userId, ref);
     if (!exists) return fail(`证据引用不存在或已删除：${ref.slice(0, 64)}`, 'EVIDENCE_NOT_FOUND');
   }
 
@@ -378,7 +413,16 @@ export async function generateReflection(
     }
   }
 
+  // 成功事件使用基于 jobId 的固定幂等键，重试时不重复写审计/事件；Job 事件自身版本固定为 1。
+  const jobKey = jobId || correlationId || 'direct';
+  const eventKey = `reflection-generated:${jobKey}`;
+  const eventAggregateIsJob = isUuid(jobId ?? '');
   await withTransaction(async (client) => {
+    const priorEvent = await client.query(
+      `SELECT 1 FROM events WHERE tenant_id=$1 AND idempotency_key=$2 LIMIT 1`,
+      [tenantId, eventKey],
+    );
+    if (priorEvent.rows[0]) return;
     await writeAudit(client, {
       tenantId,
       actorType: 'agent_runtime',
@@ -394,6 +438,7 @@ export async function generateReflection(
         proposalCount: created.length,
         duplicate: parsed.items.length - created.length,
         providerId: provider.providerId,
+        jobId: jobId ?? null,
       },
     });
     await appendEvent(client, {
@@ -402,11 +447,12 @@ export async function generateReflection(
       userId,
       correlationId: correlationId ?? null,
       eventType: 'reflection.generated',
-      aggregateType: 'agent',
-      aggregateId: agentId,
-      aggregateVersion: Math.max(1, parsed.items.length),
-      idempotencyKey: `reflection-generated:${newId()}`,
+      aggregateType: eventAggregateIsJob ? 'reflection_job' : 'agent',
+      aggregateId: eventAggregateIsJob ? jobId! : agentId,
+      aggregateVersion: 1,
+      idempotencyKey: eventKey,
       payload: {
+        jobId: jobId ?? null,
         trigger,
         proposalIds: created.map((p) => String(p.id)),
         requested: parsed.items.length,

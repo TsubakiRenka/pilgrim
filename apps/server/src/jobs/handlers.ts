@@ -12,7 +12,7 @@ import { generateReflection } from '../domain/reflection-service.js';
 import { enqueueJob } from './queue.js';
 import { writeAudit } from '../lib/audit.js';
 import { AppError } from '../lib/errors.js';
-import { newId } from '../lib/ids.js';
+import { newId, isUuid } from '../lib/ids.js';
 import { logger } from '../lib/logger.js';
 
 interface ExtractPayload {
@@ -230,16 +230,20 @@ registerJobHandler('feedback.apply', async (job) => {
     goalId?: string | null;
     agentId?: string;
     userId?: string;
+    correlationId?: string | null;
   };
   if (!p.actionId || !p.agentId || !p.userId) {
     throw new NonRetryableError('feedback.apply 缺少 actionId/agentId/userId');
   }
+  // 保留触发 execute 请求的 correlationId，保证反馈链路的审计/事件可按请求串联。
+  const correlationId =
+    typeof p.correlationId === 'string' && isUuid(p.correlationId) ? p.correlationId : null;
   const res = await applyActionFeedback(
     job.tenant_id,
     p.agentId,
     p.userId,
     p.actionId,
-    null,
+    correlationId,
     p.goalId ?? null,
   );
   if (res.applied) {
@@ -272,6 +276,7 @@ registerJobHandler('reflection.generate', async (job) => {
     trigger,
     p.conversationId ?? null,
     p.correlationId ?? null,
+    job.id,
   );
   if (res.status === 'invalid') {
     throw new NonRetryableError(`反思输出被拒绝：${res.error ?? 'unknown'}`);
