@@ -17,6 +17,8 @@ import {
 } from '../privacy/export-service.js';
 import { parse } from './validate.js';
 import { AppError } from '../lib/errors.js';
+import { now as clockNow } from '../lib/clock.js';
+import { getSchedulerStatus } from '../domain/scheduler-service.js';
 
 export default async function opsRoutes(app: FastifyInstance): Promise<void> {
   app.addHook('preHandler', requireAuth);
@@ -46,6 +48,11 @@ export default async function opsRoutes(app: FastifyInstance): Promise<void> {
     requireOwner(req);
     const { id } = req.params as { id: string };
     return getJob(req.auth!.tenantId, id);
+  });
+
+  app.get('/ops/scheduler', async (req) => {
+    requireOwner(req);
+    return getSchedulerStatus(req.auth!.tenantId, clockNow());
   });
 
   app.get('/ops/dead-letters', async (req) => {

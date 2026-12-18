@@ -5,6 +5,8 @@ import type {
   UpsertProviderRequest,
   ChangePasswordRequest,
   CreateExportRequest,
+  ProactiveSettings,
+  BudgetDefaults,
 } from '@companion/contracts';
 import { api, getCsrfToken } from '../api/client';
 import { useAuth } from '../auth/auth';
@@ -456,6 +458,219 @@ export function Ops() {
   );
 }
 
+/* ================= M6：主动行为 / 默认预算设置 ================= */
+
+function ProactiveSettingsCard() {
+  const qc = useQueryClient();
+  const q = useQuery({
+    queryKey: ['settings-proactive'],
+    queryFn: () => api.get<ProactiveSettings>('/settings/proactive'),
+  });
+  const [form, setForm] = useState<ProactiveSettings | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<unknown>(null);
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    if (q.data) setForm(q.data);
+  }, [q.data]);
+
+  if (q.isLoading || !form) {
+    return (
+      <Card>
+        <Spinner text="加载主动行为设置…" />
+      </Card>
+    );
+  }
+
+  const save = async () => {
+    setBusy(true);
+    setMsg(null);
+    setSaved(false);
+    try {
+      const next = await api.put<ProactiveSettings>('/settings/proactive', form);
+      setForm(next);
+      setSaved(true);
+      qc.invalidateQueries({ queryKey: ['settings-proactive'] });
+    } catch (e) {
+      setMsg(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card className="space-y-3">
+      <div>
+        <div className="text-base font-semibold text-slate-800">主动行为设置</div>
+        <p className="mt-1 text-xs text-slate-400">
+          默认关闭。开启后调度器会按关系状态与频控生成主动消息（静默时段内不发送；关系暂停/结束时自动跳过）。
+        </p>
+      </div>
+      <ErrorText error={msg} />
+      {saved && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+          已保存主动行为设置
+        </div>
+      )}
+      <div className="grid gap-3 md:grid-cols-2">
+        <Field label="启用主动消息">
+          <label className="flex h-[38px] items-center gap-2 text-sm text-slate-600">
+            <input
+              type="checkbox"
+              checked={form.enabled}
+              onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
+            />
+            {form.enabled ? '已开启' : '已关闭（默认）'}
+          </label>
+        </Field>
+        <Field label="时区（IANA）" hint="例如 Asia/Shanghai">
+          <Input
+            value={form.quietHours.timezone}
+            onChange={(e) =>
+              setForm({ ...form, quietHours: { ...form.quietHours, timezone: e.target.value } })
+            }
+          />
+        </Field>
+        <Field label="静默开始">
+          <Input
+            type="time"
+            value={form.quietHours.start}
+            onChange={(e) =>
+              setForm({ ...form, quietHours: { ...form.quietHours, start: e.target.value } })
+            }
+          />
+        </Field>
+        <Field label="静默结束">
+          <Input
+            type="time"
+            value={form.quietHours.end}
+            onChange={(e) =>
+              setForm({ ...form, quietHours: { ...form.quietHours, end: e.target.value } })
+            }
+          />
+        </Field>
+        <Field label="每日上限">
+          <Input
+            type="number"
+            min={0}
+            max={100}
+            value={form.dailyLimit}
+            onChange={(e) => setForm({ ...form, dailyLimit: Number(e.target.value) })}
+          />
+        </Field>
+        <Field label="最小间隔（分钟）">
+          <Input
+            type="number"
+            min={0}
+            value={form.minIntervalMinutes}
+            onChange={(e) => setForm({ ...form, minIntervalMinutes: Number(e.target.value) })}
+          />
+        </Field>
+      </div>
+      <Button onClick={save} loading={busy}>
+        保存主动行为设置
+      </Button>
+    </Card>
+  );
+}
+
+function BudgetDefaultsCard() {
+  const qc = useQueryClient();
+  const q = useQuery({
+    queryKey: ['settings-budget-defaults'],
+    queryFn: () => api.get<BudgetDefaults>('/settings/budget-defaults'),
+  });
+  const [form, setForm] = useState<BudgetDefaults | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<unknown>(null);
+  const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    if (q.data) setForm(q.data);
+  }, [q.data]);
+
+  if (q.isLoading || !form) {
+    return (
+      <Card>
+        <Spinner text="加载默认预算…" />
+      </Card>
+    );
+  }
+
+  const save = async () => {
+    setBusy(true);
+    setMsg(null);
+    setSaved(false);
+    try {
+      const next = await api.put<BudgetDefaults>('/settings/budget-defaults', form);
+      setForm(next);
+      setSaved(true);
+      qc.invalidateQueries({ queryKey: ['settings-budget-defaults'] });
+      qc.invalidateQueries({ queryKey: ['goals'] });
+    } catch (e) {
+      setMsg(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card className="space-y-3">
+      <div>
+        <div className="text-base font-semibold text-slate-800">目标默认预算</div>
+        <p className="mt-1 text-xs text-slate-400">
+          目标未指定 resourceBudget 的字段会套用这里的默认上限；超限自动将目标置为 blocked（需人工恢复）。
+        </p>
+      </div>
+      <ErrorText error={msg} />
+      {saved && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+          已保存默认预算
+        </div>
+      )}
+      <div className="grid gap-3 md:grid-cols-4">
+        <Field label="最大模型调用">
+          <Input
+            type="number"
+            min={0}
+            value={form.maxModelCalls}
+            onChange={(e) => setForm({ ...form, maxModelCalls: Number(e.target.value) })}
+          />
+        </Field>
+        <Field label="最大 Token">
+          <Input
+            type="number"
+            min={0}
+            value={form.maxTokens}
+            onChange={(e) => setForm({ ...form, maxTokens: Number(e.target.value) })}
+          />
+        </Field>
+        <Field label="最大成本">
+          <Input
+            type="number"
+            min={0}
+            step="0.01"
+            value={form.maxCost}
+            onChange={(e) => setForm({ ...form, maxCost: Number(e.target.value) })}
+          />
+        </Field>
+        <Field label="最大时长（秒）">
+          <Input
+            type="number"
+            min={0}
+            value={form.maxDurationSeconds}
+            onChange={(e) => setForm({ ...form, maxDurationSeconds: Number(e.target.value) })}
+          />
+        </Field>
+      </div>
+      <Button onClick={save} loading={busy}>
+        保存默认预算
+      </Button>
+    </Card>
+  );
+}
+
 /* ================= 模型设置 ================= */
 
 export function Settings() {
@@ -587,6 +802,9 @@ export function Settings() {
         title="模型设置"
         description="Provider 密钥使用主密钥 AES-256-GCM（绑定租户/Provider/BaseURL 的 AAD）加密存储，界面仅显示掩码。"
       />
+
+      <ProactiveSettingsCard />
+      <BudgetDefaultsCard />
 
       <Card className="space-y-4">
         <ErrorText error={error} />

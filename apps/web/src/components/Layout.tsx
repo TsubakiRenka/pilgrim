@@ -1,5 +1,7 @@
 import { NavLink, useNavigate } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
 import { useAuth } from '../auth/auth';
+import { api } from '../api/client';
 import { cn } from './ui';
 
 const NAV: { group: string; items: { to: string; label: string; icon: string }[] }[] = [
@@ -39,6 +41,19 @@ const NAV: { group: string; items: { to: string; label: string; icon: string }[]
 export default function Layout({ children }: { children: React.ReactNode }) {
   const { me, logout } = useAuth();
   const navigate = useNavigate();
+  // M6-5：导航红点——最近一条主动消息晚于本地已读时间时显示。
+  const proactiveLatest = useQuery({
+    queryKey: ['proactive-latest'],
+    queryFn: () =>
+      api.get<{ latest: { id: string; conversationId: string; createdAt: string } | null }>(
+        '/proactive/latest',
+      ),
+    refetchInterval: 30_000,
+  });
+  const latestProactiveAt = proactiveLatest.data?.latest?.createdAt ?? null;
+  const seenAt =
+    typeof window !== 'undefined' ? window.localStorage.getItem('companion:proactive-seen') : null;
+  const showProactiveDot = !!latestProactiveAt && (!seenAt || latestProactiveAt > seenAt);
 
   return (
     <div className="flex h-full min-h-0 flex-col md:flex-row">
@@ -72,6 +87,12 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                   >
                     <span>{item.icon}</span>
                     <span className="whitespace-nowrap">{item.label}</span>
+                    {item.to === '/chat' && showProactiveDot && (
+                      <span
+                        className="ml-auto h-2 w-2 rounded-full bg-rose-500"
+                        title="有新的主动消息"
+                      />
+                    )}
                   </NavLink>
                 ))}
               </div>

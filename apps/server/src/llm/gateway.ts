@@ -103,6 +103,12 @@ class FakeLlm implements LlmPort {
     if (taskType === 'reflection') {
       return FakeLlm.reflect(messages);
     }
+    if (taskType === 'planning') {
+      return FakeLlm.plan(messages);
+    }
+    if (taskType === 'proactive') {
+      return FakeLlm.proactive(messages);
+    }
     const lastUser = [...messages].reverse().find((m) => m.role === 'user');
     const input = (lastUser?.content ?? '').trim();
     if (!input) return '我在。';
@@ -175,6 +181,60 @@ class FakeLlm implements LlmPort {
           rationale: 'Fake Provider 基于最近行动结果与引用证据生成的待审批反思提案。',
         },
       ],
+    });
+  }
+
+  /** M6：确定性规划输出（兴趣复审 / 目标规划），引用提示中 EVIDENCE_IDS 的第一条证据。 */
+  private static plan(messages: ChatMessage[]): string {
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+    const text = lastUser?.content ?? '';
+    if (text.includes('[SIMULATE_PLANNING_INVALID]')) {
+      return '这不是合法的 JSON 规划输出';
+    }
+    const line = /^EVIDENCE_IDS:\s*(.*)$/m.exec(text)?.[1] ?? '';
+    const ids = line
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s));
+    if (text.includes('TASK: interest.review')) {
+      if (ids.length === 0 || text.includes('[SIMULATE_INTEREST_NO_GOAL]')) {
+        return JSON.stringify({ goals: [] });
+      }
+      return JSON.stringify({
+        goals: [
+          {
+            title: '探索兴趣提案（演示）',
+            description: '由兴趣复审生成的待审批目标提案，需用户确认后才会推进。',
+            successCriteria: ['完成一次受控探索并留下可复用记录'],
+            constraints: ['遵守预算与授权范围', '不执行外部副作用动作'],
+            priority: 30,
+            resourceBudget: { maxModelCalls: 2, maxTokens: 2000, maxCost: 0.1, maxDurationSeconds: 60 },
+            evidenceRefs: [ids[0]],
+            rationale: 'Fake Provider 基于兴趣与引用证据生成的待审批目标提案。',
+          },
+        ],
+      });
+    }
+    if (ids.length === 0 || text.includes('[SIMULATE_PLANNING_NO_ACTION]')) {
+      return JSON.stringify({ action: null });
+    }
+    return JSON.stringify({
+      toolName: 'web.fetch_readonly',
+      arguments: { url: 'https://example.com' },
+      rationale: 'Fake Provider 目标规划：读取公开网页以推进目标（需策略评估）',
+      evidenceRefs: [ids[0]],
+    });
+  }
+
+  /** M6：确定性主动消息输出（合法 JSON）。 */
+  private static proactive(messages: ChatMessage[]): string {
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+    const text = lastUser?.content ?? '';
+    if (text.includes('[SIMULATE_PROACTIVE_INVALID]')) {
+      return '这不是合法的 JSON 主动消息输出';
+    }
+    return JSON.stringify({
+      message: '（主动关心）最近还好吗？想起之前聊到的目标，想听听你的进展。',
     });
   }
 

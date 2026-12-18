@@ -8,7 +8,7 @@ import { writeAudit } from '../lib/audit.js';
 
 export const GOAL_COLUMNS = `id, tenant_id, agent_id, user_id, origin, state, title, description,
   success_criteria, constraints, priority, resource_budget, evidence_refs,
-  dependency_goal_ids, due_at, version, created_at, updated_at`;
+  dependency_goal_ids, due_at, next_plan_at, version, created_at, updated_at`;
 
 export const INTEREST_COLUMNS = `id, tenant_id, agent_id, user_id, topic_key, display_name, state,
   affinity, curiosity, evidence_refs, exploration_count, last_explored_at,
@@ -22,7 +22,7 @@ export const GOAL_TRANSITIONS: Record<string, string[]> = {
   proposed: ['evaluating', 'cancelled'],
   evaluating: ['active', 'rejected', 'cancelled'],
   active: ['paused', 'blocked', 'completed', 'abandoned', 'expired', 'cancelled'],
-  paused: ['active', 'abandoned', 'expired', 'cancelled'],
+  paused: ['active', 'blocked', 'abandoned', 'expired', 'cancelled'],
   blocked: ['active', 'paused', 'abandoned', 'expired', 'cancelled'],
 };
 
@@ -76,12 +76,18 @@ export async function listGoals(tenantId: string, agentId: string, userId?: stri
 export interface GoalTransitionParams {
   tenantId: string;
   agentId: string;
-  userId: string;
+  userId?: string | null;
   goalId: string;
   toState: string;
   expectedVersion: number;
   correlationId?: string;
   actorType?: 'user' | 'agent_runtime' | 'system';
+  /** 系统/运行时 actor 的审计标识（默认取 userId 或 actorType）。 */
+  actorId?: string;
+  /** 迁移原因（写入事件 payload，如 budget_exceeded）。 */
+  reason?: string;
+  /** 追加写入迁移事件 payload 的字段。 */
+  eventPayload?: Record<string, unknown>;
 }
 
 /** 事务内目标状态迁移（供 REST 与提案应用共用）：FOR UPDATE + 状态机 + 事件 + 审计。 */
@@ -103,6 +109,7 @@ export async function transitionGoalInTx(
   } else if (goalOwner && p.userId && goalOwner !== p.userId) {
     throw AppError.notFound('目标不存在');
   }
+  // 系统/运行时 actor 仅限当前 tenant+agent 作用域内的目标（上面 WHERE 已限定 tenant_id/agent_id）。
   if (cur.rows[0].version !== p.expectedVersion) {
     throw AppError.conflict('VERSION_CONFLICT', '目标版本冲突，请刷新', {
       currentVersion: cur.rows[0].version,
@@ -130,18 +137,23 @@ export async function transitionGoalInTx(
       aggregateType: 'goal',
       aggregateId: p.goalId,
       aggregateVersion: p.expectedVersion + 1,
-      payload: { fromState: cur.rows[0].state, toState: p.toState },
+      payload: {
+        fromState: cur.rows[0].state,
+        toState: p.toState,
+        ...(p.reason ? { reason: p.reason } : {}),
+        ...(p.eventPayload ?? {}),
+      },
     });
   }
   await writeAudit(client, {
     tenantId: p.tenantId,
     actorType: p.actorType ?? 'user',
-    actorId: p.userId,
+    actorId: p.actorId ?? p.userId ?? p.actorType ?? 'system',
     action: 'goal.transition',
     targetType: 'goal',
     targetId: p.goalId,
     outcome: 'success',
-    metadata: { fromState: cur.rows[0].state, toState: p.toState },
+    metadata: { fromState: cur.rows[0].state, toState: p.toState, ...(p.reason ? { reason: p.reason } : {}) },
     correlationId: p.correlationId ?? null,
   });
   return camelRow(res.rows[0] as Record<string, unknown>);
@@ -177,7 +189,18 @@ export async function createUserGoal(
   tenantId: string,
   agentId: string,
   userId: string,
-  input: { title: string; description?: string; priority?: number; dueAt?: string },
+  input: {
+    title: string;
+    description?: string;
+    priority?: number;
+    dueAt?: string;
+    resourceBudget?: {
+      maxModelCalls?: number;
+      maxTokens?: number;
+      maxCost?: number;
+      maxDurationSeconds?: number;
+    };
+  },
   correlationId?: string,
 ) {
   return withTransaction(async (client) => {
@@ -185,8 +208,8 @@ export async function createUserGoal(
     const inserted = await client.query(
       `INSERT INTO goals(
          id, tenant_id, agent_id, user_id, origin, state, title, description,
-         priority, due_at
-       ) VALUES ($1,$2,$3,$4,'user_request','proposed',$5,$6,$7,$8)
+         priority, due_at, resource_budget
+       ) VALUES ($1,$2,$3,$4,'user_request','proposed',$5,$6,$7,$8,$9)
        RETURNING ${GOAL_COLUMNS}`,
       [
         id,
@@ -197,6 +220,7 @@ export async function createUserGoal(
         input.description ?? '',
         input.priority ?? 0,
         input.dueAt ? new Date(input.dueAt) : null,
+        JSON.stringify(input.resourceBudget ?? {}),
       ],
     );
     await appendEvent(client, {
@@ -274,8 +298,8 @@ export async function createInterest(
     const { rows } = await c.query(
       `INSERT INTO interest_profiles(
          id, tenant_id, agent_id, user_id, topic_key, display_name, state,
-         affinity, curiosity, evidence_refs
-       ) VALUES ($1,$2,$3,$4,$5,$6,'discovered',$7,$8,$9)
+         affinity, curiosity, evidence_refs, next_review_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,'discovered',$7,$8,$9, now() + interval '1 day')
        ON CONFLICT (tenant_id, agent_id, (COALESCE(user_id, '00000000-0000-0000-0000-000000000000'::uuid)), topic_key) DO UPDATE SET
          evidence_refs = EXCLUDED.evidence_refs,
          version = interest_profiles.version + 1,

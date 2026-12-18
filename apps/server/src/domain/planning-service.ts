@@ -1,0 +1,1117 @@
+/**
+ * M6-4：兴趣复审（interest.review）与目标规划（goal.plan）。
+ * 原则：
+ * - 模型只提案：兴趣复审只创建 state='proposed', origin='curiosity' 的 Goal；目标规划只经 proposeAction 创建 ActionRequest；
+ * - 事务内不调用 LLM/网络：先读上下文 → 事务外调用 Provider → 再进事务落库（带幂等键/审计/事件）；
+ * - 预算：goal.plan 在调用前 enforceGoalBudget，调用后无论成败 recordGoalUsage（model_calls 至少 +1）；
+ * - 每次执行后设置 next_plan_at / next_review_at 退避，避免空转循环。
+ */
+import { z } from 'zod';
+import { query, withTransaction } from '../db/pool.js';
+import { now as clockNow } from '../lib/clock.js';
+import { newId, isUuid } from '../lib/ids.js';
+import { logger } from '../lib/logger.js';
+import { writeAudit } from '../lib/audit.js';
+import { appendEvent } from '../events/outbox.js';
+import { resolveActiveProvider } from '../settings/provider-service.js';
+import { assertLlmConsent } from '../privacy/consent-service.js';
+import { getLlm } from '../llm/gateway.js';
+import { TOOL_REGISTRY, getTool } from '../policy/engine.js';
+import { actionProposalSchema, goalProposalSchema } from '@companion/contracts';
+import type { GoalProposal } from '@companion/contracts';
+import { evidenceExists } from './reflection-service.js';
+import {
+  buildGoalPlanMessages,
+  buildInterestReviewMessages,
+  type InterestReviewContext,
+  type GoalPlanContext,
+} from '../llm/prompts/planning.js';
+import {
+  enforceGoalBudget,
+  recordGoalUsage,
+  recordTaskUsage,
+} from './budget-service.js';
+import { getBudgetDefaults } from '../settings/proactive-service.js';
+import { proposeAction } from '../actions/gateway.js';
+
+type Queryable = { query: (...args: never[]) => Promise<{ rows: Record<string, unknown>[] }> } | {
+  query: (text: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }>;
+};
+
+function db(): { query: (text: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }> } {
+  return {
+    query: async (text: string, params?: unknown[]) => {
+      const res = await query(text, params);
+      return { rows: res.rows as Record<string, unknown>[] };
+    },
+  };
+}
+
+export interface PlanningMeta {
+  jobId: string;
+  correlationId?: string | null;
+  now?: Date;
+}
+
+export interface PlanningOutcome {
+  status: 'created' | 'proposed' | 'no_goal' | 'no_action' | 'skipped' | 'invalid' | 'failed' | 'blocked';
+  reasonCode?: string | null;
+  error?: string;
+  goalId?: string;
+  goalIds?: string[];
+  actionRequestId?: string;
+  actionState?: string;
+  nextAt?: string;
+}
+
+/** 兴趣复审后的下次时间：有产出 +7 天；无产出按探索次数 14d → 28d → 30d（封顶）。 */
+export function computeNextInterestReviewAt(now: Date, explorationCountAfter: number, produced: boolean): Date {
+  if (produced) return new Date(now.getTime() + 7 * 24 * 3600 * 1000);
+  const exp = Math.min(2, Math.max(0, explorationCountAfter - 1));
+  const days = Math.min(30, 14 * Math.pow(2, exp));
+  return new Date(now.getTime() + days * 24 * 3600 * 1000);
+}
+
+/** goal.plan 退避：产出动作 +6h，无动作 +12h，失败/跳过 +24h。 */
+export function goalPlanBackoffMs(kind: 'produced' | 'no_action' | 'failure'): number {
+  if (kind === 'produced') return 6 * 3600 * 1000;
+  if (kind === 'no_action') return 12 * 3600 * 1000;
+  return 24 * 3600 * 1000;
+}
+
+export function relationshipAllowsAutonomy(status: string): boolean {
+  return status === 'active';
+}
+
+async function getRelationshipStatus(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+): Promise<string> {
+  const { rows } = await query<{ status: string }>(
+    `SELECT status FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 LIMIT 1`,
+    [tenantId, agentId, userId],
+  );
+  return rows[0]?.status ?? 'active';
+}
+
+async function resolveAgentUserId(
+  tenantId: string,
+  agentId: string,
+  preferred: string | null | undefined,
+): Promise<string | null> {
+  if (preferred && isUuid(preferred)) {
+    const u = await query(
+      `SELECT id FROM users WHERE id=$1 AND tenant_id=$2 AND disabled_at IS NULL LIMIT 1`,
+      [preferred, tenantId],
+    );
+    if (u.rows[0]) return preferred;
+  }
+  const { rows } = await query<{ id: string }>(
+    `SELECT u.id FROM users u
+     JOIN agents a ON a.tenant_id = u.tenant_id
+     WHERE u.tenant_id=$1 AND a.id=$2 AND u.disabled_at IS NULL
+     ORDER BY (u.role='owner') DESC, u.created_at ASC LIMIT 1`,
+    [tenantId, agentId],
+  );
+  return rows[0]?.id ?? null;
+}
+
+function extractJson(text: string): unknown | null {
+  let t = text.trim();
+  const fence = /^```(?:json|action-proposal)?\s*\n([\s\S]*?)\n```$/i.exec(t);
+  if (fence) t = fence[1]!.trim();
+  try {
+    return JSON.parse(t);
+  } catch {
+    return null;
+  }
+}
+
+const interestPlanSchema = z.object({ goals: z.array(goalProposalSchema) });
+
+/** 解析兴趣复审输出：必须是 {"goals":[...]}，最多取 2 条。 */
+export function parseInterestPlanOutput(
+  text: string,
+): { ok: true; goals: GoalProposal[] } | { ok: false } {
+  const json = extractJson(text);
+  if (json === null) return { ok: false };
+  const parsed = interestPlanSchema.safeParse(json);
+  if (!parsed.success) return { ok: false };
+  return { ok: true, goals: parsed.data.goals.slice(0, 2) };
+}
+
+export interface PlannedAction {
+  toolName: string;
+  arguments: Record<string, unknown>;
+  rationale: string;
+  evidenceRefs: string[];
+}
+
+/** 解析目标规划输出：单个 ActionProposal、{"action": {...}} 或 {"action": null}。 */
+export function parseGoalPlanOutput(
+  text: string,
+): { ok: true; action: PlannedAction | null } | { ok: false } {
+  const json = extractJson(text);
+  if (json === null || typeof json !== 'object' || Array.isArray(json)) return { ok: false };
+  const obj = json as Record<string, unknown>;
+  if ('action' in obj) {
+    if (obj.action === null) return { ok: true, action: null };
+    if (typeof obj.action !== 'object' || Array.isArray(obj.action)) return { ok: false };
+    const parsed = actionProposalSchema.safeParse(obj.action);
+    if (!parsed.success) return { ok: false };
+    return {
+      ok: true,
+      action: {
+        toolName: parsed.data.toolName,
+        arguments: parsed.data.arguments as Record<string, unknown>,
+        rationale: parsed.data.rationale ?? '',
+        evidenceRefs: parsed.data.evidenceRefs ?? [],
+      },
+    };
+  }
+  if (typeof obj.toolName === 'string') {
+    const parsed = actionProposalSchema.safeParse(obj);
+    if (!parsed.success) return { ok: false };
+    return {
+      ok: true,
+      action: {
+        toolName: parsed.data.toolName,
+        arguments: parsed.data.arguments as Record<string, unknown>,
+        rationale: parsed.data.rationale ?? '',
+        evidenceRefs: parsed.data.evidenceRefs ?? [],
+      },
+    };
+  }
+  return { ok: false };
+}
+
+/** 兴趣复审预算不得高于默认预算（null 表示校验通过）。 */
+export function validateProposedBudget(
+  budget: GoalProposal['resourceBudget'],
+  defaults: { maxModelCalls: number; maxTokens: number; maxCost: number; maxDurationSeconds: number },
+): string | null {
+  if (!budget) return null;
+  if (budget.maxModelCalls !== undefined && budget.maxModelCalls > defaults.maxModelCalls) return 'maxModelCalls 超过默认预算';
+  if (budget.maxTokens !== undefined && budget.maxTokens > defaults.maxTokens) return 'maxTokens 超过默认预算';
+  if (budget.maxCost !== undefined && budget.maxCost > defaults.maxCost) return 'maxCost 超过默认预算';
+  if (budget.maxDurationSeconds !== undefined && budget.maxDurationSeconds > defaults.maxDurationSeconds) {
+    return 'maxDurationSeconds 超过默认预算';
+  }
+  return null;
+}
+
+async function loadInterestReviewContext(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  interest: Record<string, unknown>,
+): Promise<InterestReviewContext> {
+  const interestId = String(interest.id);
+  const [goalsRes, memoriesRes, messagesRes] = await Promise.all([
+    query(
+      `SELECT id, title, state FROM goals
+       WHERE tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL) AND deleted_at IS NULL
+       ORDER BY updated_at DESC LIMIT 8`,
+      [tenantId, agentId, userId],
+    ),
+    query(
+      `SELECT id, content FROM memory_records
+       WHERE tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL) AND deleted_at IS NULL
+       ORDER BY updated_at DESC LIMIT 8`,
+      [tenantId, agentId, userId],
+    ),
+    query(
+      `SELECT m.id, m.role, m.content FROM messages m
+       JOIN conversations c ON c.id = m.conversation_id
+       WHERE m.tenant_id=$1 AND c.agent_id=$2 AND c.user_id=$3
+         AND c.deleted_at IS NULL AND m.deleted_at IS NULL
+       ORDER BY m.created_at DESC LIMIT 8`,
+      [tenantId, agentId, userId],
+    ),
+  ]);
+  const goals = goalsRes.rows as { id: string; title: string; state: string }[];
+  const memories = memoriesRes.rows as { id: string; content: string }[];
+  const messages = messagesRes.rows as { id: string; role: string; content: string }[];
+  const evidenceSet = new Set<string>();
+  for (const ref of Array.isArray(interest.evidence_refs) ? interest.evidence_refs : []) {
+    if (typeof ref === 'string' && isUuid(ref)) evidenceSet.add(ref);
+  }
+  for (const g of goals) evidenceSet.add(g.id);
+  for (const m of memories) evidenceSet.add(m.id);
+  for (const m of messages) evidenceSet.add(m.id);
+  const evidenceIds = [...evidenceSet].filter((id) => isUuid(id)).slice(0, 20);
+  return {
+    interest: {
+      id: interestId,
+      displayName: String(interest.display_name ?? ''),
+      topicKey: String(interest.topic_key ?? ''),
+      state: String(interest.state ?? 'discovered'),
+      affinity: Number(interest.affinity ?? 0.5),
+      curiosity: Number(interest.curiosity ?? 0.5),
+      explorationCount: Number(interest.exploration_count ?? 0),
+    },
+    goals: goals.map((g) => ({ id: g.id, title: g.title, state: g.state })),
+    memories: memories.map((m) => ({ id: m.id, content: m.content.slice(0, 300) })),
+    messages: messages.map((m) => ({ id: m.id, role: m.role, content: m.content.slice(0, 300) })),
+    evidenceIds,
+    relationshipStatus: await getRelationshipStatus(tenantId, agentId, userId),
+  };
+}
+
+async function loadGoalPlanContext(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  goal: Record<string, unknown>,
+): Promise<GoalPlanContext> {
+  const goalId = String(goal.id);
+  const [actionsRes, relStatus] = await Promise.all([
+    query(
+      `SELECT id, tool_name, state FROM action_requests
+       WHERE tenant_id=$1 AND agent_id=$2 AND goal_id=$3
+       ORDER BY created_at DESC LIMIT 5`,
+      [tenantId, agentId, goalId],
+    ),
+    getRelationshipStatus(tenantId, agentId, userId),
+  ]);
+  const evidenceSet = new Set<string>([goalId]);
+  const refs = Array.isArray(goal.evidence_refs) ? goal.evidence_refs : [];
+  for (const ref of refs) {
+    if (typeof ref === 'string' && isUuid(ref) && (await evidenceExists(tenantId, agentId, userId, ref))) {
+      evidenceSet.add(ref);
+    }
+  }
+  // Agent 级目标的 user_id 可能为空，evidenceExists 对 goals 支持 user_id IS NULL。
+  const recentActions = (actionsRes.rows as { id: string; tool_name: string; state: string }[]).map((a) => ({
+    id: a.id,
+    toolName: a.tool_name,
+    state: a.state,
+  }));
+  return {
+    goal: {
+      id: goalId,
+      title: String(goal.title ?? ''),
+      description: String(goal.description ?? ''),
+      successCriteria: goal.success_criteria ?? [],
+      constraints: goal.constraints ?? [],
+      priority: Number(goal.priority ?? 0),
+      evidenceRefs: goal.evidence_refs ?? [],
+    },
+    tools: Object.values(TOOL_REGISTRY).map((t) => ({
+      name: t.name,
+      description: t.description,
+      impactLevel: t.impactLevel,
+    })),
+    recentActions,
+    evidenceIds: [...evidenceSet].slice(0, 20),
+    relationshipStatus: relStatus,
+  };
+}
+
+async function settleInterestReview(
+  tenantId: string,
+  interestId: string,
+  now: Date,
+  jobId: string,
+  opts: {
+    produced: boolean;
+    outcome: 'success' | 'failure' | 'denied';
+    reasonCode?: string | null;
+    correlationId?: string | null;
+    userId?: string | null;
+    agentId?: string | null;
+    metadata?: Record<string, unknown>;
+  },
+): Promise<{ nextAt: Date; newVersion: number }> {
+  return withTransaction(async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`interest:${interestId}`]);
+    const cur = await client.query(
+      `SELECT id, agent_id, user_id, exploration_count, next_review_at, state, version
+       FROM interest_profiles WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
+      [interestId, tenantId],
+    );
+    const row = cur.rows[0];
+    if (!row) {
+      return { nextAt: new Date(now.getTime() + 14 * 24 * 3600 * 1000), newVersion: 0 };
+    }
+    const countAfter = Number(row.exploration_count ?? 0) + 1;
+    const nextAt = computeNextInterestReviewAt(now, countAfter, opts.produced);
+    const upd = await client.query(
+      `UPDATE interest_profiles
+       SET last_explored_at=$3, next_review_at=$4, exploration_count=exploration_count+1,
+           version=version+1, updated_at=$3
+       WHERE id=$1 AND tenant_id=$2
+       RETURNING version`,
+      [interestId, tenantId, now, nextAt],
+    );
+    const newVersion = Number(upd.rows[0]?.version ?? Number(row.version) + 1);
+    await appendEvent(client, {
+      tenantId,
+      agentId: String(row.agent_id),
+      userId: (row.user_id as string | null) ?? opts.userId ?? null,
+      correlationId: opts.correlationId ?? null,
+      eventType: 'interest.reviewed',
+      aggregateType: 'interest_profile',
+      aggregateId: interestId,
+      aggregateVersion: newVersion,
+      idempotencyKey: `interest-reviewed:${jobId}`,
+      payload: {
+        interestId,
+        jobId,
+        produced: opts.produced,
+        reasonCode: opts.reasonCode ?? null,
+        nextReviewAt: nextAt.toISOString(),
+      },
+    });
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'interest_review',
+      action: 'interest.review',
+      targetType: 'interest_profile',
+      targetId: interestId,
+      outcome: opts.outcome,
+      reasonCode: opts.reasonCode ?? null,
+      correlationId: opts.correlationId ?? null,
+      metadata: {
+        jobId,
+        produced: opts.produced,
+        nextReviewAt: nextAt.toISOString(),
+        ...(opts.metadata ?? {}),
+      },
+    });
+    return { nextAt, newVersion };
+  });
+}
+
+/**
+ * 兴趣复审主流程：只读上下文 → Provider 输出校验（evidence/预算/上限）→ 落 proposed Goal。
+ * 无效输出不落任何 Goal，写失败审计并推进 next_review_at 退避。
+ */
+export async function runInterestReview(
+  tenantId: string,
+  interestId: string,
+  meta: PlanningMeta,
+): Promise<PlanningOutcome> {
+  const now = meta.now ?? clockNow();
+  const correlationId = meta.correlationId ?? null;
+  const jobId = meta.jobId;
+  const failAudit = async (
+    agentId: string | null,
+    userId: string | null,
+    code: string,
+    outcome: 'failure' | 'denied' = 'failure',
+    extra?: Record<string, unknown>,
+  ) => {
+    await writeAudit(db() as never, {
+      tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'interest_review',
+      action: 'interest.review',
+      targetType: 'interest_profile',
+      targetId: isUuid(interestId) ? interestId : null,
+      outcome,
+      reasonCode: code,
+      correlationId,
+      metadata: { jobId, agentId, userId, ...(extra ?? {}) },
+    });
+  };
+
+  if (!isUuid(interestId)) {
+    return { status: 'invalid', reasonCode: 'INVALID_ARGUMENT', error: 'interestId 非法' };
+  }
+  const { rows } = await query(
+    `SELECT * FROM interest_profiles WHERE id=$1 AND tenant_id=$2 LIMIT 1`,
+    [interestId, tenantId],
+  );
+  const interest = rows[0] as Record<string, unknown> | undefined;
+  if (!interest) {
+    await failAudit(null, null, 'INTEREST_NOT_FOUND');
+    return { status: 'invalid', reasonCode: 'INTEREST_NOT_FOUND', error: '兴趣不存在' };
+  }
+  const agentId = String(interest.agent_id);
+  if (['archived', 'dormant'].includes(String(interest.state))) {
+    await failAudit(agentId, null, 'INTEREST_NOT_ACTIVE', 'denied');
+    return { status: 'skipped', reasonCode: 'INTEREST_NOT_ACTIVE' };
+  }
+  const userId = await resolveAgentUserId(tenantId, agentId, (interest.user_id as string | null) ?? null);
+  if (!userId) {
+    await failAudit(agentId, null, 'USER_NOT_FOUND');
+    return { status: 'invalid', reasonCode: 'USER_NOT_FOUND', error: '找不到所属用户' };
+  }
+  // 多用户隔离：interest.user_id 非空时必须与解析出的用户一致。
+  if (interest.user_id && interest.user_id !== userId) {
+    await failAudit(agentId, userId, 'SCOPE_MISMATCH', 'denied');
+    return { status: 'skipped', reasonCode: 'SCOPE_MISMATCH' };
+  }
+  const relStatus = await getRelationshipStatus(tenantId, agentId, userId);
+  if (!relationshipAllowsAutonomy(relStatus)) {
+    await failAudit(agentId, userId, 'RELATIONSHIP_NOT_ACTIVE', 'denied', { relationshipStatus: relStatus });
+    return { status: 'skipped', reasonCode: 'RELATIONSHIP_NOT_ACTIVE' };
+  }
+
+  let provider;
+  try {
+    provider = await resolveActiveProvider(tenantId);
+  } catch (err) {
+    const settled = await settleInterestReview(tenantId, interestId, now, jobId, {
+      produced: false,
+      outcome: 'failure',
+      reasonCode: 'PROVIDER_UNAVAILABLE',
+      correlationId,
+      userId,
+      agentId,
+    });
+    return {
+      status: 'failed',
+      reasonCode: 'PROVIDER_UNAVAILABLE',
+      error: err instanceof Error ? err.message : String(err),
+      nextAt: settled.nextAt.toISOString(),
+    };
+  }
+  try {
+    await assertLlmConsent(tenantId, userId, provider);
+  } catch {
+    const settled = await settleInterestReview(tenantId, interestId, now, jobId, {
+      produced: false,
+      outcome: 'denied',
+      reasonCode: 'CONSENT_REQUIRED',
+      correlationId,
+      userId,
+      agentId,
+    });
+    return { status: 'skipped', reasonCode: 'CONSENT_REQUIRED', nextAt: settled.nextAt.toISOString() };
+  }
+
+  const ctx = await loadInterestReviewContext(tenantId, agentId, userId, interest);
+  const messages = buildInterestReviewMessages(ctx);
+  const started = Date.now();
+  let res;
+  try {
+    res = await getLlm(provider).complete({ messages, taskType: 'planning', timeoutMs: 45000 });
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code ?? 'LLM_CALL_FAILED';
+    const settled = await settleInterestReview(tenantId, interestId, now, jobId, {
+      produced: false,
+      outcome: 'failure',
+      reasonCode: code,
+      correlationId,
+      userId,
+      agentId,
+    });
+    return {
+      status: 'failed',
+      reasonCode: code,
+      error: err instanceof Error ? err.message : String(err),
+      nextAt: settled.nextAt.toISOString(),
+    };
+  }
+  await recordTaskUsage({
+    tenantId,
+    agentId,
+    userId,
+    providerId: provider.providerId,
+    model: res.model,
+    taskType: 'interest_review',
+    inputTokens: res.usage.inputTokens,
+    outputTokens: res.usage.outputTokens,
+    latencyMs: Date.now() - started,
+  }).catch((e) => logger.warn('记录兴趣复审用量失败', { error: e instanceof Error ? e.message : String(e) }));
+
+  const parsed = parseInterestPlanOutput(res.text);
+  if (!parsed.ok) {
+    const settled = await settleInterestReview(tenantId, interestId, now, jobId, {
+      produced: false,
+      outcome: 'failure',
+      reasonCode: 'INVALID_PLANNING_OUTPUT',
+      correlationId,
+      userId,
+      agentId,
+    });
+    return {
+      status: 'invalid',
+      reasonCode: 'INVALID_PLANNING_OUTPUT',
+      error: '兴趣复审输出不是合法的 Goal 提案 JSON',
+      nextAt: settled.nextAt.toISOString(),
+    };
+  }
+  if (parsed.goals.length === 0) {
+    const settled = await settleInterestReview(tenantId, interestId, now, jobId, {
+      produced: false,
+      outcome: 'success',
+      reasonCode: 'NO_GOAL',
+      correlationId,
+      userId,
+      agentId,
+    });
+    return { status: 'no_goal', reasonCode: 'NO_GOAL', nextAt: settled.nextAt.toISOString() };
+  }
+
+  const defaults = await getBudgetDefaults(tenantId);
+  for (const g of parsed.goals) {
+    const budgetErr = validateProposedBudget(g.resourceBudget, defaults);
+    if (budgetErr) {
+      const settled = await settleInterestReview(tenantId, interestId, now, jobId, {
+        produced: false,
+        outcome: 'failure',
+        reasonCode: 'PLANNING_POLICY_VIOLATION',
+        correlationId,
+        userId,
+        agentId,
+        metadata: { detail: budgetErr },
+      });
+      return {
+        status: 'invalid',
+        reasonCode: 'PLANNING_POLICY_VIOLATION',
+        error: budgetErr,
+        nextAt: settled.nextAt.toISOString(),
+      };
+    }
+    for (const ref of g.evidenceRefs) {
+      const ok = await evidenceExists(tenantId, agentId, userId, ref);
+      if (!ok) {
+        const settled = await settleInterestReview(tenantId, interestId, now, jobId, {
+          produced: false,
+          outcome: 'failure',
+          reasonCode: 'EVIDENCE_NOT_FOUND',
+          correlationId,
+          userId,
+          agentId,
+          metadata: { evidenceRef: ref },
+        });
+        return {
+          status: 'invalid',
+          reasonCode: 'EVIDENCE_NOT_FOUND',
+          error: `证据不存在或不在作用域内：${ref}`,
+          nextAt: settled.nextAt.toISOString(),
+        };
+      }
+    }
+  }
+
+  try {
+    const result = await withTransaction(async (client) => {
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`interest:${interestId}`]);
+      const cur = await client.query(
+        `SELECT id, agent_id, user_id, exploration_count, state, version
+         FROM interest_profiles WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
+        [interestId, tenantId],
+      );
+      const row = cur.rows[0];
+      if (!row) throw new Error('兴趣不存在');
+      const countAfter = Number(row.exploration_count ?? 0) + 1;
+      const nextAt = computeNextInterestReviewAt(now, countAfter, true);
+      const goalIds: string[] = [];
+      for (let i = 0; i < parsed.goals.length; i++) {
+        const g = parsed.goals[i]!;
+        const goalKey = `interest-review-goal:${jobId}:${i}`;
+        const existed = await client.query(
+          `SELECT aggregate_id FROM events WHERE tenant_id=$1 AND idempotency_key=$2 LIMIT 1`,
+          [tenantId, goalKey],
+        );
+        if (existed.rows[0]) {
+          goalIds.push(String(existed.rows[0].aggregate_id));
+          continue;
+        }
+        const goalId = newId();
+        await client.query(
+          `INSERT INTO goals(
+             id, tenant_id, agent_id, user_id, origin, state, title, description,
+             success_criteria, constraints, priority, resource_budget, evidence_refs,
+             version, created_at, updated_at
+           ) VALUES ($1,$2,$3,$4,'curiosity','proposed',$5,$6,$7,$8,$9,$10,$11,1,$12,$12)`,
+          [
+            goalId,
+            tenantId,
+            agentId,
+            userId,
+            g.title,
+            g.description ?? '',
+            JSON.stringify(g.successCriteria ?? []),
+            JSON.stringify(g.constraints ?? []),
+            g.priority ?? 0,
+            JSON.stringify(g.resourceBudget ?? {}),
+            JSON.stringify(g.evidenceRefs),
+            now,
+          ],
+        );
+        await appendEvent(client, {
+          tenantId,
+          agentId,
+          userId,
+          correlationId,
+          eventType: 'goal.proposed',
+          aggregateType: 'goal',
+          aggregateId: goalId,
+          aggregateVersion: 1,
+          idempotencyKey: goalKey,
+          payload: {
+            origin: 'curiosity',
+            sourceInterestId: interestId,
+            jobId,
+            evidenceRefs: g.evidenceRefs,
+            rationale: g.rationale ?? '',
+            priority: g.priority ?? 0,
+          },
+        });
+        await writeAudit(client, {
+          tenantId,
+          actorType: 'agent_runtime',
+          actorId: 'interest_review',
+          action: 'goal.propose',
+          targetType: 'goal',
+          targetId: goalId,
+          outcome: 'success',
+          correlationId,
+          metadata: { origin: 'curiosity', sourceInterestId: interestId, jobId, evidenceRefs: g.evidenceRefs },
+        });
+        goalIds.push(goalId);
+      }
+      const upd = await client.query(
+        `UPDATE interest_profiles
+         SET last_explored_at=$3, next_review_at=$4, exploration_count=exploration_count+1,
+             version=version+1, updated_at=$3
+         WHERE id=$1 AND tenant_id=$2
+         RETURNING version`,
+        [interestId, tenantId, now, nextAt],
+      );
+      const newVersion = Number(upd.rows[0]?.version ?? Number(row.version) + 1);
+      await appendEvent(client, {
+        tenantId,
+        agentId,
+        userId,
+        correlationId,
+        eventType: 'interest.reviewed',
+        aggregateType: 'interest_profile',
+        aggregateId: interestId,
+        aggregateVersion: newVersion,
+        idempotencyKey: `interest-reviewed:${jobId}`,
+        payload: {
+          interestId,
+          jobId,
+          produced: true,
+          goalIds,
+          nextReviewAt: nextAt.toISOString(),
+        },
+      });
+      await writeAudit(client, {
+        tenantId,
+        actorType: 'agent_runtime',
+        actorId: 'interest_review',
+        action: 'interest.review',
+        targetType: 'interest_profile',
+        targetId: interestId,
+        outcome: 'success',
+        correlationId,
+        metadata: { jobId, produced: true, goalIds, nextReviewAt: nextAt.toISOString() },
+      });
+      return { nextAt, goalIds };
+    });
+    return {
+      status: 'created',
+      reasonCode: null,
+      goalId: result.goalIds[0],
+      goalIds: result.goalIds,
+      nextAt: result.nextAt.toISOString(),
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await failAudit(agentId, userId, 'INTEREST_REVIEW_FAILED', 'failure', { error: msg.slice(0, 200) });
+    return { status: 'failed', reasonCode: 'INTEREST_REVIEW_FAILED', error: msg };
+  }
+}
+
+async function rescheduleGoalPlan(
+  tenantId: string,
+  goalId: string,
+  now: Date,
+  kind: 'produced' | 'no_action' | 'failure',
+): Promise<Date> {
+  const nextAt = new Date(now.getTime() + goalPlanBackoffMs(kind));
+  await query(
+    `UPDATE goals SET next_plan_at=$3, version=version+1, updated_at=$4
+     WHERE id=$1 AND tenant_id=$2 AND state='active' AND deleted_at IS NULL`,
+    [goalId, tenantId, nextAt, now],
+  );
+  return nextAt;
+}
+
+/**
+ * 目标规划主流程：前置预算/关系复检 → 上下文 → Provider → 输出校验 → proposeAction（不自动确认/执行）。
+ */
+export async function runGoalPlan(
+  tenantId: string,
+  goalId: string,
+  meta: PlanningMeta,
+): Promise<PlanningOutcome> {
+  const now = meta.now ?? clockNow();
+  const correlationId = meta.correlationId ?? null;
+  const jobId = meta.jobId;
+  if (!isUuid(goalId)) return { status: 'invalid', reasonCode: 'INVALID_ARGUMENT', error: 'goalId 非法' };
+
+  const { rows } = await query(`SELECT * FROM goals WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL LIMIT 1`, [
+    goalId,
+    tenantId,
+  ]);
+  const goal = rows[0] as Record<string, unknown> | undefined;
+  if (!goal) return { status: 'skipped', reasonCode: 'GOAL_NOT_FOUND' };
+  const agentId = String(goal.agent_id);
+  const userId = await resolveAgentUserId(tenantId, agentId, (goal.user_id as string | null) ?? null);
+  if (!userId) return { status: 'skipped', reasonCode: 'USER_NOT_FOUND' };
+  if (goal.user_id && goal.user_id !== userId) return { status: 'skipped', reasonCode: 'SCOPE_MISMATCH' };
+  if (String(goal.state) !== 'active') {
+    await writeAudit(db() as never, {
+      tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'goal_planner',
+      action: 'goal.plan',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'denied',
+      reasonCode: 'GOAL_NOT_ACTIVE',
+      correlationId,
+      metadata: { jobId, state: goal.state },
+    });
+    return { status: 'skipped', reasonCode: 'GOAL_NOT_ACTIVE' };
+  }
+
+  const relStatus = await getRelationshipStatus(tenantId, agentId, userId);
+  if (!relationshipAllowsAutonomy(relStatus)) {
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+    await writeAudit(db() as never, {
+      tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'goal_planner',
+      action: 'goal.plan',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'denied',
+      reasonCode: 'RELATIONSHIP_NOT_ACTIVE',
+      correlationId,
+      metadata: { jobId, relationshipStatus: relStatus, nextPlanAt: nextAt.toISOString() },
+    });
+    return { status: 'skipped', reasonCode: 'RELATIONSHIP_NOT_ACTIVE', nextAt: nextAt.toISOString() };
+  }
+
+  // M6-3：调用前预算检查；超限 → 目标置 blocked（并写审计/事件），不调用模型。
+  const budget = await enforceGoalBudget(tenantId, agentId, goalId, { userId, correlationId });
+  if (budget.missing) return { status: 'skipped', reasonCode: 'GOAL_NOT_FOUND' };
+  if (!budget.ok) {
+    return {
+      status: 'blocked',
+      reasonCode: budget.code,
+      error: budget.reason ?? '预算超限',
+    };
+  }
+
+  let provider;
+  try {
+    provider = await resolveActiveProvider(tenantId);
+  } catch (err) {
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+    await writeAudit(db() as never, {
+      tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'goal_planner',
+      action: 'goal.plan',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'failure',
+      reasonCode: 'PROVIDER_UNAVAILABLE',
+      correlationId,
+      metadata: { jobId, nextPlanAt: nextAt.toISOString() },
+    });
+    return {
+      status: 'failed',
+      reasonCode: 'PROVIDER_UNAVAILABLE',
+      error: err instanceof Error ? err.message : String(err),
+      nextAt: nextAt.toISOString(),
+    };
+  }
+  try {
+    await assertLlmConsent(tenantId, userId, provider);
+  } catch {
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+    await writeAudit(db() as never, {
+      tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'goal_planner',
+      action: 'goal.plan',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'denied',
+      reasonCode: 'CONSENT_REQUIRED',
+      correlationId,
+      metadata: { jobId, nextPlanAt: nextAt.toISOString() },
+    });
+    return { status: 'skipped', reasonCode: 'CONSENT_REQUIRED', nextAt: nextAt.toISOString() };
+  }
+
+  const ctx = await loadGoalPlanContext(tenantId, agentId, userId, goal);
+  const messages = buildGoalPlanMessages(ctx);
+  const started = Date.now();
+  let res;
+  try {
+    res = await getLlm(provider).complete({ messages, taskType: 'planning', timeoutMs: 45000 });
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code ?? 'LLM_CALL_FAILED';
+    const durationMs = Date.now() - started;
+    await recordGoalUsage(tenantId, agentId, goalId, { modelCalls: 1, durationMs }).catch(() => undefined);
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+    await writeAudit(db() as never, {
+      tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'goal_planner',
+      action: 'goal.plan',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'failure',
+      reasonCode: code,
+      correlationId,
+      metadata: { jobId, durationMs, nextPlanAt: nextAt.toISOString() },
+    });
+    return {
+      status: 'failed',
+      reasonCode: code,
+      error: err instanceof Error ? err.message : String(err),
+      nextAt: nextAt.toISOString(),
+    };
+  }
+  const durationMs = Date.now() - started;
+  const usage = await recordGoalUsage(tenantId, agentId, goalId, {
+    modelCalls: 1,
+    inputTokens: res.usage.inputTokens,
+    outputTokens: res.usage.outputTokens,
+    cost: 0,
+    durationMs,
+  }).catch((e) => {
+    logger.warn('记录目标预算用量失败', { goalId, error: e instanceof Error ? e.message : String(e) });
+    return null;
+  });
+  await recordTaskUsage({
+    tenantId,
+    agentId,
+    userId,
+    providerId: provider.providerId,
+    model: res.model,
+    taskType: 'goal_plan',
+    inputTokens: res.usage.inputTokens,
+    outputTokens: res.usage.outputTokens,
+    latencyMs: durationMs,
+  }).catch(() => undefined);
+
+  const parsed = parseGoalPlanOutput(res.text);
+  if (!parsed.ok) {
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+    await writeAudit(db() as never, {
+      tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'goal_planner',
+      action: 'goal.plan',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'failure',
+      reasonCode: 'INVALID_PLANNING_OUTPUT',
+      correlationId,
+      metadata: { jobId, usage, nextPlanAt: nextAt.toISOString() },
+    });
+    return {
+      status: 'invalid',
+      reasonCode: 'INVALID_PLANNING_OUTPUT',
+      error: '目标规划输出不是合法的 Action 提案 JSON',
+      nextAt: nextAt.toISOString(),
+    };
+  }
+
+  const action = parsed.action;
+  if (!action) {
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'no_action');
+    await writeAudit(db() as never, {
+      tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'goal_planner',
+      action: 'goal.plan',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'success',
+      reasonCode: 'NO_ACTION',
+      correlationId,
+      metadata: { jobId, usage, nextPlanAt: nextAt.toISOString() },
+    });
+    await appendEvent(db() as never, {
+      tenantId,
+      agentId,
+      userId,
+      correlationId,
+      eventType: 'goal.plan.no_action',
+      aggregateType: 'goal',
+      aggregateId: goalId,
+      aggregateVersion: Number(goal.version ?? 1),
+      idempotencyKey: `goal-plan-no-action:${jobId}`,
+      payload: { goalId, jobId, reason: 'no_action', nextPlanAt: nextAt.toISOString() },
+    });
+    return { status: 'no_action', reasonCode: 'NO_ACTION', nextAt: nextAt.toISOString() };
+  }
+
+  // 策略/证据前置校验：未知工具、非法参数或作用域外证据 → 失败审计、不建 Action。
+  const tool = getTool(action.toolName);
+  if (!tool) {
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+    await writeAudit(db() as never, {
+      tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'goal_planner',
+      action: 'goal.plan',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'failure',
+      reasonCode: 'PLANNING_POLICY_VIOLATION',
+      correlationId,
+      metadata: { jobId, toolName: action.toolName.slice(0, 80), nextPlanAt: nextAt.toISOString() },
+    });
+    return {
+      status: 'invalid',
+      reasonCode: 'PLANNING_POLICY_VIOLATION',
+      error: `工具不在白名单：${action.toolName}`,
+      nextAt: nextAt.toISOString(),
+    };
+  }
+  const argCheck = tool.parameters.safeParse(action.arguments);
+  if (!argCheck.success) {
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+    await writeAudit(db() as never, {
+      tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'goal_planner',
+      action: 'goal.plan',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'failure',
+      reasonCode: 'PLANNING_POLICY_VIOLATION',
+      correlationId,
+      metadata: { jobId, toolName: action.toolName, nextPlanAt: nextAt.toISOString() },
+    });
+    return {
+      status: 'invalid',
+      reasonCode: 'PLANNING_POLICY_VIOLATION',
+      error: '工具参数不合法',
+      nextAt: nextAt.toISOString(),
+    };
+  }
+  const allowedEvidence = new Set(ctx.evidenceIds);
+  for (const ref of action.evidenceRefs) {
+    if (!allowedEvidence.has(ref) || !(await evidenceExists(tenantId, agentId, userId, ref))) {
+      const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+      await writeAudit(db() as never, {
+        tenantId,
+        actorType: 'agent_runtime',
+        actorId: 'goal_planner',
+        action: 'goal.plan',
+        targetType: 'goal',
+        targetId: goalId,
+        outcome: 'failure',
+        reasonCode: 'EVIDENCE_NOT_FOUND',
+        correlationId,
+        metadata: { jobId, evidenceRef: ref, nextPlanAt: nextAt.toISOString() },
+      });
+      return {
+        status: 'invalid',
+        reasonCode: 'EVIDENCE_NOT_FOUND',
+        error: `证据不存在或不在作用域内：${ref}`,
+        nextAt: nextAt.toISOString(),
+      };
+    }
+  }
+
+  try {
+    const proposed = await proposeAction(
+      tenantId,
+      agentId,
+      { userId, correlationId: correlationId ?? undefined, actorType: 'agent_runtime' },
+      {
+        toolName: action.toolName,
+        arguments: argCheck.data as Record<string, unknown>,
+        rationale: action.rationale,
+        evidenceRefs: action.evidenceRefs,
+        goalId,
+        idempotencyKey: `action:goal-plan:${jobId}`,
+      },
+    );
+    const request = proposed.request as Record<string, unknown>;
+    const actionRequestId = String(request.id);
+    const actionState = String(request.state ?? 'proposed');
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'produced');
+    await withTransaction(async (client) => {
+      const g = await client.query(
+        `SELECT version FROM goals WHERE id=$1 AND tenant_id=$2 LIMIT 1`,
+        [goalId, tenantId],
+      );
+      const version = Number(g.rows[0]?.version ?? Number(goal.version ?? 1));
+      await appendEvent(client, {
+        tenantId,
+        agentId,
+        userId,
+        correlationId,
+        eventType: 'goal.plan.created',
+        aggregateType: 'goal',
+        aggregateId: goalId,
+        aggregateVersion: version,
+        idempotencyKey: `goal-plan-created:${jobId}`,
+        payload: {
+          goalId,
+          jobId,
+          actionRequestId,
+          state: actionState,
+          decision: proposed.policy?.decision ?? null,
+          nextPlanAt: nextAt.toISOString(),
+        },
+      });
+      await writeAudit(client, {
+        tenantId,
+        actorType: 'agent_runtime',
+        actorId: 'goal_planner',
+        action: 'goal.plan',
+        targetType: 'goal',
+        targetId: goalId,
+        outcome: 'success',
+        correlationId,
+        metadata: {
+          jobId,
+          toolName: action.toolName,
+          actionRequestId,
+          actionState,
+          decision: proposed.policy?.decision ?? null,
+          usage,
+          nextPlanAt: nextAt.toISOString(),
+        },
+      });
+    });
+    return {
+      status: 'proposed',
+      reasonCode: null,
+      actionRequestId,
+      actionState,
+      nextAt: nextAt.toISOString(),
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+    await writeAudit(db() as never, {
+      tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'goal_planner',
+      action: 'goal.plan',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'failure',
+      reasonCode: 'ACTION_PROPOSE_FAILED',
+      correlationId,
+      metadata: { jobId, error: msg.slice(0, 200), nextPlanAt: nextAt.toISOString() },
+    });
+    return { status: 'failed', reasonCode: 'ACTION_PROPOSE_FAILED', error: msg, nextAt: nextAt.toISOString() };
+  }
+}
+
+/** 供集成/测试脚本引用的类型别名（避免未使用告警）。 */
+export type { Queryable };

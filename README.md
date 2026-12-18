@@ -2,7 +2,7 @@
 
 可私有化部署的陪伴型 AI 后端 + 中文管理界面。所有业务数据保存在你自己的 PostgreSQL 中，模型调用、联网抓取、记忆加工与数据导出均需明确授权；模型产生的记忆/身份变更只能以「提案」形式存在，经你批准后才会写入。
 
-本仓库当前实现到开发文档定义的 **M0–M5**：
+本仓库当前实现到开发文档定义的 **M0–M6**：
 
 - **M0** 可部署骨架、所有者初始化/登录、会话与 CSRF、首个中文 UI。
 - **M1** 事件与 Outbox、幂等 Job 队列、Worker、租约/退避/死信、调度锁。
@@ -10,8 +10,10 @@
 - **M3** 身份/记忆/目标/兴趣/关系的状态机与版本乐观锁、反思提案审批。
 - **M4** 策略引擎、行动网关（提案→确认→执行→审计）、SSRF 防护的只读网页工具。
 - **M5** 同意管理、数据导出、删除传播、运维看板、任务/死信/审计/用量查询、完整管理 UI。
+- **M5.6** 动作结果反馈记忆与反思提案闭环。
+- **M6** 受控自主性：可注入时钟与租户调度扫描（`GET /api/ops/scheduler`）、主动行为/默认预算设置、Goal 资源预算与超限阻断、到期兴趣复审（生成 `proposed` 目标提案）、目标规划（生成 Action 提案，不自动确认/执行）、主动消息（门控/幂等/审计事件/前端红点与「主动关心」徽标）。
 
-> 未包含 M6–M8（主动行为调度深化、备份恢复演练、RLS/加固等），也未包含可选的 M7 多端能力。
+> 未包含 M7–M8（备份恢复演练、RLS/加固等），也未包含可选的 M7 多端能力。
 
 ---
 
@@ -109,7 +111,7 @@ npm run dev -w @companion/web
 ### 测试
 
 ```bash
-npm test                 # 单元测试（7 个文件 65 个用例：SSRF/契约/状态机/去重/导出删除范围/密钥/限流/A4·A5·A6/M5.6 反馈与反思）
+npm test                 # 单元测试（8 个文件 87 个用例：SSRF/契约/状态机/去重/导出删除范围/密钥/限流/A4·A5·A6/M5.6 反馈与反思/M6 时钟·调度·预算·规划·主动消息）
 npm run test:integration # 需提供 DATABASE_URL；会自动先执行 npm run build；设置 DATABASE_URL 后任何失败均以非 0 退出
 # 一键验证（scripts/verify.sh）：build + test，有 DATABASE_URL 时再跑集成测试
 ```
@@ -121,13 +123,14 @@ npm run test:integration # 需提供 DATABASE_URL；会自动先执行 npm run b
 ```
 apps/
   server/           Fastify + pg 后端
-    migrations/     0001–0011 SQL 迁移（0001–0006 未改；0007/0008 为修复清单与真机验证增补；0009 聊天回复关联；0010 用户隔离与唯一索引；0011 M5.6 action_requests.goal_id）
+    migrations/     0001–0012 SQL 迁移（0001–0006 未改；0007/0008 为修复清单与真机验证增补；0009 聊天回复关联；0010 用户隔离与唯一索引；0011 M5.6 action_requests.goal_id；0012 M6 goal_usage/scheduler_state/goals.next_plan_at）
     src/
       auth/         scrypt 密码、会话、CSRF、登录限流
       jobs/         Outbox 分发、Job Worker、调度锁、任务处理器
       llm/          Fake / OpenAI 兼容 Provider、SSE 流式解析
       context/      对话上下文与预算裁剪
-      domain/       对话、身份、记忆、目标/兴趣/关系、提案、反馈（feedback-service）、反思（reflection-service）
+      domain/       对话、身份、记忆、目标/兴趣/关系、提案、反馈（feedback-service）、反思（reflection-service）、调度（scheduler-service）、预算（budget-service）、规划（planning-service）、主动消息（proactive-service）
+      settings/     模型 Provider 与 M6 主动行为/默认预算设置（proactive-service）
       policy/       SSRF 防护、R0–R4 策略引擎
       actions/      行动网关（确认/幂等/未知外部结果）
       privacy/      同意、删除传播、数据导出
@@ -137,7 +140,7 @@ apps/
 packages/contracts/ 共享 zod schema 与类型
 deploy/             Dockerfile、Caddyfile、compose.yaml、.env.example
 scripts/            密钥生成、预检、集成测试
-docs/progress/      M0–M5、M5.6 里程碑报告与 BACKLOG（遗留清单）
+docs/progress/      M0–M5、M5.6、M6 里程碑报告与 BACKLOG（遗留清单）
 ```
 
 ---
@@ -154,7 +157,7 @@ docs/progress/      M0–M5、M5.6 里程碑报告与 BACKLOG（遗留清单）
 
 ## 五、当前验证边界（如实说明）
 
-- 已在 Windows + Node 22 环境通过：`npm install`、`npm run build`（contracts/server/web，Web 含 `tsc --noEmit`）、`npm test`（7 个文件 65 个用例）、`node --check scripts/run-integration.mjs`；git 基线 `m5-fixed`（`44b46ad`）。
-- **NAS 真机已验证（2026-12-19，Synology DS918+ / DSM 7 / Docker 24.0.2 / Compose v2.20.1）**：部署于 `/volume1/docker/companion-ai`，访问 `http://192.168.51.189:8080`；四容器 healthy、迁移 `0001–0011` 全部应用；`/healthz`、`/api/auth/status`、`/login`、`/proposals` 与安全响应头经 curl 实测正确；隔离测试库上 `scripts/run-integration.mjs`（API + Worker + PG16/pgvector）全部通过（setup/login、SSE 幂等、提案→同意→执行/幂等/冲突、Worker outbox/Job、M5.6 反馈闭环与反思生成/去重/非法输出进死信+审计、导出下载、删除传播与回执）。真机部署中发现并修复了 `Dockerfile.caddy` 漏构建 contracts、outbox 缺列（迁移 0008）、fake LLM 提案正则不兼容上下文前缀、Caddy tmpfs 权限、worker 健康检查误判等问题；本轮 M5.6 部署时 `docker compose build` 在 BuildKit 阶段挂起，改用经典 builder `DOCKER_BUILDKIT=0 docker build -t companion-ai-api:latest -t companion-ai-worker:latest -f deploy/Dockerfile .`（caddy 用 `-f deploy/Dockerfile.caddy`）后成功，详见 `docs/progress/M5.6.md`。
-- **仍未验证**：真实浏览器点击级 UI 全流程、真实 OpenAI 兼容 Provider 调用、实际网页抓取与重定向、多用户隔离（GS-015）/并发 execute/Worker kill 恢复/提示注入端到端/Golden Scenarios 自动化、`docker save` 离线镜像与备份恢复。逐项状态见 `docs/progress/FIX-2026-12-19.md`。
+- 已在 Windows + Node 22 环境通过：`npm install`、`npm run build`（contracts/server/web，Web 含 `tsc --noEmit`）、`npm test`（8 个文件 87 个用例）、`node --check scripts/run-integration.mjs`；M6 里程碑提交/tag 见 `docs/progress/M6.md`。
+- **NAS 真机已验证（2026-12-19，Synology DS918+ / DSM 7 / Docker 24.0.2 / Compose v2.20.1）**：部署于 `/volume1/docker/companion-ai`，访问 `http://192.168.51.189:8080`；四容器运行正常（api/db/caddy healthy、worker 运行），迁移 `0001–0012` 全部应用；`/healthz`、`/api/auth/status`、`/login`、`/settings` 与安全响应头经 curl 实测正确；隔离测试库 `companion_test` 上 `scripts/run-integration.mjs`（API + Worker + PG16/pgvector）全部通过（M0–M5.6 原有断言 + M6：主动/预算设置、调度状态、主动消息门控与幂等、goal.plan 提案与预算阻断、interest.review 提案与非法输出审计）。当前线上 JS 资源 `index-CMAbpFgz.js` 包含「主动行为设置」「目标默认预算」「主动关心」。M6 部署前备份 `deploy/data/backups/pre-0012-20261219-035057.sql`；真机部署中 `docker compose build` 挂起问题沿用经典 builder `DOCKER_BUILDKIT=0 docker build -t companion-ai-worker:latest -t companion-ai-api:latest -f deploy/Dockerfile .` 与 `-f deploy/Dockerfile.caddy` 解决，详见 `docs/progress/M6.md`。
+- **仍未验证**：真实浏览器点击级 UI 全流程、真实 OpenAI 兼容 Provider 调用、实际网页抓取与重定向、多用户隔离（GS-015）/并发 execute/Worker kill 恢复/提示注入端到端/Golden Scenarios 自动化、`docker save` 离线镜像与备份恢复。逐项状态见 `docs/progress/FIX-2026-12-19.md` 与 `docs/progress/M6.md`。
 - 默认内置 `fake` 模型 Provider，可在无外部密钥时走通对话与记忆抽取链路；生产请在「模型设置」中配置 OpenAI 兼容服务并在「授权同意」中授予 `cloud.llm`。

@@ -5,7 +5,15 @@ import {
   createConsentSchema,
   actionProposalSchema,
   actionConfirmSchema,
+  updateProactiveSettingsSchema,
+  updateBudgetDefaultsSchema,
 } from '@companion/contracts';
+import {
+  getProactiveSettings,
+  updateProactiveSettings,
+  getBudgetDefaults,
+  updateBudgetDefaults,
+} from '../settings/proactive-service.js';
 import { parse } from './validate.js';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
 import {
@@ -70,6 +78,39 @@ export default async function governanceRoutes(app: FastifyInstance): Promise<vo
       correlationId: req.correlationId,
     });
     return { ok: true, activeProviderId: body.providerId };
+  });
+
+  // ---- M6：主动行为设置与默认预算（均 owner，写入审计+事件）----
+  app.get('/settings/proactive', async (req) => {
+    requireOwner(req);
+    const a = req.auth!;
+    return getProactiveSettings(a.tenantId);
+  });
+
+  app.put('/settings/proactive', async (req) => {
+    requireOwner(req);
+    const a = req.auth!;
+    const body = parse(updateProactiveSettingsSchema, req.body ?? {});
+    return updateProactiveSettings(a.tenantId, body, {
+      userId: a.userId,
+      correlationId: req.correlationId,
+    });
+  });
+
+  app.get('/settings/budget-defaults', async (req) => {
+    requireOwner(req);
+    const a = req.auth!;
+    return getBudgetDefaults(a.tenantId);
+  });
+
+  app.put('/settings/budget-defaults', async (req) => {
+    requireOwner(req);
+    const a = req.auth!;
+    const body = parse(updateBudgetDefaultsSchema, req.body ?? {});
+    return updateBudgetDefaults(a.tenantId, body, {
+      userId: a.userId,
+      correlationId: req.correlationId,
+    });
   });
 
   // ---- 同意授权（写接口仅 owner，FIX-16）----

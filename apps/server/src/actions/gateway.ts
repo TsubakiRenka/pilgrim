@@ -23,6 +23,8 @@ const RESULT_COLUMNS = `id, status, external_receipt_ref, output_summary, error_
 export interface Actor {
   userId: string;
   correlationId?: string;
+  /** 审计主体类型（自动规划提案记为 agent_runtime）。 */
+  actorType?: 'user' | 'agent_runtime';
   /** 执行幂等键（请求头 Idempotency-Key，FIX-02）。 */
   idempotencyKey?: string | null;
 }
@@ -214,6 +216,8 @@ export async function proposeAction(
     rationale?: string;
     evidenceRefs?: string[];
     goalId?: string;
+    /** 可选幂等键：同键重试返回既有 ActionRequest，不重复评估/落库。 */
+    idempotencyKey?: string;
   },
 ) {
   const tool = getTool(input.toolName);
@@ -224,9 +228,44 @@ export async function proposeAction(
   if (!parsed.success) throw AppError.validation('工具参数不合法', parsed.error.issues);
 
   const argsHash = hashArguments(parsed.data as Record<string, unknown>);
-  const idempotencyKey = `action:${newId()}`;
+  const idempotencyKey = (input.idempotencyKey?.trim() || `action:${newId()}`).slice(0, 200);
 
   return withTransaction(async (client) => {
+    // M6：同幂等键直接返回既有请求（Job 重试不重复建 Action）。
+    if (input.idempotencyKey) {
+      const existed = await client.query(
+        `SELECT ${ACTION_COLUMNS} FROM action_requests WHERE tenant_id=$1 AND idempotency_key=$2 LIMIT 1`,
+        [tenantId, idempotencyKey],
+      );
+      if (existed.rows[0]) {
+        let policy: PolicyResult = {
+          decision: 'deny',
+          policyVersion: 'unknown',
+          reasons: [],
+          constraints: {},
+          requiredConfirmations: [],
+        };
+        const decisions = await client.query(
+          `SELECT ${DECISION_COLUMNS} FROM policy_decisions WHERE tenant_id=$1 AND id=$2 LIMIT 1`,
+          [tenantId, existed.rows[0].policy_decision_id],
+        );
+        const d = decisions.rows[0] as Record<string, unknown> | undefined;
+        if (d) {
+          policy = {
+            decision: d.decision as PolicyResult['decision'],
+            policyVersion: String(d.policy_version),
+            reasons: (d.reasons ?? []) as PolicyResult['reasons'],
+            constraints: (d.constraints ?? []) as PolicyResult['constraints'],
+            requiredConfirmations: (d.required_confirmations ?? []) as PolicyResult['requiredConfirmations'],
+          };
+        }
+        return {
+          request: camelRow(existed.rows[0] as Record<string, unknown>),
+          policy,
+          duplicate: true,
+        };
+      }
+    }
     // M5.6：关联目标必须属于当前租户/Agent，且是该用户的 Goal 或 Agent 级 Goal。
     let goalId: string | null = null;
     if (input.goalId) {
@@ -308,7 +347,7 @@ export async function proposeAction(
     }
     await writeAudit(client, {
       tenantId,
-      actorType: 'user',
+      actorType: actor.actorType ?? 'user',
       actorId: actor.userId,
       action: 'action.propose',
       targetType: 'action_request',
@@ -320,7 +359,7 @@ export async function proposeAction(
       metadata: { toolName: input.toolName, impact: tool.impactLevel, decision: policy.decision },
     });
 
-    return { request: camelRow(rows[0] as Record<string, unknown>), policy };
+    return { request: camelRow(rows[0] as Record<string, unknown>), policy, duplicate: false };
   });
 }
 

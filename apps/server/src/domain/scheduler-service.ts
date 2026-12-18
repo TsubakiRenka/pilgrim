@@ -1,0 +1,284 @@
+/**
+ * M6-1/M6-4/M6-5：按租户扫描到期项并入队（只入队，不执行 Job）。
+ * - 到期兴趣 → interest.review，key 带 next_review_at 时间戳（该次到期周期内幂等）；
+ * - 到期 active Goal → goal.plan，key 带 COALESCE(next_plan_at, due_at) 时间戳；
+ * - 主动设置 enabled=true 且关系 active、非静默时段、未达频控 → proactive.message，key 带本地日期+窗口。
+ * worker.ts 的 schedulerTick 持有 session advisory lock 调用本函数；旧 scheduler.tick Job 也复用同一实现。
+ */
+import type pg from 'pg';
+import { enqueueJob } from '../jobs/queue.js';
+import {
+  getProactiveSettings,
+} from '../settings/proactive-service.js';
+import type { ProactiveSettings } from '@companion/contracts';
+import {
+  isQuietHours,
+  localDateKey,
+  localDayRangeUtc,
+} from '../lib/time.js';
+import { computeProactiveWindow } from './proactive-service.js';
+import { query as poolQuery } from '../db/pool.js';
+
+export type DbExecutor = pg.Pool | pg.PoolClient;
+
+export interface SchedulerScanResult {
+  dueInterests: number;
+  dueGoals: number;
+  proactiveCandidates: number;
+  enqueued: number;
+}
+
+type Queryable = { query: (text: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }> };
+
+export interface ProactiveEligibility {
+  dateKey: string;
+  window: number;
+  dayCount: number;
+  lastCreatedAt: Date | null;
+}
+
+/** 判断某用户/Agent 当前是否可入队主动消息（与执行时门控同源，执行时仍会复检）。 */
+export function proactiveEnqueueDecision(
+  now: Date,
+  settings: ProactiveSettings,
+  status: string,
+  dayCount: number,
+  lastCreatedAt: Date | null,
+): { eligible: boolean; reason: string | null; dateKey: string; window: number } {
+  const dateKey = localDateKey(now, settings.quietHours.timezone);
+  const window = computeProactiveWindow(now.getTime(), settings.minIntervalMinutes);
+  if (!settings.enabled) return { eligible: false, reason: 'DISABLED', dateKey, window };
+  if (status !== 'active') return { eligible: false, reason: 'RELATIONSHIP_NOT_ACTIVE', dateKey, window };
+  if (isQuietHours(now, settings.quietHours)) return { eligible: false, reason: 'QUIET_HOURS', dateKey, window };
+  if (dayCount >= settings.dailyLimit) return { eligible: false, reason: 'DAILY_LIMIT', dateKey, window };
+  if (
+    settings.minIntervalMinutes > 0 &&
+    lastCreatedAt &&
+    now.getTime() - lastCreatedAt.getTime() < settings.minIntervalMinutes * 60_000
+  ) {
+    return { eligible: false, reason: 'MIN_INTERVAL', dateKey, window };
+  }
+  return { eligible: true, reason: null, dateKey, window };
+}
+
+export async function scanSchedulesForTenant(
+  db: DbExecutor,
+  tenantId: string,
+  now: Date,
+): Promise<SchedulerScanResult> {
+  const result: SchedulerScanResult = { dueInterests: 0, dueGoals: 0, proactiveCandidates: 0, enqueued: 0 };
+
+  // 1) 到期兴趣（关系已结束/归档不再入队）。
+  const interests = await db.query<{ id: string; next_review_at: Date }>(
+    `SELECT i.id, i.next_review_at
+     FROM interest_profiles i
+     WHERE i.tenant_id=$1
+       AND i.state NOT IN ('archived','dormant')
+       AND i.next_review_at IS NOT NULL AND i.next_review_at <= $2
+       AND (i.user_id IS NULL OR NOT EXISTS (
+         SELECT 1 FROM relationship_states r
+         WHERE r.tenant_id=i.tenant_id AND r.agent_id=i.agent_id AND r.user_id=i.user_id
+           AND r.status IN ('ended_by_user','archived')
+       ))
+     ORDER BY i.next_review_at ASC
+     LIMIT 100`,
+    [tenantId, now],
+  );
+  result.dueInterests = interests.rows.length;
+  for (const row of interests.rows) {
+    const triggerMs = new Date(row.next_review_at).getTime();
+    const ok = await enqueueJob(db, {
+      tenantId,
+      jobType: 'interest.review',
+      idempotencyKey: `interest.review:${row.id}:${triggerMs}`,
+      payload: { interestId: row.id },
+      aggregateId: row.id,
+      partitionKey: `interest:${row.id}`,
+      availableAt: now,
+    });
+    if (ok) result.enqueued += 1;
+  }
+
+  // 2) 到期 active 目标。
+  const goals = await db.query<{ id: string; trigger_at: Date }>(
+    `SELECT g.id, COALESCE(g.next_plan_at, g.due_at) AS trigger_at
+     FROM goals g
+     WHERE g.tenant_id=$1
+       AND g.state='active' AND g.deleted_at IS NULL
+       AND COALESCE(g.next_plan_at, g.due_at) IS NOT NULL
+       AND COALESCE(g.next_plan_at, g.due_at) <= $2
+       AND (g.user_id IS NULL OR NOT EXISTS (
+         SELECT 1 FROM relationship_states r
+         WHERE r.tenant_id=g.tenant_id AND r.agent_id=g.agent_id AND r.user_id=g.user_id
+           AND r.status IN ('ended_by_user','archived')
+       ))
+     ORDER BY COALESCE(g.next_plan_at, g.due_at) ASC
+     LIMIT 100`,
+    [tenantId, now],
+  );
+  result.dueGoals = goals.rows.length;
+  for (const row of goals.rows) {
+    const triggerMs = new Date(row.trigger_at).getTime();
+    const ok = await enqueueJob(db, {
+      tenantId,
+      jobType: 'goal.plan',
+      idempotencyKey: `goal.plan:${row.id}:${triggerMs}`,
+      payload: { goalId: row.id },
+      aggregateId: row.id,
+      partitionKey: `goal:${row.id}`,
+      availableAt: now,
+    });
+    if (ok) result.enqueued += 1;
+  }
+
+  // 3) 主动消息：设置 enabled=true，按活跃关系逐用户扫描（执行时复检）。
+  const settings: ProactiveSettings = await getProactiveSettings(tenantId, db as never);
+  if (settings.enabled && !isQuietHours(now, settings.quietHours)) {
+    const range = localDayRangeUtc(now, settings.quietHours.timezone);
+    const pairs = await db.query<{ agent_id: string; user_id: string; status: string; day_count: number; last_created_at: Date | null }>(
+      `SELECT r.agent_id, r.user_id, r.status,
+              (SELECT count(*)::int FROM events e
+                WHERE e.tenant_id=r.tenant_id AND e.agent_id=r.agent_id AND e.user_id=r.user_id
+                  AND e.event_type='proactive.message.created'
+                  AND e.occurred_at >= $2 AND e.occurred_at < $3) AS day_count,
+              (SELECT max(e.occurred_at) FROM events e
+                WHERE e.tenant_id=r.tenant_id AND e.agent_id=r.agent_id AND e.user_id=r.user_id
+                  AND e.event_type='proactive.message.created') AS last_created_at
+       FROM relationship_states r
+       JOIN agents a ON a.id=r.agent_id AND a.tenant_id=r.tenant_id AND a.archived_at IS NULL
+       JOIN users u ON u.id=r.user_id AND u.tenant_id=r.tenant_id AND u.disabled_at IS NULL
+       WHERE r.tenant_id=$1 AND r.status='active'
+       ORDER BY r.updated_at DESC
+       LIMIT 200`,
+      [tenantId, range.start, range.end],
+    );
+    result.proactiveCandidates = pairs.rows.length;
+    for (const p of pairs.rows) {
+      const decision = proactiveEnqueueDecision(
+        now,
+        settings,
+        p.status,
+        Number(p.day_count ?? 0),
+        p.last_created_at ? new Date(p.last_created_at) : null,
+      );
+      if (!decision.eligible) continue;
+      const ok = await enqueueJob(db, {
+        tenantId,
+        jobType: 'proactive.message',
+        idempotencyKey: `proactive.message:${p.agent_id}:${p.user_id}:${decision.dateKey}:${decision.window}`,
+        payload: { agentId: p.agent_id, userId: p.user_id },
+        aggregateId: p.user_id,
+        partitionKey: `proactive:${p.user_id}`,
+        availableAt: now,
+      });
+      if (ok) result.enqueued += 1;
+    }
+  }
+
+  await db.query(
+    `INSERT INTO scheduler_state(tenant_id, last_tick_at, last_error, updated_at)
+     VALUES ($1,$2,NULL,$2)
+     ON CONFLICT (tenant_id) DO UPDATE SET last_tick_at=EXCLUDED.last_tick_at, last_error=NULL, updated_at=EXCLUDED.updated_at`,
+    [tenantId, now],
+  );
+  return result;
+}
+
+export async function recordSchedulerError(tenantId: string, message: string, now: Date): Promise<void> {
+  await poolQuery(
+    `INSERT INTO scheduler_state(tenant_id, last_error, updated_at)
+     VALUES ($1,$2,$3)
+     ON CONFLICT (tenant_id) DO UPDATE SET last_error=EXCLUDED.last_error, updated_at=EXCLUDED.updated_at`,
+    [tenantId, message.slice(0, 500), now],
+  );
+}
+
+export interface SchedulerStatus {
+  lastTickAt: string | null;
+  lastError: string | null;
+  nextDue: string | null;
+  counts: {
+    dueInterests: number;
+    dueGoals: number;
+    proactiveEnabled: boolean;
+    pendingJobs: number;
+  };
+}
+
+/** GET /api/ops/scheduler：调度状态、下次到期项与计数（全部按当前 tenant 隔离）。 */
+export async function getSchedulerStatus(
+  tenantId: string,
+  now: Date,
+  db?: Queryable,
+): Promise<SchedulerStatus> {
+  const exec: Queryable = db ?? {
+    query: async (text: string, params?: unknown[]) => {
+      const r = await poolQuery(text, params);
+      return { rows: r.rows as Record<string, unknown>[] };
+    },
+  };
+  const [stateRes, countsRes, nextRes, settings] = await Promise.all([
+    exec.query(
+      `SELECT last_tick_at, last_error FROM scheduler_state WHERE tenant_id=$1 LIMIT 1`,
+      [tenantId],
+    ),
+    exec.query(
+      `SELECT
+         (SELECT count(*)::int FROM interest_profiles i
+           WHERE i.tenant_id=$1 AND i.state NOT IN ('archived','dormant')
+             AND i.next_review_at IS NOT NULL AND i.next_review_at <= $2) AS due_interests,
+         (SELECT count(*)::int FROM goals g
+           WHERE g.tenant_id=$1 AND g.state='active' AND g.deleted_at IS NULL
+             AND COALESCE(g.next_plan_at, g.due_at) IS NOT NULL
+             AND COALESCE(g.next_plan_at, g.due_at) <= $2) AS due_goals`,
+      [tenantId, now],
+    ),
+    exec.query(
+      `SELECT MIN(t) AS next_due FROM (
+         SELECT next_review_at AS t FROM interest_profiles
+          WHERE tenant_id=$1 AND state NOT IN ('archived','dormant') AND next_review_at IS NOT NULL
+         UNION ALL
+         SELECT COALESCE(next_plan_at, due_at) AS t FROM goals
+          WHERE tenant_id=$1 AND state='active' AND deleted_at IS NULL
+            AND COALESCE(next_plan_at, due_at) IS NOT NULL
+       ) x`,
+      [tenantId],
+    ),
+    getProactiveSettings(tenantId, exec as never),
+  ]);
+  const pendingRes = await exec.query(
+    `SELECT count(*)::int AS cnt FROM jobs WHERE tenant_id=$1 AND status='pending'`,
+    [tenantId],
+  );
+  const state = stateRes.rows[0] as { last_tick_at?: Date | string | null; last_error?: string | null } | undefined;
+  const counts = countsRes.rows[0] as { due_interests?: number; due_goals?: number } | undefined;
+  const nextRow = nextRes.rows[0] as { next_due?: Date | string | null } | undefined;
+  const pending = pendingRes.rows[0] as { cnt?: number } | undefined;
+  const toIso = (v: unknown): string | null => {
+    if (!v) return null;
+    const d = new Date(v as string | Date);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  };
+  return {
+    lastTickAt: toIso(state?.last_tick_at),
+    lastError: state?.last_error ?? null,
+    nextDue: toIso(nextRow?.next_due),
+    counts: {
+      dueInterests: Number(counts?.due_interests ?? 0),
+      dueGoals: Number(counts?.due_goals ?? 0),
+      proactiveEnabled: settings.enabled,
+      pendingJobs: Number(pending?.cnt ?? 0),
+    },
+  };
+}
+
+/** 判定单条 proactive job 窗口是否已创建（辅助导出，供测试）。 */
+export function proactiveJobWindowKey(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  dateKey: string,
+  window: number,
+): string {
+  return `proactive.message:${agentId}:${userId}:${dateKey}:${window}`;
+}

@@ -630,6 +630,472 @@ async function main() {
     }
   }
 
+  // ---------- 5.7) M6：受控自主性（设置/调度/预算/兴趣复审/目标规划/主动消息） ----------
+  {
+    const { pathToFileURL } = await import('node:url');
+    const mod = (p) => import(pathToFileURL(join(root, p)).href);
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+    const { scanSchedulesForTenant } = await mod('apps/server/dist/domain/scheduler-service.js');
+    const { computeProactiveWindow, runProactiveMessage } = await mod('apps/server/dist/domain/proactive-service.js');
+    const { closePool } = await mod('apps/server/dist/db/pool.js');
+    try {
+      const tenantId = me.data.tenantId;
+      const userId = me.data.user.id;
+      const agentId = me.data.agent.id;
+
+      // 确保存在 active 关系（默认 setup 会创建；不存在则补建）。
+      const relRow = await pool.query(
+        `SELECT id, status FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`,
+        [tenantId, agentId, userId],
+      );
+      if (!relRow.rows[0]) {
+        await pool.query(
+          `INSERT INTO relationship_states(id, tenant_id, agent_id, user_id, status) VALUES ($1,$2,$3,$4,'active')`,
+          [randomUUID(), tenantId, agentId, userId],
+        );
+      } else if (relRow.rows[0].status !== 'active') {
+        await pool.query(`UPDATE relationship_states SET status='active', updated_at=now() WHERE id=$1`, [relRow.rows[0].id]);
+      }
+
+      // 1) 设置默认值：proactive 默认关闭；默认预算 20/20000/1.0/300。
+      const proDef = await apiCall('GET', '/settings/proactive');
+      assert(proDef.ok && proDef.data?.enabled === false, `proactive 默认应关闭：${JSON.stringify(proDef.data)}`);
+      assert(
+        proDef.data.dailyLimit === 3 && proDef.data.minIntervalMinutes === 120 &&
+          proDef.data.quietHours?.start === '23:00' && proDef.data.quietHours?.end === '08:00' &&
+          proDef.data.quietHours?.timezone === 'Asia/Shanghai',
+        `proactive 默认字段不符：${JSON.stringify(proDef.data)}`,
+      );
+      const budDef = await apiCall('GET', '/settings/budget-defaults');
+      assert(
+        budDef.ok && budDef.data?.maxModelCalls === 20 && budDef.data?.maxTokens === 20000 &&
+          Number(budDef.data?.maxCost) === 1 && budDef.data?.maxDurationSeconds === 300,
+        `budget-defaults 默认值不符：${JSON.stringify(budDef.data)}`,
+      );
+      const badTz = await apiCall('PUT', '/settings/proactive', { quietHours: { timezone: 'Mars/Phobos' } });
+      assert(badTz.status === 400, `非法时区应返回 400，实际=${badTz.status} ${JSON.stringify(badTz.data)}`);
+      const badBudget = await apiCall('PUT', '/settings/budget-defaults', { maxModelCalls: -1 });
+      assert(badBudget.status === 400, `负预算应返回 400，实际=${badBudget.status}`);
+
+      // 非静默窗口（当前 UTC 时间 +6 小时的一小时窗口，避免踩中静默时段）。
+      const curUtcHour = new Date().getUTCHours();
+      const qStart = `${String((curUtcHour + 6) % 24).padStart(2, '0')}:00`;
+      const qEnd = `${String((curUtcHour + 7) % 24).padStart(2, '0')}:00`;
+      const putPro = await apiCall('PUT', '/settings/proactive', {
+        enabled: true,
+        quietHours: { start: qStart, end: qEnd, timezone: 'UTC' },
+        dailyLimit: 10,
+        minIntervalMinutes: 10080,
+      });
+      assert(putPro.ok && putPro.data?.enabled === true, `保存 proactive 设置失败：${JSON.stringify(putPro.data)}`);
+      const putBud = await apiCall('PUT', '/settings/budget-defaults', {
+        maxModelCalls: 3,
+        maxTokens: 15000,
+        maxCost: 0.5,
+        maxDurationSeconds: 120,
+      });
+      assert(
+        putBud.ok && putBud.data?.maxModelCalls === 3 && putBud.data?.maxTokens === 15000 &&
+          Number(putBud.data?.maxCost) === 0.5 && putBud.data?.maxDurationSeconds === 120,
+        `保存 budget-defaults 失败：${JSON.stringify(putBud.data)}`,
+      );
+      {
+        const a1 = await pool.query(`SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='settings.proactive.update'`, [tenantId]);
+        const a2 = await pool.query(`SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='settings.budget_defaults.update'`, [tenantId]);
+        const e1 = await pool.query(`SELECT 1 FROM events WHERE tenant_id=$1 AND event_type='settings.proactive_updated'`, [tenantId]);
+        const e2 = await pool.query(`SELECT 1 FROM events WHERE tenant_id=$1 AND event_type='settings.budget_defaults_updated'`, [tenantId]);
+        assert((a1.rowCount ?? 0) >= 1 && (a2.rowCount ?? 0) >= 1, 'M6 设置更新缺少审计');
+        assert((e1.rowCount ?? 0) >= 1 && (e2.rowCount ?? 0) >= 1, 'M6 设置更新缺少事件');
+      }
+
+      // 2) 调度扫描 + 主动消息：入队 → Worker 执行 → assistant 消息 meta.proactive=true。
+      const scanNow = new Date();
+      const scanRes = await scanSchedulesForTenant(pool, tenantId, scanNow);
+      assert(scanRes && typeof scanRes.enqueued === 'number', `scanSchedulesForTenant 返回异常：${JSON.stringify(scanRes)}`);
+      const schedStatus = await apiCall('GET', '/ops/scheduler');
+      assert(
+        schedStatus.ok && schedStatus.data?.counts && typeof schedStatus.data.counts.proactiveEnabled === 'boolean' &&
+          'lastTickAt' in schedStatus.data && 'nextDue' in schedStatus.data && schedStatus.data.lastTickAt,
+        `GET /ops/scheduler 返回结构错误：${JSON.stringify(schedStatus.data)}`,
+      );
+      assert(schedStatus.data.counts.proactiveEnabled === true, '调度状态 proactiveEnabled 应为 true');
+
+      const dateKey = scanNow.toISOString().slice(0, 10);
+      const pWindow = computeProactiveWindow(scanNow.getTime(), 10080);
+      const proJobKey = `proactive.message:${agentId}:${userId}:${dateKey}:${pWindow}`;
+      const proJob = await poll(
+        async () =>
+          (await pool.query(`SELECT id, status FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [tenantId, proJobKey])).rows[0] ?? null,
+        (r) => !!r,
+        'proactive.message Job 入队',
+        15_000,
+      );
+      const proDone = await poll(
+        async () => (await pool.query(`SELECT status FROM jobs WHERE id=$1`, [proJob.id])).rows[0]?.status,
+        (s) => ['succeeded', 'dead', 'failed'].includes(s),
+        'proactive.message Job 完成',
+        30_000,
+      );
+      assert(proDone === 'succeeded', `proactive.message Job 未成功：${proDone}`);
+      const proMsgRes = await pool.query(
+        `SELECT id, conversation_id, content, meta FROM messages
+         WHERE tenant_id=$1 AND (meta->>'proactive')='true' AND meta->>'jobId'=$2 LIMIT 1`,
+        [tenantId, proJob.id],
+      );
+      const proMsg = proMsgRes.rows[0];
+      assert(proMsg && proMsg.content.length > 0, '主动消息未写入 messages 或内容为空');
+      assert(proMsg.meta?.proactive === true && proMsg.meta?.jobId === proJob.id, `主动消息 meta 不符：${JSON.stringify(proMsg.meta)}`);
+      const proEvents = await pool.query(
+        `SELECT event_type, aggregate_id, meta FROM (SELECT event_type, aggregate_id, payload AS meta FROM events WHERE tenant_id=$1 AND aggregate_id=$2) x`,
+        [tenantId, proMsg.id],
+      );
+      const proEvTypes = proEvents.rows.map((r) => r.event_type);
+      assert(proEvTypes.includes('proactive.message.requested'), '缺少 proactive.message.requested 事件');
+      assert(proEvTypes.includes('proactive.message.created'), '缺少 proactive.message.created 事件');
+      const proAudit = await pool.query(
+        `SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='proactive.message.requested' AND target_id=$2`,
+        [tenantId, proMsg.conversation_id],
+      );
+      assert((proAudit.rowCount ?? 0) >= 1, '缺少 proactive.message.requested 审计');
+      const latestPro = await apiCall('GET', '/proactive/latest');
+      assert(
+        latestPro.ok && latestPro.data?.latest?.id === proMsg.id && latestPro.data?.latest?.conversationId === proMsg.conversation_id,
+        `/proactive/latest 返回错误：${JSON.stringify(latestPro.data)}`,
+      );
+      const convMsgs = await apiCall('GET', `/conversations/${proMsg.conversation_id}/messages?limit=100`);
+      assert(
+        convMsgs.ok && convMsgs.data.items.some((m) => m.id === proMsg.id && m.meta?.proactive === true),
+        '消息列表未返回主动消息 meta.proactive=true',
+      );
+
+      // 同窗口重复触发：新增一个不同幂等键的 proactive Job → 不得重复写消息/事件。
+      const dupProJobId = randomUUID();
+      await pool.query(
+        `INSERT INTO jobs(id, tenant_id, job_type, aggregate_id, partition_key, idempotency_key, payload, priority, max_attempts, available_at)
+         VALUES ($1,$2,'proactive.message',$3,'test-proactive-dup',$4,$5,100,3,now())`,
+        [dupProJobId, tenantId, userId, `m6-proactive-dup-${dupProJobId}`, JSON.stringify({ agentId, userId })],
+      );
+      await poll(
+        async () => (await pool.query(`SELECT status FROM jobs WHERE id=$1`, [dupProJobId])).rows[0]?.status,
+        (s) => s === 'succeeded',
+        '重复 proactive.message Job 成功（幂等/频控跳过）',
+        30_000,
+      );
+      const proCount = await pool.query(
+        `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND event_type='proactive.message.created'`,
+        [tenantId, agentId, userId],
+      );
+      assert(proCount.rows[0].n === 1, `同窗口重复触发写了多条主动消息：${proCount.rows[0].n}`);
+
+      // 3) 执行前复检：静默时段 / 关系结束（直接调用服务，传入模拟时间，验证不调用模型并写 skip 审计）。
+      const quietPro = await apiCall('PUT', '/settings/proactive', {
+        enabled: true,
+        quietHours: { start: '23:00', end: '08:00', timezone: 'Asia/Shanghai' },
+        dailyLimit: 10,
+        minIntervalMinutes: 10080,
+      });
+      assert(quietPro.ok, `更新静默设置失败：${JSON.stringify(quietPro.data)}`);
+      const quietNow = new Date('2026-12-20T16:30:00.000Z'); // 上海 00:30
+      const quietRun = await runProactiveMessage(tenantId, {
+        agentId,
+        userId,
+        jobId: randomUUID(),
+        now: quietNow,
+      });
+      assert(quietRun.status === 'skipped' && quietRun.reasonCode === 'QUIET_HOURS', `静默时段应跳过：${JSON.stringify(quietRun)}`);
+      const quietAudit = await pool.query(
+        `SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='proactive.message.skipped' AND reason_code='QUIET_HOURS'`,
+        [tenantId],
+      );
+      assert((quietAudit.rowCount ?? 0) >= 1, '静默跳过未写审计');
+      const convCountBefore = await pool.query(
+        `SELECT count(*)::int AS n FROM messages WHERE tenant_id=$1 AND (meta->>'proactive')='true'`,
+        [tenantId],
+      );
+      await pool.query(
+        `UPDATE relationship_states SET status='ended_by_user', updated_at=now() WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`,
+        [tenantId, agentId, userId],
+      );
+      const dayNow = new Date('2026-12-21T04:00:00.000Z'); // 上海 12:00（非静默）
+      const endedRun = await runProactiveMessage(tenantId, {
+        agentId,
+        userId,
+        jobId: randomUUID(),
+        now: dayNow,
+      });
+      assert(endedRun.status === 'skipped' && endedRun.reasonCode === 'RELATIONSHIP_ENDED', `关系结束应跳过：${JSON.stringify(endedRun)}`);
+      const endedAudit = await pool.query(
+        `SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='proactive.message.skipped' AND reason_code='RELATIONSHIP_ENDED'`,
+        [tenantId],
+      );
+      assert((endedAudit.rowCount ?? 0) >= 1, '关系结束跳过未写审计');
+      await pool.query(
+        `UPDATE relationship_states SET status='active', updated_at=now() WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`,
+        [tenantId, agentId, userId],
+      );
+      const convCountAfter = await pool.query(
+        `SELECT count(*)::int AS n FROM messages WHERE tenant_id=$1 AND (meta->>'proactive')='true'`,
+        [tenantId],
+      );
+      assert(convCountAfter.rows[0].n === convCountBefore.rows[0].n, '被跳过的主动消息不应写入消息表');
+
+      // 4) goal.plan：第一次调用产生 Action 提案并记预算用量（不自动确认/执行）。
+      const planGoalRes = await apiCall('POST', '/goals', {
+        title: 'M6 目标规划预算测试',
+        description: '验证 goal.plan 与预算阻断',
+        priority: 50,
+        resourceBudget: { maxModelCalls: 1, maxTokens: 15000, maxCost: 0.5, maxDurationSeconds: 120 },
+      });
+      assert(planGoalRes.ok && planGoalRes.data?.id, `M6 创建目标失败：${JSON.stringify(planGoalRes.data)}`);
+      const planGoalId = planGoalRes.data.id;
+      assert(planGoalRes.data.resourceBudget?.maxModelCalls === 1, `goal resourceBudget 未保存：${JSON.stringify(planGoalRes.data.resourceBudget)}`);
+      // 用户创建目标按状态机直接进入 active（proposed → evaluating → active）。
+      assert(planGoalRes.data.state === 'active', `新建用户目标应直接 active：${JSON.stringify(planGoalRes.data.state)}`);
+
+      const trigger1 = new Date(Date.now() - 60_000);
+      await pool.query(`UPDATE goals SET next_plan_at=$2 WHERE id=$1`, [planGoalId, trigger1]);
+      await scanSchedulesForTenant(pool, tenantId, new Date());
+      const planKey1 = `goal.plan:${planGoalId}:${trigger1.getTime()}`;
+      const planJob1 = await poll(
+        async () =>
+          (await pool.query(`SELECT id, status FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [tenantId, planKey1])).rows[0] ?? null,
+        (r) => !!r,
+        '第一次 goal.plan Job 入队',
+        15_000,
+      );
+      const planDone1 = await poll(
+        async () => (await pool.query(`SELECT status FROM jobs WHERE id=$1`, [planJob1.id])).rows[0]?.status,
+        (s) => ['succeeded', 'dead', 'failed'].includes(s),
+        '第一次 goal.plan Job 完成',
+        30_000,
+      );
+      assert(planDone1 === 'succeeded', `第一次 goal.plan 未成功：${planDone1}`);
+      {
+        const u = await pool.query(`SELECT model_calls, input_tokens, output_tokens, cost, duration_ms FROM goal_usage WHERE tenant_id=$1 AND goal_id=$2`, [tenantId, planGoalId]);
+        assert(
+          u.rows[0] && Number(u.rows[0].model_calls) === 1 && Number(u.rows[0].input_tokens) > 0 && Number(u.rows[0].output_tokens) > 0,
+          `goal_usage 第一次用量不符：${JSON.stringify(u.rows[0])}`,
+        );
+        const ar = await pool.query(
+          `SELECT id, tool_name, state, goal_id FROM action_requests WHERE tenant_id=$1 AND idempotency_key=$2`,
+          [tenantId, `action:goal-plan:${planJob1.id}`],
+        );
+        assert(
+          ar.rows[0] && ar.rows[0].tool_name === 'web.fetch_readonly' && ar.rows[0].goal_id === planGoalId &&
+            ['authorized', 'proposed'].includes(ar.rows[0].state),
+          `goal.plan 未产生预期 Action 提案：${JSON.stringify(ar.rows[0])}`,
+        );
+        const arResults = await pool.query(`SELECT count(*)::int AS n FROM action_results WHERE action_request_id=$1`, [ar.rows[0].id]);
+        assert(arResults.rows[0].n === 0, 'goal.plan 不应自动执行 Action');
+        const gAfter = await pool.query(`SELECT state, version, next_plan_at FROM goals WHERE id=$1`, [planGoalId]);
+        assert(gAfter.rows[0].state === 'active' && new Date(gAfter.rows[0].next_plan_at).getTime() > Date.now(), `goal.plan 后应设置未来 next_plan_at：${JSON.stringify(gAfter.rows[0])}`);
+        const pe = await pool.query(`SELECT 1 FROM events WHERE tenant_id=$1 AND idempotency_key=$2`, [tenantId, `goal-plan-created:${planJob1.id}`]);
+        assert((pe.rowCount ?? 0) >= 1, '缺少 goal.plan.created 事件');
+        const pa = await pool.query(`SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='goal.plan' AND target_id=$2 AND outcome='success'`, [tenantId, planGoalId]);
+        assert((pa.rowCount ?? 0) >= 1, '缺少 goal.plan 成功审计');
+        const goalList = await apiCall('GET', '/goals');
+        const listed = goalList.data.items.find((g) => g.id === planGoalId);
+        assert(
+          listed && listed.usage?.modelCalls === 1 && listed.budget?.maxModelCalls === 1 &&
+            listed.usage?.inputTokens > 0 && Array.isArray(listed.usage?.totalTokens) === false,
+          `GET /goals 未附带预算/用量：${JSON.stringify(listed && { budget: listed.budget, usage: listed.usage })}`,
+        );
+      }
+
+      // 5) 第二次 goal.plan：maxModelCalls=1 已耗尽 → 调用前阻断，目标 blocked，模型调用不增加。
+      const trigger2 = new Date(Date.now() - 30_000);
+      await pool.query(`UPDATE goals SET next_plan_at=$2 WHERE id=$1`, [planGoalId, trigger2]);
+      await scanSchedulesForTenant(pool, tenantId, new Date());
+      const planKey2 = `goal.plan:${planGoalId}:${trigger2.getTime()}`;
+      const planJob2 = await poll(
+        async () =>
+          (await pool.query(`SELECT id, status FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [tenantId, planKey2])).rows[0] ?? null,
+        (r) => !!r,
+        '第二次 goal.plan Job 入队',
+        15_000,
+      );
+      const planDone2 = await poll(
+        async () => (await pool.query(`SELECT status FROM jobs WHERE id=$1`, [planJob2.id])).rows[0]?.status,
+        (s) => ['succeeded', 'dead', 'failed'].includes(s),
+        '第二次 goal.plan Job 完成',
+        30_000,
+      );
+      assert(planDone2 === 'succeeded', `第二次 goal.plan 未成功：${planDone2}`);
+      {
+        const u2 = await pool.query(`SELECT model_calls FROM goal_usage WHERE tenant_id=$1 AND goal_id=$2`, [tenantId, planGoalId]);
+        assert(Number(u2.rows[0].model_calls) === 1, `预算阻断后仍调用了模型：model_calls=${u2.rows[0].model_calls}`);
+        const g2 = await pool.query(`SELECT state, version FROM goals WHERE id=$1`, [planGoalId]);
+        assert(g2.rows[0].state === 'blocked', `预算超限后目标应 blocked，实际=${g2.rows[0].state}`);
+        const arCount = await pool.query(`SELECT count(*)::int AS n FROM action_requests WHERE goal_id=$1`, [planGoalId]);
+        assert(arCount.rows[0].n === 1, `预算阻断后不应新增 Action：${arCount.rows[0].n}`);
+        const be = await pool.query(
+          `SELECT payload FROM events WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='goal.blocked' ORDER BY occurred_at DESC LIMIT 1`,
+          [tenantId, planGoalId],
+        );
+        assert(be.rows[0]?.payload?.reason === 'budget_exceeded', `goal.blocked 事件缺少 reason=budget_exceeded：${JSON.stringify(be.rows[0])}`);
+        const ba = await pool.query(
+          `SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='goal.budget_exceeded' AND target_id=$2 AND reason_code='MAX_MODEL_CALLS'`,
+          [tenantId, planGoalId],
+        );
+        assert((ba.rowCount ?? 0) >= 1, '缺少 goal.budget_exceeded 审计');
+        const gl = await apiCall('GET', '/goals');
+        const bl = gl.data.items.find((g) => g.id === planGoalId);
+        assert(bl?.state === 'blocked' && bl?.budgetExceeded === true, `GET /goals 未反映预算阻断：${JSON.stringify(bl && { state: bl.state, budgetExceeded: bl.budgetExceeded })}`);
+      }
+
+      // 6) goal.plan 非法输出：不建 Action、写失败审计 INVALID_PLANNING_OUTPUT、设置 next_plan_at 退避。
+      const badGoalRes = await apiCall('POST', '/goals', {
+        title: '[SIMULATE_PLANNING_INVALID] M6 非法规划目标',
+        description: '触发 Fake Provider 非法规划输出',
+        priority: 10,
+        resourceBudget: { maxModelCalls: 2 },
+      });
+      assert(badGoalRes.ok && badGoalRes.data?.id, `创建非法规划目标失败：${JSON.stringify(badGoalRes.data)}`);
+      const badGoalId = badGoalRes.data.id;
+      assert(badGoalRes.data.state === 'active', `新建非法规划目标应直接 active：${JSON.stringify(badGoalRes.data.state)}`);
+      const triggerBad = new Date(Date.now() - 45_000);
+      await pool.query(`UPDATE goals SET next_plan_at=$2 WHERE id=$1`, [badGoalId, triggerBad]);
+      await scanSchedulesForTenant(pool, tenantId, new Date());
+      const badPlanKey = `goal.plan:${badGoalId}:${triggerBad.getTime()}`;
+      const badPlanJob = await poll(
+        async () =>
+          (await pool.query(`SELECT id FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [tenantId, badPlanKey])).rows[0] ?? null,
+        (r) => !!r,
+        '非法规划 goal.plan Job 入队',
+        15_000,
+      );
+      await poll(
+        async () => (await pool.query(`SELECT status FROM jobs WHERE id=$1`, [badPlanJob.id])).rows[0]?.status,
+        (s) => ['succeeded', 'dead', 'failed'].includes(s),
+        '非法规划 goal.plan Job 完成',
+        30_000,
+      );
+      {
+        const arCount = await pool.query(`SELECT count(*)::int AS n FROM action_requests WHERE goal_id=$1`, [badGoalId]);
+        assert(arCount.rows[0].n === 0, `非法规划输出不应创建 Action：${arCount.rows[0].n}`);
+        const a = await pool.query(
+          `SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='goal.plan' AND target_id=$2 AND outcome='failure' AND reason_code='INVALID_PLANNING_OUTPUT'`,
+          [tenantId, badGoalId],
+        );
+        assert((a.rowCount ?? 0) >= 1, '非法规划输出缺少 INVALID_PLANNING_OUTPUT 失败审计');
+        const g = await pool.query(`SELECT next_plan_at FROM goals WHERE id=$1`, [badGoalId]);
+        assert(new Date(g.rows[0].next_plan_at).getTime() > Date.now(), '非法规划后未设置 next_plan_at 退避');
+        const u = await pool.query(`SELECT model_calls FROM goal_usage WHERE tenant_id=$1 AND goal_id=$2`, [tenantId, badGoalId]);
+        assert(Number(u.rows[0]?.model_calls) === 1, `非法规划后 LLM 用量未记录：${JSON.stringify(u.rows[0])}`);
+        // 清理标题中的测试标记，避免后续兴趣复审上下文包含 [SIMULATE_PLANNING_INVALID] 触发 Fake 的非法输出。
+        await pool.query(`UPDATE goals SET title='M6 非法规划目标（已完成验证）' WHERE id=$1`, [badGoalId]);
+      }
+
+      // 7) interest.review：合法输出 → proposed Goal（origin=curiosity）；无效输出 → 失败审计不落库并退避。
+      const irRes = await apiCall('POST', '/interests', {
+        topicKey: `m6-review-${Date.now()}`,
+        displayName: '胶片摄影',
+        evidenceRefs: [],
+      });
+      assert(irRes.ok && irRes.data?.id, `M6 创建兴趣失败：${JSON.stringify(irRes.data)}`);
+      const irId = irRes.data.id;
+      assert(irRes.data.nextReviewAt, '新建兴趣应带默认 nextReviewAt');
+      const irTrigger = new Date(Date.now() - 20_000);
+      await pool.query(`UPDATE interest_profiles SET next_review_at=$2 WHERE id=$1`, [irId, irTrigger]);
+      await scanSchedulesForTenant(pool, tenantId, new Date());
+      const irKey = `interest.review:${irId}:${irTrigger.getTime()}`;
+      const irJob = await poll(
+        async () =>
+          (await pool.query(`SELECT id FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [tenantId, irKey])).rows[0] ?? null,
+        (r) => !!r,
+        'interest.review Job 入队',
+        15_000,
+      );
+      const irDone = await poll(
+        async () => (await pool.query(`SELECT status FROM jobs WHERE id=$1`, [irJob.id])).rows[0]?.status,
+        (s) => ['succeeded', 'dead', 'failed'].includes(s),
+        'interest.review Job 完成',
+        30_000,
+      );
+      assert(irDone === 'succeeded', `interest.review 未成功：${irDone}`);
+      {
+        const gp = await poll(
+          async () =>
+            (
+              await pool.query(
+                `SELECT g.id, g.origin, g.state, g.user_id, g.resource_budget, g.evidence_refs, g.title
+                 FROM goals g JOIN events e ON e.aggregate_id=g.id AND e.tenant_id=g.tenant_id
+                 WHERE e.tenant_id=$1 AND e.event_type='goal.proposed' AND e.idempotency_key=$2 LIMIT 1`,
+                [tenantId, `interest-review-goal:${irJob.id}:0`],
+              )
+            ).rows[0] ?? null,
+          (r) => !!r,
+          '兴趣复审生成 proposed Goal',
+          15_000,
+        );
+        assert(gp.origin === 'curiosity' && gp.state === 'proposed', `兴趣复审 Goal 应为 proposed/curiosity：${JSON.stringify(gp)}`);
+        assert(gp.user_id === userId, '兴趣复审 Goal 应归属当前用户');
+        assert(Number(gp.resource_budget?.maxModelCalls) === 2, `兴趣复审 Goal 预算未保存：${JSON.stringify(gp.resource_budget)}`);
+        assert(Array.isArray(gp.evidence_refs) && gp.evidence_refs.length >= 1, '兴趣复审 Goal 缺少 evidenceRefs');
+        const irRow = await pool.query(`SELECT next_review_at, last_explored_at, exploration_count FROM interest_profiles WHERE id=$1`, [irId]);
+        const nextMs = new Date(irRow.rows[0].next_review_at).getTime();
+        assert(irRow.rows[0].exploration_count === 1 && irRow.rows[0].last_explored_at, `兴趣复审批次未更新：${JSON.stringify(irRow.rows[0])}`);
+        assert(nextMs > Date.now() + 6 * 86400000, `有产出 next_review_at 应约 +7 天：${irRow.rows[0].next_review_at}`);
+        const irAudit = await pool.query(
+          `SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='interest.review' AND target_id=$2 AND outcome='success'`,
+          [tenantId, irId],
+        );
+        assert((irAudit.rowCount ?? 0) >= 1, 'interest.review 缺少成功审计');
+        const irEv = await pool.query(
+          `SELECT payload FROM events WHERE tenant_id=$1 AND idempotency_key=$2`,
+          [tenantId, `interest-reviewed:${irJob.id}`],
+        );
+        assert(irEv.rows[0]?.payload?.produced === true, `interest.reviewed 事件应为 produced=true：${JSON.stringify(irEv.rows[0])}`);
+        const il = await apiCall('GET', '/interests');
+        const it = il.data.items.find((x) => x.id === irId);
+        assert(it?.nextReviewAt && it?.lastExploredAt, 'GET /interests 未返回 nextReviewAt/lastExploredAt');
+      }
+
+      const badIrRes = await apiCall('POST', '/interests', {
+        topicKey: `m6-bad-review-${Date.now()}`,
+        displayName: '[SIMULATE_PLANNING_INVALID] 非法复审兴趣',
+        evidenceRefs: [],
+      });
+      assert(badIrRes.ok && badIrRes.data?.id, `创建非法复审兴趣失败：${JSON.stringify(badIrRes.data)}`);
+      const badIrId = badIrRes.data.id;
+      const badIrTrigger = new Date(Date.now() - 15_000);
+      await pool.query(`UPDATE interest_profiles SET next_review_at=$2 WHERE id=$1`, [badIrId, badIrTrigger]);
+      await scanSchedulesForTenant(pool, tenantId, new Date());
+      const badIrKey = `interest.review:${badIrId}:${badIrTrigger.getTime()}`;
+      const badIrJob = await poll(
+        async () =>
+          (await pool.query(`SELECT id FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [tenantId, badIrKey])).rows[0] ?? null,
+        (r) => !!r,
+        '非法复审 interest.review Job 入队',
+        15_000,
+      );
+      await poll(
+        async () => (await pool.query(`SELECT status FROM jobs WHERE id=$1`, [badIrJob.id])).rows[0]?.status,
+        (s) => ['succeeded', 'dead', 'failed'].includes(s),
+        '非法复审 interest.review Job 完成',
+        30_000,
+      );
+      {
+        const evCount = await pool.query(
+          `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND event_type='goal.proposed' AND payload->>'sourceInterestId'=$2`,
+          [tenantId, badIrId],
+        );
+        assert(evCount.rows[0].n === 0, '非法兴趣复审输出不应落 Goal');
+        const a = await pool.query(
+          `SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='interest.review' AND target_id=$2 AND outcome='failure' AND reason_code='INVALID_PLANNING_OUTPUT'`,
+          [tenantId, badIrId],
+        );
+        assert((a.rowCount ?? 0) >= 1, '非法兴趣复审缺少 INVALID_PLANNING_OUTPUT 失败审计');
+        const r = await pool.query(`SELECT next_review_at, exploration_count FROM interest_profiles WHERE id=$1`, [badIrId]);
+        assert(r.rows[0].exploration_count === 1 && new Date(r.rows[0].next_review_at).getTime() > Date.now() + 13 * 86400000, `无产出应 +14 天退避：${JSON.stringify(r.rows[0])}`);
+      }
+    } finally {
+      await pool.end();
+      await closePool().catch(() => undefined);
+    }
+  }
+
   // ---------- 6) 导出（按类型、可下载）FIX-19/22 ----------
   const expCreate = await apiCall('POST', '/privacy/exports', { types: ['memories', 'conversations'] });
   assert(expCreate.status === 202 && expCreate.data.id, `导出请求应返回 202：${expCreate.status} ${JSON.stringify(expCreate.data)}`);
@@ -664,7 +1130,7 @@ async function main() {
   assert(!dlAfter.ok, '删除后历史导出文件仍可下载');
 
   // ---------- 8) 已删除消息不可导出（FIX-22 校验） ----------
-  console.log('[integration] 通过：setup/login、SSE 与幂等、行动提案→同意→执行/幂等/冲突、Worker outbox/Job、M5.6 反馈闭环（记忆候选+Goal evidence+重复消费幂等）与反思生成（proposed/去重/非法输出进死信+审计）、导出下载、删除传播与回执。');
+  console.log('[integration] 通过：setup/login、SSE 与幂等、行动提案→同意→执行/幂等/冲突、Worker outbox/Job、M5.6 反馈闭环（记忆候选+Goal evidence+重复消费幂等）与反思生成（proposed/去重/非法输出进死信+审计）、M6 受控自主性（主动设置/默认预算/调度状态、主动消息门控与幂等、goal.plan 提案与预算阻断、interest.review 提案与无效输出审计）、导出下载、删除传播与回执。');
   cleanup();
   process.exit(0);
 }

@@ -38,6 +38,7 @@ import {
   approveProposal,
   rejectProposal,
 } from '../domain/proposal-service.js';
+import { attachGoalBudgetSummaries } from '../domain/budget-service.js';
 import { requestReflection } from '../domain/reflection-service.js';
 import {
   requestDeletion,
@@ -124,7 +125,7 @@ export default async function cognitionRoutes(app: FastifyInstance): Promise<voi
   // ---- Goals ----
   app.get('/goals', async (req) => {
     const a = req.auth!;
-    return { items: await listGoals(a.tenantId, agentOf(req), a.userId) };
+    return { items: await attachGoalBudgetSummaries(a.tenantId, await listGoals(a.tenantId, agentOf(req), a.userId)) };
   });
   app.post('/goals', async (req) => {
     const a = req.auth!;

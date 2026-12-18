@@ -5,6 +5,8 @@ import { newId } from '../lib/ids.js';
 import { logger } from '../lib/logger.js';
 import { enqueueJob, backoffMs } from './queue.js';
 import { reconcileStaleExecutingActions } from '../actions/gateway.js';
+import { now as clockNow } from '../lib/clock.js';
+import { scanSchedulesForTenant, recordSchedulerError } from '../domain/scheduler-service.js';
 
 export interface JobRow {
   id: string;
@@ -348,15 +350,19 @@ async function schedulerTick(): Promise<void> {
     acquired = lock.rows[0]?.acquired === true;
     if (!acquired) return;
 
-    const bucket = Math.floor(Date.now() / (cfg.SCHEDULER_TICK_SECONDS * 1000));
-    const day = new Date().toISOString().slice(0, 10);
+    // M6-1：统一使用可注入时钟（FAKE_NOW/测试）；到期扫描并入队（只入队），不再双路径入队 scheduler.tick。
+    const now = clockNow();
+    const nowMs = now.getTime();
+    const day = now.toISOString().slice(0, 10);
     const tenants = await client.query<{ id: string }>(`SELECT id FROM tenants`);
     for (const t of tenants.rows) {
-      await enqueueJob(client, {
-        tenantId: t.id,
-        jobType: 'scheduler.tick',
-        idempotencyKey: `scheduler:tick:${bucket}`,
-      });
+      try {
+        await scanSchedulesForTenant(client, t.id, now);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.warn('租户到期扫描失败', { tenantId: t.id, error: errorDetail(err) });
+        await recordSchedulerError(t.id, msg, now).catch(() => undefined);
+      }
       // FIX-22：每日一次过期导出清理。
       await enqueueJob(client, {
         tenantId: t.id,
@@ -371,7 +377,8 @@ async function schedulerTick(): Promise<void> {
     }
     await client.query(
       `UPDATE jobs SET status='expired', updated_at=now()
-       WHERE status='pending' AND expires_at IS NOT NULL AND expires_at < now()`,
+       WHERE status='pending' AND expires_at IS NOT NULL AND expires_at < $1`,
+      [now],
     );
   } finally {
     if (acquired) {
@@ -386,8 +393,11 @@ async function schedulerTick(): Promise<void> {
 
 /** 注册 M1 内置事件处理：inbox 幂等 + 分发给事件消费者。 */
 function registerCoreHandlers(): void {
-  registerJobHandler('scheduler.tick', async () => {
-    /* 基础 tick；到期扫描由 schedulerTick 直接驱动。 */
+  registerJobHandler('scheduler.tick', async (job) => {
+    // M6-1：旧版 tick Job 兼容入口；新调度不再入队 scheduler.tick，避免双路径重复。
+    await withTransaction(async (client) => {
+      await scanSchedulesForTenant(client, job.tenant_id, clockNow());
+    });
   });
 
   registerJobHandler('event.process', async (job) => {

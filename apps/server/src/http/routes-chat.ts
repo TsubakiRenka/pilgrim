@@ -18,6 +18,7 @@ import { requestDeletion } from '../privacy/deletion-service.js';
 import { getLlm } from '../llm/gateway.js';
 import { proposeAction, parseActionProposals } from '../actions/gateway.js';
 import { maybeEnqueueSessionReflection } from '../domain/reflection-service.js';
+import { getLatestProactiveMessage } from '../domain/proactive-service.js';
 import { AppError } from '../lib/errors.js';
 
 /** 正在生成的流式响应 AbortController 注册表（供 POST /conversations/:id/stop 主动取消）。 */
@@ -43,6 +44,12 @@ export function isConversationGenerating(conversationId: string): boolean {
 export default async function chatRoutes(app: FastifyInstance): Promise<void> {
   app.addHook('preHandler', requireAuth);
   app.addHook('preHandler', requireCsrf);
+
+  // M6-5：导航红点用——最近一条主动消息（当前租户/Agent/用户）。
+  app.get('/proactive/latest', async (req) => {
+    const auth = req.auth!;
+    return { latest: await getLatestProactiveMessage(auth.tenantId, auth.agentId ?? null, auth.userId) };
+  });
 
   app.get('/conversations', async (req) => {
     const auth = req.auth!;

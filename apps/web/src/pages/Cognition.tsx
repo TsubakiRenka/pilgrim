@@ -286,18 +286,41 @@ export function Goals() {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [priority, setPriority] = useState(50);
+  // M6：可选资源预算（留空则套用设置里的默认预算）。
+  const [maxCalls, setMaxCalls] = useState('');
+  const [maxTokens, setMaxTokens] = useState('');
+  const [maxCost, setMaxCost] = useState('');
+  const [maxDuration, setMaxDuration] = useState('');
   const [target, setTarget] = useState<Record<string, string>>({});
   const { error, busy, run } = useAction();
   const list = useList<Record<string, any>>('goals', '/goals');
 
-  const create = () =>
-    run(
-      () => api.post('/goals', { title, description, priority: Number(priority) }),
+  const create = () => {
+    const resourceBudget: Record<string, number> = {};
+    if (maxCalls !== '' && Number.isFinite(Number(maxCalls))) resourceBudget.maxModelCalls = Number(maxCalls);
+    if (maxTokens !== '' && Number.isFinite(Number(maxTokens))) resourceBudget.maxTokens = Number(maxTokens);
+    if (maxCost !== '' && Number.isFinite(Number(maxCost))) resourceBudget.maxCost = Number(maxCost);
+    if (maxDuration !== '' && Number.isFinite(Number(maxDuration))) {
+      resourceBudget.maxDurationSeconds = Number(maxDuration);
+    }
+    return run(
+      () =>
+        api.post('/goals', {
+          title,
+          description,
+          priority: Number(priority),
+          ...(Object.keys(resourceBudget).length ? { resourceBudget } : {}),
+        }),
       ['goals'],
     ).then(() => {
       setTitle('');
       setDescription('');
+      setMaxCalls('');
+      setMaxTokens('');
+      setMaxCost('');
+      setMaxDuration('');
     });
+  };
 
   const move = (g: Record<string, any>) => {
     const toState = target[g.id];
@@ -332,6 +355,25 @@ export function Goals() {
             onChange={(e) => setPriority(Number(e.target.value))}
           />
         </Field>
+        <div className="rounded-lg border border-slate-100 bg-slate-50/60 p-3">
+          <div className="mb-2 text-xs font-medium text-slate-500">
+            资源预算（可选，留空套用默认：20 次调用 / 20000 tokens / 1.0 成本 / 300 秒）
+          </div>
+          <div className="grid gap-3 md:grid-cols-4">
+            <Field label="最大模型调用">
+              <Input type="number" min={0} value={maxCalls} onChange={(e) => setMaxCalls(e.target.value)} placeholder="默认" />
+            </Field>
+            <Field label="最大 Token">
+              <Input type="number" min={0} value={maxTokens} onChange={(e) => setMaxTokens(e.target.value)} placeholder="默认" />
+            </Field>
+            <Field label="最大成本">
+              <Input type="number" min={0} step="0.01" value={maxCost} onChange={(e) => setMaxCost(e.target.value)} placeholder="默认" />
+            </Field>
+            <Field label="最大时长（秒）">
+              <Input type="number" min={0} value={maxDuration} onChange={(e) => setMaxDuration(e.target.value)} placeholder="默认" />
+            </Field>
+          </div>
+        </div>
         <Button onClick={create} loading={busy} disabled={!title.trim()}>
           新建目标
         </Button>
@@ -349,9 +391,29 @@ export function Goals() {
                     <span className="font-medium text-slate-800">{g.title}</span>
                     <StatusBadge status={g.state ?? g.status} />
                     <Badge>优先级 {g.priority ?? '—'}</Badge>
+                    {g.budgetExceeded && <Badge tone="red">预算超限</Badge>}
                   </div>
                   {g.description && (
                     <p className="mt-1 text-sm text-slate-500">{g.description}</p>
+                  )}
+                  {g.budget && g.usage && (
+                    <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500">
+                      <span>
+                        模型调用：已用 {g.usage.modelCalls} / 上限 {g.budget.maxModelCalls}
+                      </span>
+                      <span>
+                        Token：已用 {g.usage.totalTokens} / 上限 {g.budget.maxTokens}
+                      </span>
+                      <span>
+                        成本：已用 {Number(g.usage.cost ?? 0).toFixed(2)} / 上限 {g.budget.maxCost}
+                      </span>
+                      <span>
+                        时长：已用 {Math.round(Number(g.usage.durationMs ?? 0) / 1000)}s / 上限 {g.budget.maxDurationSeconds}s
+                      </span>
+                    </div>
+                  )}
+                  {g.nextPlanAt && (
+                    <div className="mt-1 text-xs text-slate-400">下次规划：{formatDate(g.nextPlanAt)}</div>
                   )}
                   <div className="mt-2">
                     <VersionLine version={g.version} updatedAt={g.updatedAt} />
@@ -463,6 +525,9 @@ export function Interests() {
                     <StatusBadge status={it.state ?? it.status} />
                     {it.topicKey && <span className="font-mono text-xs text-slate-400">{it.topicKey}</span>}
                     <VersionLine version={it.version} />
+                  </div>
+                  <div className="mt-1 text-xs text-slate-400">
+                    下次复审：{formatDate(it.nextReviewAt)} · 上次探索：{formatDate(it.lastExploredAt)} · 已探索 {it.explorationCount ?? 0} 次
                   </div>
                 </div>
                 <div className="flex items-center gap-2">

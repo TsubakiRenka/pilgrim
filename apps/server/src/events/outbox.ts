@@ -1,6 +1,7 @@
 import type pg from 'pg';
 import { newId, isUuid } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
+import { now as clockNow } from '../lib/clock.js';
 import { eventEnvelopeSchema, type EventEnvelope } from '@companion/contracts';
 
 export interface AppendEventArgs {
@@ -37,7 +38,7 @@ function asUuid(v: string | null | undefined): string | null {
  */
 export async function appendEvent(client: TxClient, args: AppendEventArgs): Promise<string> {
   const eventId = newId();
-  const occurredAt = nowIso();
+  const occurredAt = nowIso(clockNow());
   const recordedAt = occurredAt;
   const partitionKey =
     args.partitionKey ??

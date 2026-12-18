@@ -13,6 +13,7 @@ interface Message {
   id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
+  meta?: Record<string, unknown>;
   createdAt?: string;
 }
 interface ActionProposalNotice {
@@ -83,6 +84,18 @@ export default function Chat() {
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
   }, [messages.data, streaming, pendingUser, proposals]);
+
+  // M6-5：打开会话即视为已读最新主动消息，刷新导航红点。
+  useEffect(() => {
+    if (!messages.data) return;
+    const latestIso = new Date().toISOString();
+    try {
+      window.localStorage.setItem('companion:proactive-seen', latestIso);
+    } catch {
+      /* 忽略隐私模式/配额异常 */
+    }
+    qc.invalidateQueries({ queryKey: ['proactive-latest'] });
+  }, [messages.data, conversationId, qc]);
 
   const createConv = useMutation({
     mutationFn: () => api.post<Conversation>('/conversations', { title: '新对话' }),
@@ -252,7 +265,12 @@ export default function Chat() {
           ) : (
             <>
               {items.map((m) => (
-                <MessageBubble key={m.id} role={m.role} content={m.content} />
+                <MessageBubble
+                  key={m.id}
+                  role={m.role}
+                  content={m.content}
+                  proactive={m.meta?.proactive === true}
+                />
               ))}
               {pendingUser && <MessageBubble role="user" content={pendingUser} />}
               {streaming && <MessageBubble role="assistant" content={streaming} streaming />}
@@ -330,10 +348,12 @@ function MessageBubble({
   role,
   content,
   streaming,
+  proactive,
 }: {
   role: string;
   content: string;
   streaming?: boolean;
+  proactive?: boolean;
 }) {
   const isUser = role === 'user';
   return (
@@ -345,6 +365,11 @@ function MessageBubble({
             : 'rounded-bl-sm bg-slate-100 text-slate-800'
         }`}
       >
+        {proactive && (
+          <div className="mb-1">
+            <Badge tone="violet">主动关心</Badge>
+          </div>
+        )}
         {content}
         {streaming && <span className="ml-0.5 inline-block animate-pulse">▍</span>}
       </div>

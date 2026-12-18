@@ -9,6 +9,8 @@ import { propagateDeletion } from '../privacy/deletion-service.js';
 import { runExport, cleanupExpiredExports } from '../privacy/export-service.js';
 import { applyActionFeedback } from '../domain/feedback-service.js';
 import { generateReflection } from '../domain/reflection-service.js';
+import { runInterestReview, runGoalPlan } from '../domain/planning-service.js';
+import { runProactiveMessage } from '../domain/proactive-service.js';
 import { enqueueJob } from './queue.js';
 import { writeAudit } from '../lib/audit.js';
 import { AppError } from '../lib/errors.js';
@@ -284,6 +286,55 @@ registerJobHandler('reflection.generate', async (job) => {
   if (res.status === 'skipped_consent') {
     logger.info('跳过反思生成：缺少模型同意', { jobId: job.id });
   }
+});
+
+/** M6-4：兴趣复审 → 待审批 Goal 提案（无效输出失败审计、不落库，推进退避）。 */
+registerJobHandler('interest.review', async (job) => {
+  const p = job.payload as unknown as { interestId?: string; correlationId?: string | null };
+  if (!p.interestId) throw new NonRetryableError('interest.review 缺少 interestId');
+  const correlationId = typeof p.correlationId === 'string' && isUuid(p.correlationId) ? p.correlationId : null;
+  const res = await runInterestReview(job.tenant_id, p.interestId, { jobId: job.id, correlationId });
+  logger.info('兴趣复审完成', {
+    jobId: job.id,
+    interestId: p.interestId,
+    status: res.status,
+    reasonCode: res.reasonCode ?? null,
+    goalIds: res.goalIds ?? [],
+  });
+});
+
+/** M6-3/M6-4：目标规划 → 预算检查 + Provider → proposeAction（不自动确认/执行）。 */
+registerJobHandler('goal.plan', async (job) => {
+  const p = job.payload as unknown as { goalId?: string; correlationId?: string | null };
+  if (!p.goalId) throw new NonRetryableError('goal.plan 缺少 goalId');
+  const correlationId = typeof p.correlationId === 'string' && isUuid(p.correlationId) ? p.correlationId : null;
+  const res = await runGoalPlan(job.tenant_id, p.goalId, { jobId: job.id, correlationId });
+  logger.info('目标规划完成', {
+    jobId: job.id,
+    goalId: p.goalId,
+    status: res.status,
+    reasonCode: res.reasonCode ?? null,
+    actionRequestId: res.actionRequestId ?? null,
+  });
+});
+
+/** M6-5：主动消息（执行时复检开关/静默/频控/关系/同意）。 */
+registerJobHandler('proactive.message', async (job) => {
+  const p = job.payload as unknown as { agentId?: string; userId?: string; correlationId?: string | null };
+  if (!p.agentId || !p.userId) throw new NonRetryableError('proactive.message 缺少 agentId/userId');
+  const correlationId = typeof p.correlationId === 'string' && isUuid(p.correlationId) ? p.correlationId : null;
+  const res = await runProactiveMessage(job.tenant_id, {
+    agentId: p.agentId,
+    userId: p.userId,
+    jobId: job.id,
+    correlationId,
+  });
+  logger.info('主动消息任务完成', {
+    jobId: job.id,
+    status: res.status,
+    reasonCode: res.reasonCode ?? null,
+    messageId: res.messageId ?? null,
+  });
 });
 
 // ---------------- 事件消费者（FIX-13：memory / identity / goal 相关） ----------------
