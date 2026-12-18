@@ -36,14 +36,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [query.data]);
 
   // 任意业务请求返回 401 时清理登录态。
-  // 注意：不能 qc.clear()——移除正被 AuthProvider 观察的 ['me'] 查询会立刻触发重新请求，
-  // 若会话确实失效会形成 401 → clear → refetch → 401 的死循环。
+  // F-13：彻底清空查询缓存以防旧伙伴数据闪烁；随后立即把 ['me'] 置为 null（保留该查询缓存项且 staleTime 内不重取），
+  // 避免移除正被 AuthProvider 观察的 ['me'] 查询导致 401 → clear → refetch → 401 死循环。
   useEffect(() => {
     const onUnauth = () => {
       setCsrfToken(null);
       setActiveAgentId(null);
+      void qc.cancelQueries();
+      qc.clear();
       qc.setQueryData(['me'], null);
-      qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'me' });
     };
     window.addEventListener('companion:unauthorized', onUnauth);
     return () => window.removeEventListener('companion:unauthorized', onUnauth);

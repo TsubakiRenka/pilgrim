@@ -9,8 +9,9 @@ import type {
   MemoryCardSection,
   PersonaCardDTO,
 } from '@companion/contracts';
-import { api, ApiError, setActiveAgentId } from '../api/client';
+import { api, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
+import { activatePartnerAndRefresh } from '../partners/partner-actions';
 import {
   Badge,
   Button,
@@ -66,16 +67,7 @@ const CLARITY_META: Record<string, { label: string; tone: 'green' | 'blue' | 'am
   forgotten: { label: '已遗忘', tone: 'gray' },
 };
 
-async function activateAndRefresh(
-  id: string,
-  qc: ReturnType<typeof useQueryClient>,
-  refresh: () => Promise<unknown>,
-) {
-  await api.post(`/agents/${id}/activate`, {});
-  setActiveAgentId(id);
-  await refresh();
-  await qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'me' });
-}
+const activateAndRefresh = activatePartnerAndRefresh;
 
 function CreateAgentForm({
   onCreated,
@@ -240,7 +232,15 @@ function CreateAgentForm({
   );
 }
 
-function PersonaTab({ detail, onChanged }: { detail: AgentDetailDTO; onChanged: () => Promise<void> }) {
+function PersonaTab({
+  detail,
+  onChanged,
+  readOnly = false,
+}: {
+  detail: AgentDetailDTO;
+  onChanged: () => Promise<void>;
+  readOnly?: boolean;
+}) {
   const persona = detail.persona;
   const [name, setName] = useState(persona.name);
   const [avatarUrl, setAvatarUrl] = useState(persona.avatarUrl ?? '');
@@ -260,6 +260,13 @@ function PersonaTab({ detail, onChanged }: { detail: AgentDetailDTO; onChanged: 
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const qc = useQueryClient();
+
+  // F-13：保存成功提示自动消失，不长期残留。
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   useEffect(() => {
     setName(persona.name);
@@ -290,6 +297,7 @@ function PersonaTab({ detail, onChanged }: { detail: AgentDetailDTO; onChanged: 
   };
 
   const save = async () => {
+    if (readOnly) return;
     setError(null);
     setNotice(null);
     setBusy(true);
@@ -327,6 +335,7 @@ function PersonaTab({ detail, onChanged }: { detail: AgentDetailDTO; onChanged: 
   };
 
   const rollback = async (toVersion: number) => {
+    if (readOnly) return;
     if (!window.confirm(`确认回滚到 v${toVersion}？将生成一个新版本并保留历史。`)) return;
     setError(null);
     setNotice(null);
@@ -365,63 +374,69 @@ function PersonaTab({ detail, onChanged }: { detail: AgentDetailDTO; onChanged: 
         <span>· 修改将生成新版本，不覆盖历史</span>
       </div>
 
+      {readOnly && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          人设卡为只读状态：请先到「归档与删除」恢复该伙伴后再编辑。
+        </div>
+      )}
       <div className="grid gap-3 md:grid-cols-2">
         <Field label="名称">
-          <Input value={name} onChange={(e) => setName(e.target.value)} />
+          <Input value={name} onChange={(e) => setName(e.target.value)} disabled={readOnly} />
         </Field>
         <Field label="头像 URL">
-          <Input value={avatarUrl} onChange={(e) => setAvatarUrl(e.target.value)} />
+          <Input value={avatarUrl} onChange={(e) => setAvatarUrl(e.target.value)} disabled={readOnly} />
         </Field>
         <Field label="一句话签名">
-          <Input value={tagline} onChange={(e) => setTagline(e.target.value)} />
+          <Input value={tagline} onChange={(e) => setTagline(e.target.value)} disabled={readOnly} />
         </Field>
         <Field label="角色背景">
-          <Textarea value={background} onChange={(e) => setBackground(e.target.value)} />
+          <Textarea value={background} onChange={(e) => setBackground(e.target.value)} disabled={readOnly} />
         </Field>
       </div>
 
       <div className="grid gap-3 md:grid-cols-3">
         <Field label="核心价值观（每行/逗号分隔）">
-          <Textarea value={coreValues} onChange={(e) => setCoreValues(e.target.value)} />
+          <Textarea value={coreValues} onChange={(e) => setCoreValues(e.target.value)} disabled={readOnly} />
         </Field>
         <Field label="性格特征（每行/逗号分隔）">
-          <Textarea value={traits} onChange={(e) => setTraits(e.target.value)} />
+          <Textarea value={traits} onChange={(e) => setTraits(e.target.value)} disabled={readOnly} />
         </Field>
         <Field label="自我概念（每行/逗号分隔）">
-          <Textarea value={selfConcept} onChange={(e) => setSelfConcept(e.target.value)} />
+          <Textarea value={selfConcept} onChange={(e) => setSelfConcept(e.target.value)} disabled={readOnly} />
         </Field>
       </div>
 
       <div className="grid gap-3 md:grid-cols-3">
         <Field label="语气 tone">
-          <Input value={tone} onChange={(e) => setStyle('tone', e.target.value)} />
+          <Input value={tone} onChange={(e) => setStyle('tone', e.target.value)} disabled={readOnly} />
         </Field>
         <Field label="节奏 pace">
-          <Input value={pace} onChange={(e) => setStyle('pace', e.target.value)} />
+          <Input value={pace} onChange={(e) => setStyle('pace', e.target.value)} disabled={readOnly} />
         </Field>
         <Field label="幽默 humor">
-          <Input value={humor} onChange={(e) => setStyle('humor', e.target.value)} />
+          <Input value={humor} onChange={(e) => setStyle('humor', e.target.value)} disabled={readOnly} />
         </Field>
         <Field label="主动性 initiative">
-          <Input value={initiative} onChange={(e) => setStyle('initiative', e.target.value)} />
+          <Input value={initiative} onChange={(e) => setStyle('initiative', e.target.value)} disabled={readOnly} />
         </Field>
         <Field label="句子长度 sentenceLength">
-          <Input value={sentenceLength} onChange={(e) => setStyle('sentenceLength', e.target.value)} />
+          <Input value={sentenceLength} onChange={(e) => setStyle('sentenceLength', e.target.value)} disabled={readOnly} />
         </Field>
         <Field label="其他说话习惯 notes">
-          <Input value={notes} onChange={(e) => setStyle('notes', e.target.value)} />
+          <Input value={notes} onChange={(e) => setStyle('notes', e.target.value)} disabled={readOnly} />
         </Field>
       </div>
 
       <div className="grid gap-3 md:grid-cols-2">
         <Field label="边界与雷区（每行一条）">
-          <Textarea value={boundaries} onChange={(e) => setBoundaries(e.target.value)} />
+          <Textarea value={boundaries} onChange={(e) => setBoundaries(e.target.value)} disabled={readOnly} />
         </Field>
         <Field label="场景语气（每行 场景: 语气）">
           <Textarea
             value={sceneText}
             onChange={(e) => setSceneText(e.target.value)}
             placeholder="web: 轻松自然"
+            disabled={readOnly}
           />
         </Field>
       </div>
@@ -436,7 +451,7 @@ function PersonaTab({ detail, onChanged }: { detail: AgentDetailDTO; onChanged: 
       </div>
 
       <div className="flex flex-wrap gap-2">
-        <Button onClick={save} loading={busy}>
+        <Button onClick={save} loading={busy} disabled={readOnly}>
           保存人设卡（生成 v{persona.version + 1}）
         </Button>
       </div>
@@ -461,7 +476,7 @@ function PersonaTab({ detail, onChanged }: { detail: AgentDetailDTO; onChanged: 
                   </span>
                 </div>
                 {v.version !== persona.version && (
-                  <Button variant="secondary" onClick={() => rollback(v.version)}>
+                  <Button variant="secondary" onClick={() => rollback(v.version)} disabled={readOnly}>
                     回滚到此版本
                   </Button>
                 )}
@@ -480,29 +495,37 @@ function MemoryItemCard({
   agentId,
   item,
   onChanged,
+  readOnly = false,
 }: {
   agentId: string;
   item: MemoryCardItemDTO;
   onChanged: () => Promise<void>;
+  readOnly?: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   const [content, setContent] = useState(item.content);
   const [error, setError] = useState<unknown>(null);
+  const [saving, setSaving] = useState(false);
   const clarity = CLARITY_META[item.clarity] ?? { label: item.clarity, tone: 'gray' as const };
 
   useEffect(() => setContent(item.content), [item.content]);
 
-  const patch = async (body: Record<string, unknown>) => {
+  /** F-13：返回是否成功，失败时调用方保持编辑态并显示错误。 */
+  const patch = async (body: Record<string, unknown>): Promise<boolean> => {
+    if (readOnly) return false;
     setError(null);
     try {
       await api.patch(`/agents/${agentId}/memory-card/${item.id}`, body);
       await onChanged();
+      return true;
     } catch (err) {
       setError(err);
+      return false;
     }
   };
 
   const remove = async () => {
+    if (readOnly) return;
     if (!window.confirm('确认删除这条记忆？删除将进入异步清除流程。')) return;
     setError(null);
     try {
@@ -521,10 +544,14 @@ function MemoryItemCard({
           <Textarea value={content} onChange={(e) => setContent(e.target.value)} />
           <div className="flex gap-2">
             <Button
+              loading={saving}
+              disabled={readOnly}
               onClick={async () => {
                 if (!content.trim()) return;
-                await patch({ content: content.trim(), expectedVersion: item.version });
-                setEditing(false);
+                setSaving(true);
+                const ok = await patch({ content: content.trim(), expectedVersion: item.version });
+                setSaving(false);
+                if (ok) setEditing(false);
               }}
             >
               保存修订
@@ -558,18 +585,18 @@ function MemoryItemCard({
       </div>
       {!editing && (
         <div className="flex flex-wrap gap-2">
-          <Button variant="secondary" onClick={() => patch({ pinned: !item.pinned, expectedVersion: item.version })}>
+          <Button variant="secondary" disabled={readOnly} onClick={() => patch({ pinned: !item.pinned, expectedVersion: item.version })}>
             {item.pinned ? '取消置顶' : '置顶'}
           </Button>
-          <Button variant="secondary" onClick={() => setEditing(true)}>
+          <Button variant="secondary" disabled={readOnly} onClick={() => setEditing(true)}>
             编辑
           </Button>
           {item.clarity !== 'vivid' && (
-            <Button variant="secondary" onClick={() => patch({ reset: true, expectedVersion: item.version })}>
+            <Button variant="secondary" disabled={readOnly} onClick={() => patch({ reset: true, expectedVersion: item.version })}>
               重置清晰度
             </Button>
           )}
-          <Button variant="danger" onClick={remove}>
+          <Button variant="danger" disabled={readOnly} onClick={remove}>
             删除
           </Button>
         </div>
@@ -578,7 +605,15 @@ function MemoryItemCard({
   );
 }
 
-function MemoryCardTab({ detail, onChanged }: { detail: AgentDetailDTO; onChanged: () => Promise<void> }) {
+function MemoryCardTab({
+  detail,
+  onChanged,
+  readOnly = false,
+}: {
+  detail: AgentDetailDTO;
+  onChanged: () => Promise<void>;
+  readOnly?: boolean;
+}) {
   const qc = useQueryClient();
   const [section, setSection] = useState<MemoryCardSection>('about_user');
   const [content, setContent] = useState('');
@@ -600,7 +635,7 @@ function MemoryCardTab({ detail, onChanged }: { detail: AgentDetailDTO; onChange
   };
 
   const add = async () => {
-    if (!content.trim()) return;
+    if (readOnly || !content.trim()) return;
     setError(null);
     setNotice(null);
     setBusy(true);
@@ -633,35 +668,41 @@ function MemoryCardTab({ detail, onChanged }: { detail: AgentDetailDTO; onChange
         </div>
       )}
 
-      <div className="grid gap-3 rounded-xl border border-slate-200 p-3 md:grid-cols-[180px_1fr_auto]">
-        <Field label="分区">
-          <Select value={section} onChange={(e) => setSection(e.target.value as MemoryCardSection)}>
-            {SECTION_ORDER.map((s) => (
-              <option key={s} value={s}>
-                {SECTION_META[s].label}
-              </option>
-            ))}
-          </Select>
-        </Field>
-        <Field label={`新增记忆（${SECTION_META[section].hint}）`}>
-          <Input
-            value={content}
-            onChange={(e) => setContent(e.target.value)}
-            placeholder="例如：我喜欢在深夜写代码"
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                void add();
-              }
-            }}
-          />
-        </Field>
-        <div className="flex items-end">
-          <Button onClick={add} loading={busy} disabled={!content.trim()}>
-            添加
-          </Button>
+      {readOnly ? (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+          记忆卡为只读状态：请先到「归档与删除」恢复该伙伴后再新增、编辑或删除记忆。
         </div>
-      </div>
+      ) : (
+        <div className="grid gap-3 rounded-xl border border-slate-200 p-3 md:grid-cols-[180px_1fr_auto]">
+          <Field label="分区">
+            <Select value={section} onChange={(e) => setSection(e.target.value as MemoryCardSection)}>
+              {SECTION_ORDER.map((s) => (
+                <option key={s} value={s}>
+                  {SECTION_META[s].label}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field label={`新增记忆（${SECTION_META[section].hint}）`}>
+            <Input
+              value={content}
+              onChange={(e) => setContent(e.target.value)}
+              placeholder="例如：我喜欢在深夜写代码"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void add();
+                }
+              }}
+            />
+          </Field>
+          <div className="flex items-end">
+            <Button onClick={add} loading={busy} disabled={!content.trim() || readOnly}>
+              添加
+            </Button>
+          </div>
+        </div>
+      )}
 
       {card.isLoading ? (
         <Spinner text="加载记忆卡…" />
@@ -677,6 +718,9 @@ function MemoryCardTab({ detail, onChanged }: { detail: AgentDetailDTO; onChange
             <span>待确认候选 {data?.counts.pending ?? 0}</span>
             <span>已遗忘 {data?.counts.forgotten ?? 0}</span>
             <span>约 {data?.totalTokenEstimate ?? 0} tokens</span>
+            <span>
+              最近衰减维护：{data?.lastDecayAt ? formatDate(data.lastDecayAt) : '尚未运行'}
+            </span>
           </div>
           {SECTION_ORDER.map((sec) => {
             const items = groups[sec] ?? [];
@@ -698,6 +742,7 @@ function MemoryCardTab({ detail, onChanged }: { detail: AgentDetailDTO; onChange
                       agentId={detail.id}
                       item={item}
                       onChanged={refreshAll}
+                      readOnly={readOnly}
                     />
                   ))
                 )}
@@ -832,6 +877,7 @@ export default function Partners() {
   const [tab, setTab] = useState<'persona' | 'memory' | 'settings'>('persona');
   const [createOpen, setCreateOpen] = useState(false);
   const [switchError, setSwitchError] = useState<unknown>(null);
+  const [chatBusy, setChatBusy] = useState(false);
 
   const agents = useQuery({
     queryKey: ['agents'],
@@ -874,6 +920,30 @@ export default function Partners() {
     await qc.invalidateQueries({ queryKey: ['agent-detail', selectedId] });
     await qc.invalidateQueries({ queryKey: ['agents'] });
     await refresh();
+  };
+
+  // F-03：所选伙伴不是当前伙伴时，先激活并刷新 /auth/me 与缓存，成功后才进入聊天；失败留在本页显示错误。
+  const goChat = async () => {
+    if (!detailData || chatBusy) return;
+    if (detailData.isArchived) {
+      setSwitchError(new Error('该伙伴已归档，请先恢复后再聊天'));
+      return;
+    }
+    setSwitchError(null);
+    if (detailData.isActive) {
+      navigate('/chat');
+      return;
+    }
+    setChatBusy(true);
+    try {
+      await activateAndRefresh(detailData.id, qc, refresh);
+      setSelectedId(detailData.id);
+      navigate('/chat');
+    } catch (err) {
+      setSwitchError(err);
+    } finally {
+      setChatBusy(false);
+    }
   };
 
   const onboardingMode = items.length === 0;
@@ -1010,8 +1080,14 @@ export default function Partners() {
                     <div className="text-xs text-slate-500">{detailData.tagline || '还没有签名'}</div>
                   </div>
                 </div>
-                <Button className="bg-indigo-600" onClick={() => navigate('/chat')}>
-                  去和 TA 聊天
+                <Button
+                  className="bg-indigo-600"
+                  onClick={goChat}
+                  loading={chatBusy}
+                  disabled={detailData.isArchived || chatBusy}
+                  title={detailData.isArchived ? '已归档的伙伴需恢复后才能聊天' : undefined}
+                >
+                  {detailData.isArchived ? '已归档' : chatBusy ? '正在切换…' : detailData.isActive ? '去和 TA 聊天' : '切换并去聊天'}
                 </Button>
               </div>
 
@@ -1045,10 +1121,10 @@ export default function Partners() {
               )}
 
               {tab === 'persona' && (
-                <PersonaTab detail={detailData} onChanged={refreshDetail} />
+                <PersonaTab detail={detailData} onChanged={refreshDetail} readOnly={detailData.isArchived} />
               )}
               {tab === 'memory' && (
-                <MemoryCardTab detail={detailData} onChanged={refreshDetail} />
+                <MemoryCardTab detail={detailData} onChanged={refreshDetail} readOnly={detailData.isArchived} />
               )}
               {tab === 'settings' && <DangerTab detail={detailData} />}
             </Card>

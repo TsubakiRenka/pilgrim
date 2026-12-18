@@ -107,3 +107,6 @@ export class LoginRateLimiter {
 
 export const loginRateLimiter = new LoginRateLimiter();
 export const setupRateLimiter = new LoginRateLimiter(5, 10 * 60_000);
+/** F-11：合作伙伴写入限流（按 tenant:user + IP；类名复用登录限流器的固定窗口计数）。 */
+export const partnerCreateRateLimiter = new LoginRateLimiter(10, 60_000);
+export const memoryCardRateLimiter = new LoginRateLimiter(60, 60_000);

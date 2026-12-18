@@ -9,6 +9,7 @@ import { applyActionFeedback } from '../domain/feedback-service.js';
 import { generateReflection } from '../domain/reflection-service.js';
 import { runInterestReview, runGoalPlan } from '../domain/planning-service.js';
 import { runProactiveMessage } from '../domain/proactive-service.js';
+import { runMemoryDecayIfDue } from '../domain/memory-decay-service.js';
 import { enqueueJob } from './queue.js';
 import { writeAudit } from '../lib/audit.js';
 import { AppError } from '../lib/errors.js';
@@ -345,6 +346,29 @@ registerJobHandler('proactive.message', async (job) => {
     status: res.status,
     reasonCode: res.reasonCode ?? null,
     messageId: res.messageId ?? null,
+  });
+});
+
+/** F-08：每日记忆衰减维护任务（幂等键含本地日期；按传入 now 支持 Fake Clock 测试）。 */
+registerJobHandler('memory.decay.daily', async (job) => {
+  const p = job.payload as unknown as { agentId?: string; userId?: string; now?: string };
+  if (!p.agentId || !p.userId) {
+    throw new NonRetryableError('memory.decay.daily 缺少 agentId/userId');
+  }
+  const parsedNow = typeof p.now === 'string' ? new Date(p.now) : null;
+  const now = parsedNow && !Number.isNaN(parsedNow.getTime()) ? parsedNow : undefined;
+  const res = await runMemoryDecayIfDue(job.tenant_id, p.agentId, p.userId, {
+    now,
+    trigger: 'job',
+    correlationId: null,
+  });
+  logger.info('每日记忆衰减任务完成', {
+    jobId: job.id,
+    agentId: p.agentId,
+    userId: p.userId,
+    ran: res.ran,
+    changed: res.changed,
+    date: res.date,
   });
 });
 

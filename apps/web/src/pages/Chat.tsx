@@ -61,11 +61,11 @@ export default function Chat() {
     if (me && !agentId) navigate('/partners?onboarding=1', { replace: true });
   }, [me, agentId, navigate]);
 
-  // 单伙伴单对话：GET /conversation 不存在时按需创建，并返回最近消息。
+  // 单伙伴单对话（F-12：使用设计对齐的嵌套路径 /api/agents/:agentId/conversation）。
   const convQuery = useQuery({
     queryKey: ['conversation', agentId],
     enabled: !!agentId,
-    queryFn: () => api.get<ConversationPayload>('/conversation'),
+    queryFn: () => api.get<ConversationPayload>(`/agents/${agentId}/conversation`),
   });
 
   const conversationId = convQuery.data?.conversation?.id ?? null;
@@ -126,7 +126,7 @@ export default function Chat() {
     setBusy(true);
     try {
       const finalData = await postSse(
-        `/conversations/${conversationId}/messages`,
+        `/agents/${agentId}/conversation/messages`,
         { content, clientMessageId: cmid },
         {
           onEvent: (event, data) => {
@@ -176,7 +176,7 @@ export default function Chat() {
     if (!conversationId || !busy || stopping) return;
     setStopping(true);
     try {
-      await api.post(`/conversations/${conversationId}/stop`);
+      await api.post(`/agents/${agentId}/conversation/stop`);
     } catch (err) {
       setSendError(err instanceof Error ? err.message : '停止生成失败');
       setStopping(false);

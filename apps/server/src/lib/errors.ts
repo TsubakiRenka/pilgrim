@@ -36,6 +36,7 @@ const STATUS_BY_CODE: Record<ErrorCode, number> = {
   AGENT_ARCHIVED: 409,
   AGENT_BOUND_TO_CHANNEL: 409,
   MEMORY_NOT_EDITABLE: 409,
+  MEMORY_DUPLICATE: 409,
 };
 
 export interface AppErrorOptions {

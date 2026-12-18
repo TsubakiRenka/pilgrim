@@ -7,12 +7,37 @@ import { query } from '../db/pool.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** 解析显式伙伴上下文（X-Agent-Id 头或 ?agentId=），并校验同租户/可用；未指定则沿用会话默认伙伴。 */
+/**
+ * 解析显式伙伴上下文，优先级：路径参数 /agents/:id/* > X-Agent-Id 请求头 > ?agentId=。
+ * - 所有来源都校验同租户、未删除；
+ * - 请求头/查询来源若指向归档伙伴直接 AGENT_ARCHIVED；路径来源交给路由服务校验
+ *   （归档伙伴仍需支持只读详情/人设/记忆卡与恢复/删除，会话嵌套路径单独拒绝归档）。
+ */
 async function applyAgentOverride(req: FastifyRequest, principal: AuthPrincipal): Promise<void> {
   const header = req.headers['x-agent-id'];
   const q = (req.query ?? {}) as { agentId?: string };
-  const raw = (typeof header === 'string' && header.trim()) || (typeof q.agentId === 'string' && q.agentId.trim()) || '';
-  if (!raw) return;
+  const rawUrl = String(req.raw?.url ?? req.url ?? '');
+  const pathOnly = rawUrl.split('?')[0] ?? '';
+  const pathMatch = /(?:^|\/)agents\/([^/]+)(?:\/|$)/.exec(pathOnly);
+  let fromPath = '';
+  if (pathMatch?.[1]) {
+    try {
+      fromPath = decodeURIComponent(pathMatch[1]);
+    } catch {
+      fromPath = pathMatch[1];
+    }
+  }
+  const headerRaw = typeof header === 'string' ? header.trim() : '';
+  const queryRaw = typeof q.agentId === 'string' ? q.agentId.trim() : '';
+  const source: 'path' | 'header' | 'query' | null = fromPath
+    ? 'path'
+    : headerRaw
+      ? 'header'
+      : queryRaw
+        ? 'query'
+        : null;
+  const raw = fromPath || headerRaw || queryRaw;
+  if (!source || !raw) return;
   if (!UUID_RE.test(raw)) throw new AppError('AGENT_NOT_FOUND', '指定的伙伴不存在');
   const { rows } = await query<{ id: string; archived_at: Date | null; deleted_at: Date | null }>(
     `SELECT id, archived_at, deleted_at FROM agents WHERE id=$1 AND tenant_id=$2`,
@@ -20,7 +45,10 @@ async function applyAgentOverride(req: FastifyRequest, principal: AuthPrincipal)
   );
   const row = rows[0];
   if (!row || row.deleted_at) throw new AppError('AGENT_NOT_FOUND', '指定的伙伴不存在');
-  if (row.archived_at) throw new AppError('AGENT_ARCHIVED', '指定的伙伴已归档，请先恢复或切换其他伙伴');
+  const isConversationPath = /\/conversation(?:\/|$)/.test(pathOnly);
+  if (row.archived_at && (source !== 'path' || isConversationPath)) {
+    throw new AppError('AGENT_ARCHIVED', '指定的伙伴已归档，请先恢复或切换其他伙伴');
+  }
   principal.agentId = row.id;
 }
 

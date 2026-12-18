@@ -18,6 +18,7 @@ import {
 } from '../lib/time.js';
 import { computeProactiveWindow } from './proactive-service.js';
 import { query as poolQuery } from '../db/pool.js';
+import { memoryDecaySchedule } from './memory-decay-service.js';
 
 export type DbExecutor = pg.Pool | pg.PoolClient;
 
@@ -25,6 +26,7 @@ export interface SchedulerScanResult {
   dueInterests: number;
   dueGoals: number;
   proactiveCandidates: number;
+  memoryDecayCandidates: number;
   enqueued: number;
 }
 
@@ -66,7 +68,13 @@ export async function scanSchedulesForTenant(
   tenantId: string,
   now: Date,
 ): Promise<SchedulerScanResult> {
-  const result: SchedulerScanResult = { dueInterests: 0, dueGoals: 0, proactiveCandidates: 0, enqueued: 0 };
+  const result: SchedulerScanResult = {
+    dueInterests: 0,
+    dueGoals: 0,
+    proactiveCandidates: 0,
+    memoryDecayCandidates: 0,
+    enqueued: 0,
+  };
 
   // 1) 到期兴趣（关系已结束/归档不再入队）。
   const interests = await db.query<{ id: string; next_review_at: Date }>(
@@ -173,6 +181,44 @@ export async function scanSchedulesForTenant(
       });
       if (ok) result.enqueued += 1;
     }
+  }
+
+  // 4) 每日记忆衰减维护 Job：按 (tenant, agent, user) 与用户时区（默认 03:00，settings.memoryDecayHour）
+  //    扫描仍有未遗忘记忆的活跃伙伴；幂等键含本地日期，同日重复 tick 不会重复入队。
+  const decayPairs = await db.query<{
+    agent_id: string;
+    user_id: string;
+    settings: Record<string, unknown> | null;
+  }>(
+    `SELECT DISTINCT m.agent_id, m.user_id, COALESCE(p.settings, '{}'::jsonb) AS settings
+     FROM memory_records m
+     JOIN agents a ON a.id=m.agent_id AND a.tenant_id=m.tenant_id
+       AND a.archived_at IS NULL AND a.deleted_at IS NULL
+     JOIN users u ON u.id=m.user_id AND u.tenant_id=m.tenant_id AND u.disabled_at IS NULL
+     LEFT JOIN user_agent_preferences p ON p.tenant_id=m.tenant_id AND p.user_id=m.user_id
+     WHERE m.tenant_id=$1 AND m.user_id IS NOT NULL AND m.deleted_at IS NULL
+       AND m.status IN ('active','validated','conflicted','candidate')
+       AND m.clarity <> 'forgotten'
+     ORDER BY m.agent_id, m.user_id
+     LIMIT 500`,
+    [tenantId],
+  );
+  for (const p of decayPairs.rows) {
+    const settings = (p.settings ?? {}) as Record<string, unknown>;
+    const sched = memoryDecaySchedule(settings, now);
+    if (!sched.due) continue;
+    if (settings[`memoryDecayDate:${p.agent_id}`] === sched.date) continue;
+    result.memoryDecayCandidates += 1;
+    const ok = await enqueueJob(db, {
+      tenantId,
+      jobType: 'memory.decay.daily',
+      idempotencyKey: `memory.decay.daily:${p.agent_id}:${p.user_id}:${sched.date}`,
+      payload: { agentId: p.agent_id, userId: p.user_id, now: now.toISOString() },
+      aggregateId: p.agent_id,
+      partitionKey: `memory-decay:${p.agent_id}:${p.user_id}`,
+      availableAt: now,
+    });
+    if (ok) result.enqueued += 1;
   }
 
   await db.query(

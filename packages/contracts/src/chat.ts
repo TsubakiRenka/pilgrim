@@ -29,6 +29,41 @@ export type SendMessageRequest = z.infer<typeof sendMessageSchema>;
 export type ConversationDTO = z.infer<typeof conversationDTO>;
 export type MessageDTO = z.infer<typeof messageDTO>;
 
+/** ContextPackage 结构化元信息（F-07：记录当时注入的人格快照 id 与版本，旧包字段可选兼容）。 */
+export const contextPackageMetaSchema = z
+  .object({
+    conversationId: z.string().uuid().optional(),
+    taskType: z.string().optional(),
+    tokenBudget: z.number().int().positive().optional(),
+    totalTokenEstimate: z.number().int().nonnegative().optional(),
+    identitySnapshotRef: z.string().optional(),
+    identityVersion: z.number().int().positive().optional(),
+    selectedMemoryRefs: z.array(z.string()).default([]),
+    selectedGoalRefs: z.array(z.string()).default([]),
+    provenanceRefs: z.array(z.string()).default([]),
+  })
+  .passthrough();
+
+export const contextPackageSchema = z.object({
+  meta: contextPackageMetaSchema,
+  sections: z.array(
+    z.object({
+      name: z.string(),
+      tokenEstimate: z.number().int().nonnegative(),
+      budget: z.number().int().nonnegative(),
+    }),
+  ),
+  totalTokenEstimate: z.number().int().nonnegative(),
+  selectedMemoryRefs: z.array(z.string()),
+  selectedGoalRefs: z.array(z.string()),
+  identitySnapshotRef: z.string().optional(),
+  identityVersion: z.number().int().positive().optional(),
+  policyVersion: z.string(),
+});
+
+export type ContextPackageMetaDTO = z.infer<typeof contextPackageMetaSchema>;
+export type ContextPackageDTO = z.infer<typeof contextPackageSchema>;
+
 /** SSE 事件名（文档 11.3）。 */
 export const CHAT_SSE_EVENTS = [
   'message.created',

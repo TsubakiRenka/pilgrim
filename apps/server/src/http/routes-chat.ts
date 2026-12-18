@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createConversationSchema, sendMessageSchema } from '@companion/contracts';
 import { parse } from './validate.js';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
@@ -39,6 +39,20 @@ function unregisterController(conversationId: string, controller: AbortControlle
 /** A2：该会话当前是否有正在生成的流式请求（单进程内存表；多实例时由数据库唯一索引兜底）。 */
 export function isConversationGenerating(conversationId: string): boolean {
   return (activeGenerations.get(conversationId)?.size ?? 0) > 0;
+}
+
+function stopConversationGeneration(id: string): { ok: true; stopped: number } {
+  const set = activeGenerations.get(id);
+  let stopped = 0;
+  if (set) {
+    for (const controller of [...set]) {
+      if (!controller.signal.aborted) {
+        controller.abort('client_stop');
+        stopped++;
+      }
+    }
+  }
+  return { ok: true, stopped };
 }
 
 export default async function chatRoutes(app: FastifyInstance): Promise<void> {
@@ -123,23 +137,66 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     const auth = req.auth!;
     const { id } = req.params as { id: string };
     await getConversation(auth.tenantId, agentOf(req), auth.userId, id);
-    const set = activeGenerations.get(id);
-    let stopped = 0;
-    if (set) {
-      for (const controller of [...set]) {
-        if (!controller.signal.aborted) {
-          controller.abort('client_stop');
-          stopped++;
-        }
-      }
-    }
-    return { ok: true, stopped };
+    return stopConversationGeneration(id);
   });
 
-  // SSE 流式消息（文档 11.3）。
-  app.post('/conversations/:id/messages', async (req, reply) => {
+  // ---- F-12：设计对齐的嵌套路径 /api/agents/:agentId/conversation/*（路径 agentId 优先于 X-Agent-Id）----
+  app.get('/agents/:agentId/conversation', async (req) => {
     const auth = req.auth!;
-    const { id: conversationId } = req.params as { id: string };
+    const agentId = agentOf(req);
+    const conversation = await ensureCanonicalConversation(auth.tenantId, agentId, auth.userId);
+    const recent = await listMessages(auth.tenantId, agentId, auth.userId, String(conversation.id), {
+      limit: 100,
+    });
+    return { conversation, messages: recent.items, nextCursor: recent.nextCursor };
+  });
+
+  app.post('/agents/:agentId/conversation', async (req) => {
+    const auth = req.auth!;
+    const agentId = agentOf(req);
+    const body = parse(createConversationSchema, req.body ?? {});
+    return createConversation(auth.tenantId, agentId, auth.userId, body.title);
+  });
+
+  app.get('/agents/:agentId/conversation/messages', async (req) => {
+    const auth = req.auth!;
+    const agentId = agentOf(req);
+    const conversation = await ensureCanonicalConversation(auth.tenantId, agentId, auth.userId);
+    const q = (req.query ?? {}) as { limit?: string; cursor?: string };
+    return listMessages(auth.tenantId, agentId, auth.userId, String(conversation.id), {
+      limit: q.limit ? Number(q.limit) : 50,
+      cursor: q.cursor,
+    });
+  });
+
+  app.post('/agents/:agentId/conversation/stop', async (req) => {
+    const auth = req.auth!;
+    const agentId = agentOf(req);
+    const conversation = await ensureCanonicalConversation(auth.tenantId, agentId, auth.userId);
+    return stopConversationGeneration(String(conversation.id));
+  });
+
+  app.post('/agents/:agentId/conversation/delete', async (req, reply) => {
+    const auth = req.auth!;
+    const agentId = agentOf(req);
+    const conversation = await ensureCanonicalConversation(auth.tenantId, agentId, auth.userId);
+    const job = await requestDeletion(
+      auth.tenantId,
+      auth.userId,
+      { types: ['conversation'], ids: [String(conversation.id)] },
+      req.correlationId,
+    );
+    reply.status(202);
+    return job;
+  });
+
+  // SSE 流式消息（文档 11.3）；旧路径保留为过渡期别名。
+  const handleSendMessage = async (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    conversationId: string,
+  ) => {
+    const auth = req.auth!;
     const body = parse(sendMessageSchema, req.body);
     const agentId = agentOf(req);
 
@@ -397,5 +454,17 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       proposals: proposalsOut,
     });
     raw.end();
+  };
+
+  app.post('/conversations/:id/messages', async (req, reply) => {
+    const { id: conversationId } = req.params as { id: string };
+    return handleSendMessage(req, reply, conversationId);
+  });
+
+  app.post('/agents/:agentId/conversation/messages', async (req, reply) => {
+    const auth = req.auth!;
+    const agentId = agentOf(req);
+    const conversation = await ensureCanonicalConversation(auth.tenantId, agentId, auth.userId);
+    return handleSendMessage(req, reply, String(conversation.id));
   });
 }

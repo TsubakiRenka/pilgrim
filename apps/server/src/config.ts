@@ -27,6 +27,8 @@ const configSchema = z.object({
   SCHEDULER_TICK_SECONDS: z.coerce.number().positive().default(30),
   LOGIN_RATE_LIMIT: z.string().default('5/10m'),
   SETUP_RATE_LIMIT: z.string().default('5/10m'),
+  PARTNER_CREATE_RATE_LIMIT: z.string().default('10/1m'),
+  MEMORY_CARD_RATE_LIMIT: z.string().default('60/1m'),
   /** 可信反向代理的 IP/CIDR 列表（逗号分隔）；为空表示不信任 X-Forwarded-*。 */
   TRUSTED_PROXIES: z.string().default(''),
   POLICY_VERSION: z.string().default('policy-2026-12-19-v2'),

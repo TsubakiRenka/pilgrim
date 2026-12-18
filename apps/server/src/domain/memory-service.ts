@@ -148,12 +148,13 @@ export async function createUserMemory(
   return withTransaction(async (client) => {
     const dedupeKey = dedupeKeyOf(input.content);
     await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
-      `${tenantId}:${agentId}:${userId}:${dedupeKey}`,
+      `memory-card:${tenantId}:${agentId}:${userId}:${dedupeKey}`,
     ]);
     const existing = await client.query(
       `SELECT ${MEMORY_COLUMNS} FROM memory_records
        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND dedupe_key=$4
-         AND deleted_at IS NULL AND status <> 'tombstoned'
+         AND deleted_at IS NULL
+         AND status IN ('candidate','validated','active','conflicted')
        LIMIT 1`,
       [tenantId, agentId, userId, dedupeKey],
     );

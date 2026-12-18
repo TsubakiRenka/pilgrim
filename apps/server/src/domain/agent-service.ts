@@ -11,7 +11,7 @@ import { appendEvent } from '../events/outbox.js';
 import { writeAudit } from '../lib/audit.js';
 import { dedupeKeyOf } from './memory-service.js';
 import { DEFAULT_INVARIANTS, getPersonaCard } from './persona-service.js';
-import { requestDeletion } from '../privacy/deletion-service.js';
+import { requestDeletion, requestDeletionInTx } from '../privacy/deletion-service.js';
 
 export const MAX_AGENTS_PER_TENANT = 20;
 
@@ -181,6 +181,8 @@ export async function createAgent(
       [tenantId, input.name],
     );
     if (conflict.rows[0]) throw new AppError('AGENT_NAME_CONFLICT', '已存在同名伙伴，请换一个名称');
+    // 先判断创建前是否存在可用的当前伙伴（插入后再判断会把新伙伴自己当成当前）。
+    const effectiveBefore = await resolveActiveAgentId(client as unknown as LocalDb, tenantId, userId);
 
     const id = newId();
     const avatarUrl = input.avatarUrl?.trim() || null;
@@ -192,15 +194,16 @@ export async function createAgent(
     const snapshotId = newId();
     await client.query(
       `INSERT INTO identity_snapshots(
-         id, tenant_id, agent_id, version, display_name, tagline, background,
+         id, tenant_id, agent_id, version, display_name, avatar_url, tagline, background,
          core_values, personality_traits, self_concept, speaking_style, boundaries,
          scene_tones, invariants
-       ) VALUES ($1,$2,$3,1,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb)`,
+       ) VALUES ($1,$2,$3,1,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb)`,
       [
         snapshotId,
         tenantId,
         id,
         input.name,
+        avatarUrl,
         tagline,
         input.background ?? '',
         JSON.stringify(input.coreValues ?? []),
@@ -241,8 +244,7 @@ export async function createAgent(
     }
 
     // 只有当前没有可用默认伙伴时（例如创建第一个伙伴）才设为当前伙伴。
-    const effective = await resolveActiveAgentId(client as unknown as LocalDb, tenantId, userId);
-    if (!effective) {
+    if (!effectiveBefore) {
       await client.query(
         `INSERT INTO user_agent_preferences(tenant_id, user_id, active_agent_id, updated_at)
          VALUES ($1,$2,$3,now())
@@ -318,6 +320,7 @@ export async function updateAgent(
     const current = await client.query<{
       version: number;
       display_name: string;
+      avatar_url: string | null;
       tagline: string;
       background: string;
       core_values: unknown;
@@ -328,7 +331,7 @@ export async function updateAgent(
       scene_tones: unknown;
       invariants: unknown;
     }>(
-      `SELECT version, display_name, tagline, background, core_values, personality_traits,
+      `SELECT version, display_name, avatar_url, tagline, background, core_values, personality_traits,
               self_concept, speaking_style, boundaries, scene_tones, invariants
        FROM identity_snapshots WHERE tenant_id=$1 AND agent_id=$2 AND deleted_at IS NULL
        ORDER BY version DESC LIMIT 1 FOR UPDATE`,
@@ -359,23 +362,27 @@ export async function updateAgent(
       [agentId, tenantId, nextName, nextAvatar, nextTagline],
     );
 
+    const prevSnapshotAvatar = cur?.avatar_url ?? agent.avatar_url ?? null;
     const identityChanged =
-      nextName !== (cur?.display_name ?? agent.name) || nextTagline !== (cur?.tagline ?? agent.tagline ?? '');
+      nextName !== (cur?.display_name ?? agent.name) ||
+      nextTagline !== (cur?.tagline ?? agent.tagline ?? '') ||
+      (nextAvatar ?? null) !== (prevSnapshotAvatar ?? null);
     if (identityChanged) {
       const newVersion = currentVersion + 1;
       const snapshotId = newId();
       await client.query(
         `INSERT INTO identity_snapshots(
-           id, tenant_id, agent_id, version, display_name, tagline, background,
+           id, tenant_id, agent_id, version, display_name, avatar_url, tagline, background,
            core_values, personality_traits, self_concept, speaking_style, boundaries,
            scene_tones, invariants
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb)`,
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb,$15::jsonb)`,
         [
           snapshotId,
           tenantId,
           agentId,
           newVersion,
           nextName,
+          nextAvatar,
           nextTagline,
           cur?.background ?? '',
           JSON.stringify(asStringArray(cur?.core_values)),
@@ -576,7 +583,12 @@ export async function restoreAgent(
   return getAgentDetail(tenantId, userId, agentId);
 }
 
-/** 删除伙伴：名称二次确认、渠道绑定保护、切换默认伙伴并入队隐私删除任务（覆盖该伙伴全部数据）。 */
+/**
+ * 删除伙伴（立即失效 + 原子提交）：
+ * - 同一事务内校验确认名与渠道绑定、迁移绑定、标记 deleted_at/archived_at、回退 active 偏好，
+ *   并创建删除任务/outbox/审计；任一步失败全部回滚，不会出现“绑定已迁移但伙伴还在”。
+ * - 提交后伙伴立即从列表/详情/聊天/解析中消失；worker 按目标 id 继续清理关联数据。
+ */
 export async function deleteAgent(
   tenantId: string,
   userId: string,
@@ -584,7 +596,7 @@ export async function deleteAgent(
   input: { confirmName: string; reassignTo?: string },
   correlationId?: string | null,
 ) {
-  const target = await withTransaction(async (client) => {
+  return withTransaction(async (client) => {
     const { rows } = await client.query<{ name: string; deleted_at: Date | null }>(
       `SELECT name, deleted_at FROM agents WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
       [agentId, tenantId],
@@ -617,11 +629,55 @@ export async function deleteAgent(
         [tenantId, agentId, input.reassignTo],
       );
     }
-    return agent;
+
+    // 立即失效：标记归档+软删（列表/详情/聊天/默认伙伴解析均过滤 deleted_at），并回退所有受影响用户的 active 偏好。
+    await client.query(
+      `UPDATE agents SET archived_at=COALESCE(archived_at, now()), deleted_at=COALESCE(deleted_at, now())
+       WHERE id=$1 AND tenant_id=$2`,
+      [agentId, tenantId],
+    );
+    await client.query(
+      `UPDATE user_agent_preferences
+       SET active_agent_id = (
+         SELECT a.id FROM agents a
+         WHERE a.tenant_id=$1 AND a.id<>$2 AND a.archived_at IS NULL AND a.deleted_at IS NULL
+         ORDER BY a.created_at ASC, a.id ASC LIMIT 1
+       ), updated_at=now()
+       WHERE tenant_id=$1 AND active_agent_id=$2`,
+      [tenantId, agentId],
+    );
+    await appendEvent(client, {
+      tenantId,
+      agentId,
+      userId,
+      correlationId: correlationId ?? null,
+      eventType: 'agent.deletion_requested',
+      aggregateType: 'agent',
+      aggregateId: agentId,
+      aggregateVersion: 1,
+      idempotencyKey: `agent-deletion-requested:${agentId}`,
+      payload: { deletedBy: userId, reassignTo: input.reassignTo ?? null },
+    });
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'user',
+      actorId: userId,
+      action: 'agent.delete_requested',
+      targetType: 'agent',
+      targetId: agentId,
+      outcome: 'success',
+      correlationId: correlationId ?? null,
+      metadata: { reassignTo: input.reassignTo ?? null },
+    });
+
+    return requestDeletionInTx(
+      client,
+      tenantId,
+      userId,
+      { types: ['agent'], ids: [agentId] },
+      correlationId ?? undefined,
+    );
   });
-  void target;
-  const job = await requestDeletion(tenantId, userId, { types: ['agent'], ids: [agentId] }, correlationId ?? undefined);
-  return job;
 }
 
 export { requestDeletion };

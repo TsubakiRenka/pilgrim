@@ -1,3 +1,4 @@
+import type pg from 'pg';
 import { query, withTransaction } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { camelRows, camelRow } from '../lib/mapper.js';
@@ -31,35 +32,45 @@ function isUniqueViolation(err: unknown): boolean {
   return !!err && typeof err === 'object' && (err as { code?: string }).code === '23505';
 }
 
+const CANONICAL_WHERE = `tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL
+  AND merged_into_id IS NULL`;
+
 /**
- * 单对话：按需创建并返回该 (tenant, agent, user) 的唯一规范会话。
- * 使用事务级 advisory lock + 部分唯一索引兜底并发。
+ * 事务内版本：主动消息与聊天共用同一入口与 advisory lock。
+ * 唯一冲突兜底使用 SAVEPOINT，避免在已中止事务里继续查询。
  */
-export async function ensureCanonicalConversation(
+export async function ensureCanonicalConversationInTx(
+  client: pg.PoolClient,
   tenantId: string,
   agentId: string,
   userId: string,
   title = '我们的对话',
 ) {
-  return withTransaction(async (client) => {
-    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
-      `single-conversation:${tenantId}:${agentId}:${userId}`,
-    ]);
-    const existing = await client.query(
+  await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+    `single-conversation:${tenantId}:${agentId}:${userId}`,
+  ]);
+  const findCanonical = async () => {
+    const r = await client.query(
       `SELECT ${CONV_COLUMNS} FROM conversations
-       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL
-         AND merged_into_id IS NULL
+       WHERE ${CANONICAL_WHERE}
        ORDER BY created_at ASC, id ASC LIMIT 1`,
       [tenantId, agentId, userId],
     );
-    if (existing.rows[0]) return camelRow(existing.rows[0]);
+    return r.rows[0] ? camelRow(r.rows[0]) : null;
+  };
+  const existing = await findCanonical();
+  if (existing) return existing;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
     const id = newId();
+    await client.query('SAVEPOINT canonical_conv_insert');
     try {
       const inserted = await client.query(
         `INSERT INTO conversations(id, tenant_id, agent_id, user_id, title)
          VALUES ($1,$2,$3,$4,$5) RETURNING ${CONV_COLUMNS}`,
         [id, tenantId, agentId, userId, title],
       );
+      await client.query('RELEASE SAVEPOINT canonical_conv_insert');
       await appendEvent(client, {
         tenantId,
         agentId,
@@ -73,18 +84,26 @@ export async function ensureCanonicalConversation(
       });
       return camelRow(inserted.rows[0]!);
     } catch (err) {
+      await client.query('ROLLBACK TO SAVEPOINT canonical_conv_insert');
+      await client.query('RELEASE SAVEPOINT canonical_conv_insert');
       if (!isUniqueViolation(err)) throw err;
-      const again = await client.query(
-        `SELECT ${CONV_COLUMNS} FROM conversations
-         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL
-           AND merged_into_id IS NULL
-         ORDER BY created_at ASC LIMIT 1`,
-        [tenantId, agentId, userId],
-      );
-      if (again.rows[0]) return camelRow(again.rows[0]);
-      throw err;
+      const again = await findCanonical();
+      if (again) return again;
     }
-  });
+  }
+  throw AppError.conflict('VERSION_CONFLICT', '单对话创建冲突，请重试');
+}
+
+/** 单对话：按需创建并返回该 (tenant, agent, user) 的唯一规范会话。 */
+export async function ensureCanonicalConversation(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  title = '我们的对话',
+) {
+  return withTransaction((client) =>
+    ensureCanonicalConversationInTx(client, tenantId, agentId, userId, title),
+  );
 }
 
 export async function createConversation(

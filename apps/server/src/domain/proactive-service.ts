@@ -20,6 +20,7 @@ import {
 } from '../settings/proactive-service.js';
 import { preflightCapability, completeChat } from '../capabilities/gateway.js';
 import { AppError } from '../lib/errors.js';
+import { ensureCanonicalConversation } from './chat-service.js';
 import { buildProactiveMessages } from '../llm/prompts/proactive.js';
 import type { ProactiveSettings } from '@companion/contracts';
 
@@ -237,24 +238,9 @@ export async function runProactiveMessage(
     return fail('PROVIDER_UNAVAILABLE', err instanceof Error ? err.message : String(err));
   }
 
-  // 选取最近会话；没有则创建一个新会话（不主动发起外部副作用）。
-  let convRes = await query(
-    `SELECT id FROM conversations
-     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL
-     ORDER BY updated_at DESC LIMIT 1`,
-    [tenantId, agentId, userId],
-  );
-  let conversationId: string;
-  if (convRes.rows[0]) {
-    conversationId = String(convRes.rows[0].id);
-  } else {
-    conversationId = newId();
-    await query(
-      `INSERT INTO conversations(id, tenant_id, agent_id, user_id, title, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,'主动关心',$5,$5)`,
-      [conversationId, tenantId, agentId, userId, now],
-    );
-  }
+  // 选取或按需创建唯一规范会话（统一走 ensureCanonicalConversation，排除已合并旧会话）。
+  const canonical = await ensureCanonicalConversation(tenantId, agentId, userId, '主动关心');
+  const conversationId = String(canonical.id);
 
   const [goalsRes, interestsRes, recentRes] = await Promise.all([
     query(

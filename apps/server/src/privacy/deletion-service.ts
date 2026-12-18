@@ -52,50 +52,59 @@ export async function requestDeletion(
   scope: DeletionScopeInput,
   correlationId?: string,
 ): Promise<Record<string, unknown>> {
+  return withTransaction((client) => requestDeletionInTx(client, tenantId, userId, scope, correlationId));
+}
+
+/** 事务内创建删除任务（供 deleteAgent 与绑定迁移/伙伴立即失效原子提交）。 */
+export async function requestDeletionInTx(
+  client: pg.PoolClient,
+  tenantId: string,
+  userId: string,
+  scope: DeletionScopeInput,
+  correlationId?: string,
+): Promise<Record<string, unknown>> {
   const normalized = normalizeDeletionScope(scope);
-  return withTransaction(async (client) => {
-    const id = newId();
-    const { rows } = await client.query(
-      `INSERT INTO deletion_jobs(id, tenant_id, user_id, scope, status)
-       VALUES ($1,$2,$3,$4,'pending')
-       RETURNING id, status, scope, requested_at`,
-      [id, tenantId, userId, JSON.stringify({ types: normalized.types, ids: normalized.ids, all: normalized.bulk })],
-    );
-    await enqueueJob(client, {
-      tenantId,
-      jobType: 'deletion.propagate',
-      idempotencyKey: `deletion:${id}`,
-      payload: { deletionJobId: id },
-    });
-    await appendEvent(client, {
-      tenantId,
-      userId,
-      correlationId: correlationId ?? null,
-      eventType: 'privacy.deletion_requested',
-      aggregateType: 'deletion_job',
-      aggregateId: id,
-      aggregateVersion: 1,
-      idempotencyKey: `deletion-requested:${id}`,
-      payload: { types: normalized.types, bulk: normalized.bulk, idCount: normalized.ids.length },
-    });
-    await writeAudit(client, {
-      tenantId,
-      actorType: 'user',
-      actorId: userId,
-      action: 'privacy.deletion_requested',
-      targetType: 'deletion_job',
-      targetId: id,
-      outcome: 'success',
-      correlationId: correlationId ?? null,
-      metadata: { types: normalized.types, bulk: normalized.bulk, idCount: normalized.ids.length },
-    });
-    return {
-      id: rows[0]!.id,
-      status: rows[0]!.status,
-      scope: normalized,
-      requestedAt: (rows[0]!.requested_at as Date).toISOString(),
-    };
+  const id = newId();
+  const { rows } = await client.query(
+    `INSERT INTO deletion_jobs(id, tenant_id, user_id, scope, status)
+     VALUES ($1,$2,$3,$4,'pending')
+     RETURNING id, status, scope, requested_at`,
+    [id, tenantId, userId, JSON.stringify({ types: normalized.types, ids: normalized.ids, all: normalized.bulk })],
+  );
+  await enqueueJob(client, {
+    tenantId,
+    jobType: 'deletion.propagate',
+    idempotencyKey: `deletion:${id}`,
+    payload: { deletionJobId: id },
   });
+  await appendEvent(client, {
+    tenantId,
+    userId,
+    correlationId: correlationId ?? null,
+    eventType: 'privacy.deletion_requested',
+    aggregateType: 'deletion_job',
+    aggregateId: id,
+    aggregateVersion: 1,
+    idempotencyKey: `deletion-requested:${id}`,
+    payload: { types: normalized.types, bulk: normalized.bulk, idCount: normalized.ids.length },
+  });
+  await writeAudit(client, {
+    tenantId,
+    actorType: 'user',
+    actorId: userId,
+    action: 'privacy.deletion_requested',
+    targetType: 'deletion_job',
+    targetId: id,
+    outcome: 'success',
+    correlationId: correlationId ?? null,
+    metadata: { types: normalized.types, bulk: normalized.bulk, idCount: normalized.ids.length },
+  });
+  return {
+    id: rows[0]!.id,
+    status: rows[0]!.status,
+    scope: normalized,
+    requestedAt: (rows[0]!.requested_at as Date).toISOString(),
+  };
 }
 
 export async function listDeletions(tenantId: string, userId: string) {
@@ -127,6 +136,10 @@ interface Counts {
   contextPackages: number;
   exports: number;
   agents: number;
+  usageRecords: number;
+  channelBindings: number;
+  agentEvents: number;
+  settingsKeys: number;
 }
 
 /**
@@ -170,7 +183,20 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
       const bulk = job.scope?.all === true || hasAll || ids.length === 0;
       if (types.length === 0) throw new Error('删除范围不能为空');
 
-      const counts: Counts = {
+      const counts: {
+        memories: number;
+        observations: number;
+        messages: number;
+        conversations: number;
+        goals: number;
+        contextPackages: number;
+        exports: number;
+        agents: number;
+        usageRecords: number;
+        channelBindings: number;
+        agentEvents: number;
+        settingsKeys: number;
+      } = {
         memories: 0,
         observations: 0,
         messages: 0,
@@ -179,23 +205,29 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         contextPackages: 0,
         exports: 0,
         agents: 0,
+        usageRecords: 0,
+        channelBindings: 0,
+        agentEvents: 0,
+        settingsKeys: 0,
       };
       const exportFiles: string[] = [];
       const nowIso = new Date().toISOString();
       const deletedObservationIds = new Set<string>();
 
       // ---- 0) 伙伴删除（显式 types:['agent']，不随 all 隐式触发，避免清空全部数据时误删伙伴）----
+      // 注意：deleteAgent 已在同一事务中立即软删伙伴（deleted_at/archived_at），
+      // worker 必须按目标 ids（或全量 all）继续清理其关联数据，不能依赖 deleted_at IS NULL 过滤。
       if (types.includes('agent')) {
         let agentIds: string[] = [];
         if (bulk) {
           const owned = await client.query<{ id: string }>(
-            `SELECT id FROM agents WHERE tenant_id=$1 AND deleted_at IS NULL FOR UPDATE`,
+            `SELECT id FROM agents WHERE tenant_id=$1 FOR UPDATE`,
             [tenantId],
           );
           agentIds = owned.rows.map((r) => r.id);
         } else {
           const owned = await client.query<{ id: string }>(
-            `SELECT id FROM agents WHERE tenant_id=$1 AND id = ANY($2::uuid[]) AND deleted_at IS NULL FOR UPDATE`,
+            `SELECT id FROM agents WHERE tenant_id=$1 AND id = ANY($2::uuid[]) FOR UPDATE`,
             [tenantId, ids],
           );
           agentIds = owned.rows.map((r) => r.id);
@@ -231,8 +263,8 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             );
             counts.messages += msgs.rowCount ?? 0;
             const convUpd = await client.query(
-              `UPDATE conversations SET title='[已删除]', deleted_at=now(), updated_at=now()
-               WHERE tenant_id=$1 AND id = ANY($2::uuid[]) AND deleted_at IS NULL`,
+              `UPDATE conversations SET title='[已删除]', deleted_at=COALESCE(deleted_at, now()), updated_at=now()
+               WHERE tenant_id=$1 AND id = ANY($2::uuid[]) AND (deleted_at IS NULL OR title <> '[已删除]')`,
               [tenantId, convIds],
             );
             counts.conversations += convUpd.rowCount ?? 0;
@@ -303,23 +335,43 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
           await client.query(`DELETE FROM policy_decisions WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
           await client.query(`DELETE FROM goal_usage WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
           await client.query(
-            `UPDATE identity_snapshots SET display_name='[已删除]', tagline='', background='',
+            `UPDATE identity_snapshots SET display_name='[已删除]', avatar_url=NULL, tagline='', background='',
                     core_values='[]', personality_traits='[]', self_concept='[]',
                     speaking_style='{}', boundaries='[]', scene_tones='{}',
                     updated_at=now(), deleted_at=now()
              WHERE tenant_id=$1 AND agent_id=$2`,
             [tenantId, aid],
           );
-          await client.query(
-            `UPDATE channel_agent_bindings SET enabled=false, updated_at=now()
-             WHERE tenant_id=$1 AND agent_id=$2`,
+          // 残留策略：删除该伙伴的渠道绑定、用量记录、生命周期事件与每日衰减设置键。
+          const bind = await client.query(
+            `DELETE FROM channel_agent_bindings WHERE tenant_id=$1 AND agent_id=$2`,
             [tenantId, aid],
           );
+          counts.channelBindings += bind.rowCount ?? 0;
+          const usage = await client.query(
+            `DELETE FROM usage_records WHERE tenant_id=$1 AND agent_id=$2`,
+            [tenantId, aid],
+          );
+          counts.usageRecords += usage.rowCount ?? 0;
+          for (const decayKey of [`memoryDecayDate:${aid}`, `memoryDecayAt:${aid}`]) {
+            const prefClean = await client.query(
+              `UPDATE user_agent_preferences SET settings = settings - $2, updated_at=now()
+               WHERE tenant_id=$1 AND settings ? $2`,
+              [tenantId, decayKey],
+            );
+            counts.settingsKeys += prefClean.rowCount ?? 0;
+          }
+          const evt = await client.query(`DELETE FROM agent_events WHERE tenant_id=$1 AND agent_id=$2`, [
+            tenantId,
+            aid,
+          ]);
+          counts.agentEvents += evt.rowCount ?? 0;
           const ag = await client.query(
             `UPDATE agents
              SET name='[已删除]', avatar_url=NULL, tagline=NULL,
-                 archived_at=COALESCE(archived_at, now()), deleted_at=now()
-             WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL`,
+                 archived_at=COALESCE(archived_at, now()), deleted_at=COALESCE(deleted_at, now())
+             WHERE tenant_id=$1 AND id=$2
+               AND (deleted_at IS NULL OR name <> '[已删除]' OR avatar_url IS NOT NULL OR tagline IS NOT NULL)`,
             [tenantId, aid],
           );
           counts.agents += ag.rowCount ?? 0;
@@ -505,6 +557,7 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
           '目标记录已墓碑化/软删除并清空正文；数据库备份介质中的历史副本依备份保留周期自然过期',
           'memory_embeddings 中属于被删除记忆的向量已同步清除',
           '受影响的导出文件已作废并删除',
+          '伙伴删除：渠道绑定、用量记录、生命周期事件（agent_events）与每日衰减设置键已清除；如存在 reassignTo 则启用中的绑定已迁移至目标伙伴',
         ],
       };
       const updated = await client.query(
@@ -572,23 +625,88 @@ async function verifyNoRemaining(
     remaining += Number(r.rows[0]?.n ?? 0);
   };
   if (types.includes('agent')) {
+    // 明确目标伙伴 id（bulk all 时取该租户全部伙伴，包含已被立即软删的行），逐表核对残留。
+    let targetAgentIds: string[] = ids;
     if (bulk) {
+      const all = await client.query<{ id: string }>(`SELECT id FROM agents WHERE tenant_id=$1`, [tenantId]);
+      targetAgentIds = all.rows.map((r) => r.id);
+    }
+    if (targetAgentIds.length > 0) {
+      const p = [tenantId, targetAgentIds] as const;
       await count(
-        `SELECT count(*)::int AS n FROM agents WHERE tenant_id=$1 AND deleted_at IS NULL`,
-        [tenantId],
-      );
-    } else {
-      await count(
-        `SELECT count(*)::int AS n FROM agents WHERE tenant_id=$1 AND id = ANY($2::uuid[]) AND deleted_at IS NULL`,
-        [tenantId, ids],
-      );
-      await count(
-        `SELECT count(*)::int AS n FROM conversations WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[]) AND deleted_at IS NULL`,
-        [tenantId, ids],
+        `SELECT count(*)::int AS n FROM agents
+         WHERE tenant_id=$1 AND id = ANY($2::uuid[])
+           AND (deleted_at IS NULL OR name <> '[已删除]' OR avatar_url IS NOT NULL OR tagline IS NOT NULL)`,
+        [...p],
       );
       await count(
-        `SELECT count(*)::int AS n FROM memory_records WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[]) AND status <> 'tombstoned'`,
-        [tenantId, ids],
+        `SELECT count(*)::int AS n FROM conversations
+         WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[]) AND deleted_at IS NULL`,
+        [...p],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM messages m JOIN conversations c ON c.id=m.conversation_id
+         WHERE m.tenant_id=$1 AND c.agent_id = ANY($2::uuid[]) AND m.deleted_at IS NULL`,
+        [...p],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM observations
+         WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[]) AND deleted_at IS NULL`,
+        [...p],
+      );
+      await count(`SELECT count(*)::int AS n FROM context_packages WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`, [...p]);
+      await count(
+        `SELECT count(*)::int AS n FROM memory_records
+         WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])
+           AND (status <> 'tombstoned' OR deleted_at IS NULL OR content <> '')`,
+        [...p],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM memory_embeddings e
+         JOIN memory_records m ON m.id = e.memory_id
+         WHERE m.tenant_id=$1 AND m.agent_id = ANY($2::uuid[])`,
+        [...p],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM goals
+         WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[]) AND deleted_at IS NULL`,
+        [...p],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM interest_profiles
+         WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[]) AND state <> 'archived'`,
+        [...p],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM relationship_states
+         WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[]) AND status <> 'archived'`,
+        [...p],
+      );
+      await count(`SELECT count(*)::int AS n FROM world_states WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`, [...p]);
+      await count(
+        `SELECT count(*)::int AS n FROM reflection_proposals
+         WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])
+           AND (state <> 'rejected' OR COALESCE(proposed_patch, '{}'::jsonb) <> '{}'::jsonb)`,
+        [...p],
+      );
+      await count(`SELECT count(*)::int AS n FROM action_requests WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`, [...p]);
+      await count(`SELECT count(*)::int AS n FROM policy_decisions WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`, [...p]);
+      await count(`SELECT count(*)::int AS n FROM goal_usage WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`, [...p]);
+      await count(
+        `SELECT count(*)::int AS n FROM identity_snapshots
+         WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])
+           AND (deleted_at IS NULL OR display_name <> '[已删除]' OR avatar_url IS NOT NULL)`,
+        [...p],
+      );
+      await count(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`, [...p]);
+      await count(`SELECT count(*)::int AS n FROM agent_events WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`, [...p]);
+      await count(`SELECT count(*)::int AS n FROM channel_agent_bindings WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`, [...p]);
+      await count(
+        `SELECT count(*)::int AS n FROM user_agent_preferences p
+         CROSS JOIN unnest($2::uuid[]) AS aid
+         WHERE p.tenant_id=$1
+           AND (p.settings ? ('memoryDecayDate:' || aid::text) OR p.settings ? ('memoryDecayAt:' || aid::text))`,
+        [...p],
       );
     }
   }

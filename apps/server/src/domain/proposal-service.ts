@@ -162,7 +162,7 @@ export async function createMemoryCandidate(
   const dedupeKey = dedupeKeyOf(input.content);
   // B2：并发提取同一去重键时串行化（配合 0010 的 memory_dedupe_uq 唯一索引兜底）。
   await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
-    `${input.tenantId}:${input.agentId}:${input.userId}:${dedupeKey}`,
+    `memory-card:${input.tenantId}:${input.agentId}:${input.userId}:${dedupeKey}`,
   ]);
   const existing = await client.query<{
     id: string;
@@ -172,7 +172,8 @@ export async function createMemoryCandidate(
   }>(
     `SELECT id, content, status, version FROM memory_records
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND dedupe_key=$4
-       AND deleted_at IS NULL AND status <> 'tombstoned'
+       AND deleted_at IS NULL
+       AND status IN ('candidate','validated','active','conflicted')
      LIMIT 1`,
     [input.tenantId, input.agentId, input.userId, dedupeKey],
   );
@@ -293,12 +294,13 @@ async function applyIdentity(
     self_concept: unknown;
     invariants: unknown;
     tagline: string;
+    avatar_url: string | null;
     speaking_style: unknown;
     scene_tones: unknown;
     boundaries: unknown;
   }>(
     `SELECT version, display_name, background, core_values, personality_traits,
-            self_concept, invariants, tagline, speaking_style, scene_tones, boundaries
+            self_concept, invariants, tagline, avatar_url, speaking_style, scene_tones, boundaries
      FROM identity_snapshots
      WHERE tenant_id=$1 AND agent_id=$2 AND deleted_at IS NULL
      ORDER BY version DESC LIMIT 1 FOR UPDATE`,
@@ -332,8 +334,8 @@ async function applyIdentity(
     `INSERT INTO identity_snapshots(
        id, tenant_id, agent_id, version, display_name, background, core_values,
        personality_traits, self_concept, invariants, source_proposal_id,
-       tagline, speaking_style, scene_tones, boundaries
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb,$15::jsonb)
+       tagline, avatar_url, speaking_style, scene_tones, boundaries
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15::jsonb,$16::jsonb)
      RETURNING id`,
     [
       newId_,
@@ -348,6 +350,7 @@ async function applyIdentity(
       JSON.stringify(invariants),
       String(proposal.id),
       current.tagline ?? '',
+      current.avatar_url ?? null,
       JSON.stringify(current.speaking_style ?? {}),
       JSON.stringify(current.scene_tones ?? {}),
       JSON.stringify(current.boundaries ?? []),

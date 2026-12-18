@@ -1,4 +1,4 @@
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   createAgentSchema,
   updateAgentSchema,
@@ -38,11 +38,45 @@ import {
   getMemoryCardEntry,
 } from '../domain/memory-card-service.js';
 import { requestDeletion } from '../privacy/deletion-service.js';
+import { runMemoryDecayIfDue } from '../domain/memory-decay-service.js';
+import {
+  partnerCreateRateLimiter,
+  memoryCardRateLimiter,
+  parseRateLimit,
+  type LoginRateLimiter,
+  type RateLimitRule,
+} from '../auth/rate-limit.js';
+import { getConfig } from '../config.js';
+import { logger } from '../lib/logger.js';
+import { query } from '../db/pool.js';
 
 function requireOwner(req: FastifyRequest): void {
   if (req.auth?.role !== 'owner') {
     throw AppError.forbidden('仅所有者可管理伙伴与人设卡');
   }
+}
+
+/** F-11：按 tenant+user+IP 的固定窗口限流；超限返回 429 RATE_LIMITED 并带 Retry-After。 */
+function enforceRateLimit(
+  limiter: LoginRateLimiter,
+  req: FastifyRequest,
+  reply: FastifyReply,
+  rawRule: string,
+  fallback: RateLimitRule,
+): void {
+  limiter.configure(parseRateLimit(rawRule, fallback));
+  const a = req.auth!;
+  const key = `${a.tenantId}:${a.userId}`;
+  const ip = req.ip;
+  const blocked = limiter.blocked(key, ip);
+  if (blocked.blocked) {
+    reply.header('Retry-After', String(blocked.retryAfterSec));
+    throw new AppError('RATE_LIMITED', '操作过于频繁，请稍后再试', {
+      retryable: true,
+      details: { retryAfterSec: blocked.retryAfterSec },
+    });
+  }
+  limiter.recordFailure(key, ip);
 }
 
 function agentIdParam(req: FastifyRequest): string {
@@ -72,9 +106,16 @@ export default async function partnerRoutes(app: FastifyInstance): Promise<void>
     return listAgents(a.tenantId, a.userId, parseBool(q.includeArchived));
   });
 
-  app.post('/agents', async (req) => {
+  app.post('/agents', async (req, reply) => {
     const a = req.auth!;
     requireOwner(req);
+    enforceRateLimit(
+      partnerCreateRateLimiter,
+      req,
+      reply,
+      getConfig().PARTNER_CREATE_RATE_LIMIT,
+      { maxFailures: 10, windowMs: 60_000 },
+    );
     const body = parse(createAgentSchema, req.body ?? {});
     return createAgent(a.tenantId, a.userId, body, req.correlationId);
   });
@@ -170,9 +211,10 @@ export default async function partnerRoutes(app: FastifyInstance): Promise<void>
     return updatePersonaCard(a.tenantId, activeAgentId(req), a.userId, body, req.correlationId);
   });
 
-  // ---- 记忆卡 ----
+  // ---- 记忆卡（F-10：个人记忆卡归属 tenant+agent+user，当前仅 owner 可访问；user_id 永远取会话用户） ----
   app.get('/agents/:id/memory-card', async (req) => {
     const a = req.auth!;
+    requireOwner(req);
     const agentId = agentIdParam(req);
     const q = (req.query ?? {}) as Record<string, unknown>;
     const section = typeof q.section === 'string' && memoryCardSections.includes(q.section as never)
@@ -190,15 +232,58 @@ export default async function partnerRoutes(app: FastifyInstance): Promise<void>
     });
   });
 
-  app.post('/agents/:id/memory-card', async (req) => {
+  app.post('/agents/:id/memory-card', async (req, reply) => {
     const a = req.auth!;
+    requireOwner(req);
+    enforceRateLimit(
+      memoryCardRateLimiter,
+      req,
+      reply,
+      getConfig().MEMORY_CARD_RATE_LIMIT,
+      { maxFailures: 60, windowMs: 60_000 },
+    );
     const agentId = agentIdParam(req);
     const body = parse(createMemoryCardEntrySchema, req.body ?? {});
     return createMemoryCardEntry(a.tenantId, agentId, a.userId, body, req.correlationId);
   });
 
-  app.patch('/agents/:id/memory-card/:memoryId', async (req) => {
+  // F-08：owner-only 手动触发每日记忆衰减维护（走 F-04 安全路径：advisory lock + 行锁 + 幂等 + 事件/审计）。
+  app.post('/agents/:id/memory-card/decay', async (req) => {
     const a = req.auth!;
+    requireOwner(req);
+    const agentId = agentIdParam(req);
+    const { rows } = await query<{ id: string }>(
+      `SELECT id FROM agents WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL LIMIT 1`,
+      [agentId, a.tenantId],
+    );
+    if (!rows[0]) throw new AppError('AGENT_NOT_FOUND', '伙伴不存在');
+    const res = await runMemoryDecayIfDue(a.tenantId, agentId, a.userId, {
+      trigger: 'manual',
+      correlationId: req.correlationId ?? null,
+    });
+    logger.info('手动触发记忆衰减', {
+      tenantId: a.tenantId,
+      agentId,
+      userId: a.userId,
+      ran: res.ran,
+      changed: res.changed,
+      date: res.date,
+      actorId: a.userId,
+      correlationId: req.correlationId ?? null,
+    });
+    return res;
+  });
+
+  app.patch('/agents/:id/memory-card/:memoryId', async (req, reply) => {
+    const a = req.auth!;
+    requireOwner(req);
+    enforceRateLimit(
+      memoryCardRateLimiter,
+      req,
+      reply,
+      getConfig().MEMORY_CARD_RATE_LIMIT,
+      { maxFailures: 60, windowMs: 60_000 },
+    );
     const agentId = agentIdParam(req);
     const { memoryId } = req.params as { memoryId: string };
     if (!isUuid(memoryId)) throw AppError.notFound('记忆卡条目不存在');
@@ -208,6 +293,7 @@ export default async function partnerRoutes(app: FastifyInstance): Promise<void>
 
   app.delete('/agents/:id/memory-card/:memoryId', async (req, reply) => {
     const a = req.auth!;
+    requireOwner(req);
     const agentId = agentIdParam(req);
     const { memoryId } = req.params as { memoryId: string };
     if (!isUuid(memoryId)) throw AppError.notFound('记忆卡条目不存在');

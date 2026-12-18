@@ -1,7 +1,10 @@
-import { NavLink, useNavigate } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
+import { NavLink, useLocation, useNavigate } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import type { AgentSummaryDTO } from '@companion/contracts';
 import { useAuth } from '../auth/auth';
 import { api } from '../api/client';
+import { activatePartnerAndRefresh } from '../partners/partner-actions';
 import { cn } from './ui';
 
 const NAV: { group: string; items: { to: string; label: string; icon: string }[] }[] = [
@@ -42,8 +45,44 @@ const NAV: { group: string; items: { to: string; label: string; icon: string }[]
 ];
 
 export default function Layout({ children }: { children: React.ReactNode }) {
-  const { me, logout } = useAuth();
+  const { me, refresh, logout } = useAuth();
+  const qc = useQueryClient();
   const navigate = useNavigate();
+  const location = useLocation();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [switchingId, setSwitchingId] = useState<string | null>(null);
+  const [switchError, setSwitchError] = useState<string | null>(null);
+  // F-09：与 /partners 共用 ['agents'] 查询缓存（同一 URL），便于切换后统一失效同步。
+  const agents = useQuery({
+    queryKey: ['agents'],
+    queryFn: () =>
+      api.get<{ items: AgentSummaryDTO[]; activeAgentId: string | null }>('/agents?includeArchived=true'),
+    enabled: !!me,
+  });
+  const activeAgents = (agents.data?.items ?? []).filter((a) => !a.isArchived);
+  const currentId = me?.agent?.id ?? agents.data?.activeAgentId ?? null;
+  useEffect(() => {
+    setMenuOpen(false);
+  }, [location.pathname]);
+
+  const pickAgent = async (a: AgentSummaryDTO) => {
+    if (switchingId) return;
+    if (a.id === currentId) {
+      setMenuOpen(false);
+      return;
+    }
+    setSwitchError(null);
+    setSwitchingId(a.id);
+    try {
+      await activatePartnerAndRefresh(a.id, qc, refresh);
+      setMenuOpen(false);
+    } catch (err) {
+      // 失败时保持原伙伴（helper 在 POST 成功前不会改 activeAgentId）。
+      setSwitchError(err instanceof Error ? err.message : '切换伙伴失败，请重试');
+    } finally {
+      setSwitchingId(null);
+    }
+  };
   // M6-5：导航红点——最近一条主动消息晚于本地已读时间时显示。
   const proactiveLatest = useQuery({
     queryKey: ['proactive-latest'],
@@ -61,25 +100,111 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex h-full min-h-0 flex-col md:flex-row">
       <aside className="flex shrink-0 flex-col border-b border-slate-200 bg-white md:h-full md:w-60 md:border-b-0 md:border-r">
-        <NavLink to="/partners" className="flex items-center gap-2 px-5 py-4 hover:bg-slate-50">
-          {me?.agent?.avatarUrl ? (
-            <img
-              src={me.agent.avatarUrl}
-              alt={me.agent.name}
-              className="h-8 w-8 rounded-full object-cover"
-            />
+        <div className="relative">
+          {activeAgents.length > 1 ? (
+            <button
+              type="button"
+              onClick={() => setMenuOpen((v) => !v)}
+              aria-haspopup="listbox"
+              aria-expanded={menuOpen}
+              className="flex w-full items-center gap-2 px-5 py-4 text-left hover:bg-slate-50"
+            >
+              {me?.agent?.avatarUrl ? (
+                <img
+                  src={me.agent.avatarUrl}
+                  alt={me.agent.name}
+                  className="h-8 w-8 shrink-0 rounded-full object-cover"
+                />
+              ) : (
+                <span className="text-xl">🌱</span>
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-semibold text-slate-800">
+                  {me?.agent?.name ?? '尚未创建伙伴'}
+                </div>
+                <div className="truncate text-xs text-slate-400">
+                  {me?.agent?.tagline || '陪伴型 AI'}
+                </div>
+              </div>
+              <span className="text-xs text-slate-400">{switchingId ? '…' : menuOpen ? '▴' : '▾'}</span>
+            </button>
           ) : (
-            <span className="text-xl">🌱</span>
+            <NavLink
+              to={activeAgents.length === 0 ? '/partners?onboarding=1' : '/partners'}
+              className="flex items-center gap-2 px-5 py-4 hover:bg-slate-50"
+            >
+              {me?.agent?.avatarUrl ? (
+                <img
+                  src={me.agent.avatarUrl}
+                  alt={me.agent.name}
+                  className="h-8 w-8 rounded-full object-cover"
+                />
+              ) : (
+                <span className="text-xl">🌱</span>
+              )}
+              <div className="min-w-0">
+                <div className="truncate text-sm font-semibold text-slate-800">
+                  {me?.agent?.name ?? (agents.data && activeAgents.length === 0 ? '创建你的第一位伙伴' : '尚未创建伙伴')}
+                </div>
+                <div className="truncate text-xs text-slate-400">
+                  {me?.agent?.tagline || (activeAgents.length === 0 ? '点击前往创建引导' : '陪伴型 AI')}
+                </div>
+              </div>
+            </NavLink>
           )}
-          <div className="min-w-0">
-            <div className="truncate text-sm font-semibold text-slate-800">
-              {me?.agent?.name ?? '尚未创建伙伴'}
+          {menuOpen && activeAgents.length > 1 && (
+            <div
+              role="listbox"
+              className="absolute left-2 right-2 top-full z-40 max-h-80 max-w-[80vw] overflow-y-auto rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg md:left-3 md:right-3"
+            >
+              {activeAgents.map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  role="option"
+                  aria-selected={a.id === currentId}
+                  disabled={!!switchingId}
+                  onClick={() => void pickAgent(a)}
+                  className={cn(
+                    'flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm hover:bg-slate-50 disabled:opacity-60',
+                    a.id === currentId ? 'bg-indigo-50 font-medium text-indigo-700' : 'text-slate-700',
+                  )}
+                >
+                  {a.avatarUrl ? (
+                    <img src={a.avatarUrl} alt={a.name} className="h-7 w-7 shrink-0 rounded-full object-cover" />
+                  ) : (
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-indigo-100 text-xs font-semibold text-indigo-700">
+                      {a.name.slice(0, 1)}
+                    </span>
+                  )}
+                  <span className="min-w-0 flex-1 truncate">{a.name}</span>
+                  {switchingId === a.id ? (
+                    <span className="text-xs text-slate-400">切换中…</span>
+                  ) : a.id === currentId ? (
+                    <span className="text-xs">✓</span>
+                  ) : null}
+                </button>
+              ))}
+              <div className="my-1 border-t border-slate-100" />
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  navigate('/partners');
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm text-slate-600 hover:bg-slate-50"
+              >
+                <span>⚙️</span>
+                <span>管理 / 新建伙伴</span>
+              </button>
             </div>
-            <div className="truncate text-xs text-slate-400">
-              {me?.agent?.tagline || '陪伴型 AI'}
+          )}
+          {switchError && (
+            <div className="px-5 pb-2 text-xs text-rose-600" role="alert">
+              {switchError}
             </div>
-          </div>
-        </NavLink>
+          )}
+        </div>
         <nav className="flex-1 overflow-x-auto px-2 pb-2 md:overflow-y-auto">
           {NAV.map((section) => (
             <div key={section.group} className="mb-2">

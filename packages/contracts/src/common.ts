@@ -37,6 +37,7 @@ export const ERROR_CODES = [
   'AGENT_ARCHIVED',
   'AGENT_BOUND_TO_CHANNEL',
   'MEMORY_NOT_EDITABLE',
+  'MEMORY_DUPLICATE',
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];

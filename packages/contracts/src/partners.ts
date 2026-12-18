@@ -185,6 +185,8 @@ export interface MemoryCardResponseDTO {
   groups: MemoryCardGroupsDTO;
   counts: { total: number; pinned: number; pending: number; forgotten: number };
   totalTokenEstimate: number;
+  /** F-08：最近一次每日记忆衰减维护时间（ISO）；GET 只读，不产生衰减写副作用。 */
+  lastDecayAt?: string | null;
 }
 
 export type CreateAgentRequest = z.infer<typeof createAgentSchema>;

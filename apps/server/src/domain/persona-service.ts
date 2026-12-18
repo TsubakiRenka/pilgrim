@@ -19,6 +19,7 @@ interface PersonaRow {
   agent_id: string;
   version: number;
   display_name: string;
+  avatar_url: string | null;
   tagline: string;
   background: string;
   core_values: unknown;
@@ -32,7 +33,7 @@ interface PersonaRow {
   updated_at: Date;
 }
 
-const PERSONA_COLUMNS = `id, tenant_id, agent_id, version, display_name, tagline, background,
+const PERSONA_COLUMNS = `id, tenant_id, agent_id, version, display_name, avatar_url, tagline, background,
   core_values, personality_traits, self_concept, speaking_style, boundaries, scene_tones,
   invariants, created_at, updated_at`;
 
@@ -53,13 +54,14 @@ function asSceneTones(value: unknown): Record<string, string> {
   return out;
 }
 
-function mapPersona(row: PersonaRow, agent: { avatar_url: string | null; tagline: string | null }): PersonaCardDTO {
+/** 人设卡所有字段（含头像、tagline）来自该版本快照本身；历史版本不回退到当前 agent 值。 */
+function mapPersona(row: PersonaRow, fallbackAvatarUrl: string | null = null): PersonaCardDTO {
   return {
     agentId: row.agent_id,
     version: Number(row.version),
     name: row.display_name,
-    avatarUrl: agent.avatar_url ?? null,
-    tagline: agent.tagline ?? row.tagline ?? '',
+    avatarUrl: row.avatar_url ?? fallbackAvatarUrl ?? null,
+    tagline: row.tagline ?? '',
     background: row.background ?? '',
     coreValues: asStringArray(row.core_values),
     personalityTraits: asStringArray(row.personality_traits),
@@ -108,27 +110,28 @@ export async function getPersonaCard(tenantId: string, agentId: string): Promise
   let row = await currentPersonaRow(getPool() as unknown as Db, tenantId, agentId);
   if (!row) {
     await query(
-      `INSERT INTO identity_snapshots(id, tenant_id, agent_id, version, display_name, tagline, invariants)
-       SELECT $1,$2,$3,1,$4,$5,$6::jsonb
+      `INSERT INTO identity_snapshots(id, tenant_id, agent_id, version, display_name, avatar_url, tagline, invariants)
+       SELECT $1,$2,$3,1,$4,$5,$6,$7::jsonb
        WHERE NOT EXISTS (SELECT 1 FROM identity_snapshots WHERE agent_id=$3 AND version=1)
        ON CONFLICT (agent_id, version) DO NOTHING`,
-      [newId(), tenantId, agentId, agent.name, agent.tagline ?? '', JSON.stringify(DEFAULT_INVARIANTS)],
+      [newId(), tenantId, agentId, agent.name, agent.avatar_url, agent.tagline ?? '', JSON.stringify(DEFAULT_INVARIANTS)],
     );
     row = await currentPersonaRow(getPool() as unknown as Db, tenantId, agentId);
   }
   if (!row) throw AppError.notFound('人设卡不存在');
-  return mapPersona(row, agent);
+  return mapPersona(row, agent.avatar_url);
 }
 
 export async function listPersonaVersions(tenantId: string, agentId: string): Promise<PersonaCardDTO[]> {
-  const agent = await loadAgentRow(getPool() as unknown as Db, tenantId, agentId);
+  await loadAgentRow(getPool() as unknown as Db, tenantId, agentId);
   const { rows } = await query<PersonaRow>(
     `SELECT ${PERSONA_COLUMNS} FROM identity_snapshots
      WHERE tenant_id=$1 AND agent_id=$2 AND deleted_at IS NULL
      ORDER BY version DESC`,
     [tenantId, agentId],
   );
-  return rows.map((r) => mapPersona(r, agent));
+  // 历史版本严格使用各自快照的 avatar_url/tagline，不回退到当前 agent。
+  return rows.map((r) => mapPersona(r));
 }
 
 export async function updatePersonaCard(
@@ -150,9 +153,9 @@ export async function updatePersonaCard(
     let current = await currentPersonaRow(client, tenantId, agentId, true);
     if (!current) {
       await client.query(
-        `INSERT INTO identity_snapshots(id, tenant_id, agent_id, version, display_name, tagline, invariants)
-         VALUES ($1,$2,$3,1,$4,$5,$6::jsonb)`,
-        [newId(), tenantId, agentId, agent.name, agent.tagline ?? '', JSON.stringify(DEFAULT_INVARIANTS)],
+        `INSERT INTO identity_snapshots(id, tenant_id, agent_id, version, display_name, avatar_url, tagline, invariants)
+         VALUES ($1,$2,$3,1,$4,$5,$6,$7::jsonb)`,
+        [newId(), tenantId, agentId, agent.name, agent.avatar_url, agent.tagline ?? '', JSON.stringify(DEFAULT_INVARIANTS)],
       );
       current = await currentPersonaRow(client, tenantId, agentId, true);
     }
@@ -191,10 +194,10 @@ export async function updatePersonaCard(
 
     const inserted = await client.query<PersonaRow>(
       `INSERT INTO identity_snapshots(
-         id, tenant_id, agent_id, version, display_name, tagline, background,
+         id, tenant_id, agent_id, version, display_name, avatar_url, tagline, background,
          core_values, personality_traits, self_concept, speaking_style, boundaries,
          scene_tones, invariants
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb)
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb,$15::jsonb)
        RETURNING ${PERSONA_COLUMNS}`,
       [
         newSnapshotId,
@@ -202,6 +205,7 @@ export async function updatePersonaCard(
         agentId,
         newVersion,
         nextName,
+        nextAvatar,
         nextTagline,
         nextBackground,
         JSON.stringify(nextCoreValues),
@@ -240,7 +244,7 @@ export async function updatePersonaCard(
       correlationId: correlationId ?? null,
       metadata: { version: newVersion },
     });
-    return mapPersona(inserted.rows[0]!, { avatar_url: nextAvatar, tagline: nextTagline });
+    return mapPersona(inserted.rows[0]!);
   });
 }
 
@@ -271,16 +275,27 @@ export async function rollbackPersonaCard(
     const target = targetRes.rows[0];
     if (!target) throw AppError.notFound('目标人设卡版本不存在');
 
+    // 回滚与更新同口径：目标名称不得与其它活跃伙伴重名（锁内校验）。
+    const conflict = await client.query<{ id: string }>(
+      `SELECT id FROM agents
+       WHERE tenant_id=$1 AND id<>$2 AND lower(name)=lower($3)
+         AND archived_at IS NULL AND deleted_at IS NULL
+       LIMIT 1`,
+      [tenantId, agentId, target.display_name],
+    );
+    if (conflict.rows[0]) throw new AppError('AGENT_NAME_CONFLICT', '已存在同名伙伴，无法回滚到该版本');
+
     // 回滚也生成新版本，保留完整历史；不变量始终沿用当前（只读不可被旧版本覆盖）。
     const invariants = asStringArray(current.invariants);
+    const targetAvatar = target.avatar_url ?? null;
     const newVersion = Number(current.version) + 1;
     const newSnapshotId = newId();
     const inserted = await client.query<PersonaRow>(
       `INSERT INTO identity_snapshots(
-         id, tenant_id, agent_id, version, display_name, tagline, background,
+         id, tenant_id, agent_id, version, display_name, avatar_url, tagline, background,
          core_values, personality_traits, self_concept, speaking_style, boundaries,
          scene_tones, invariants
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb)
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb,$15::jsonb)
        RETURNING ${PERSONA_COLUMNS}`,
       [
         newSnapshotId,
@@ -288,6 +303,7 @@ export async function rollbackPersonaCard(
         agentId,
         newVersion,
         target.display_name,
+        targetAvatar,
         target.tagline ?? '',
         target.background ?? '',
         JSON.stringify(asStringArray(target.core_values)),
@@ -300,8 +316,8 @@ export async function rollbackPersonaCard(
       ],
     );
     await client.query(
-      `UPDATE agents SET name=$3, tagline=$4 WHERE id=$1 AND tenant_id=$2`,
-      [agentId, tenantId, target.display_name, target.tagline ?? ''],
+      `UPDATE agents SET name=$3, avatar_url=$4, tagline=$5 WHERE id=$1 AND tenant_id=$2`,
+      [agentId, tenantId, target.display_name, targetAvatar, target.tagline ?? ''],
     );
     await appendEvent(client, {
       tenantId,
@@ -326,6 +342,6 @@ export async function rollbackPersonaCard(
       correlationId: correlationId ?? null,
       metadata: { version: newVersion, toVersion },
     });
-    return mapPersona(inserted.rows[0]!, { avatar_url: agent.avatar_url, tagline: target.tagline ?? '' });
+    return mapPersona(inserted.rows[0]!);
   });
 }

@@ -18,6 +18,8 @@ export interface BuiltContext {
   selectedMemoryRefs: string[];
   selectedGoalRefs: string[];
   sections: { name: string; tokenEstimate: number; budget: number }[];
+  identitySnapshotRef: string;
+  identityVersion: number;
 }
 
 const DEFAULT_INVARIANTS = [
@@ -53,17 +55,17 @@ export const SECTION_BUDGET_RATIOS = {
 } as const;
 
 export async function ensureIdentity(tenantId: string, agentId: string): Promise<void> {
-  const agent = await query<{ name: string }>(
-    `SELECT name FROM agents WHERE id=$1 AND tenant_id=$2`,
+  const agent = await query<{ name: string; avatar_url: string | null; tagline: string | null }>(
+    `SELECT name, avatar_url, tagline FROM agents WHERE id=$1 AND tenant_id=$2`,
     [agentId, tenantId],
   );
   const name = agent.rows[0]?.name ?? '陪伴者';
   await query(
-    `INSERT INTO identity_snapshots(id, tenant_id, agent_id, version, display_name, background, invariants)
-     SELECT $1,$2,$3,1,$4,'',$5::jsonb
+    `INSERT INTO identity_snapshots(id, tenant_id, agent_id, version, display_name, avatar_url, tagline, background, invariants)
+     SELECT $1,$2,$3,1,$4,$5,$6,'',$7::jsonb
      WHERE NOT EXISTS (SELECT 1 FROM identity_snapshots WHERE agent_id=$3 AND version=1)
      ON CONFLICT (agent_id, version) DO NOTHING`,
-    [newId(), tenantId, agentId, name, JSON.stringify(DEFAULT_INVARIANTS)],
+    [newId(), tenantId, agentId, name, agent.rows[0]?.avatar_url ?? null, agent.rows[0]?.tagline ?? '', JSON.stringify(DEFAULT_INVARIANTS)],
   );
 }
 
@@ -133,6 +135,7 @@ export async function buildConversationContext(params: {
 
   // ---- 身份 ----
   const identityRes = await query<{
+    id: string;
     version: number;
     display_name: string;
     tagline: string | null;
@@ -145,7 +148,7 @@ export async function buildConversationContext(params: {
     scene_tones: unknown;
     invariants: unknown;
   }>(
-    `SELECT version, display_name, tagline, background, core_values, personality_traits,
+    `SELECT id, version, display_name, tagline, background, core_values, personality_traits,
             self_concept, speaking_style, boundaries, scene_tones, invariants
      FROM identity_snapshots
      WHERE tenant_id=$1 AND agent_id=$2 AND deleted_at IS NULL
@@ -153,6 +156,8 @@ export async function buildConversationContext(params: {
     [params.tenantId, params.agentId],
   );
   const identity = identityRes.rows[0];
+  const identitySnapshotRef = identity?.id ?? '';
+  const identityVersion = Number(identity?.version ?? 1);
   const invariants = asStringArray(identity?.invariants ?? DEFAULT_INVARIANTS);
   const boundaries = asStringArray(identity?.boundaries);
   const speakingStyle =
@@ -194,8 +199,9 @@ export async function buildConversationContext(params: {
         .join('\n')
     : '';
   const identityBudget = sectionBudget('identity');
-  const identitySrc = `identity:${params.agentId}:v${identity?.version ?? 1}`;
+  const identitySrc = `identity:${params.agentId}:v${identityVersion}`;
   provenanceRefs.push(identitySrc);
+  if (identitySnapshotRef) provenanceRefs.push(`identity_snapshot:${identitySnapshotRef}`);
   const identityText = clampToTokens(
     `[来源：${identitySrc} | 系统身份快照]\n${identityCore}${identityExtra ? `\n${identityExtra}` : ''}`,
     identityBudget,
@@ -307,7 +313,10 @@ export async function buildConversationContext(params: {
     }
     if (selectedMemoryRefs.length > 0) {
       // 召回即刷新 last_seen_at / recall_count，并恢复一级清晰度（最多 clear）。
-      await recordMemoryRecall(params.tenantId, selectedMemoryRefs).catch(() => undefined);
+      await recordMemoryRecall(params.tenantId, selectedMemoryRefs, {
+        userId: params.userId,
+        agentId: params.agentId,
+      }).catch(() => undefined);
     }
   } else {
     // 兼容旧数据：记忆卡为空时回退关键词检索。
@@ -381,11 +390,15 @@ export async function buildConversationContext(params: {
       selectedMemoryRefs,
       selectedGoalRefs,
       provenanceRefs,
+      identitySnapshotRef,
+      identityVersion,
     },
     sections: sections.map((s) => ({ ...s })),
     totalTokenEstimate: total,
     selectedMemoryRefs,
     selectedGoalRefs,
+    identitySnapshotRef,
+    identityVersion,
     policyVersion,
   };
   await query(
@@ -410,5 +423,7 @@ export async function buildConversationContext(params: {
     selectedMemoryRefs,
     selectedGoalRefs,
     sections,
+    identitySnapshotRef,
+    identityVersion,
   };
 }

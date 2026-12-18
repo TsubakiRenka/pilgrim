@@ -15,10 +15,14 @@ import { AppError } from '../lib/errors.js';
 import { appendEvent } from '../events/outbox.js';
 import { writeAudit } from '../lib/audit.js';
 import { dedupeKeyOf, normalizeMemoryContent } from './memory-service.js';
-import {
-  recoverClarityOnRecall,
-  runMemoryDecayIfDue,
-} from './memory-decay-service.js';
+import { recoverClarityOnRecall } from './memory-decay-service.js';
+
+/** 参与“内容已存在”判定的活跃类状态；superseded/retracted/tombstoned 不参与。 */
+export const ACTIVE_DEDUPE_STATUSES = ['candidate', 'validated', 'active', 'conflicted'] as const;
+
+export function isActiveDedupeStatus(status: string | null | undefined): boolean {
+  return (ACTIVE_DEDUPE_STATUSES as readonly string[]).includes(String(status ?? ''));
+}
 
 export const MEMORY_CARD_BUDGET_TOKENS = 800;
 
@@ -120,7 +124,7 @@ export function toMemoryCardItem(row: Record<string, unknown>): MemoryCardItemDT
 
 type SimpleDb = { query<T = any>(text: string, params?: unknown[]): Promise<{ rows: T[] }> };
 
-async function assertAgentLiving(
+async function assertAgentRow(
   db: SimpleDb,
   tenantId: string,
   agentId: string,
@@ -131,6 +135,15 @@ async function assertAgentLiving(
   );
   const row = rows[0];
   if (!row || row.deleted_at) throw new AppError('AGENT_NOT_FOUND', '伙伴不存在');
+  return row;
+}
+
+async function assertAgentLiving(
+  db: SimpleDb,
+  tenantId: string,
+  agentId: string,
+): Promise<{ id: string; name: string; archived_at: Date | null; deleted_at: Date | null }> {
+  const row = await assertAgentRow(db, tenantId, agentId);
   if (row.archived_at) throw new AppError('AGENT_ARCHIVED', '伙伴已归档，请先恢复后再修改记忆卡');
   return row;
 }
@@ -154,10 +167,9 @@ export async function listMemoryCard(
   userId: string,
   opts: MemoryCardListOptions = {},
 ): Promise<MemoryCardResponseDTO> {
-  await assertAgentLiving(getPool() as unknown as SimpleDb, tenantId, agentId);
-  if (opts.runDecay !== false) {
-    await runMemoryDecayIfDue(tenantId, agentId, userId).catch(() => undefined);
-  }
+  // 归档伙伴仍可只读查看；写入接口会由 assertAgentLiving 拒绝。GET 不再触发衰减副作用（改由每日维护 Job / 手动入口）。
+  const agent = await assertAgentRow(getPool() as unknown as SimpleDb, tenantId, agentId);
+  void opts.runDecay;
 
   const cond = [
     'tenant_id=$1',
@@ -194,7 +206,10 @@ export async function listMemoryCard(
      LIMIT 300`,
     params,
   );
-  const items = rows.map(toMemoryCardItem);
+  const items = rows.map((row) => {
+    const item = toMemoryCardItem(row);
+    return agent.archived_at ? { ...item, canEdit: false } : item;
+  });
 
   // 统计（不受 section/clarity/q 过滤影响，只受 includeForgotten/includePending 显示语义影响）
   const stats = await query<{ total: string; pinned: string; pending: string; forgotten: string }>(
@@ -236,7 +251,24 @@ export async function listMemoryCard(
       forgotten: Number(s?.forgotten ?? 0),
     },
     totalTokenEstimate,
+    lastDecayAt: await loadLastDecayAt(tenantId, userId, agentId),
   };
+}
+
+async function loadLastDecayAt(
+  tenantId: string,
+  userId: string,
+  agentId: string,
+): Promise<string | null> {
+  try {
+    const r = await getPool().query<{ at: string | null }>(
+      `SELECT settings->>$3 AS at FROM user_agent_preferences WHERE tenant_id=$1 AND user_id=$2 LIMIT 1`,
+      [tenantId, userId, `memoryDecayAt:${agentId}`],
+    );
+    return r.rows[0]?.at ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export async function getMemoryCardEntry(
@@ -245,6 +277,7 @@ export async function getMemoryCardEntry(
   userId: string,
   memoryId: string,
 ): Promise<MemoryCardItemDTO> {
+  const agent = await assertAgentRow(getPool() as unknown as SimpleDb, tenantId, agentId);
   const { rows } = await query<Record<string, unknown>>(
     `SELECT ${CARD_COLUMNS} FROM memory_records
      WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4
@@ -252,7 +285,8 @@ export async function getMemoryCardEntry(
     [memoryId, tenantId, agentId, userId],
   );
   if (!rows[0]) throw AppError.notFound('记忆卡条目不存在');
-  return toMemoryCardItem(rows[0]);
+  const item = toMemoryCardItem(rows[0]);
+  return agent.archived_at ? { ...item, canEdit: false } : item;
 }
 
 export async function createMemoryCardEntry(
@@ -287,51 +321,54 @@ export async function createMemoryCardEntry(
 
     const dedupeKey = dedupeKeyOf(input.content);
     await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
-      `${tenantId}:${agentId}:${userId}:${dedupeKey}`,
+      `memory-card:${tenantId}:${agentId}:${userId}:${dedupeKey}`,
     ]);
     const existing = await client.query<Record<string, unknown>>(
       `SELECT ${CARD_COLUMNS} FROM memory_records
        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND dedupe_key=$4
-         AND deleted_at IS NULL AND status <> 'tombstoned'
+         AND deleted_at IS NULL
+         AND status IN ('candidate','validated','active','conflicted')
        ORDER BY created_at DESC LIMIT 1`,
       [tenantId, agentId, userId, dedupeKey],
     );
     if (existing.rows[0]) {
-      const row = existing.rows[0];
-      const updated = await client.query<Record<string, unknown>>(
-        `UPDATE memory_records
-         SET card_section=$4, pinned = pinned OR $5,
-             last_seen_at=now(), updated_at=now(), version=version+1
-         WHERE id=$1 AND tenant_id=$2 AND version=$3
-         RETURNING ${CARD_COLUMNS}`,
-        [row.id, tenantId, row.version, section, pinned],
-      );
-      return toMemoryCardItem(updated.rows[0] ?? row);
+      // 不同请求的活跃同内容：明确 409 并携带已有记录 id；不修改也不复活旧记录。
+      throw new AppError('MEMORY_DUPLICATE', '记忆卡中已存在相同内容的条目', {
+        details: { existingId: String(existing.rows[0].id) },
+      });
     }
 
     const id = newId();
     const sourceRefs = ['memory_card:manual', ...(idemRef ? [idemRef] : [])];
-    const inserted = await client.query<Record<string, unknown>>(
-      `INSERT INTO memory_records(
-         id, tenant_id, agent_id, user_id, memory_type, status, content,
-         provenance_type, source_refs, confidence, importance, dedupe_key,
-         pinned, clarity, clarity_changed_at, last_seen_at, recall_count, card_section
-       ) VALUES ($1,$2,$3,$4,$5,'active',$6,'user_assertion',$7::jsonb,1,$8,$9,$10,'vivid',now(),now(),0,$11)
-       RETURNING ${CARD_COLUMNS}`,
-      [
-        id,
-        tenantId,
-        agentId,
-        userId,
-        memoryType,
-        input.content,
-        JSON.stringify(sourceRefs),
-        pinned ? 0.9 : 0.8,
-        dedupeKey,
-        pinned,
-        section,
-      ],
-    );
+    let inserted;
+    try {
+      inserted = await client.query<Record<string, unknown>>(
+        `INSERT INTO memory_records(
+           id, tenant_id, agent_id, user_id, memory_type, status, content,
+           provenance_type, source_refs, confidence, importance, dedupe_key,
+           pinned, clarity, clarity_changed_at, last_seen_at, recall_count, card_section
+         ) VALUES ($1,$2,$3,$4,$5,'active',$6,'user_assertion',$7::jsonb,1,$8,$9,$10,'vivid',now(),now(),0,$11)
+         RETURNING ${CARD_COLUMNS}`,
+        [
+          id,
+          tenantId,
+          agentId,
+          userId,
+          memoryType,
+          input.content,
+          JSON.stringify(sourceRefs),
+          pinned ? 0.9 : 0.8,
+          dedupeKey,
+          pinned,
+          section,
+        ],
+      );
+    } catch (err) {
+      if ((err as { code?: string } | null)?.code === '23505') {
+        throw new AppError('MEMORY_DUPLICATE', '记忆卡中已存在相同内容的条目');
+      }
+      throw err;
+    }
     await appendEvent(client, {
       tenantId,
       agentId,
@@ -394,6 +431,21 @@ export async function updateMemoryCardEntry(
       input.content !== undefined && normalizeMemoryContent(input.content) !== normalizeMemoryContent(String(old.content));
 
     if (contentChanged) {
+      // 修订：首先检查活跃类状态是否已有同内容条目（避免撞唯一索引 500）。
+      const newDedupeKey = dedupeKeyOf(input.content!);
+      const dup = await client.query<{ id: string }>(
+        `SELECT id FROM memory_records
+         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND dedupe_key=$4 AND id<>$5
+           AND deleted_at IS NULL
+           AND status IN ('candidate','validated','active','conflicted')
+         LIMIT 1`,
+        [tenantId, agentId, userId, newDedupeKey, memoryId],
+      );
+      if (dup.rows[0]) {
+        throw new AppError('MEMORY_DUPLICATE', '已存在相同内容的活跃记忆条目', {
+          details: { existingId: dup.rows[0].id },
+        });
+      }
       // 修订：新建用户断言记录并 supersede 旧记录，保留可回溯链路。
       const newMemoryId = newId();
       const promoted = oldClarity === 'forgotten' ? 'clear' : recoverClarityOnRecall(oldClarity);
@@ -404,32 +456,40 @@ export async function updateMemoryCardEntry(
          WHERE id=$1 AND tenant_id=$2 AND version=$3`,
         [memoryId, tenantId, old.version],
       );
-      const dedupeKey = dedupeKeyOf(input.content!);
-      const inserted = await client.query<Record<string, unknown>>(
-        `INSERT INTO memory_records(
-           id, tenant_id, agent_id, user_id, memory_type, status, content,
-           provenance_type, source_refs, evidence_refs, relation_refs, confidence, importance,
-           dedupe_key, pinned, clarity, clarity_changed_at, last_seen_at, recall_count,
-           card_section, forgotten_at
-         ) VALUES ($1,$2,$3,$4,$5,'active',$6,'user_assertion','["memory_card:manual"]'::jsonb,
-                   $7::jsonb,$8::jsonb,1,$9,$10,$11,$12,now(),now(),0,$13,NULL)
-         RETURNING ${CARD_COLUMNS}`,
-        [
-          newMemoryId,
-          tenantId,
-          agentId,
-          userId,
-          String(old.memory_type ?? 'semantic'),
-          input.content,
-          JSON.stringify(old.evidence_refs ?? []),
-          JSON.stringify([{ type: 'supersedes', id: memoryId }]),
-          Number(old.importance ?? 0.8),
-          dedupeKey,
-          input.pinned ?? Boolean(old.pinned),
-          nextClarity,
-          nextSection,
-        ],
-      );
+      const dedupeKey = newDedupeKey;
+      let inserted;
+      try {
+        inserted = await client.query<Record<string, unknown>>(
+          `INSERT INTO memory_records(
+             id, tenant_id, agent_id, user_id, memory_type, status, content,
+             provenance_type, source_refs, evidence_refs, relation_refs, confidence, importance,
+             dedupe_key, pinned, clarity, clarity_changed_at, last_seen_at, recall_count,
+             card_section, forgotten_at
+           ) VALUES ($1,$2,$3,$4,$5,'active',$6,'user_assertion','["memory_card:manual"]'::jsonb,
+                     $7::jsonb,$8::jsonb,1,$9,$10,$11,$12,now(),now(),0,$13,NULL)
+           RETURNING ${CARD_COLUMNS}`,
+          [
+            newMemoryId,
+            tenantId,
+            agentId,
+            userId,
+            String(old.memory_type ?? 'semantic'),
+            input.content,
+            JSON.stringify(old.evidence_refs ?? []),
+            JSON.stringify([{ type: 'supersedes', id: memoryId }]),
+            Number(old.importance ?? 0.8),
+            dedupeKey,
+            input.pinned ?? Boolean(old.pinned),
+            nextClarity,
+            nextSection,
+          ],
+        );
+      } catch (err) {
+        if ((err as { code?: string } | null)?.code === '23505') {
+          throw new AppError('MEMORY_DUPLICATE', '已存在相同内容的活跃记忆条目');
+        }
+        throw err;
+      }
       await appendEvent(client, {
         tenantId,
         agentId,

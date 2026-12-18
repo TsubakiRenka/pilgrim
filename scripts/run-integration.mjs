@@ -1271,6 +1271,7 @@ async function main() {
     const m8Name = `M8测试伙伴${stamp}`;
     const createM8 = await apiCall('POST', '/agents', {
       name: m8Name,
+      avatarUrl: 'https://example.com/m8-a.png',
       tagline: '温柔而可靠',
       background: '来自测试世界的伙伴',
       coreValues: ['真诚', '尊重边界', '真诚'],
@@ -1309,6 +1310,7 @@ async function main() {
     const persona2 = await apiCall('PUT', `/agents/${m8.id}/persona-card`, {
       expectedVersion: 1,
       name: newPersonaName,
+      avatarUrl: 'https://example.com/m8-b.png',
       tagline: '新签名',
       background: '更新后的背景',
       coreValues: ['真诚', '成长'],
@@ -1341,15 +1343,29 @@ async function main() {
       versionsRes.ok && versionsRes.data.items.length >= 2 && versionsRes.data.items.some((v) => v.version === 1),
       `M8：人设卡版本历史错误：${versionsRes.status} ${JSON.stringify(versionsRes.data)}`,
     );
+    const ver1 = versionsRes.data.items.find((v) => v.version === 1);
+    const ver2 = versionsRes.data.items.find((v) => v.version === 2);
+    assert(
+      ver1?.avatarUrl === 'https://example.com/m8-a.png' &&
+        ver1?.tagline === '温柔而可靠' &&
+        ver2?.avatarUrl === 'https://example.com/m8-b.png' &&
+        ver2?.tagline === '新签名',
+      `M8-F05：历史版本应使用各自快照的 tagline/头像：${JSON.stringify({ ver1, ver2 })}`,
+    );
 
     const rollbackRes = await apiCall('POST', `/agents/${m8.id}/persona-card/rollback`, {
       toVersion: 1,
       expectedVersion: 2,
     });
     assert(
-      rollbackRes.ok && rollbackRes.data?.version === 3 && rollbackRes.data?.name === m8Name,
-      `M8：人设卡回滚应生成 v3 且恢复原名：${rollbackRes.status} ${JSON.stringify(rollbackRes.data)}`,
+      rollbackRes.ok &&
+        rollbackRes.data?.version === 3 &&
+        rollbackRes.data?.name === m8Name &&
+        rollbackRes.data?.tagline === '温柔而可靠' &&
+        rollbackRes.data?.avatarUrl === 'https://example.com/m8-a.png',
+      `M8-F05：人设卡回滚应生成 v3 且恢复原名/签名/头像：${rollbackRes.status} ${JSON.stringify(rollbackRes.data)}`,
     );
+    const m8PersonaVersion = rollbackRes.data.version;
 
     // 记忆卡：新增/幂等/修订/置顶切换
     const card0 = await apiCall('GET', `/agents/${m8.id}/memory-card?includePending=true&includeForgotten=true`);
@@ -1406,7 +1422,29 @@ async function main() {
       `M8：取消置顶失败：${cardToggle.status} ${JSON.stringify(cardToggle.data)}`,
     );
 
-    // 衰减：设置旧 last_seen_at 并清掉当日幂等标记后，GET 记忆卡应触发降一级
+    // F-01：被修订为 superseded 的旧内容不再参与查重；新增同内容应创建新 active；活跃重复返回 409 MEMORY_DUPLICATE。
+    const cardAddAgain = await apiCall('POST', `/agents/${m8.id}/memory-card`, {
+      section: 'recent',
+      content: '昨晚一起整理了书架',
+      idempotencyKey: `m8-card-again-${stamp}`,
+    });
+    assert(
+      cardAddAgain.ok && cardAddAgain.data?.id && cardAddAgain.data.id !== cardAdd.data.id,
+      `M8-F01：superseded 旧记录不应阻止同内容新增：${cardAddAgain.status} ${JSON.stringify(cardAddAgain.data)}`,
+    );
+    const dupActive = await apiCall('POST', `/agents/${m8.id}/memory-card`, {
+      section: 'recent',
+      content: '昨晚一起整理了书架，还找到了旧相册',
+      idempotencyKey: `m8-card-dup-${stamp}`,
+    });
+    assert(
+      dupActive.status === 409 &&
+        dupActive.data?.error?.code === 'MEMORY_DUPLICATE' &&
+        (dupActive.data?.error?.details?.existingId === revisedId || dupActive.data?.error?.details?.existingId === undefined),
+      `M8-F01：活跃重复应返回 409 MEMORY_DUPLICATE：${dupActive.status} ${JSON.stringify(dupActive.data)}`,
+    );
+
+    // F-08/F-04：GET 记忆卡只读不衰减；手动 owner 入口走安全衰减路径，重复运行幂等且不产生新事件。
     const { default: pg } = await import('pg');
     const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
     try {
@@ -1419,15 +1457,45 @@ async function main() {
       );
       await pool.query(
         `UPDATE user_agent_preferences
-         SET settings = settings - $3
+         SET settings = settings - $3 - $4
          WHERE tenant_id=$1 AND user_id=$2`,
-        [me.data.tenantId, me.data.user.id, `memoryDecayDate:${m8.id}`],
+        [me.data.tenantId, me.data.user.id, `memoryDecayDate:${m8.id}`, `memoryDecayAt:${m8.id}`],
+      );
+      const readOnlyCard = await apiCall('GET', `/agents/${m8.id}/memory-card?includeForgotten=true`);
+      const readOnlyItem = readOnlyCard.data?.groups?.recent?.find((x) => x.id === revisedId);
+      assert(
+        readOnlyCard.ok && readOnlyItem && readOnlyItem.clarity === 'vivid',
+        `M8-F08：GET 记忆卡不应再触发衰减：${JSON.stringify(readOnlyItem)}`,
+      );
+      const beforeEvents = await pool.query(
+        `SELECT count(*)::int AS n FROM events
+         WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='memory.clarity_changed'`,
+        [me.data.tenantId, revisedId],
+      );
+      const decay1 = await apiCall('POST', `/agents/${m8.id}/memory-card/decay`, {});
+      assert(
+        decay1.ok && decay1.data?.ran === true && Number(decay1.data?.changed) >= 1,
+        `M8-F08：手动衰减未生效：${decay1.status} ${JSON.stringify(decay1.data)}`,
       );
       const decayedCard = await apiCall('GET', `/agents/${m8.id}/memory-card?includeForgotten=true`);
       const decayedItem = decayedCard.data?.groups?.recent?.find((x) => x.id === revisedId);
       assert(
-        decayedCard.ok && decayedItem && decayedItem.clarity === 'clear',
-        `M8：每日衰减应使 30 天未见的 vivid 降为 clear：${JSON.stringify(decayedItem)}`,
+        decayedCard.ok && decayedItem && decayedItem.clarity === 'clear' && !!decayedCard.data?.lastDecayAt,
+        `M8-F08：手动衰减后应为 clear 且返回 lastDecayAt：${JSON.stringify({ decayedItem, last: decayedCard.data?.lastDecayAt })}`,
+      );
+      const decay2 = await apiCall('POST', `/agents/${m8.id}/memory-card/decay`, {});
+      assert(
+        decay2.ok && (decay2.data?.ran === false || Number(decay2.data?.changed) === 0),
+        `M8-F08：同日重复衰减应幂等无变化：${JSON.stringify(decay2.data)}`,
+      );
+      const afterEvents = await pool.query(
+        `SELECT count(*)::int AS n FROM events
+         WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='memory.clarity_changed'`,
+        [me.data.tenantId, revisedId],
+      );
+      assert(
+        Number(afterEvents.rows[0].n) === Number(beforeEvents.rows[0].n) + 1,
+        `M8-F04/F08：衰减事件应恰好新增 1 条（before=${beforeEvents.rows[0].n} after=${afterEvents.rows[0].n}）`,
       );
     } finally {
       await pool.end();
@@ -1451,6 +1519,55 @@ async function main() {
       `M8：POST /conversations 应幂等返回同一单对话：${convC.status} ${JSON.stringify(convC.data)?.slice(0, 300)}`,
     );
 
+    // F-12：嵌套路径优先于 X-Agent-Id 头（路径 m8 与头 originalAgentId 冲突时应走路径）。
+    const nestedConv = await apiCall('GET', `/agents/${m8.id}/conversation`, undefined, {
+      'X-Agent-Id': originalAgentId,
+    });
+    assert(
+      nestedConv.ok && nestedConv.data?.conversation?.id === convA.data.conversation.id,
+      `M8-F12：嵌套会话路径应优先于 X-Agent-Id：${nestedConv.status} ${JSON.stringify(nestedConv.data)?.slice(0, 300)}`,
+    );
+
+    // F-02：并发创建/读取单对话只产生 1 个 canonical 会话与 1 条 conversation.created 事件。
+    const m8bName = `M8并发伙伴${stamp}`;
+    const createM8b = await apiCall('POST', '/agents', { name: m8bName });
+    assert(createM8b.ok && createM8b.data?.id, `M8-F02：创建并发测试伙伴失败：${createM8b.status} ${JSON.stringify(createM8b.data)}`);
+    const m8b = createM8b.data;
+    const [b1, b2, b3] = await Promise.all([
+      apiCall('GET', `/agents/${m8b.id}/conversation`),
+      apiCall('GET', `/agents/${m8b.id}/conversation`),
+      apiCall('GET', `/agents/${m8b.id}/conversation`),
+    ]);
+    assert(
+      b1.ok && b2.ok && b3.ok &&
+        b1.data?.conversation?.id &&
+        b1.data.conversation.id === b2.data?.conversation?.id &&
+        b1.data.conversation.id === b3.data?.conversation?.id,
+      `M8-F02：并发 GET 嵌套会话应返回同一 canonical 对话：${JSON.stringify([b1.data, b2.data, b3.data])?.slice(0, 500)}`,
+    );
+    {
+      const { default: pg } = await import('pg');
+      const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+      try {
+        const convCount = await pool.query(
+          `SELECT count(*)::int AS n FROM conversations
+           WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL AND merged_into_id IS NULL`,
+          [me.data.tenantId, m8b.id, me.data.user.id],
+        );
+        const createdEvents = await pool.query(
+          `SELECT count(*)::int AS n FROM events
+           WHERE tenant_id=$1 AND agent_id=$2 AND event_type='conversation.created'`,
+          [me.data.tenantId, m8b.id],
+        );
+        assert(
+          Number(convCount.rows[0].n) === 1 && Number(createdEvents.rows[0].n) === 1,
+          `M8-F02：并发后应只有 1 个 canonical 对话且 conversation.created 恰好 1 条：${JSON.stringify({ conv: convCount.rows[0], events: createdEvents.rows[0] })}`,
+        );
+      } finally {
+        await pool.end();
+      }
+    }
+
     const m8StreamRes = await fetch(`${BASE}/api/conversations/${convA.data.conversation.id}/messages`, {
       method: 'POST',
       headers: headers(),
@@ -1470,7 +1587,76 @@ async function main() {
     ].some((x) => x.recallCount >= 1);
     assert(recalled, `M8：上下文注入后未记录记忆卡召回统计：${JSON.stringify(cardAfterChat.data?.counts)}`);
 
-    // 切回原伙伴（避免影响后续用例与最终状态）
+    // F-07：ContextPackage meta/顶层记录 identitySnapshotRef 与 identityVersion；人设升级到 v4 后新包引用 v4，旧包仍为 v3。
+    const queryPackages = async () => {
+      const { default: pg } = await import('pg');
+      const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+      try {
+        const r = await pool.query(
+          `SELECT package FROM context_packages
+           WHERE tenant_id=$1 AND session_id=$2 AND agent_id=$3
+           ORDER BY created_at ASC`,
+          [me.data.tenantId, convA.data.conversation.id, m8.id],
+        );
+        return r.rows.map((x) => x.package);
+      } finally {
+        await pool.end();
+      }
+    };
+    const packages1 = await queryPackages();
+    const firstPkg = packages1[packages1.length - 1];
+    assert(
+      firstPkg?.identityVersion === m8PersonaVersion &&
+        firstPkg?.meta?.identityVersion === m8PersonaVersion &&
+        typeof firstPkg?.identitySnapshotRef === 'string' &&
+        firstPkg?.meta?.identitySnapshotRef === firstPkg?.identitySnapshotRef,
+      `M8-F07：上下文包应记录人格快照引用与版本 v${m8PersonaVersion}：${JSON.stringify(firstPkg)?.slice(0, 500)}`,
+    );
+    const persona4 = await apiCall('PUT', `/agents/${m8.id}/persona-card`, {
+      expectedVersion: m8PersonaVersion,
+      tagline: 'v4 新签名',
+    });
+    assert(
+      persona4.ok && persona4.data?.version === m8PersonaVersion + 1,
+      `M8-F07：人设升级到 v4 失败：${persona4.status} ${JSON.stringify(persona4.data)?.slice(0, 300)}`,
+    );
+    const m8NestedStreamRes = await fetch(`${BASE}/api/agents/${m8.id}/conversation/messages`, {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify({ content: '升级后还记得我吗？', clientMessageId: `m8-msg2-${stamp}` }),
+    });
+    const m8NestedStream = await m8NestedStreamRes.text();
+    assert(
+      m8NestedStreamRes.ok && m8NestedStream.includes('event: done'),
+      `M8-F12：嵌套会话消息 SSE 失败：${m8NestedStreamRes.status} ${m8NestedStream.slice(-500)}`,
+    );
+    const packages2 = await queryPackages();
+    const oldPkg = packages2.find((p) => p?.identityVersion === m8PersonaVersion);
+    const newPkg = packages2[packages2.length - 1];
+    assert(
+      oldPkg && newPkg?.identityVersion === m8PersonaVersion + 1 && newPkg?.meta?.identityVersion === m8PersonaVersion + 1 &&
+        newPkg?.identitySnapshotRef !== oldPkg?.identitySnapshotRef,
+      `M8-F07：新上下文包应引用 v${m8PersonaVersion + 1} 且旧包保留 v${m8PersonaVersion}：${JSON.stringify(packages2.map((p) => ({ v: p?.identityVersion, r: p?.identitySnapshotRef })))}`,
+    );
+
+    // F-06：删除当前活跃伙伴后 active 偏好回退到其他活跃伙伴（此处为原伙伴），并清理关联绑定/设置。
+    const actM8b = await apiCall('POST', `/agents/${m8b.id}/activate`, {});
+    assert(actM8b.ok, `M8-F06：激活并发测试伙伴失败：${actM8b.status} ${JSON.stringify(actM8b.data)}`);
+    const delM8b = await apiCall('DELETE', `/agents/${m8b.id}`, { confirmName: m8bName });
+    assert(delM8b.status === 202 && delM8b.data?.id, `M8-F06：删除当前活跃伙伴应返回 202：${delM8b.status} ${JSON.stringify(delM8b.data)}`);
+    await poll(
+      () => apiCall('GET', '/privacy/deletions'),
+      (r) => r.ok && r.data.items.some((d) => d.id === delM8b.data.id && d.status === 'completed'),
+      'M8-F06 伙伴删除任务完成',
+      60_000,
+    );
+    const meAfterActiveDel = await apiCall('GET', '/auth/me');
+    assert(
+      meAfterActiveDel.ok && meAfterActiveDel.data.agent?.id === originalAgentId,
+      `M8-F06：删除当前活跃伙伴后应回退到其他活跃伙伴：${JSON.stringify(meAfterActiveDel.data?.agent)}`,
+    );
+
+    // 切回原伙伴（避免影响后续用例与最终状态）；当前已由删除回退到原伙伴，重新激活确保状态。
     const actBack = await apiCall('POST', `/agents/${originalAgentId}/activate`, {});
     assert(actBack.ok, `M8：切回原伙伴失败：${actBack.status} ${JSON.stringify(actBack.data)}`);
     const meBack = await apiCall('GET', '/auth/me');
