@@ -1,0 +1,40 @@
+import { loadConfig } from './config.js';
+import { runMigrations } from './db/migrate.js';
+import { closePool } from './db/pool.js';
+import { buildApp } from './http/app.js';
+import { logger } from './lib/logger.js';
+
+async function main() {
+  loadConfig();
+
+  // API 启动时执行迁移（advisory lock 防并发）；失败则启动失败。
+  try {
+    const applied = await runMigrations();
+    if (applied.length) logger.info('数据库迁移完成', { count: applied.length });
+  } catch (err) {
+    logger.error('数据库迁移失败，终止启动', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    process.exit(1);
+  }
+
+  const app = await buildApp();
+  const port = Number(process.env.PORT ?? 3000);
+  await app.listen({ port, host: '0.0.0.0' });
+  logger.info('API 已启动', { port });
+
+  const shutdown = async (signal: string) => {
+    logger.info('收到退出信号，关闭 API', { signal });
+    await app.close().catch(() => undefined);
+    await closePool().catch(() => undefined);
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+}
+
+main().catch((err) => {
+  // 不打印连接串/密钥。
+  console.error('启动失败:', err instanceof Error ? err.message : err);
+  process.exit(1);
+});

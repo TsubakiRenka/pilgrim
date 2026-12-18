@@ -1,0 +1,115 @@
+import Fastify, { type FastifyError } from 'fastify';
+import cookie from '@fastify/cookie';
+import { randomUUID } from 'node:crypto';
+import { getConfig } from '../config.js';
+import { AppError } from '../lib/errors.js';
+import { isUuid } from '../lib/ids.js';
+import healthRoutes from './routes-health.js';
+import authRoutes from './routes-auth.js';
+import chatRoutes from './routes-chat.js';
+import cognitionRoutes from './routes-cognition.js';
+import governanceRoutes from './routes-governance.js';
+import opsRoutes from './routes-ops.js';
+
+export async function buildApp() {
+  const config = getConfig();
+  // FIX-24：仅信任配置的可信代理列表（默认不信任任何代理头）。
+  const trustedProxies = config.TRUSTED_PROXIES
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const app = Fastify({
+    logger: { level: config.LOG_LEVEL },
+    bodyLimit: 1024 * 1024, // JSON 请求体 1MB（文档 13.1）
+    trustProxy: trustedProxies.length > 0 ? trustedProxies : false,
+  });
+
+  await app.register(cookie);
+
+  // 每个请求生成/透传 correlation id，并回写响应头（A5：仅透传合法 UUID，其余重新生成）。
+  app.addHook('onRequest', async (req, reply) => {
+    const incoming = req.headers['x-correlation-id'];
+    const header = typeof incoming === 'string' ? incoming.trim() : '';
+    const correlationId = isUuid(header) ? header : randomUUID();
+    req.correlationId = correlationId;
+    reply.header('x-correlation-id', correlationId);
+  });
+
+  // 安全响应头（文档 5.3/13.1 / FIX-31）：含 CSP、Permissions-Policy 与 TLS 下的 HSTS。
+  app.addHook('onSend', async (req, reply) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Referrer-Policy', 'no-referrer');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    reply.header(
+      'Content-Security-Policy',
+      "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    );
+    const https = req.protocol === 'https' || getConfig().COOKIE_SECURE;
+    if (https) {
+      reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+  });
+
+  app.setErrorHandler((err: FastifyError | Error, req, reply) => {
+    const correlationId = req.correlationId;
+
+    if (err instanceof AppError) {
+      reply.status(err.httpStatus).send({
+        error: {
+          code: err.code,
+          message: err.message,
+          retryable: err.retryable,
+          correlationId,
+          details: err.details,
+        },
+      });
+      return;
+    }
+
+    // Fastify body 校验/解析错误。
+    if ('statusCode' in err && (err.statusCode === 400 || err.statusCode === 415)) {
+      reply.status(400).send({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: err.message || '请求格式不正确',
+          retryable: false,
+          correlationId,
+        },
+      });
+      return;
+    }
+
+    req.log.error({ err, correlationId }, '未处理异常');
+    reply.status(500).send({
+      error: {
+        code: 'INTERNAL_ERROR',
+        message: '服务器内部错误',
+        retryable: true,
+        correlationId,
+      },
+    });
+  });
+
+  app.setNotFoundHandler((_req, reply) => {
+    reply.status(404).send({
+      error: { code: 'NOT_FOUND', message: '接口不存在', retryable: false },
+    });
+  });
+
+  // 健康检查不带 /api 前缀（Caddy 单独代理 /healthz）。
+  await app.register(healthRoutes);
+
+  await app.register(
+    async (api) => {
+      await api.register(authRoutes);
+      await api.register(chatRoutes);
+      await api.register(cognitionRoutes);
+      await api.register(governanceRoutes);
+      await api.register(opsRoutes);
+    },
+    { prefix: '/api' },
+  );
+
+  return app;
+}

@@ -1,0 +1,60 @@
+import type { ErrorCode } from '@companion/contracts';
+
+const STATUS_BY_CODE: Record<ErrorCode, number> = {
+  VALIDATION_ERROR: 400,
+  UNAUTHENTICATED: 401,
+  FORBIDDEN: 403,
+  CONSENT_REQUIRED: 403,
+  VERSION_CONFLICT: 409,
+  IDEMPOTENCY_CONFLICT: 409,
+  RATE_LIMITED: 429,
+  PROVIDER_TIMEOUT: 504,
+  PROVIDER_UNAVAILABLE: 502,
+  POLICY_DENIED: 403,
+  RESOURCE_BUDGET_EXCEEDED: 429,
+  EXPIRED: 410,
+  NOT_FOUND: 404,
+  INTERNAL_ERROR: 500,
+};
+
+export interface AppErrorOptions {
+  retryable?: boolean;
+  details?: unknown;
+  cause?: unknown;
+}
+
+/** 统一业务异常；路由错误处理器据此输出标准错误体。 */
+export class AppError extends Error {
+  readonly code: ErrorCode;
+  readonly httpStatus: number;
+  readonly retryable: boolean;
+  readonly details?: unknown;
+
+  constructor(code: ErrorCode, message: string, opts: AppErrorOptions = {}) {
+    super(message);
+    this.name = 'AppError';
+    this.code = code;
+    this.httpStatus = STATUS_BY_CODE[code] ?? 500;
+    this.retryable = opts.retryable ?? false;
+    this.details = opts.details;
+    if (opts.cause !== undefined) {
+      (this as { cause?: unknown }).cause = opts.cause;
+    }
+  }
+
+  static validation(message = '请求参数校验失败', details?: unknown) {
+    return new AppError('VALIDATION_ERROR', message, { details });
+  }
+  static unauthenticated(message = '未登录或会话已过期') {
+    return new AppError('UNAUTHENTICATED', message);
+  }
+  static forbidden(message = '没有执行该操作的权限') {
+    return new AppError('FORBIDDEN', message);
+  }
+  static notFound(message = '资源不存在') {
+    return new AppError('NOT_FOUND', message);
+  }
+  static conflict(code: ErrorCode, message: string, details?: unknown) {
+    return new AppError(code, message, { details });
+  }
+}

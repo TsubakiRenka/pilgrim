@@ -1,0 +1,357 @@
+import type { FastifyInstance } from 'fastify';
+import { createConversationSchema, sendMessageSchema } from '@companion/contracts';
+import { parse } from './validate.js';
+import { requireAuth, requireCsrf } from '../auth/middleware.js';
+import {
+  createConversation,
+  listConversations,
+  getConversation,
+  listMessages,
+  addUserMessage,
+  recordAssistantMessage,
+  findAssistantReply,
+} from '../domain/chat-service.js';
+import { buildConversationContext } from '../context/builder.js';
+import { resolveActiveProvider } from '../settings/provider-service.js';
+import { assertLlmConsent } from '../privacy/consent-service.js';
+import { requestDeletion } from '../privacy/deletion-service.js';
+import { getLlm } from '../llm/gateway.js';
+import { proposeAction, parseActionProposals } from '../actions/gateway.js';
+import { AppError } from '../lib/errors.js';
+
+/** 正在生成的流式响应 AbortController 注册表（供 POST /conversations/:id/stop 主动取消）。 */
+const activeGenerations = new Map<string, Set<AbortController>>();
+
+function registerController(conversationId: string, controller: AbortController): void {
+  const set = activeGenerations.get(conversationId) ?? new Set<AbortController>();
+  set.add(controller);
+  activeGenerations.set(conversationId, set);
+}
+function unregisterController(conversationId: string, controller: AbortController): void {
+  const set = activeGenerations.get(conversationId);
+  if (!set) return;
+  set.delete(controller);
+  if (set.size === 0) activeGenerations.delete(conversationId);
+}
+
+/** A2：该会话当前是否有正在生成的流式请求（单进程内存表；多实例时由数据库唯一索引兜底）。 */
+export function isConversationGenerating(conversationId: string): boolean {
+  return (activeGenerations.get(conversationId)?.size ?? 0) > 0;
+}
+
+export default async function chatRoutes(app: FastifyInstance): Promise<void> {
+  app.addHook('preHandler', requireAuth);
+  app.addHook('preHandler', requireCsrf);
+
+  app.get('/conversations', async (req) => {
+    const auth = req.auth!;
+    const q = (req.query ?? {}) as { limit?: string; cursor?: string };
+    return listConversations(auth.tenantId, auth.agentId ?? '', auth.userId, {
+      limit: q.limit ? Number(q.limit) : 30,
+      cursor: q.cursor,
+    });
+  });
+
+  app.post('/conversations', async (req) => {
+    const auth = req.auth!;
+    const body = parse(createConversationSchema, req.body ?? {});
+    if (!auth.agentId) throw AppError.validation('缺少 Agent');
+    return createConversation(auth.tenantId, auth.agentId, auth.userId, body.title);
+  });
+
+  app.get('/conversations/:id', async (req) => {
+    const auth = req.auth!;
+    const { id } = req.params as { id: string };
+    return getConversation(auth.tenantId, auth.agentId ?? '', auth.userId, id);
+  });
+
+  app.get('/conversations/:id/messages', async (req) => {
+    const auth = req.auth!;
+    const { id } = req.params as { id: string };
+    const q = (req.query ?? {}) as { limit?: string; cursor?: string };
+    return listMessages(auth.tenantId, auth.agentId ?? '', auth.userId, id, {
+      limit: q.limit ? Number(q.limit) : 50,
+      cursor: q.cursor,
+    });
+  });
+
+  app.delete('/conversations/:id', async (req, reply) => {
+    const auth = req.auth!;
+    const { id } = req.params as { id: string };
+    await getConversation(auth.tenantId, auth.agentId ?? '', auth.userId, id);
+    const job = await requestDeletion(
+      auth.tenantId,
+      auth.userId,
+      { types: ['conversation'], ids: [id] },
+      req.correlationId,
+    );
+    reply.status(202);
+    return job;
+  });
+
+  /**
+   * 停止生成（FIX-20）：真正中止该会话下当前用户正在进行的流式生成，
+   * 被停止的请求返回 cancelled 事件且不写入助手消息。
+   */
+  app.post('/conversations/:id/stop', async (req) => {
+    const auth = req.auth!;
+    const { id } = req.params as { id: string };
+    await getConversation(auth.tenantId, auth.agentId ?? '', auth.userId, id);
+    const set = activeGenerations.get(id);
+    let stopped = 0;
+    if (set) {
+      for (const controller of [...set]) {
+        if (!controller.signal.aborted) {
+          controller.abort('client_stop');
+          stopped++;
+        }
+      }
+    }
+    return { ok: true, stopped };
+  });
+
+  // SSE 流式消息（文档 11.3）。
+  app.post('/conversations/:id/messages', async (req, reply) => {
+    const auth = req.auth!;
+    const { id: conversationId } = req.params as { id: string };
+    const body = parse(sendMessageSchema, req.body);
+    if (!auth.agentId) throw AppError.validation('缺少 Agent');
+
+    // 1) 外部依赖检查在写消息/写出 SSE 响应头之前完成，便于 CONSENT_REQUIRED 等走统一 JSON 错误体，
+    //    且未授权失败时不会落库用户消息（前端可用同一 clientMessageId 重试）。
+    const provider = await resolveActiveProvider(auth.tenantId);
+    await assertLlmConsent(auth.tenantId, auth.userId, {
+      kind: provider.kind,
+      providerId: provider.providerId,
+    });
+
+    // 2) 归属校验 + 幂等写用户消息（事务；同 clientMessageId 重试/并发返回既有消息）。
+    const { message: userMessage, duplicate } = await addUserMessage(
+      auth.tenantId,
+      auth.agentId,
+      auth.userId,
+      conversationId,
+      { content: body.content, clientMessageId: body.clientMessageId ?? null },
+      req.correlationId,
+    );
+
+    let existingReply: Awaited<ReturnType<typeof findAssistantReply>> = null;
+    if (duplicate) {
+      existingReply = await findAssistantReply(auth.tenantId, conversationId, String(userMessage.id));
+      if (!existingReply && isConversationGenerating(conversationId)) {
+        // 首次请求仍在生成中：返回可重试的 JSON 错误，避免同一条消息并发重复生成。
+        throw AppError.conflict('VERSION_CONFLICT', '该消息的回复正在生成中，请稍后重试');
+      }
+    }
+    // 重复请求且已有回复时不构建上下文（直接回放）；重复但无回复（中断/停止/失败）时照常补生成。
+    const context = existingReply
+      ? null
+      : await buildConversationContext({
+          tenantId: auth.tenantId,
+          agentId: auth.agentId,
+          userId: auth.userId,
+          conversationId,
+        });
+
+    reply.hijack();
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'x-correlation-id': req.correlationId ?? '',
+    });
+    const send = (event: string, data: unknown) => {
+      if (raw.writableEnded || raw.destroyed) return;
+      try {
+        raw.write(`event: ${event}\n`);
+        raw.write(`data: ${JSON.stringify(data)}\n\n`);
+      } catch {
+        // 连接已断开：忽略写入错误。
+      }
+    };
+
+    send('message.created', { userMessageId: userMessage.id });
+
+    if (existingReply) {
+      send('done', {
+        duplicate: true,
+        assistantMessageId: existingReply.id,
+        cancelled: false,
+      });
+      raw.end();
+      return;
+    }
+    if (!context) {
+      send('error', { code: 'INTERNAL_ERROR', message: '上下文构建失败', retryable: true });
+      raw.end();
+      return;
+    }
+
+    const controller = new AbortController();
+    registerController(conversationId, controller);
+    // 客户端断开（非正常写完）时中止生成；正常结束时 raw.writableEnded 为 true 不触发取消。
+    const onClose = () => {
+      if (!raw.writableEnded) controller.abort('disconnect');
+    };
+    raw.on('close', onClose);
+
+    let full = '';
+    let usage: Awaited<ReturnType<ReturnType<typeof getLlm>['complete']>>['usage'] | null = null;
+    let finishReason = 'stop';
+    let model = provider.chatModel ?? 'default';
+    let streamError: { code: string; message: string; retryable: boolean } | null = null;
+    let lastConsentCheck = Date.now();
+
+    try {
+      const llm = getLlm(provider);
+      for await (const chunk of llm.streamChat({
+        messages: context.messages,
+        signal: controller.signal,
+        taskType: 'conversation',
+      })) {
+        if (controller.signal.aborted) break;
+        // FIX-15：流式过程中周期性复查同意；撤销后立即中止且不落库助手消息。
+        if (Date.now() - lastConsentCheck >= 1200) {
+          lastConsentCheck = Date.now();
+          try {
+            await assertLlmConsent(auth.tenantId, auth.userId, {
+              kind: provider.kind,
+              providerId: provider.providerId,
+            });
+          } catch (err) {
+            controller.abort('consent_revoked');
+            streamError = {
+              code: 'CONSENT_REQUIRED',
+              message:
+                err instanceof AppError ? err.message : '同意已撤销，生成已中止',
+              retryable: false,
+            };
+            break;
+          }
+        }
+        if (chunk.type === 'delta') {
+          full += chunk.text;
+          send('delta', { text: chunk.text });
+        } else if (chunk.type === 'done') {
+          usage = chunk.usage;
+          finishReason = chunk.finishReason;
+          model = chunk.model;
+        } else if (chunk.type === 'error') {
+          if (controller.signal.aborted) break;
+          streamError = { code: chunk.code, message: chunk.message, retryable: chunk.retryable };
+        }
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        streamError =
+          err instanceof AppError
+            ? { code: err.code, message: err.message, retryable: err.retryable }
+            : { code: 'PROVIDER_UNAVAILABLE', message: '模型调用失败', retryable: true };
+      }
+    } finally {
+      raw.off('close', onClose);
+      unregisterController(conversationId, controller);
+    }
+
+    const stopReason = controller.signal.aborted ? String(controller.signal.reason ?? '') : '';
+    if (stopReason) {
+      // 用户主动停止 / 同意撤销 / 客户端断开：保留用户消息，不写助手消息。
+      if (streamError?.code === 'CONSENT_REQUIRED') {
+        send('error', streamError);
+      } else {
+        send('cancelled', {
+          cancelled: true,
+          reason: stopReason === 'client_stop' ? 'user_stopped' : stopReason || 'cancelled',
+        });
+      }
+      raw.end();
+      return;
+    }
+    if (streamError) {
+      send('error', streamError);
+      raw.end();
+      return;
+    }
+
+    let assistantMessageId: string | null = null;
+    let savedDuplicate = false;
+    if (full.trim() && usage) {
+      try {
+        const saved = await recordAssistantMessage({
+          tenantId: auth.tenantId,
+          agentId: auth.agentId,
+          userId: auth.userId,
+          conversationId,
+          replyToMessageId: String(userMessage.id),
+          content: full,
+          contextPackageId: context.contextPackageId,
+          provider: provider.providerId,
+          model,
+          usage,
+          finishReason,
+          correlationId: req.correlationId,
+        });
+        assistantMessageId = saved.id || null;
+        savedDuplicate = saved.duplicate;
+      } catch (err) {
+        send('error', { code: 'INTERNAL_ERROR', message: '回复保存失败', retryable: true });
+        req.log.error({ err }, '保存助手消息失败');
+        raw.end();
+        return;
+      }
+    }
+
+    // FIX-21：解析模型输出中的 ActionProposal（严格 schema/白名单），仅创建待策略评估的 ActionRequest。
+    // 并发重复落库（savedDuplicate）时跳过，避免重复生成行动提案。
+    const proposalsOut: Record<string, unknown>[] = [];
+    if (full.trim() && !savedDuplicate) {
+      const proposals = parseActionProposals(full);
+      for (const p of proposals) {
+        try {
+          const res = await proposeAction(
+            auth.tenantId,
+            auth.agentId,
+            { userId: auth.userId, correlationId: req.correlationId },
+            p,
+          );
+          const reqRow = res.request as Record<string, unknown>;
+          const item = {
+            actionRequestId: String(reqRow.id),
+            toolName: p.toolName,
+            state: String(reqRow.state),
+            decision: res.policy.decision,
+            reasons: res.policy.reasons,
+            rejected: res.policy.decision === 'deny',
+          };
+          proposalsOut.push(item);
+          send('action_proposal', item);
+        } catch (err) {
+          const e = err instanceof AppError ? err : null;
+          const item = {
+            toolName: p.toolName,
+            rejected: true,
+            code: e?.code ?? 'INTERNAL_ERROR',
+            message: (err instanceof Error ? err.message : '提案被拒绝').slice(0, 200),
+          };
+          proposalsOut.push(item);
+          send('action_proposal', item);
+        }
+      }
+    }
+
+    send('done', {
+      duplicate: savedDuplicate,
+      cancelled: false,
+      assistantMessageId,
+      provider: provider.providerId,
+      model,
+      usage,
+      finishReason,
+      contextPackageId: context.contextPackageId,
+      proposals: proposalsOut,
+    });
+    raw.end();
+  });
+}

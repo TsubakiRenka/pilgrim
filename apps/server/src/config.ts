@@ -1,0 +1,71 @@
+import { z } from 'zod';
+
+/** 文档第 6 节全部环境变量；启动时校验，错误信息不含变量值。 */
+const configSchema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('production'),
+  PORT: z.coerce.number().int().positive().default(3000),
+  DATABASE_URL: z.string().min(1, 'DATABASE_URL 必填'),
+  APP_MASTER_KEY: z.string().min(8, 'APP_MASTER_KEY 必填（32 字节随机 base64）'),
+  COOKIE_SECURE: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((v) => v === 'true'),
+  SESSION_TTL_HOURS: z.coerce.number().positive().default(168),
+  DATA_DIR: z.string().default(''),
+  LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
+  DEFAULT_PROVIDER_ID: z.string().default('fake'),
+  EMBEDDING_DIM: z.coerce.number().int().positive().default(1536),
+  CONTEXT_TOKEN_BUDGET: z.coerce.number().int().positive().default(12000),
+  WEB_FETCH_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
+  WEB_FETCH_MAX_BYTES: z.coerce.number().int().positive().default(2097152),
+  WEB_FETCH_MAX_CONCURRENCY: z.coerce.number().int().positive().default(2),
+  WEB_FETCH_RATE_LIMIT: z.string().default('10/1m'),
+  JOB_LEASE_SECONDS: z.coerce.number().positive().default(60),
+  JOB_HEARTBEAT_SECONDS: z.coerce.number().positive().default(30),
+  JOB_MAX_ATTEMPTS: z.coerce.number().int().positive().default(8),
+  ACTION_EXECUTING_TIMEOUT_SECONDS: z.coerce.number().int().positive().default(300),
+  SCHEDULER_TICK_SECONDS: z.coerce.number().positive().default(30),
+  LOGIN_RATE_LIMIT: z.string().default('5/10m'),
+  SETUP_RATE_LIMIT: z.string().default('5/10m'),
+  /** 可信反向代理的 IP/CIDR 列表（逗号分隔）；为空表示不信任 X-Forwarded-*。 */
+  TRUSTED_PROXIES: z.string().default(''),
+  POLICY_VERSION: z.string().default('policy-2026-12-19-v2'),
+});
+
+export type AppConfig = z.infer<typeof configSchema>;
+
+let cached: AppConfig | null = null;
+
+/** 32 字节随机数的 base64（解码后恰好 32 字节）。 */
+export function isStrongMasterKey(key: string): boolean {
+  if (!/^[A-Za-z0-9+/=\r\n]+$/.test(key)) return false;
+  try {
+    return Buffer.from(key, 'base64').length === 32;
+  } catch {
+    return false;
+  }
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const parsed = configSchema.safeParse(env);
+  if (!parsed.success) {
+    const fields = parsed.error.issues.map((i) => i.path.join('.') || '(root)');
+    // 只打印字段名与原因，绝不打印变量值（可能含密码/密钥）。
+    throw new Error(`环境变量校验失败，请检查：${fields.join(', ')}`);
+  }
+  const data = parsed.data;
+  // FIX-28：生产环境强制 32 字节 base64 主密钥（启动即校验，不打印值）。
+  if (data.NODE_ENV === 'production' && !isStrongMasterKey(data.APP_MASTER_KEY)) {
+    throw new Error('环境变量校验失败：生产环境 APP_MASTER_KEY 必须是 32 字节随机数的 base64');
+  }
+  if (!data.DATA_DIR) {
+    data.DATA_DIR = data.NODE_ENV === 'production' ? '/data' : './data';
+  }
+  cached = data;
+  return data;
+}
+
+export function getConfig(): AppConfig {
+  if (!cached) return loadConfig();
+  return cached;
+}

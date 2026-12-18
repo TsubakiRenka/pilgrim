@@ -1,0 +1,29 @@
+# 依赖与构建产物
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# 环境变量与密钥（绝不提交）
+.env
+.env.*
+!.env.example
+deploy/.env
+deploy/secrets/
+
+# 运行期数据卷
+data/
+deploy/data/
+
+# 日志
+*.log
+logs/
+
+# 参考资料（只读，不提交）
+_incoming_v0.2/
+
+# 系统/编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

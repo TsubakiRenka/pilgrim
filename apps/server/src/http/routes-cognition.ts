@@ -1,0 +1,263 @@
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import {
+  createMemorySchema,
+  createGoalSchema,
+  goalTransitionSchema,
+  interestTransitionSchema,
+  relationshipTransitionSchema,
+  createReflectionSchema,
+  deletionScopeSchema,
+} from '@companion/contracts';
+import { parse } from './validate.js';
+import { requireAuth, requireCsrf } from '../auth/middleware.js';
+import {
+  getCurrentIdentity,
+  listIdentityVersions,
+} from '../domain/identity-service.js';
+import {
+  listMemories,
+  getMemory,
+  createUserMemory,
+  transitionMemory,
+} from '../domain/memory-service.js';
+import {
+  listGoals,
+  createUserGoal,
+  transitionGoal,
+  listInterests,
+  createInterest,
+  transitionInterest,
+  getOrCreateRelationship,
+  transitionRelationship,
+} from '../domain/goal-relationship-service.js';
+import {
+  listProposals,
+  createProposal,
+  approveProposal,
+  rejectProposal,
+} from '../domain/proposal-service.js';
+import {
+  requestDeletion,
+  listDeletions,
+  getDeletion,
+} from '../privacy/deletion-service.js';
+import { AppError } from '../lib/errors.js';
+
+const createInterestSchema = z.object({
+  topicKey: z.string().trim().min(1).max(80),
+  displayName: z.string().trim().min(1).max(120),
+  evidenceRefs: z.array(z.string()).optional(),
+});
+
+export default async function cognitionRoutes(app: FastifyInstance): Promise<void> {
+  app.addHook('preHandler', requireAuth);
+  app.addHook('preHandler', requireCsrf);
+
+  const agentOf = (req: { auth?: { agentId: string | null } }) => {
+    if (!req.auth?.agentId) throw AppError.validation('尚未初始化 Agent');
+    return req.auth.agentId;
+  };
+
+  // ---- Identity ----
+  app.get('/identity', async (req) => {
+    const a = req.auth!;
+    return getCurrentIdentity(a.tenantId, agentOf(req));
+  });
+  app.get('/identity/versions', async (req) => {
+    const a = req.auth!;
+    return { items: await listIdentityVersions(a.tenantId, agentOf(req)) };
+  });
+
+  // ---- Memories（全部按 user_id 隔离并排除 tombstoned，FIX-05/12/25）----
+  app.get('/memories', async (req) => {
+    const a = req.auth!;
+    const q = (req.query ?? {}) as {
+      query?: string;
+      type?: string;
+      status?: string;
+      limit?: string;
+      cursor?: string;
+    };
+    return listMemories(a.tenantId, agentOf(req), a.userId, {
+      query: q.query,
+      type: q.type,
+      status: q.status,
+      limit: q.limit ? Number(q.limit) : 50,
+      cursor: q.cursor,
+    });
+  });
+
+  app.post('/memories', async (req) => {
+    const a = req.auth!;
+    const body = parse(createMemorySchema, req.body);
+    return createUserMemory(a.tenantId, agentOf(req), a.userId, body, req.correlationId);
+  });
+
+  app.get('/memories/:id', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return getMemory(a.tenantId, agentOf(req), a.userId, id);
+  });
+
+  app.post('/memories/:id/:action', async (req) => {
+    const a = req.auth!;
+    const { id, action } = req.params as { id: string; action: string };
+    const body = (req.body ?? {}) as { version?: number };
+    if (typeof body.version !== 'number') throw AppError.validation('缺少 version');
+    if (!['validate', 'activate', 'retract', 'supersede'].includes(action)) {
+      throw AppError.validation('不支持的记忆操作');
+    }
+    return transitionMemory(
+      a.tenantId,
+      agentOf(req),
+      a.userId,
+      id,
+      action as 'validate' | 'activate' | 'retract' | 'supersede',
+      body.version,
+      req.correlationId,
+    );
+  });
+
+  // ---- Goals ----
+  app.get('/goals', async (req) => {
+    const a = req.auth!;
+    return { items: await listGoals(a.tenantId, agentOf(req), a.userId) };
+  });
+  app.post('/goals', async (req) => {
+    const a = req.auth!;
+    const body = parse(createGoalSchema, req.body);
+    return createUserGoal(a.tenantId, agentOf(req), a.userId, body, req.correlationId);
+  });
+  app.post('/goals/:id/transitions', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    const body = parse(goalTransitionSchema, req.body);
+    return transitionGoal(
+      a.tenantId,
+      agentOf(req),
+      a.userId,
+      id,
+      body.toState,
+      body.expectedVersion,
+      req.correlationId,
+    );
+  });
+
+  // ---- Interests ----
+  app.get('/interests', async (req) => {
+    const a = req.auth!;
+    return { items: await listInterests(a.tenantId, agentOf(req), a.userId) };
+  });
+  app.post('/interests', async (req) => {
+    const a = req.auth!;
+    const body = parse(createInterestSchema, req.body);
+    return createInterest(a.tenantId, agentOf(req), a.userId, body, req.correlationId);
+  });
+  app.post('/interests/:id/transitions', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    const body = parse(interestTransitionSchema, req.body);
+    return transitionInterest(
+      a.tenantId,
+      agentOf(req),
+      a.userId,
+      id,
+      body.toState,
+      body.expectedVersion,
+      req.correlationId,
+    );
+  });
+
+  // ---- Relationship ----
+  app.get('/relationship', async (req) => {
+    const a = req.auth!;
+    return getOrCreateRelationship(a.tenantId, agentOf(req), a.userId);
+  });
+  app.post('/relationship/transitions', async (req) => {
+    const a = req.auth!;
+    const body = parse(relationshipTransitionSchema, req.body);
+    return transitionRelationship(
+      a.tenantId,
+      agentOf(req),
+      a.userId,
+      body.toState,
+      body.expectedVersion,
+      req.correlationId,
+    );
+  });
+
+  // ---- Reflection proposals ----
+  app.get('/proposals', async (req) => {
+    const a = req.auth!;
+    const q = (req.query ?? {}) as { state?: string; targetType?: string };
+    return {
+      items: await listProposals(a.tenantId, agentOf(req), a.userId, {
+        state: q.state,
+        targetType: q.targetType,
+      }),
+    };
+  });
+
+  app.post('/reflections', async (req) => {
+    const a = req.auth!;
+    const body = parse(createReflectionSchema, req.body);
+    return createProposal(
+      a.tenantId,
+      agentOf(req),
+      a.userId,
+      {
+        targetType: body.targetType,
+        operation: body.operation,
+        proposedPatch: body.proposedPatch,
+        evidenceRefs: body.evidenceRefs,
+        confidence: body.confidence,
+        rationale: body.rationale,
+        expectedTargetVersion: body.expectedTargetVersion,
+      },
+      req.correlationId,
+    );
+  });
+
+  app.post('/proposals/:id/approve', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return approveProposal(a.tenantId, agentOf(req), a.userId, id, req.correlationId);
+  });
+  app.post('/proposals/:id/reject', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    const body = (req.body ?? {}) as { reason?: string };
+    return rejectProposal(
+      a.tenantId,
+      agentOf(req),
+      a.userId,
+      id,
+      typeof body.reason === 'string' ? body.reason : undefined,
+      req.correlationId,
+    );
+  });
+
+  // ---- Privacy / deletion ----
+  app.post('/privacy/deletions', async (req, reply) => {
+    const a = req.auth!;
+    const body = parse(deletionScopeSchema, req.body);
+    const result = await requestDeletion(
+      a.tenantId,
+      a.userId,
+      { types: body.types, ids: body.ids, all: body.all },
+      req.correlationId,
+    );
+    reply.status(202);
+    return result;
+  });
+  app.get('/privacy/deletions', async (req) => {
+    const a = req.auth!;
+    return { items: await listDeletions(a.tenantId, a.userId) };
+  });
+  app.get('/privacy/deletions/:id', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return getDeletion(a.tenantId, a.userId, id);
+  });
+}

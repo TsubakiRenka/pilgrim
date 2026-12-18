@@ -1,0 +1,473 @@
+import os from 'node:os';
+import { getPool, withTransaction } from '../db/pool.js';
+import { getConfig } from '../config.js';
+import { newId } from '../lib/ids.js';
+import { logger } from '../lib/logger.js';
+import { enqueueJob, backoffMs } from './queue.js';
+import { reconcileStaleExecutingActions } from '../actions/gateway.js';
+
+export interface JobRow {
+  id: string;
+  tenant_id: string;
+  job_type: string;
+  aggregate_id: string | null;
+  idempotency_key: string;
+  payload: Record<string, unknown>;
+  status: string;
+  attempts: number;
+  max_attempts: number;
+}
+
+export interface JobContext {
+  /** 续租；返回 false 表示租约已被回收（fencing 失败），调用方应停止工作。 */
+  heartbeat: () => Promise<boolean>;
+  isLeaseValid: () => boolean;
+}
+
+export type JobHandler = (job: JobRow, ctx: JobContext) => Promise<void>;
+
+/** 不可重试错误（Schema/参数/权限类）：直接进入 dead，不做退避重试。 */
+export class NonRetryableError extends Error {
+  readonly retryable = false;
+  constructor(message: string) {
+    super(message);
+    this.name = 'NonRetryableError';
+  }
+}
+
+const jobHandlers = new Map<string, JobHandler>();
+export function registerJobHandler(jobType: string, handler: JobHandler): void {
+  jobHandlers.set(jobType, handler);
+}
+
+/** 事件消费者：在 inbox 去重事务内处理，可写状态/输出事件。 */
+export type EventConsumer = (
+  client: Parameters<Parameters<typeof withTransaction>[0]>[0],
+  event: EventRow,
+) => Promise<void>;
+
+export interface EventRow {
+  event_id: string;
+  event_type: string;
+  tenant_id: string;
+  agent_id: string | null;
+  user_id: string | null;
+  aggregate_type: string;
+  aggregate_id: string;
+  aggregate_version: number;
+  payload: Record<string, unknown>;
+  correlation_id: string | null;
+}
+
+const eventConsumers: { name: string; match: (type: string) => boolean; fn: EventConsumer }[] = [];
+export function registerEventConsumer(
+  name: string,
+  match: string | string[] | ((type: string) => boolean),
+  fn: EventConsumer,
+): void {
+  const matcher =
+    typeof match === 'function'
+      ? match
+      : Array.isArray(match)
+        ? (t: string) => match.includes(t)
+        : (t: string) => t === match;
+  eventConsumers.push({ name, match: matcher, fn });
+}
+
+/** 测试用：查看已注册消费者，验证 worker 启动时已注册。 */
+export function listEventConsumers(): string[] {
+  return eventConsumers.map((c) => c.name);
+}
+
+function errorCode(err: unknown): string {
+  if (err && typeof err === 'object' && 'code' in err) return String((err as { code: unknown }).code);
+  return err instanceof Error ? err.name : 'UNKNOWN';
+}
+function errorDetail(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  // 截断，避免把可能含敏感内容的超长错误写入 dead_letters（文档 8.7）。
+  return msg.slice(0, 1000);
+}
+
+async function writeDeadLetter(
+  db: import('pg').Pool | import('pg').PoolClient,
+  row: { tenantId: string; jobId: string | null; eventId: string | null; consumerName: string; code: string; detail: string; attempts: number },
+): Promise<void> {
+  await db.query(
+    `INSERT INTO dead_letters(id, tenant_id, job_id, event_id, consumer_name, error_code, error_detail, attempts)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [newId(), row.tenantId, row.jobId, row.eventId, row.consumerName, row.code, row.detail, row.attempts],
+  );
+}
+
+/**
+ * Outbox Dispatcher（FIX-08/09）：
+ * - SELECT 带出 attempts，更新/失败处理全部带 `status='pending'` 条件；
+ * - 达到 max_attempts 时置 dead 并写 dead_letters（含 event_id），不再无限换回 pending。
+ */
+async function dispatchOutbox(workerId: string): Promise<void> {
+  const cfg = getConfig();
+  const pool = getPool();
+  for (let i = 0; i < 20; i++) {
+    const client = await pool.connect();
+    let row:
+      | { id: string; tenant_id: string; event_id: string; topic: string; attempts: number }
+      | undefined;
+    try {
+      await client.query('BEGIN');
+      const res = await client.query<{ id: string; tenant_id: string; event_id: string; topic: string; attempts: number }>(
+        `SELECT id, tenant_id, event_id, topic, attempts FROM outbox
+         WHERE status='pending' AND available_at <= now()
+         ORDER BY available_at
+         FOR UPDATE SKIP LOCKED LIMIT 1`,
+      );
+      row = res.rows[0];
+      if (!row) {
+        await client.query('COMMIT');
+        break;
+      }
+      const enqueued = await enqueueJob(client, {
+        tenantId: row.tenant_id,
+        jobType: 'event.process',
+        idempotencyKey: `event:default:${row.event_id as string}`,
+        payload: { eventId: row.event_id, consumerName: 'default' },
+      });
+      const upd = await client.query(
+        `UPDATE outbox SET status='published', published_at=now(),
+                attempts=attempts+1, locked_by=$2, locked_until=NULL, last_error=NULL, last_error_code=NULL
+         WHERE id=$1 AND status='pending'`,
+        [row.id, workerId],
+      );
+      if ((upd.rowCount ?? 0) === 0) {
+        await client.query('COMMIT');
+        continue;
+      }
+      if (!enqueued) {
+        // Job 已存在（可能已成功/在跑）：事件视为已分发；仅首次入队才需要处理。
+        logger.debug('outbox 事件已有对应 Job，标记 published', { eventId: row.event_id });
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      if (row) {
+        const attempts = Number(row.attempts ?? 0) + 1;
+        const maxAttempts = cfg.JOB_MAX_ATTEMPTS;
+        const dead = attempts >= maxAttempts;
+        const code = errorCode(err);
+        const detail = errorDetail(err);
+        try {
+          if (dead) {
+            const deadUpd = await pool.query(
+              `UPDATE outbox SET attempts=$2, last_error_code=$3, last_error=$4,
+                      status='dead', locked_until=NULL, updated_at=now()
+               WHERE id=$1 AND status='pending'`,
+              [row.id, attempts, code, detail],
+            );
+            if ((deadUpd.rowCount ?? 0) > 0) {
+              await writeDeadLetter(pool, {
+                tenantId: row.tenant_id,
+                jobId: null,
+                eventId: row.event_id,
+                consumerName: 'outbox',
+                code,
+                detail,
+                attempts,
+              });
+            }
+          } else {
+            await pool.query(
+              `UPDATE outbox SET attempts=$2, last_error_code=$3, last_error=$4,
+                      available_at=now() + make_interval(secs => $5), updated_at=now()
+               WHERE id=$1 AND status='pending'`,
+              [row.id, attempts, code, detail, backoffMs(attempts) / 1000],
+            );
+          }
+        } catch {
+          // ignore secondary failure
+        }
+      }
+      logger.warn('outbox 分发失败', { error: errorDetail(err) });
+      break;
+    } finally {
+      client.release();
+    }
+  }
+}
+
+/**
+ * 领取并执行一个 Job（FIX-07/08）。
+ * - 领取条件同时覆盖 pending 到期任务与 running 但租约已过期（locked_until < now）的崩溃恢复任务；
+ * - 心跳、成功、重试/死亡更新全部带 `locked_by=$workerId AND status='running'` 围栏，rowCount=0 时不覆盖；
+ * - 重试耗尽写 dead_letters。
+ */
+async function processOneJob(workerId: string): Promise<boolean> {
+  const cfg = getConfig();
+  const pool = getPool();
+
+  const claim = await pool.query<JobRow>(
+    `UPDATE jobs SET status='running', locked_by=$1,
+            locked_until=now() + make_interval(secs => $2),
+            attempts=attempts+1, updated_at=now()
+     WHERE id = (
+       SELECT id FROM jobs
+       WHERE (
+         (status='pending' AND available_at <= now() AND (expires_at IS NULL OR expires_at > now()))
+         OR (status='running' AND locked_until IS NOT NULL AND locked_until < now())
+       )
+       ORDER BY priority, available_at
+       FOR UPDATE SKIP LOCKED LIMIT 1
+     )
+     RETURNING *`,
+    [workerId, cfg.JOB_LEASE_SECONDS],
+  );
+  const job = claim.rows[0];
+  if (!job) return false;
+
+  const maxAttempts = job.max_attempts || cfg.JOB_MAX_ATTEMPTS;
+  // 崩溃恢复领取后若尝试次数已超上限，直接进入死信，不再执行。
+  if (job.attempts > maxAttempts) {
+    const code = 'LEASE_EXHAUSTED';
+    const detail = '任务租约多次过期，已超过最大尝试次数';
+    const dead = await pool.query(
+      `UPDATE jobs SET status='dead', locked_by=NULL, locked_until=NULL,
+              last_error_code=$3, last_error_detail=$4, updated_at=now()
+       WHERE id=$1 AND locked_by=$2 AND status='running'`,
+      [job.id, workerId, code, detail],
+    );
+    if ((dead.rowCount ?? 0) > 0) {
+      await writeDeadLetter(pool, {
+        tenantId: job.tenant_id,
+        jobId: job.id,
+        eventId: null,
+        consumerName: job.job_type,
+        code,
+        detail,
+        attempts: job.attempts,
+      });
+    }
+    return true;
+  }
+
+  let leaseValid = true;
+  const heartbeat = async (): Promise<boolean> => {
+    const res = await pool
+      .query(
+        `UPDATE jobs SET locked_until=now() + make_interval(secs => $3), updated_at=now()
+         WHERE id=$1 AND locked_by=$2 AND status='running'`,
+        [job.id, workerId, cfg.JOB_LEASE_SECONDS],
+      )
+      .catch(() => null);
+    if (!res || (res.rowCount ?? 0) === 0) {
+      leaseValid = false;
+      return false;
+    }
+    return true;
+  };
+  const heartbeatTimer = setInterval(() => {
+    void heartbeat();
+  }, cfg.JOB_HEARTBEAT_SECONDS * 1000);
+
+  try {
+    const handler = jobHandlers.get(job.job_type);
+    if (!handler) throw new NonRetryableError(`未注册的任务类型: ${job.job_type}`);
+    await handler(job, { heartbeat, isLeaseValid: () => leaseValid });
+    if (!leaseValid) {
+      logger.warn('job 租约已丢失，跳过成功写回（fencing）', { jobId: job.id, type: job.job_type });
+      return true;
+    }
+    const done = await pool.query(
+      `UPDATE jobs SET status='succeeded', locked_by=NULL, locked_until=NULL, updated_at=now()
+       WHERE id=$1 AND locked_by=$2 AND status='running'`,
+      [job.id, workerId],
+    );
+    if ((done.rowCount ?? 0) === 0) {
+      logger.warn('job 成功写回被 fencing 拒绝（由其他 worker 接管）', { jobId: job.id });
+    }
+  } catch (err) {
+    if (!leaseValid) {
+      logger.warn('job 失败但租约已丢失，不覆盖当前持有者状态', { jobId: job.id });
+      return true;
+    }
+    const nonRetryable = err instanceof NonRetryableError;
+    const attempts = job.attempts; // 领取时已 +1
+    const willRetry = !nonRetryable && attempts < maxAttempts;
+    const code = errorCode(err);
+    const detail = errorDetail(err);
+
+    try {
+      if (willRetry) {
+        await pool.query(
+          `UPDATE jobs SET status='pending', locked_by=NULL, locked_until=NULL,
+                  available_at=now() + make_interval(secs => $2),
+                  last_error_code=$3, last_error_detail=$4, updated_at=now()
+           WHERE id=$1 AND locked_by=$5 AND status='running'`,
+          [job.id, backoffMs(attempts) / 1000, code, detail, workerId],
+        );
+      } else {
+        const dead = await pool.query(
+          `UPDATE jobs SET status='dead', locked_by=NULL, locked_until=NULL,
+                  last_error_code=$2, last_error_detail=$3, updated_at=now()
+           WHERE id=$1 AND locked_by=$4 AND status='running'`,
+          [job.id, code, detail, workerId],
+        );
+        if ((dead.rowCount ?? 0) > 0) {
+          await writeDeadLetter(pool, {
+            tenantId: job.tenant_id,
+            jobId: job.id,
+            eventId: null,
+            consumerName: job.job_type,
+            code,
+            detail,
+            attempts,
+          });
+        }
+      }
+    } catch (updateErr) {
+      logger.error('job 失败状态写回异常', { jobId: job.id, error: errorDetail(updateErr) });
+    }
+    logger.warn('job 执行失败', { jobId: job.id, type: job.job_type, attempts, willRetry, code });
+  } finally {
+    clearInterval(heartbeatTimer);
+  }
+  return true;
+}
+
+/**
+ * Scheduler（FIX-07）：同一连接上获取/释放 session 级 advisory lock；
+ * 每次 tick 为租户创建幂等 tick、每日导出清理任务，并过期超时待办、对账卡死的 executing 动作。
+ */
+async function schedulerTick(): Promise<void> {
+  const cfg = getConfig();
+  const pool = getPool();
+  const client = await pool.connect();
+  let acquired = false;
+  try {
+    const lock = await client.query<{ acquired: boolean }>(
+      `SELECT pg_try_advisory_lock(hashtext('companion-scheduler')) AS acquired`,
+    );
+    acquired = lock.rows[0]?.acquired === true;
+    if (!acquired) return;
+
+    const bucket = Math.floor(Date.now() / (cfg.SCHEDULER_TICK_SECONDS * 1000));
+    const day = new Date().toISOString().slice(0, 10);
+    const tenants = await client.query<{ id: string }>(`SELECT id FROM tenants`);
+    for (const t of tenants.rows) {
+      await enqueueJob(client, {
+        tenantId: t.id,
+        jobType: 'scheduler.tick',
+        idempotencyKey: `scheduler:tick:${bucket}`,
+      });
+      // FIX-22：每日一次过期导出清理。
+      await enqueueJob(client, {
+        tenantId: t.id,
+        jobType: 'privacy.export_cleanup',
+        idempotencyKey: `export-cleanup:${t.id}:${day}`,
+        payload: { tenantId: t.id },
+      });
+      // FIX-02：executing 超时对账，避免动作永久卡死。
+      await reconcileStaleExecutingActions(t.id, cfg.ACTION_EXECUTING_TIMEOUT_SECONDS).catch((err) =>
+        logger.warn('executing 动作对账失败', { tenantId: t.id, error: errorDetail(err) }),
+      );
+    }
+    await client.query(
+      `UPDATE jobs SET status='expired', updated_at=now()
+       WHERE status='pending' AND expires_at IS NOT NULL AND expires_at < now()`,
+    );
+  } finally {
+    if (acquired) {
+      // 必须在同一个连接上释放，否则锁会泄漏在连接池里。
+      await client
+        .query(`SELECT pg_advisory_unlock(hashtext('companion-scheduler'))`)
+        .catch(() => undefined);
+    }
+    client.release();
+  }
+}
+
+/** 注册 M1 内置事件处理：inbox 幂等 + 分发给事件消费者。 */
+function registerCoreHandlers(): void {
+  registerJobHandler('scheduler.tick', async () => {
+    /* 基础 tick；到期扫描由 schedulerTick 直接驱动。 */
+  });
+
+  registerJobHandler('event.process', async (job) => {
+    const eventId = String(job.payload.eventId ?? '');
+    const consumerName = String(job.payload.consumerName ?? 'default');
+    if (!eventId) throw new NonRetryableError('event.process 缺少 eventId');
+
+    await withTransaction(async (client) => {
+      // 先确认事件存在，再写 inbox：不存在的事件不应被标记为已消费。
+      const ev = await client.query<EventRow>(
+        `SELECT event_id, event_type, tenant_id, agent_id, user_id,
+                aggregate_type, aggregate_id, aggregate_version, payload, correlation_id
+         FROM events WHERE event_id=$1 AND tenant_id=$2`,
+        [eventId, job.tenant_id],
+      );
+      const event = ev.rows[0];
+      if (!event) throw new NonRetryableError(`事件不存在: ${eventId}`);
+
+      let inboxInserted = true;
+      for (const consumer of eventConsumers) {
+        if (!consumer.match(event.event_type)) continue;
+        const inbox = await client.query(
+          `INSERT INTO inbox(consumer_name, event_id, tenant_id)
+           VALUES ($1,$2,$3) ON CONFLICT (consumer_name, event_id) DO NOTHING`,
+          [`${consumerName}:${consumer.name}`, eventId, job.tenant_id],
+        );
+        if ((inbox.rowCount ?? 0) === 0) continue; // 该消费者已处理过（GS-003）
+        inboxInserted = true;
+        await consumer.fn(client, event);
+      }
+      if (!inboxInserted) return;
+    });
+  });
+}
+
+export interface WorkerHandle {
+  stop: () => Promise<void>;
+}
+
+export async function startWorker(): Promise<WorkerHandle> {
+  const cfg = getConfig();
+  const workerId = `worker-${os.hostname()}-${process.pid}-${newId().slice(0, 8)}`;
+  registerCoreHandlers();
+
+  let stopped = false;
+  let loopTimer: NodeJS.Timeout | null = null;
+
+  const loop = async () => {
+    if (stopped) return;
+    try {
+      await dispatchOutbox(workerId);
+      // 每轮最多处理 10 个 job，避免长时间独占。
+      for (let i = 0; i < 10; i++) {
+        const got = await processOneJob(workerId);
+        if (!got) break;
+      }
+    } catch (err) {
+      logger.error('worker 循环异常', { error: errorDetail(err) });
+    } finally {
+      if (!stopped) loopTimer = setTimeout(loop, 1000);
+    }
+  };
+
+  const schedulerTimer = setInterval(() => {
+    void schedulerTick().catch((err) =>
+      logger.warn('scheduler 异常', { error: errorDetail(err) }),
+    );
+  }, cfg.SCHEDULER_TICK_SECONDS * 1000);
+
+  void loop();
+  void schedulerTick().catch((err) =>
+    logger.warn('scheduler 首次执行异常', { error: errorDetail(err) }),
+  );
+  logger.info('worker 已启动', { workerId });
+
+  return {
+    stop: async () => {
+      stopped = true;
+      if (loopTimer) clearTimeout(loopTimer);
+      clearInterval(schedulerTimer);
+    },
+  };
+}

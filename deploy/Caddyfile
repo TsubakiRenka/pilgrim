@@ -1,0 +1,46 @@
+# 陪伴型 AI 反向代理：API 与健康检查优先匹配，其余走 SPA。
+# 文档 5.3：/api/* 与 /healthz 必须先于 SPA fallback；index.html 不缓存。
+
+{
+	auto_https off
+}
+
+:8080 {
+	root * /srv
+	encode zstd gzip
+
+	@api path /api/*
+	handle @api {
+		reverse_proxy api:3000
+	}
+
+	@health path /healthz
+	handle @health {
+		reverse_proxy api:3000
+	}
+
+	# 带内容哈希的静态资源可长期缓存。
+	@assets path /assets/*
+	header @assets Cache-Control "public, max-age=31536000, immutable"
+
+	# 入口与深链 HTML（所有非 API、非哈希静态资源的响应）禁止缓存，保证发布后立即拿到新入口 JS。
+	@spaHtml not path /api/* /healthz /assets/*
+	header @spaHtml Cache-Control "no-store, no-cache, must-revalidate, max-age=0"
+
+	# 安全响应头（FIX-31）：仅对 SPA 响应应用；/api/* 与 /healthz 由后端自行输出，避免重复/冲突的 CSP。
+	# HSTS 仅在 HTTPS 下被浏览器采纳，HTTP 部署下无害。
+	@notApi not path /api/* /healthz
+	header @notApi {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		X-Frame-Options "DENY"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+
+	handle {
+		try_files {path} /index.html
+		file_server
+	}
+}

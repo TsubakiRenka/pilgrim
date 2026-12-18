@@ -1,0 +1,15 @@
+**/node_modules
+**/dist
+**/coverage
+**/*.tsbuildinfo
+.git
+.gitignore
+_incoming_v0.2
+deploy/data
+deploy/secrets
+**/.env
+**/.env.*
+!**/.env.example
+docs/progress
+*.md
+!apps/**/README.md

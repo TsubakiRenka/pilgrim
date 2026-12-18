@@ -1,0 +1,75 @@
+import { z } from 'zod';
+
+/** 文档 8.1 EventEnvelope（不可变）。 */
+export const eventPrivacySchema = z.object({
+  scope: z.string().default('agent_local'),
+  sensitivity: z.string().default('personal'),
+  retentionClass: z.string().default('standard'),
+  consentRef: z.string().nullable().optional(),
+  cloudProcessingAllowed: z.boolean().default(false),
+});
+
+export const eventEnvelopeSchema = z.object({
+  eventId: z.string().uuid(),
+  schemaVersion: z.number().int().default(1),
+  eventType: z.string().min(1),
+  tenantId: z.string().uuid(),
+  agentId: z.string().uuid().nullable().optional(),
+  userId: z.string().uuid().nullable().optional(),
+  deviceId: z.string().uuid().nullable().optional(),
+  sessionId: z.string().uuid().nullable().optional(),
+  aggregateType: z.string().min(1),
+  aggregateId: z.string().uuid(),
+  aggregateVersion: z.number().int().nonnegative(),
+  partitionKey: z.string().min(1),
+  occurredAt: z.string(),
+  recordedAt: z.string(),
+  producer: z.string().min(1),
+  correlationId: z.string().uuid().nullable().optional(),
+  causationId: z.string().uuid().nullable().optional(),
+  idempotencyKey: z.string().nullable().optional(),
+  privacy: eventPrivacySchema.default({}),
+  payload: z.record(z.string(), z.unknown()).default({}),
+});
+
+export type EventEnvelope = z.infer<typeof eventEnvelopeSchema>;
+
+/** MVP 事件类型（文档 8.1）。 */
+export const MVP_EVENT_TYPES = [
+  'observation.created',
+  'memory.candidate_created',
+  'memory.validated',
+  'memory.superseded',
+  'memory.retracted',
+  'identity.update_proposed',
+  'identity.updated',
+  'relationship.updated',
+  'goal.proposed',
+  'goal.activated',
+  'goal.paused',
+  'goal.blocked',
+  'goal.completed',
+  'goal.abandoned',
+  'goal.expired',
+  'goal.cancelled',
+  'goal.rejected',
+  'memory.conflict_detected',
+  'reflection.proposed',
+  'reflection.approved',
+  'reflection.rejected',
+  'policy.decision_recorded',
+  'action.requested',
+  'action.confirmed',
+  'action.authorized',
+  'action.cancelled',
+  'action.denied',
+  'action.succeeded',
+  'action.failed',
+  'consent.granted',
+  'consent.revoked',
+  'provider.updated',
+  'privacy.deletion_requested',
+  'privacy.deletion_completed',
+  'privacy.export_requested',
+  'privacy.export_cleaned',
+] as const;

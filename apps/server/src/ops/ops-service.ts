@@ -1,0 +1,229 @@
+import { query, withTransaction } from '../db/pool.js';
+import { camelRows } from '../lib/mapper.js';
+import { AppError } from '../lib/errors.js';
+import { writeAudit } from '../lib/audit.js';
+import { appendEvent } from '../events/outbox.js';
+import { pageParams, slicePage } from '../lib/pagination.js';
+
+/** 队列与任务统计（文档 11.4 / M1 验收）。 */
+export async function getStats(tenantId: string) {
+  const [outbox, jobs, dead, lag] = await Promise.all([
+    query<{ status: string; n: number }>(
+      `SELECT status, count(*)::int AS n FROM outbox WHERE tenant_id=$1 GROUP BY status`,
+      [tenantId],
+    ),
+    query<{ status: string; n: number }>(
+      `SELECT status, count(*)::int AS n FROM jobs WHERE tenant_id=$1 GROUP BY status`,
+      [tenantId],
+    ),
+    query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM dead_letters WHERE tenant_id=$1 AND requeued_at IS NULL`,
+      [tenantId],
+    ),
+    query<{ lag_ms: number | null }>(
+      `SELECT COALESCE(EXTRACT(EPOCH FROM (now()-min(available_at)))*1000,0)::bigint AS lag_ms
+       FROM jobs WHERE tenant_id=$1 AND status='pending'`,
+      [tenantId],
+    ),
+  ]);
+
+  const toMap = (rows: { status: string; n: number }[]) =>
+    Object.fromEntries(rows.map((r) => [r.status, r.n]));
+
+  return {
+    outbox: toMap(outbox.rows),
+    jobs: toMap(jobs.rows),
+    deadLetters: dead.rows[0]?.n ?? 0,
+    oldestPendingLagMs: Number(lag.rows[0]?.lag_ms ?? 0),
+  };
+}
+
+/** FIX-25：统一 limit（1..200，超限夹取）+ cursor 分页。 */
+export async function listJobs(
+  tenantId: string,
+  opts: { state?: string; limit?: number; cursor?: string } = {},
+) {
+  const page = pageParams(opts.limit, opts.cursor, 50);
+  const params: unknown[] = [tenantId];
+  let where = '';
+  if (opts.state) {
+    where = 'AND status=$2';
+    params.push(opts.state);
+  }
+  const { rows } = await query(
+    `SELECT id, job_type, status, attempts, max_attempts, priority,
+            available_at, locked_by, locked_until, last_error_code, created_at, updated_at
+     FROM jobs WHERE tenant_id=$1 ${where}
+     ORDER BY created_at DESC, id
+     LIMIT ${page.limit + 1} OFFSET ${page.offset}`,
+    params,
+  );
+  const sliced = slicePage(camelRows(rows), page.limit, page.offset, rows.length);
+  return sliced;
+}
+
+export async function listDeadLetters(
+  tenantId: string,
+  opts: { limit?: number; cursor?: string; includeRequeued?: boolean } = {},
+) {
+  const page = pageParams(opts.limit, opts.cursor, 50);
+  const where = opts.includeRequeued ? '' : 'AND requeued_at IS NULL';
+  const { rows } = await query(
+    `SELECT id, job_id, event_id, consumer_name, error_code, error_detail,
+            attempts, created_at, requeued_at
+     FROM dead_letters WHERE tenant_id=$1 ${where}
+     ORDER BY created_at DESC, id
+     LIMIT ${page.limit + 1} OFFSET ${page.offset}`,
+    [tenantId],
+  );
+  return slicePage(camelRows(rows), page.limit, page.offset, rows.length);
+}
+
+/**
+ * 显式重放死信（FIX-09）：
+ * - 校验 requeued_at IS NULL（不可重复重放）；
+ * - 校验原 Job 处于 dead/failed 状态后才重置；缺失 Job 时回退重置对应 outbox 行；
+ * - 写入审计与事件。
+ */
+export async function requeueDeadLetter(
+  tenantId: string,
+  userId: string,
+  deadLetterId: string,
+  correlationId?: string,
+) {
+  return withTransaction(async (client) => {
+    const dl = await client.query<{ job_id: string | null; event_id: string | null; requeued_at: Date | null }>(
+      `SELECT job_id, event_id, requeued_at FROM dead_letters
+       WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
+      [deadLetterId, tenantId],
+    );
+    if (!dl.rows[0]) throw AppError.notFound('死信不存在');
+    if (dl.rows[0].requeued_at) {
+      throw AppError.conflict('VERSION_CONFLICT', '该死信已重放过，不能重复重放');
+    }
+    const jobId = dl.rows[0].job_id;
+    const eventId = dl.rows[0].event_id;
+    let target = 'outbox';
+
+    if (jobId) {
+      target = 'job';
+      const job = await client.query<{ status: string }>(
+        `SELECT status FROM jobs WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
+        [jobId, tenantId],
+      );
+      if (!job.rows[0]) throw AppError.notFound('死信关联的 Job 不存在');
+      if (!['dead', 'failed'].includes(job.rows[0].status)) {
+        throw AppError.conflict('VERSION_CONFLICT', `Job 当前状态为 ${job.rows[0].status}，不允许重放`);
+      }
+      await client.query(
+        `UPDATE jobs SET status='pending', attempts=0, available_at=now(),
+                locked_by=NULL, locked_until=NULL, last_error_code=NULL,
+                last_error_detail=NULL, updated_at=now()
+         WHERE id=$1 AND tenant_id=$2`,
+        [jobId, tenantId],
+      );
+    } else if (eventId) {
+      const ob = await client.query<{ id: string; status: string }>(
+        `SELECT id, status FROM outbox WHERE tenant_id=$1 AND event_id=$2 FOR UPDATE`,
+        [tenantId, eventId],
+      );
+      if (!ob.rows[0]) throw AppError.notFound('死信关联的 outbox 记录不存在');
+      await client.query(
+        `UPDATE outbox SET status='pending', attempts=0, available_at=now(),
+                last_error=NULL, last_error_code=NULL, updated_at=now()
+         WHERE tenant_id=$1 AND event_id=$2`,
+        [tenantId, eventId],
+      );
+    } else {
+      throw AppError.validation('死信缺少关联的 Job 与事件');
+    }
+
+    await client.query(
+      `UPDATE dead_letters SET requeued_at=now() WHERE id=$1 AND tenant_id=$2`,
+      [deadLetterId, tenantId],
+    );
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'user',
+      actorId: userId,
+      action: 'ops.dead_letter_requeue',
+      targetType: 'dead_letter',
+      targetId: deadLetterId,
+      outcome: 'success',
+      correlationId: correlationId ?? null,
+      metadata: { target, jobId, eventId },
+    });
+    await appendEvent(client, {
+      tenantId,
+      userId,
+      correlationId: correlationId ?? null,
+      eventType: 'ops.dead_letter_requeued',
+      aggregateType: 'dead_letter',
+      aggregateId: deadLetterId,
+      aggregateVersion: 2,
+      payload: { target, jobId, eventId },
+    });
+    return { id: deadLetterId, jobId, eventId, target, requeued: true };
+  });
+}
+
+export async function listAudit(
+  tenantId: string,
+  filter: { action?: string; limit?: number; cursor?: string },
+) {
+  const page = pageParams(filter.limit, filter.cursor, 50);
+  const params: unknown[] = [tenantId];
+  let where = '';
+  if (filter.action) {
+    where = 'AND action=$2';
+    params.push(filter.action);
+  }
+  const { rows } = await query(
+    `SELECT id, actor_type, actor_id, action, target_type, target_id,
+            outcome, reason_code, correlation_id, created_at, metadata_redacted
+     FROM audit_records WHERE tenant_id=$1 ${where}
+     ORDER BY created_at DESC, id
+     LIMIT ${page.limit + 1} OFFSET ${page.offset}`,
+    params,
+  );
+  return slicePage(camelRows(rows), page.limit, page.offset, rows.length);
+}
+
+/** 用量汇总（文档 11.4 / M5）；days 夹取 1..366。 */
+export async function getUsage(tenantId: string, days = 30) {
+  const safeDays = Math.min(366, Math.max(1, Number.isFinite(days) ? Math.floor(days) : 30));
+  const { rows } = await query(
+    `SELECT
+       COALESCE(sum(input_tokens),0)::bigint AS input_tokens,
+       COALESCE(sum(output_tokens),0)::bigint AS output_tokens,
+       COALESCE(sum(total_tokens),0)::bigint AS total_tokens,
+       COALESCE(sum(estimated_cost),0)::numeric AS estimated_cost,
+       count(*)::int AS calls,
+       date_trunc('day', created_at) AS day
+     FROM usage_records
+     WHERE tenant_id=$1 AND created_at >= now() - make_interval(days => $2)
+     GROUP BY day ORDER BY day`,
+    [tenantId, safeDays],
+  );
+  const total = rows.reduce(
+    (acc, r) => {
+      acc.inputTokens += Number(r.input_tokens);
+      acc.outputTokens += Number(r.output_tokens);
+      acc.totalTokens += Number(r.total_tokens);
+      acc.calls += Number(r.calls);
+      acc.estimatedCost += Number(r.estimated_cost ?? 0);
+      return acc;
+    },
+    { inputTokens: 0, outputTokens: 0, totalTokens: 0, calls: 0, estimatedCost: 0 },
+  );
+  return {
+    total,
+    daily: rows.map((r) => ({
+      day: (r.day as Date).toISOString().slice(0, 10),
+      inputTokens: Number(r.input_tokens),
+      outputTokens: Number(r.output_tokens),
+      totalTokens: Number(r.total_tokens),
+      calls: Number(r.calls),
+    })),
+  };
+}

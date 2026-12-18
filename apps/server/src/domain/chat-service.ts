@@ -1,0 +1,370 @@
+import { query, withTransaction } from '../db/pool.js';
+import { newId } from '../lib/ids.js';
+import { camelRows, camelRow } from '../lib/mapper.js';
+import { AppError } from '../lib/errors.js';
+import { appendEvent } from '../events/outbox.js';
+import { pageParams, slicePage } from '../lib/pagination.js';
+
+const CONV_COLUMNS = 'id, tenant_id, agent_id, user_id, title, created_at, updated_at';
+const MSG_COLUMNS = 'id, tenant_id, conversation_id, role, content, meta, client_message_id, created_at';
+
+export async function listConversations(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  opts: { limit?: number; cursor?: string } = {},
+) {
+  const page = pageParams(opts.limit, opts.cursor, 30);
+  const { rows } = await query(
+    `SELECT ${CONV_COLUMNS} FROM conversations
+     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL
+     ORDER BY updated_at DESC, id
+     LIMIT ${page.limit + 1} OFFSET ${page.offset}`,
+    [tenantId, agentId, userId],
+  );
+  const sliced = slicePage(camelRows(rows), page.limit, page.offset, rows.length);
+  return { items: sliced.items, nextCursor: sliced.nextCursor };
+}
+
+export async function createConversation(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  title = '新对话',
+) {
+  const id = newId();
+  const { rows } = await query(
+    `INSERT INTO conversations(id, tenant_id, agent_id, user_id, title)
+     VALUES ($1,$2,$3,$4,$5) RETURNING ${CONV_COLUMNS}`,
+    [id, tenantId, agentId, userId, title],
+  );
+  return camelRow(rows[0]!);
+}
+
+export async function getConversation(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  conversationId: string,
+) {
+  const { rows } = await query(
+    `SELECT ${CONV_COLUMNS} FROM conversations
+     WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4 AND deleted_at IS NULL`,
+    [conversationId, tenantId, agentId, userId],
+  );
+  if (!rows[0]) throw AppError.notFound('对话不存在');
+  return camelRow(rows[0]);
+}
+
+export async function listMessages(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  conversationId: string,
+  opts: { limit?: number; cursor?: string } = {},
+) {
+  await getConversation(tenantId, agentId, userId, conversationId);
+  const page = pageParams(opts.limit, opts.cursor, 50);
+  // FIX-25：统一 limit + cursor（默认 50、最大 200，超限夹取并返回 nextCursor）。
+  const { rows } = await query(
+    `SELECT m.id, m.tenant_id, m.conversation_id, m.role, m.content, m.meta,
+            m.client_message_id, m.created_at
+     FROM messages m
+     JOIN conversations c ON c.id = m.conversation_id
+     WHERE m.conversation_id=$1 AND m.tenant_id=$2 AND c.user_id=$3
+       AND m.deleted_at IS NULL
+     ORDER BY m.created_at ASC, m.id ASC
+     LIMIT ${page.limit + 1} OFFSET ${page.offset}`,
+    [conversationId, tenantId, userId],
+  );
+  const sliced = slicePage(camelRows(rows), page.limit, page.offset, rows.length);
+  return { items: sliced.items, nextCursor: sliced.nextCursor };
+}
+
+/** 读取最近 N 条消息（上下文构建用，倒序取再正序返回），过滤软删。 */
+export async function getRecentMessages(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  conversationId: string,
+  limit: number,
+) {
+  const { rows } = await query(
+    `SELECT m.id, m.role, m.content, m.meta, m.created_at
+     FROM messages m
+     JOIN conversations c ON c.id = m.conversation_id
+     WHERE m.conversation_id=$1 AND m.tenant_id=$2 AND c.user_id=$3
+       AND c.agent_id=$4 AND m.deleted_at IS NULL
+     ORDER BY m.created_at DESC, m.id DESC
+     LIMIT $5`,
+    [conversationId, tenantId, userId, agentId, Math.min(200, Math.max(1, limit))],
+  );
+  return camelRows(rows).reverse() as {
+    id: string;
+    role: string;
+    content: string;
+    meta: Record<string, unknown>;
+    createdAt: string;
+  }[];
+}
+
+export interface AddUserMessageResult {
+  message: Record<string, unknown>;
+  duplicate: boolean;
+  eventId: string | null;
+}
+
+/**
+ * 写入用户消息（FIX-20）：
+ * - 同一会话内 (conversation_id, client_message_id) 幂等：并发/重试直接返回既有消息，不抛 500；
+ * - 先 appendEvent 拿到真实 eventId，再把 eventId 写入 observation.event_id（不再写 messageId）。
+ */
+export async function addUserMessage(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  conversationId: string,
+  input: { content: string; clientMessageId?: string | null },
+  correlationId?: string,
+): Promise<AddUserMessageResult> {
+  return withTransaction(async (client) => {
+    const conv = await client.query(
+      `SELECT id FROM conversations
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4 AND deleted_at IS NULL
+       FOR UPDATE`,
+      [conversationId, tenantId, agentId, userId],
+    );
+    if (!conv.rows[0]) throw AppError.notFound('对话不存在');
+
+    const cmid = input.clientMessageId ?? null;
+    if (cmid) {
+      const existing = await client.query(
+        `SELECT ${MSG_COLUMNS} FROM messages
+         WHERE conversation_id=$1 AND client_message_id=$2 AND tenant_id=$3 AND deleted_at IS NULL`,
+        [conversationId, cmid, tenantId],
+      );
+      if (existing.rows[0]) {
+        if (existing.rows[0].content !== input.content) {
+          throw AppError.conflict('IDEMPOTENCY_CONFLICT', '同一 clientMessageId 的内容不一致');
+        }
+        return { message: camelRow(existing.rows[0]), duplicate: true, eventId: null };
+      }
+    }
+
+    const messageId = newId();
+    // 先落事件拿到真实 eventId（幂等键同时兜底并发重复请求）。
+    const eventId = await appendEvent(client, {
+      tenantId,
+      agentId,
+      userId,
+      sessionId: conversationId,
+      correlationId: correlationId ?? null,
+      eventType: 'chat.user_message',
+      aggregateType: 'message',
+      aggregateId: messageId,
+      aggregateVersion: 1,
+      idempotencyKey: cmid ? `msg:${conversationId}:${cmid}` : null,
+      payload: { conversationId, messageId, contentLength: input.content.length },
+    });
+
+    const inserted = await client.query(
+      `INSERT INTO messages(id, tenant_id, conversation_id, role, content, meta, client_message_id)
+       VALUES ($1,$2,$3,'user',$4,'{}'::jsonb,$5)
+       ON CONFLICT (conversation_id, client_message_id) WHERE client_message_id IS NOT NULL DO NOTHING
+       RETURNING ${MSG_COLUMNS}`,
+      [messageId, tenantId, conversationId, input.content, cmid],
+    );
+    if (!inserted.rows[0]) {
+      // 并发插入命中唯一索引：返回已落库的那一条（不重复写 observation）。
+      const existing = await client.query(
+        `SELECT ${MSG_COLUMNS} FROM messages
+         WHERE conversation_id=$1 AND client_message_id=$2 AND tenant_id=$3`,
+        [conversationId, cmid, tenantId],
+      );
+      const row = existing.rows[0]!;
+      if (row.content !== input.content) {
+        throw AppError.conflict('IDEMPOTENCY_CONFLICT', '同一 clientMessageId 的内容不一致');
+      }
+      return { message: camelRow(row), duplicate: true, eventId: null };
+    }
+
+    await client.query(
+      `INSERT INTO observations(
+         id, tenant_id, agent_id, user_id, session_id, modality, observation_type,
+         content, provenance_type, source_ref, observed_at, event_id
+       ) VALUES ($1,$2,$3,$4,$5,'text','chat.user_message',$6,'user_assertion',$7,now(),$8)`,
+      [
+        newId(),
+        tenantId,
+        agentId,
+        userId,
+        conversationId,
+        JSON.stringify({ conversationId, messageId, text: input.content }),
+        messageId,
+        eventId,
+      ],
+    );
+    await client.query(`UPDATE conversations SET updated_at=now() WHERE id=$1`, [conversationId]);
+    return { message: camelRow(inserted.rows[0]), duplicate: false, eventId };
+  });
+}
+
+export async function addAssistantMessage(
+  tenantId: string,
+  userId: string,
+  conversationId: string,
+  input: {
+    content: string;
+    meta?: Record<string, unknown>;
+    correlationId?: string;
+    agentId?: string;
+    clientMessageId?: string | null;
+  },
+) {
+  return withTransaction(async (client) => {
+    const conv = await client.query(
+      `SELECT id FROM conversations
+       WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND deleted_at IS NULL FOR UPDATE`,
+      [conversationId, tenantId, userId],
+    );
+    if (!conv.rows[0]) throw AppError.notFound('对话不存在');
+    const id = newId();
+    const { rows } = await client.query(
+      `INSERT INTO messages(id, tenant_id, conversation_id, role, content, meta, client_message_id)
+       VALUES ($1,$2,$3,'assistant',$4,$5,$6)
+       RETURNING ${MSG_COLUMNS}`,
+      [id, tenantId, conversationId, input.content, JSON.stringify(input.meta ?? {}), input.clientMessageId ?? null],
+    );
+    await client.query(`UPDATE conversations SET updated_at=now() WHERE id=$1`, [conversationId]);
+    return camelRow(rows[0]!);
+  });
+}
+
+/** 查询某条用户消息已保存的助手回复（A2：同 clientMessageId 重试时回放，不重复生成）。 */
+export async function findAssistantReply(
+  tenantId: string,
+  conversationId: string,
+  userMessageId: string,
+) {
+  const { rows } = await query(
+    `SELECT ${MSG_COLUMNS} FROM messages
+     WHERE tenant_id=$1 AND conversation_id=$2 AND reply_to_message_id=$3
+       AND role='assistant' AND deleted_at IS NULL
+     LIMIT 1`,
+    [tenantId, conversationId, userMessageId],
+  );
+  return rows[0] ? camelRow(rows[0]) : null;
+}
+
+/**
+ * 保存助手回复（一个事务内完成）：消息落库 + usage_records 记账 + 追加 chat.assistant_message 事件 +
+ * 幂等入队 memory.extract 任务（供 M3 记忆提取闭环）。
+ * A2：同一用户消息最多一条助手回复（messages_reply_to_uq 兜底并发）；重复落库时不记账/不发事件/不入队。
+ */
+export async function recordAssistantMessage(input: {
+  tenantId: string;
+  agentId: string;
+  userId: string;
+  conversationId: string;
+  replyToMessageId: string;
+  content: string;
+  contextPackageId: string | null;
+  provider: string;
+  model: string;
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    estimated: boolean;
+  };
+  finishReason: string;
+  correlationId?: string;
+}): Promise<{ id: string; duplicate: boolean }> {
+  const { enqueueJob } = await import('../jobs/queue.js');
+  return withTransaction(async (client) => {
+    const conv = await client.query(
+      `SELECT id FROM conversations
+       WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND agent_id=$4 AND deleted_at IS NULL FOR UPDATE`,
+      [input.conversationId, input.tenantId, input.userId, input.agentId],
+    );
+    if (!conv.rows[0]) throw AppError.notFound('对话不存在');
+    const id = newId();
+    const inserted = await client.query<{ id: string }>(
+      `INSERT INTO messages(id, tenant_id, conversation_id, role, content, meta, reply_to_message_id)
+       VALUES ($1,$2,$3,'assistant',$4,$5,$6)
+       ON CONFLICT (reply_to_message_id) WHERE reply_to_message_id IS NOT NULL DO NOTHING
+       RETURNING id`,
+      [
+        id,
+        input.tenantId,
+        input.conversationId,
+        input.content,
+        JSON.stringify({
+          contextPackageId: input.contextPackageId,
+          provider: input.provider,
+          model: input.model,
+          finishReason: input.finishReason,
+          usageEstimated: input.usage.estimated,
+        }),
+        input.replyToMessageId,
+      ],
+    );
+    if (!inserted.rows[0]) {
+      const existing = await client.query<{ id: string }>(
+        `SELECT id FROM messages
+         WHERE tenant_id=$1 AND conversation_id=$2 AND reply_to_message_id=$3
+           AND role='assistant' AND deleted_at IS NULL
+         LIMIT 1`,
+        [input.tenantId, input.conversationId, input.replyToMessageId],
+      );
+      return { id: existing.rows[0]?.id ?? '', duplicate: true };
+    }
+    await client.query(`UPDATE conversations SET updated_at=now() WHERE id=$1`, [input.conversationId]);
+
+    await client.query(
+      `INSERT INTO usage_records(
+         id, tenant_id, agent_id, user_id, provider_id, model, task_type,
+         input_tokens, output_tokens, total_tokens
+       ) VALUES ($1,$2,$3,$4,$5,$6,'conversation',$7,$8,$9)`,
+      [
+        newId(),
+        input.tenantId,
+        input.agentId,
+        input.userId,
+        input.provider,
+        input.model,
+        input.usage.inputTokens,
+        input.usage.outputTokens,
+        input.usage.totalTokens,
+      ],
+    );
+
+    await appendEvent(client, {
+      tenantId: input.tenantId,
+      agentId: input.agentId,
+      userId: input.userId,
+      sessionId: input.conversationId,
+      correlationId: input.correlationId ?? null,
+      eventType: 'chat.assistant_message',
+      aggregateType: 'message',
+      aggregateId: id,
+      aggregateVersion: 1,
+      idempotencyKey: `assistant-message:${id}`,
+      payload: {
+        conversationId: input.conversationId,
+        messageId: id,
+        contextPackageId: input.contextPackageId,
+      },
+    });
+
+    // 幂等入队：同一助手消息只提取一次（M3 记忆候选闭环）。
+    await enqueueJob(client, {
+      tenantId: input.tenantId,
+      jobType: 'memory.extract',
+      idempotencyKey: `extract:${id}`,
+      payload: { conversationId: input.conversationId, assistantMessageId: id },
+      aggregateId: id,
+    });
+    return { id, duplicate: false };
+  });
+}

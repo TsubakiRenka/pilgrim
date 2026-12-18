@@ -1,0 +1,179 @@
+import { z } from 'zod';
+import { getConfig } from '../config.js';
+import { safeFetchText, type FetchAuditContext } from './ssrf.js';
+
+export type ImpactLevel =
+  | 'read_only'
+  | 'local_reversible'
+  | 'external_reversible'
+  | 'external_irreversible'
+  | 'physical';
+
+export interface PolicyReason {
+  code: string;
+  message: string;
+}
+export interface RequiredConfirmation {
+  type: 'user' | 'admin';
+  reason: string;
+  ttlSeconds?: number;
+}
+export interface PolicyResult {
+  decision: 'allow' | 'deny' | 'require_confirmation' | 'allow_with_constraints';
+  policyVersion: string;
+  reasons: PolicyReason[];
+  constraints: Record<string, unknown>;
+  requiredConfirmations: RequiredConfirmation[];
+}
+
+/** 工具执行上下文：只读抓取拒绝审计等需要关联信息（不包含任何密钥）。 */
+export interface ToolExecuteContext extends FetchAuditContext {
+  decisionId?: string | null;
+}
+
+export interface ToolDefinition {
+  name: string;
+  impactLevel: ImpactLevel;
+  description: string;
+  parameters: z.ZodType;
+  /** 执行前额外要求有效的同意 scope（FIX-15）；空表示无额外同意要求。 */
+  requiredConsentScope?: 'web.fetch' | 'cloud.llm' | 'memory.processing' | 'data.export';
+  /** 执行器；只在 ActionGateway 通过全部策略/确认后于事务外调用。 */
+  execute: (args: Record<string, unknown>, ctx?: ToolExecuteContext) => Promise<unknown>;
+}
+
+const fetchArgsSchema = z.object({
+  url: z.string().url().max(2048),
+});
+
+/** 服务端硬编码工具白名单；模型文本不能注册或选择白名单外工具。 */
+export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
+  'web.fetch_readonly': {
+    name: 'web.fetch_readonly',
+    impactLevel: 'read_only',
+    description: '抓取公开网页的文本内容（只读，禁止内网地址）',
+    requiredConsentScope: 'web.fetch',
+    parameters: fetchArgsSchema,
+    execute: async (args, ctx) => {
+      const cfg = getConfig();
+      return safeFetchText(String(args.url), {
+        timeoutMs: cfg.WEB_FETCH_TIMEOUT_MS,
+        maxBytes: cfg.WEB_FETCH_MAX_BYTES,
+        audit: ctx,
+      });
+    },
+  },
+};
+
+export function getTool(name: string): ToolDefinition | undefined {
+  return TOOL_REGISTRY[name];
+}
+
+/**
+ * 仅用于受控测试构造 deny / require_confirmation 决策（FIX-03 验收）。
+ * 生产代码路径不会调用；注册表仍是服务端静态白名单，模型无法注册工具。
+ */
+export function registerToolForTest(tool: ToolDefinition): void {
+  TOOL_REGISTRY[tool.name] = tool;
+}
+export function unregisterToolForTest(name: string): void {
+  delete TOOL_REGISTRY[name];
+}
+
+export interface EvaluateInput {
+  toolName: string;
+  arguments: unknown;
+  /** 仅参考；真实 impact 以工具定义为准（文档 10.4）。 */
+  requestedImpactLevel?: ImpactLevel;
+  hasUserConfirmation?: boolean;
+}
+
+/**
+ * 默认策略（文档 10.3 风险分级表）。
+ * 权限默认拒绝、最小权限；模型自称重要不能提升权限。
+ */
+export function evaluatePolicy(input: EvaluateInput, registry: Record<string, ToolDefinition> = TOOL_REGISTRY): PolicyResult {
+  const policyVersion = getConfig().POLICY_VERSION;
+  const tool = registry[input.toolName];
+
+  if (!tool) {
+    return {
+      decision: 'deny',
+      policyVersion,
+      reasons: [{ code: 'UNKNOWN_TOOL', message: `工具不在服务端白名单：${input.toolName}` }],
+      constraints: {},
+      requiredConfirmations: [],
+    };
+  }
+
+  const parsed = tool.parameters.safeParse(input.arguments);
+  if (!parsed.success) {
+    return {
+      decision: 'deny',
+      policyVersion,
+      reasons: [{ code: 'INVALID_ARGUMENTS', message: '工具参数校验失败' }],
+      constraints: { issues: parsed.error.issues.map((i) => i.path.join('.')) },
+      requiredConfirmations: [],
+    };
+  }
+
+  const impact = tool.impactLevel;
+  const constraints: Record<string, unknown> = {};
+
+  switch (impact) {
+    case 'read_only':
+      return {
+        decision: 'allow',
+        policyVersion,
+        reasons: [{ code: 'R0_READONLY_ALLOW', message: '只读操作，按域名/速率/体积约束放行' }],
+        constraints: { maxBytes: getConfig().WEB_FETCH_MAX_BYTES, timeoutMs: getConfig().WEB_FETCH_TIMEOUT_MS },
+        requiredConfirmations: [],
+      };
+    case 'local_reversible':
+      return {
+        decision: 'allow_with_constraints',
+        policyVersion,
+        reasons: [{ code: 'R1_LOCAL_REVERSIBLE', message: '本地可逆操作，需在约束范围内执行' }],
+        constraints: { maxAttempts: 1, ...constraints },
+        requiredConfirmations: [],
+      };
+    case 'external_reversible':
+      if (input.hasUserConfirmation) {
+        return {
+          decision: 'allow',
+          policyVersion,
+          reasons: [{ code: 'R2_CONFIRMED', message: '可逆外部操作已获用户确认' }],
+          constraints: { requiresConfirmation: true },
+          requiredConfirmations: [],
+        };
+      }
+      return {
+        decision: 'require_confirmation',
+        policyVersion,
+        reasons: [{ code: 'R2_REQUIRE_CONFIRM', message: '可逆外部操作需要用户确认' }],
+        constraints: { requiresConfirmation: true },
+        requiredConfirmations: [
+          { type: 'user', reason: '执行前请确认该外部操作', ttlSeconds: 600 },
+        ],
+      };
+    case 'external_irreversible':
+      // 每次都必须确认，即使存在历史授权。
+      return {
+        decision: 'require_confirmation',
+        policyVersion,
+        reasons: [{ code: 'R3_REQUIRE_CONFIRM_EACH_TIME', message: '不可逆外部操作每次都需明确确认' }],
+        constraints: { requiresConfirmation: true, irreversible: true },
+        requiredConfirmations: [
+          { type: 'user', reason: '该操作不可逆，请核对参数后确认', ttlSeconds: 600 },
+        ],
+      };
+    case 'physical':
+      return {
+        decision: 'deny',
+        policyVersion,
+        reasons: [{ code: 'R4_PHYSICAL_DENY', message: '物理/高影响操作默认禁止' }],
+        constraints,
+        requiredConfirmations: [],
+      };
+  }
+}

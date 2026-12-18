@@ -1,0 +1,278 @@
+import { z } from 'zod';
+import { registerJobHandler, registerEventConsumer, NonRetryableError, type EventRow } from './worker.js';
+import { query, withTransaction } from '../db/pool.js';
+import { resolveActiveProvider } from '../settings/provider-service.js';
+import { assertLlmConsent } from '../privacy/consent-service.js';
+import { getLlm } from '../llm/gateway.js';
+import { createMemoryCandidate } from '../domain/proposal-service.js';
+import { propagateDeletion } from '../privacy/deletion-service.js';
+import { runExport, cleanupExpiredExports } from '../privacy/export-service.js';
+import { enqueueJob } from './queue.js';
+import { writeAudit } from '../lib/audit.js';
+import { AppError } from '../lib/errors.js';
+import { newId } from '../lib/ids.js';
+import { logger } from '../lib/logger.js';
+
+interface ExtractPayload {
+  conversationId?: string;
+  assistantMessageId?: string;
+}
+
+/** FIX-13：模型输出的记忆候选必须通过 zod 严格校验（长度、类型枚举、条数上限）。 */
+const extractedMemorySchema = z.object({
+  content: z.string().trim().min(1).max(2000),
+  memoryType: z
+    .enum(['episodic', 'semantic', 'procedural', 'preference', 'relationship'])
+    .catch('semantic'),
+});
+const extractedMemoriesSchema = z.object({
+  memories: z.array(z.unknown()).max(20).default([]),
+});
+
+/** 从模型文本中提取首个 JSON 对象（容忍 ```json 包裹）；畸形输出返回空数组。 */
+export function parseMemories(text: string): { content: string; memoryType: string }[] {
+  const cleaned = text.replace(/```json/gi, '').replace(/```/g, '').trim();
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) return [];
+  try {
+    const raw = JSON.parse(cleaned.slice(start, end + 1)) as unknown;
+    const outer = extractedMemoriesSchema.safeParse(raw);
+    if (!outer.success) return [];
+    const out: { content: string; memoryType: string }[] = [];
+    for (const item of outer.data.memories) {
+      const parsed = extractedMemorySchema.safeParse(item);
+      if (parsed.success) out.push(parsed.data);
+      if (out.length >= 5) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+registerJobHandler('memory.extract', async (job) => {
+  const payload = job.payload as ExtractPayload;
+  if (!payload.conversationId || !payload.assistantMessageId) {
+    throw new NonRetryableError('memory.extract 缺少 conversationId/assistantMessageId');
+  }
+
+  // 幂等：同一助手消息只提取一次（at-least-once 重投时跳过）。
+  const existing = await query(
+    `SELECT 1 FROM memory_records
+     WHERE tenant_id=$1 AND evidence_refs @> $2::jsonb LIMIT 1`,
+    [job.tenant_id, JSON.stringify([payload.assistantMessageId])],
+  );
+  if (existing.rowCount && existing.rowCount > 0) return;
+
+  const ctx = await query<{ agent_id: string; user_id: string }>(
+    `SELECT agent_id, user_id FROM conversations
+     WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`,
+    [payload.conversationId, job.tenant_id],
+  );
+  const conv = ctx.rows[0];
+  if (!conv) throw new NonRetryableError('会话不存在或已删除');
+
+  const provider = await resolveActiveProvider(job.tenant_id);
+  // 云端提取同样需要绑定该 Provider 的 cloud.llm 同意；未授权时跳过（不重试、不报错刷屏）。
+  try {
+    await assertLlmConsent(job.tenant_id, conv.user_id, {
+      kind: provider.kind,
+      providerId: provider.providerId,
+    });
+  } catch (err) {
+    if (err instanceof AppError && err.code === 'CONSENT_REQUIRED') {
+      logger.info('跳过记忆提取：缺少模型同意', { conversationId: payload.conversationId });
+      return;
+    }
+    throw err;
+  }
+
+  const messages = await query<{ role: string; content: string }>(
+    `SELECT role, content FROM messages
+     WHERE conversation_id=$1 AND tenant_id=$2 AND deleted_at IS NULL
+     ORDER BY created_at DESC LIMIT 12`,
+    [payload.conversationId, job.tenant_id],
+  );
+  const transcript = messages.rows
+    .reverse()
+    .map((m) => `${m.role}: ${m.content.slice(0, 1000)}`)
+    .join('\n');
+
+  const llm = getLlm(provider);
+  const result = await llm.complete({
+    taskType: 'memory_extraction',
+    messages: [
+      {
+        role: 'system',
+        content:
+          '你是记忆提取器。从对话中提取值得长期保存的用户事实、偏好、关系信息。' +
+          '只输出 JSON：{"memories":[{"content":"...","memoryType":"preference|semantic|episodic|procedural|relationship"}]}，' +
+          '没有值得保存的内容时输出 {"memories":[]}。不要输出其他文字。',
+      },
+      { role: 'user', content: transcript },
+    ],
+  });
+
+  const candidates = parseMemories(result.text);
+  if (candidates.length === 0) return;
+
+  let conflicted = 0;
+  await withTransaction(async (client) => {
+    for (const c of candidates) {
+      const res = await createMemoryCandidate(client, {
+        tenantId: job.tenant_id,
+        agentId: conv.agent_id,
+        userId: conv.user_id,
+        content: c.content,
+        memoryType: c.memoryType,
+        evidenceRefs: [payload.assistantMessageId!],
+      });
+      if (res?.conflicted) conflicted++;
+    }
+  });
+  logger.info('记忆候选已生成', { count: candidates.length, conflicted, jobId: job.id });
+});
+
+/** FIX-13：向量嵌入任务（pgvector）。缺少嵌入模型/维度不符时跳过或进死信。 */
+registerJobHandler('memory.embed', async (job) => {
+  const memoryId = String(job.payload.memoryId ?? '');
+  if (!memoryId) throw new NonRetryableError('memory.embed 缺少 memoryId');
+  const mem = await query<{ id: string; content: string; status: string }>(
+    `SELECT id, content, status FROM memory_records
+     WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL AND status <> 'tombstoned'`,
+    [memoryId, job.tenant_id],
+  );
+  const row = mem.rows[0];
+  if (!row) return; // 已被删除/墓碑：幂等跳过
+
+  const provider = await resolveActiveProvider(job.tenant_id);
+  if (provider.kind === 'openai_compatible' && !provider.embeddingModel) {
+    logger.info('当前 Provider 未配置嵌入模型，跳过嵌入', { memoryId });
+    return;
+  }
+  const llm = getLlm(provider);
+  let embedding: number[];
+  let model: string;
+  try {
+    if (provider.kind === 'fake') {
+      model = 'fake-embedding';
+      embedding = (await llm.embed(row.content)).embedding;
+    } else {
+      const res = await llm.embed(row.content);
+      embedding = res.embedding;
+      model = res.model;
+    }
+  } catch (err) {
+    if (err instanceof AppError && err.code === 'EXPIRED') {
+      logger.info('同意已撤销，跳过嵌入', { memoryId });
+      return;
+    }
+    throw err;
+  }
+  if (embedding.length !== 1536) {
+    throw new NonRetryableError(`嵌入维度 ${embedding.length} 与向量列 1536 不一致`);
+  }
+  await withTransaction(async (client) => {
+    // 再次确认记忆未被并发删除（FIX-05：墓碑记忆不得再写入/保留 embedding）。
+    const alive = await client.query(
+      `SELECT 1 FROM memory_records
+       WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL AND status <> 'tombstoned'`,
+      [memoryId, job.tenant_id],
+    );
+    if (!alive.rows[0]) return;
+    const vec = `[${embedding.map((n) => Number(n.toFixed(6))).join(',')}]`;
+    await client.query(
+      `INSERT INTO memory_embeddings(id, tenant_id, memory_id, provider_id, model, dim, embedding)
+       VALUES ($1,$2,$3,$4,$5,1536,$6::vector)
+       ON CONFLICT (memory_id, model) DO UPDATE SET
+         embedding=EXCLUDED.embedding, provider_id=EXCLUDED.provider_id`,
+      [newId(), job.tenant_id, memoryId, provider.providerId, model, vec],
+    );
+    await writeAudit(client, {
+      tenantId: job.tenant_id,
+      actorType: 'system',
+      actorId: 'worker',
+      action: 'memory.embed',
+      targetType: 'memory',
+      targetId: memoryId,
+      outcome: 'success',
+      metadata: { model },
+    });
+  });
+});
+
+registerJobHandler('deletion.propagate', async (job) => {
+  const deletionJobId = String(job.payload.deletionJobId ?? '');
+  if (!deletionJobId) throw new NonRetryableError('deletion.propagate 缺少 deletionJobId');
+  await propagateDeletion(deletionJobId);
+});
+
+registerJobHandler('data.export', async (job) => {
+  const exportId = String(job.payload.exportId ?? '');
+  if (!exportId) throw new NonRetryableError('data.export 缺少 exportId');
+  await runExport(exportId);
+});
+
+/** FIX-22：过期导出清理（schedulerTick 每日按租户入队）。 */
+registerJobHandler('privacy.export_cleanup', async (job) => {
+  const tenantId = String(job.payload.tenantId ?? job.tenant_id);
+  const count = await cleanupExpiredExports(tenantId);
+  if (count > 0) logger.info('已清理过期导出', { tenantId, count });
+});
+
+// ---------------- 事件消费者（FIX-13：memory / identity / goal 相关） ----------------
+
+registerEventConsumer(
+  'memory-embedding',
+  ['memory.validated', 'memory.candidate_created'],
+  async (client, event: EventRow) => {
+    if (!event.agent_id) return;
+    await enqueueJob(client, {
+      tenantId: event.tenant_id,
+      jobType: 'memory.embed',
+      idempotencyKey: `embed:${event.aggregate_id}:${event.aggregate_version}`,
+      payload: { memoryId: event.aggregate_id },
+      aggregateId: event.aggregate_id,
+      partitionKey: `memory:${event.aggregate_id}`,
+    });
+  },
+);
+
+registerEventConsumer('identity-name-sync', 'identity.updated', async (client, event: EventRow) => {
+  const displayName =
+    typeof event.payload.displayName === 'string'
+      ? event.payload.displayName.trim().slice(0, 120)
+      : '';
+  if (!event.agent_id || !displayName) return;
+  await client.query(`UPDATE agents SET name=$3, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [
+    event.agent_id,
+    event.tenant_id,
+    displayName,
+  ]);
+  await writeAudit(client, {
+    tenantId: event.tenant_id,
+    actorType: 'system',
+    actorId: 'worker',
+    action: 'event.identity_name_synced',
+    targetType: 'agent',
+    targetId: event.agent_id,
+    outcome: 'success',
+    correlationId: event.correlation_id ?? null,
+    metadata: { version: event.aggregate_version },
+  });
+});
+
+registerEventConsumer('goal-lifecycle-observer', (type) => type.startsWith('goal.'), async (client, event: EventRow) => {
+  await writeAudit(client, {
+    tenantId: event.tenant_id,
+    actorType: 'system',
+    actorId: 'worker',
+    action: 'event.goal_observed',
+    targetType: 'goal',
+    targetId: event.aggregate_id,
+    outcome: 'success',
+    correlationId: event.correlation_id ?? null,
+    metadata: { eventType: event.event_type, version: event.aggregate_version },
+  });
+});

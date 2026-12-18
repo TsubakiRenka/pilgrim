@@ -1,0 +1,404 @@
+import type { ResolvedProvider } from '../settings/provider-service.js';
+import { AppError } from '../lib/errors.js';
+
+export type ChatRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool';
+export interface ChatMessage {
+  role: ChatRole;
+  content: string;
+}
+export interface Usage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimated: boolean;
+}
+export type StreamChunk =
+  | { type: 'delta'; text: string }
+  | { type: 'done'; usage: Usage; model: string; finishReason: string }
+  | { type: 'error'; code: string; message: string; retryable: boolean };
+
+export interface ChatArgs {
+  messages: ChatMessage[];
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  taskType?: string;
+}
+
+export interface CompleteResult {
+  text: string;
+  usage: Usage;
+  model: string;
+  finishReason: string;
+}
+
+export interface EmbedResult {
+  embedding: number[];
+  model: string;
+}
+
+export interface LlmPort {
+  readonly kind: string;
+  streamChat(args: ChatArgs): AsyncIterable<StreamChunk>;
+  complete(args: ChatArgs): Promise<CompleteResult>;
+  embed(input: string, signal?: AbortSignal): Promise<EmbedResult>;
+}
+
+/** 无 usage 返回时的保守估算（字符数），标记为估算，绝不记为 0。 */
+export function estimateTokens(text: string): number {
+  return Math.max(1, Math.ceil(text.length / 4));
+}
+
+function sumInput(messages: ChatMessage[]): number {
+  return messages.reduce((acc, m) => acc + estimateTokens(m.content) + 4, 0);
+}
+
+/** FIX-27：HTTP 状态分类（纯函数便于单测）：不回显上游原始响应体，避免泄露敏感信息。 */
+export function classifyHttpError(status: number): AppError {
+  if (status === 429) {
+    return new AppError('PROVIDER_UNAVAILABLE', '模型服务限流（429），请稍后重试', { retryable: true });
+  }
+  if (status >= 500) {
+    return new AppError('PROVIDER_UNAVAILABLE', `模型服务暂时不可用（${status}）`, { retryable: true });
+  }
+  if (status === 401 || status === 403) {
+    return new AppError('PROVIDER_UNAVAILABLE', '模型服务鉴权失败，请检查 API Key 或权限');
+  }
+  if (status === 404) {
+    return new AppError('PROVIDER_UNAVAILABLE', '模型接口路径不存在（404），请检查 Base URL 与模型名');
+  }
+  if (status === 400 || status === 422) {
+    return new AppError('PROVIDER_UNAVAILABLE', `模型服务拒绝了请求参数（${status}）`);
+  }
+  return new AppError('PROVIDER_UNAVAILABLE', `模型调用失败（${status}）`);
+}
+
+/** FIX-27：网络层错误分类：区分用户取消、超时、连接失败。 */
+export function classifyNetworkError(err: unknown, externalAborted: boolean): AppError {
+  if (externalAborted) return new AppError('EXPIRED', '生成已取消', { retryable: false });
+  const name = err instanceof Error ? err.name : '';
+  const msg = err instanceof Error ? err.message : '';
+  const code = (err as { code?: string } | null)?.code;
+  const timedOut =
+    name === 'TimeoutError' || name === 'AbortError' || /timeout|timed out|abort/i.test(msg);
+  if (timedOut) return new AppError('PROVIDER_TIMEOUT', '模型响应超时', { retryable: true, cause: err });
+  if (code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'ECONNRESET' || code === 'ECONNREFUSED' || code === 'ENOTFOUND') {
+    return new AppError('PROVIDER_UNAVAILABLE', '无法连接模型服务', { retryable: true, cause: err });
+  }
+  return new AppError('PROVIDER_UNAVAILABLE', '模型服务请求失败', { retryable: true, cause: err });
+}
+
+/** 流式错误码映射（对客户端可安全展示的固定文案）。 */
+function chunkFromError(e: AppError): StreamChunk {
+  return { type: 'error', code: e.code, message: e.message, retryable: e.retryable };
+}
+
+class FakeLlm implements LlmPort {
+  readonly kind = 'fake';
+  private model = 'fake-deterministic';
+
+  private buildReply(messages: ChatMessage[], taskType?: string): string {
+    if (taskType === 'memory_extraction') {
+      return FakeLlm.extractMemories(messages);
+    }
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+    const input = (lastUser?.content ?? '').trim();
+    if (!input) return '我在。';
+    // 演示：`!fetch <url>` 触发一条结构化 ActionProposal，走服务端白名单与策略引擎（FIX-21）。
+    // 上下文构建器会给最后一条用户消息附加来源标签前缀，因此用多行匹配行尾的指令而非整串锚定。
+    const fetchMatch = /[!！]fetch\s+(https?:\/\/\S+)\s*$/im.exec(input);
+    if (fetchMatch) {
+      const proposal = {
+        toolName: 'web.fetch_readonly',
+        arguments: { url: fetchMatch[1] },
+        rationale: '用户请求抓取公开网页文本',
+        evidenceRefs: [],
+      };
+      return [
+        `我想请求抓取这个网页（只读）。`,
+        '```action-proposal',
+        JSON.stringify(proposal),
+        '```',
+        '该动作需由策略引擎评估并在授权页确认后才会执行。',
+      ].join('\n');
+    }
+    // 确定性回复：不调用网络，便于 Golden/离线演示与测试。
+    return `（演示模型）我收到了：「${input.slice(0, 120)}」。当前为内置 Fake Provider，配置真实 OpenAI 兼容接口后可获得完整对话能力。`;
+  }
+
+  /** 极简确定性“记忆候选”提取，仅用于 M3 闭环演示；真实提取由模型 + zod 校验。 */
+  private static extractMemories(messages: ChatMessage[]): string {
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+    const text = lastUser?.content ?? '';
+    const candidates: { content: string; memoryType: string }[] = [];
+    const patterns: { re: RegExp; type: string }[] = [
+      { re: /我(?:最喜欢|喜欢|爱)([^。！？\n]{2,60})/g, type: 'preference' },
+      { re: /我是([^。！？\n]{2,40})/g, type: 'semantic' },
+      { re: /我叫([^。！？\n]{2,40})/g, type: 'semantic' },
+    ];
+    for (const { re, type } of patterns) {
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        candidates.push({ content: m[0], memoryType: type });
+      }
+    }
+    return JSON.stringify({ memories: candidates.slice(0, 3) });
+  }
+
+  async *streamChat(args: ChatArgs): AsyncIterable<StreamChunk> {
+    const reply = this.buildReply(args.messages, args.taskType);
+    const inputTokens = sumInput(args.messages);
+    const step = 8;
+    for (let i = 0; i < reply.length; i += step) {
+      if (args.signal?.aborted) {
+        // 被调用方取消（用户停止/断开/同意撤销）不是错误，产出 cancelled 语义的 error 分片由路由区分。
+        yield { type: 'error', code: 'EXPIRED', message: '已取消', retryable: false };
+        return;
+      }
+      yield { type: 'delta', text: reply.slice(i, i + step) };
+    }
+    const outputTokens = estimateTokens(reply);
+    yield {
+      type: 'done',
+      usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, estimated: true },
+      model: this.model,
+      finishReason: 'stop',
+    };
+  }
+
+  async complete(args: ChatArgs): Promise<CompleteResult> {
+    const text = this.buildReply(args.messages, args.taskType);
+    const inputTokens = sumInput(args.messages);
+    const outputTokens = estimateTokens(text);
+    return {
+      text,
+      usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, estimated: true },
+      model: this.model,
+      finishReason: 'stop',
+    };
+  }
+
+  async embed(input: string): Promise<EmbedResult> {
+    // Fake 无真实向量模型：确定性 1536 维散列向量，仅用于本地链路演示/测试。
+    const out = new Array<number>(1536).fill(0);
+    for (let i = 0; i < input.length; i++) {
+      out[(input.charCodeAt(i) + i * 31) % 1536]! += 0.01;
+    }
+    return { embedding: out, model: 'fake-embedding' };
+  }
+}
+
+class OpenAiCompatibleLlm implements LlmPort {
+  readonly kind = 'openai_compatible';
+  constructor(private readonly provider: ResolvedProvider) {}
+
+  private endpoint(suffix: string): string {
+    const base = (this.provider.baseUrl ?? '').replace(/\/+$/, '');
+    if (!base) throw new AppError('PROVIDER_UNAVAILABLE', '未配置 Base URL');
+    if (base.endsWith(suffix)) return base;
+    return `${base}${suffix}`;
+  }
+
+  private headers(): Record<string, string> {
+    return {
+      'Content-Type': 'application/json',
+      ...(this.provider.apiKey ? { Authorization: `Bearer ${this.provider.apiKey}` } : {}),
+    };
+  }
+
+  /** 返回 signal 与清理函数；调用结束必须 cancel 以清除定时器。 */
+  private timeoutSignal(timeoutMs: number, external?: AbortSignal): { signal: AbortSignal; cancel: () => void } {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs);
+    timer.unref?.();
+    const onAbort = () => controller.abort(external?.reason ?? new Error('aborted'));
+    if (external) {
+      if (external.aborted) onAbort();
+      else external.addEventListener('abort', onAbort, { once: true });
+    }
+    return {
+      signal: controller.signal,
+      cancel: () => {
+        clearTimeout(timer);
+        external?.removeEventListener('abort', onAbort);
+      },
+    };
+  }
+
+  async *streamChat(args: ChatArgs): AsyncIterable<StreamChunk> {
+    const timeoutMs = args.timeoutMs ?? 60_000;
+    const { signal, cancel } = this.timeoutSignal(timeoutMs, args.signal);
+    let res: Response;
+    try {
+      res = await fetch(this.endpoint('/chat/completions'), {
+        method: 'POST',
+        headers: this.headers(),
+        signal,
+        body: JSON.stringify({
+          model: this.provider.chatModel ?? 'default',
+          messages: args.messages,
+          stream: true,
+          stream_options: { include_usage: true },
+        }),
+      });
+    } catch (err) {
+      cancel();
+      yield chunkFromError(classifyNetworkError(err, args.signal?.aborted === true));
+      return;
+    }
+
+    if (!res.ok || !res.body) {
+      const e = classifyHttpError(res.status);
+      cancel();
+      yield chunkFromError(e);
+      return;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let outputText = '';
+    let usage: Usage | null = null;
+    let finishReason = 'stop';
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) continue;
+          const data = trimmed.slice(5).trim();
+          if (data === '[DONE]') continue;
+          try {
+            const json = JSON.parse(data);
+            const choice = json.choices?.[0];
+            const delta = choice?.delta?.content;
+            if (typeof delta === 'string' && delta) {
+              outputText += delta;
+              yield { type: 'delta', text: delta };
+            }
+            if (choice?.finish_reason) finishReason = choice.finish_reason;
+            if (json.usage) {
+              usage = {
+                inputTokens: json.usage.prompt_tokens ?? 0,
+                outputTokens: json.usage.completion_tokens ?? 0,
+                totalTokens: json.usage.total_tokens ?? 0,
+                estimated: false,
+              };
+            }
+          } catch {
+            // 忽略心跳/非 JSON 分片。
+          }
+        }
+      }
+    } catch (err) {
+      // 流中断/取消/超时：明确产出错误分片，不假装正常完成。
+      yield chunkFromError(classifyNetworkError(err, args.signal?.aborted === true));
+      return;
+    } finally {
+      reader.releaseLock();
+      cancel();
+    }
+
+    if (!usage) {
+      const outputTokens = estimateTokens(outputText);
+      const inputTokens = sumInput(args.messages);
+      usage = { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, estimated: true };
+    }
+    yield {
+      type: 'done',
+      usage,
+      model: this.provider.chatModel ?? 'default',
+      finishReason,
+    };
+  }
+
+  async complete(args: ChatArgs): Promise<CompleteResult> {
+    const timeoutMs = args.timeoutMs ?? 60_000;
+    const { signal, cancel } = this.timeoutSignal(timeoutMs, args.signal);
+    let res: Response;
+    try {
+      res = await fetch(this.endpoint('/chat/completions'), {
+        method: 'POST',
+        headers: this.headers(),
+        signal,
+        body: JSON.stringify({
+          model: this.provider.chatModel ?? 'default',
+          messages: args.messages,
+          stream: false,
+        }),
+      });
+    } catch (err) {
+      cancel();
+      throw classifyNetworkError(err, args.signal?.aborted === true);
+    }
+    try {
+      if (!res.ok) {
+        throw classifyHttpError(res.status);
+      }
+      const json = (await res.json()) as {
+        choices?: { message?: { content?: string }; finish_reason?: string }[];
+        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+      };
+      const text = json.choices?.[0]?.message?.content ?? '';
+      const usage: Usage = json.usage
+        ? {
+            inputTokens: json.usage.prompt_tokens ?? 0,
+            outputTokens: json.usage.completion_tokens ?? 0,
+            totalTokens: json.usage.total_tokens ?? 0,
+            estimated: false,
+          }
+        : (() => {
+            const outputTokens = estimateTokens(text);
+            const inputTokens = sumInput(args.messages);
+            return { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, estimated: true };
+          })();
+      return {
+        text,
+        usage,
+        model: this.provider.chatModel ?? 'default',
+        finishReason: json.choices?.[0]?.finish_reason ?? 'stop',
+      };
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      throw new AppError('PROVIDER_UNAVAILABLE', '模型响应格式异常', { retryable: true, cause: err });
+    } finally {
+      cancel();
+    }
+  }
+
+  async embed(input: string, external?: AbortSignal): Promise<EmbedResult> {
+    const model = this.provider.embeddingModel;
+    if (!model) throw new AppError('PROVIDER_UNAVAILABLE', '当前 Provider 未配置嵌入模型');
+    const { signal, cancel } = this.timeoutSignal(30_000, external);
+    try {
+      let res: Response;
+      try {
+        res = await fetch(this.endpoint('/embeddings'), {
+          method: 'POST',
+          headers: this.headers(),
+          signal,
+          body: JSON.stringify({ model, input }),
+        });
+      } catch (err) {
+        throw classifyNetworkError(err, external?.aborted === true);
+      }
+      if (!res.ok) throw classifyHttpError(res.status);
+      const json = (await res.json()) as { data?: { embedding?: unknown }[] };
+      const emb = json.data?.[0]?.embedding;
+      if (!Array.isArray(emb) || !emb.every((n) => typeof n === 'number')) {
+        throw new AppError('PROVIDER_UNAVAILABLE', '嵌入服务返回格式异常');
+      }
+      return { embedding: emb as number[], model };
+    } finally {
+      cancel();
+    }
+  }
+}
+
+export function getLlm(provider: ResolvedProvider): LlmPort {
+  return provider.kind === 'fake' ? new FakeLlm() : new OpenAiCompatibleLlm(provider);
+}

@@ -1,0 +1,853 @@
+import type pg from 'pg';
+import { query, withTransaction } from '../db/pool.js';
+import { newId } from '../lib/ids.js';
+import { camelRows, camelRow } from '../lib/mapper.js';
+import { AppError } from '../lib/errors.js';
+import { appendEvent } from '../events/outbox.js';
+import { writeAudit } from '../lib/audit.js';
+import {
+  dedupeKeyOf,
+  detectConflict,
+  transitionMemory,
+  tombstoneMemoryInTx,
+} from './memory-service.js';
+import {
+  transitionGoalInTx,
+  transitionRelationshipInTx,
+  transitionInterest,
+  createInterest,
+} from './goal-relationship-service.js';
+
+const PROPOSAL_COLUMNS = `id, tenant_id, agent_id, user_id, target_type, operation,
+  proposed_patch, evidence_refs, confidence, rationale, state, expected_target_version,
+  policy_decision_id, result_ref, created_at, reviewed_at, applied_at, updated_at`;
+
+type TxClient = pg.PoolClient;
+
+export async function listProposals(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  filter: { state?: string; targetType?: string } = {},
+) {
+  const params: unknown[] = [tenantId, agentId, userId];
+  const cond: string[] = ['tenant_id=$1', 'agent_id=$2', 'user_id=$3'];
+  if (filter.state) {
+    params.push(filter.state);
+    cond.push(`state=$${params.length}`);
+  }
+  if (filter.targetType) {
+    params.push(filter.targetType);
+    cond.push(`target_type=$${params.length}`);
+  }
+  const { rows } = await query(
+    `SELECT ${PROPOSAL_COLUMNS} FROM reflection_proposals
+     WHERE ${cond.join(' AND ')}
+     ORDER BY created_at DESC LIMIT 200`,
+    params,
+  );
+  return camelRows(rows);
+}
+
+export async function createProposal(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  input: {
+    targetType: string;
+    operation: string;
+    proposedPatch: Record<string, unknown>;
+    evidenceRefs?: string[];
+    confidence?: number;
+    rationale?: string;
+    expectedTargetVersion?: number | null;
+  },
+  correlationId?: string,
+) {
+  return withTransaction(async (client) => {
+    const id = newId();
+    const { rows } = await client.query(
+      `INSERT INTO reflection_proposals(
+         id, tenant_id, agent_id, user_id, target_type, operation, proposed_patch,
+         evidence_refs, confidence, rationale, state, expected_target_version
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'proposed',$11)
+       RETURNING ${PROPOSAL_COLUMNS}`,
+      [
+        id,
+        tenantId,
+        agentId,
+        userId,
+        input.targetType,
+        input.operation,
+        JSON.stringify(input.proposedPatch ?? {}),
+        JSON.stringify(input.evidenceRefs ?? []),
+        input.confidence ?? 0.5,
+        input.rationale ?? '',
+        input.expectedTargetVersion ?? null,
+      ],
+    );
+    await appendEvent(client, {
+      tenantId,
+      agentId,
+      userId,
+      correlationId: correlationId ?? null,
+      eventType: 'reflection.proposed',
+      aggregateType: 'reflection_proposal',
+      aggregateId: id,
+      aggregateVersion: 1,
+      idempotencyKey: `proposal-created:${id}`,
+      payload: { targetType: input.targetType, operation: input.operation },
+    });
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'user',
+      actorId: userId,
+      action: 'proposal.create',
+      targetType: 'reflection_proposal',
+      targetId: id,
+      outcome: 'success',
+      correlationId: correlationId ?? null,
+      metadata: { targetType: input.targetType, operation: input.operation },
+    });
+    return camelRow(rows[0] as Record<string, unknown>);
+  });
+}
+
+/**
+ * 记忆候选写入（FIX-13）：
+ * - 同一用户/Agent 内归一化内容完全相同的候选去重（不重复入库）；
+ * - 与既有 active/validated 记忆判定为矛盾时：新候选与旧记忆均标记 conflicted 并保留各自来源，
+ *   写 memory.conflict_detected 事件，不自动覆盖任何一方。
+ */
+export async function createMemoryCandidate(
+  client: TxClient,
+  input: {
+    tenantId: string;
+    agentId: string;
+    userId: string;
+    content: string;
+    memoryType: string;
+    evidenceRefs?: string[];
+    provenanceType?: string;
+  },
+): Promise<{ id: string; conflicted: boolean } | null> {
+  const dedupeKey = dedupeKeyOf(input.content);
+  // B2：并发提取同一去重键时串行化（配合 0010 的 memory_dedupe_uq 唯一索引兜底）。
+  await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+    `${input.tenantId}:${input.agentId}:${input.userId}:${dedupeKey}`,
+  ]);
+  const existing = await client.query<{
+    id: string;
+    content: string;
+    status: string;
+    version: number;
+  }>(
+    `SELECT id, content, status, version FROM memory_records
+     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND dedupe_key=$4
+       AND deleted_at IS NULL AND status <> 'tombstoned'
+     LIMIT 1`,
+    [input.tenantId, input.agentId, input.userId, dedupeKey],
+  );
+  if (existing.rows[0]) return null;
+
+  const actives = await client.query<{ id: string; content: string; status: string; version: number }>(
+    `SELECT id, content, status, version FROM memory_records
+     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
+       AND deleted_at IS NULL AND status IN ('active','validated')
+     ORDER BY updated_at DESC LIMIT 200`,
+    [input.tenantId, input.agentId, input.userId],
+  );
+  const conflicting = actives.rows.filter(
+    (r) => detectConflict(input.content, r.content) === 'contradicts',
+  );
+
+  const id = newId();
+  const status = conflicting.length > 0 ? 'conflicted' : 'candidate';
+  await client.query(
+    `INSERT INTO memory_records(
+       id, tenant_id, agent_id, user_id, memory_type, status, content,
+       provenance_type, evidence_refs, confidence, importance, dedupe_key
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0.5,$11)`,
+    [
+      id,
+      input.tenantId,
+      input.agentId,
+      input.userId,
+      input.memoryType,
+      status,
+      input.content,
+      input.provenanceType ?? 'agent_inference',
+      JSON.stringify(input.evidenceRefs ?? []),
+      0.5,
+      dedupeKey,
+    ],
+  );
+
+  if (conflicting.length > 0) {
+    for (const old of conflicting) {
+      if (old.status !== 'conflicted') {
+        await client.query(
+          `UPDATE memory_records SET status='conflicted', version=version+1, updated_at=now()
+           WHERE id=$1 AND tenant_id=$2 AND status IN ('active','validated')`,
+          [old.id, input.tenantId],
+        );
+      }
+      await appendEvent(client, {
+        tenantId: input.tenantId,
+        agentId: input.agentId,
+        userId: input.userId,
+        eventType: 'memory.conflict_detected',
+        aggregateType: 'memory',
+        aggregateId: id,
+        aggregateVersion: 1,
+        payload: { newMemoryId: id, existingMemoryId: old.id },
+      });
+    }
+    await appendEvent(client, {
+      tenantId: input.tenantId,
+      agentId: input.agentId,
+      userId: input.userId,
+      eventType: 'memory.candidate_created',
+      aggregateType: 'memory',
+      aggregateId: id,
+      aggregateVersion: 1,
+      payload: { status },
+    });
+    return { id, conflicted: true };
+  }
+
+  await appendEvent(client, {
+    tenantId: input.tenantId,
+    agentId: input.agentId,
+    userId: input.userId,
+    eventType: 'memory.candidate_created',
+    aggregateType: 'memory',
+    aggregateId: id,
+    aggregateVersion: 1,
+    payload: { status },
+  });
+  return { id, conflicted: false };
+}
+
+function str(v: unknown): string | undefined {
+  return typeof v === 'string' && v.length > 0 ? v : undefined;
+}
+function strArray(v: unknown): string[] | undefined {
+  return Array.isArray(v) && v.every((x) => typeof x === 'string') ? (v as string[]) : undefined;
+}
+
+async function applyIdentity(
+  client: TxClient,
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  proposal: Record<string, unknown>,
+  correlationId?: string,
+): Promise<string> {
+  const operation = String(proposal.operation);
+  if (!['add', 'modify'].includes(operation)) {
+    throw AppError.validation(`身份提案不支持操作 ${operation}`);
+  }
+  // 并发 APPLY 串行化，避免两个提案基于同一旧版本生成相同 version 撞唯一键。
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`identity:${agentId}`]);
+  const cur = await client.query<{
+    version: number;
+    display_name: string;
+    background: string;
+    core_values: unknown;
+    personality_traits: unknown;
+    self_concept: unknown;
+    invariants: unknown;
+  }>(
+    `SELECT version, display_name, background, core_values, personality_traits,
+            self_concept, invariants
+     FROM identity_snapshots
+     WHERE tenant_id=$1 AND agent_id=$2 AND deleted_at IS NULL
+     ORDER BY version DESC LIMIT 1 FOR UPDATE`,
+    [tenantId, agentId],
+  );
+  const current = cur.rows[0];
+  if (!current) throw AppError.notFound('身份快照不存在');
+  const expected = proposal.expected_target_version;
+  if (expected !== null && expected !== undefined && Number(expected) !== current.version) {
+    throw AppError.conflict('VERSION_CONFLICT', '身份快照版本已变化，提案已失效', {
+      currentVersion: current.version,
+    });
+  }
+
+  const patch = (proposal.proposed_patch ?? {}) as Record<string, unknown>;
+  // 只合并 patch 中实际提供的字段；未提供字段保持旧值（不使用默认值覆盖）。
+  const displayName = str(patch.displayName) ?? current.display_name;
+  const background = typeof patch.background === 'string' ? patch.background : current.background;
+  const coreValues = strArray(patch.coreValues) ?? (current.core_values as string[]);
+  const personalityTraits = strArray(patch.personalityTraits) ?? (current.personality_traits as string[]);
+  const selfConcept = strArray(patch.selfConcept) ?? (current.self_concept as string[]);
+  // FIX-10：不变量永不被告警提案覆盖（保持旧值）。
+  const invariants = current.invariants as string[];
+  if (!displayName || displayName.trim().length === 0) {
+    throw AppError.validation('身份显示名不能为空');
+  }
+
+  const newVersion = current.version + 1;
+  const newId_ = newId();
+  const inserted = await client.query(
+    `INSERT INTO identity_snapshots(
+       id, tenant_id, agent_id, version, display_name, background, core_values,
+       personality_traits, self_concept, invariants, source_proposal_id
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+     RETURNING id`,
+    [
+      newId_,
+      tenantId,
+      agentId,
+      newVersion,
+      displayName,
+      background,
+      JSON.stringify(coreValues),
+      JSON.stringify(personalityTraits),
+      JSON.stringify(selfConcept),
+      JSON.stringify(invariants),
+      String(proposal.id),
+    ],
+  );
+  await appendEvent(client, {
+    tenantId,
+    agentId,
+    userId,
+    correlationId: correlationId ?? null,
+    eventType: 'identity.updated',
+    aggregateType: 'identity_snapshot',
+    aggregateId: newId_,
+    aggregateVersion: newVersion,
+    idempotencyKey: `identity-updated:${newVersion}:${agentId}`,
+    payload: { version: newVersion, displayName, sourceProposalId: proposal.id },
+  });
+  return String(inserted.rows[0]!.id);
+}
+
+async function applyMemory(
+  client: TxClient,
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  proposal: Record<string, unknown>,
+  correlationId?: string,
+): Promise<string> {
+  const operation = String(proposal.operation);
+  const patch = (proposal.proposed_patch ?? {}) as Record<string, unknown>;
+  const expected = proposal.expected_target_version as number | null | undefined;
+  const evidenceRefs = [
+    ...(Array.isArray(proposal.evidence_refs) ? (proposal.evidence_refs as string[]) : []),
+    String(proposal.id),
+  ];
+
+  if (operation === 'add') {
+    const content = str(patch.content);
+    const memoryType = str(patch.memoryType) ?? 'semantic';
+    if (!content) throw AppError.validation('记忆提案缺少 content');
+    const id = newId();
+    await client.query(
+      `INSERT INTO memory_records(
+         id, tenant_id, agent_id, user_id, memory_type, status, content,
+         provenance_type, evidence_refs, confidence, importance, dedupe_key
+       ) VALUES ($1,$2,$3,$4,$5,'active',$6,'agent_inference',$7,$8,$9,$10)`,
+      [
+        id,
+        tenantId,
+        agentId,
+        userId,
+        memoryType,
+        content,
+        JSON.stringify(evidenceRefs),
+        Number(proposal.confidence ?? 0.5),
+        Number(patch.importance ?? 0.5),
+        dedupeKeyOf(content),
+      ],
+    );
+    await appendEvent(client, {
+      tenantId,
+      agentId,
+      userId,
+      correlationId: correlationId ?? null,
+      eventType: 'memory.validated',
+      aggregateType: 'memory',
+      aggregateId: id,
+      aggregateVersion: 1,
+      payload: { proposalId: proposal.id, operation: 'add' },
+    });
+    return id;
+  }
+
+  const memoryId = str(patch.memoryId) ?? str(proposal.result_ref);
+  if (!memoryId) throw AppError.validation('记忆提案缺少 memoryId');
+  const cur = await client.query<{ id: string; status: string; version: number; content: string }>(
+    `SELECT id, status, version, content FROM memory_records
+     WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4
+       AND deleted_at IS NULL AND status <> 'tombstoned'
+     FOR UPDATE`,
+    [memoryId, tenantId, agentId, userId],
+  );
+  const memory = cur.rows[0];
+  if (!memory) throw AppError.notFound('目标记忆不存在或不属于当前用户');
+  if (expected !== null && expected !== undefined && Number(expected) !== memory.version) {
+    throw AppError.conflict('VERSION_CONFLICT', '目标记忆版本已变化，提案已失效', {
+      currentVersion: memory.version,
+    });
+  }
+
+  if (operation === 'retract') {
+    await transitionMemory(tenantId, agentId, userId, memoryId, 'retract', memory.version, correlationId, client);
+    return memoryId;
+  }
+  if (operation === 'modify') {
+    const content = str(patch.content);
+    if (!content) throw AppError.validation('记忆修改缺少 content');
+    const upd = await client.query(
+      `UPDATE memory_records
+       SET content=$5, dedupe_key=$6, version=version+1, updated_at=now(),
+           evidence_refs = evidence_refs || $7::jsonb
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4 AND version=$8
+       RETURNING id`,
+      [memoryId, tenantId, agentId, userId, content, dedupeKeyOf(content), JSON.stringify(evidenceRefs), memory.version],
+    );
+    if ((upd.rowCount ?? 0) === 0) throw AppError.conflict('VERSION_CONFLICT', '目标记忆版本冲突');
+    await appendEvent(client, {
+      tenantId,
+      agentId,
+      userId,
+      correlationId: correlationId ?? null,
+      eventType: 'memory.validated',
+      aggregateType: 'memory',
+      aggregateId: memoryId,
+      aggregateVersion: memory.version + 1,
+      payload: { proposalId: proposal.id, operation: 'modify' },
+    });
+    return memoryId;
+  }
+  if (operation === 'supersede') {
+    const content = str(patch.content);
+    if (!content) throw AppError.validation('记忆替代缺少 content');
+    await transitionMemory(tenantId, agentId, userId, memoryId, 'supersede', memory.version, correlationId, client);
+    const newId_ = newId();
+    await client.query(
+      `INSERT INTO memory_records(
+         id, tenant_id, agent_id, user_id, memory_type, status, content,
+         provenance_type, evidence_refs, derived_from, confidence, importance, dedupe_key
+       ) VALUES ($1,$2,$3,$4,$5,'active',$6,'agent_inference',$7,$8,$9,$10,$11)`,
+      [
+        newId_,
+        tenantId,
+        agentId,
+        userId,
+        str(patch.memoryType) ?? 'semantic',
+        content,
+        JSON.stringify(evidenceRefs),
+        JSON.stringify([memoryId]),
+        Number(proposal.confidence ?? 0.5),
+        Number(patch.importance ?? 0.5),
+        dedupeKeyOf(content),
+      ],
+    );
+    await appendEvent(client, {
+      tenantId,
+      agentId,
+      userId,
+      correlationId: correlationId ?? null,
+      eventType: 'memory.validated',
+      aggregateType: 'memory',
+      aggregateId: newId_,
+      aggregateVersion: 1,
+      payload: { proposalId: proposal.id, operation: 'supersede', supersedes: memoryId },
+    });
+    return newId_;
+  }
+  throw AppError.validation(`记忆提案不支持操作 ${operation}`);
+}
+
+async function applyGoalStrategy(
+  client: TxClient,
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  proposal: Record<string, unknown>,
+  correlationId?: string,
+): Promise<string> {
+  const patch = (proposal.proposed_patch ?? {}) as Record<string, unknown>;
+  const goalId = str(patch.goalId) ?? str(proposal.result_ref);
+  const toState = str(patch.toState);
+  if (!goalId || !toState) throw AppError.validation('goal_strategy 提案需要 goalId 与 toState');
+  const cur = await client.query<{ version: number }>(
+    `SELECT version FROM goals
+     WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND deleted_at IS NULL
+       AND (user_id=$4 OR user_id IS NULL)
+     FOR UPDATE`,
+    [goalId, tenantId, agentId, userId],
+  );
+  if (!cur.rows[0]) throw AppError.notFound('目标不存在');
+  const expected = proposal.expected_target_version;
+  const expectedVersion =
+    expected !== null && expected !== undefined ? Number(expected) : cur.rows[0].version;
+  if (expectedVersion !== cur.rows[0].version) {
+    throw AppError.conflict('VERSION_CONFLICT', '目标版本已变化，提案已失效', {
+      currentVersion: cur.rows[0].version,
+    });
+  }
+  // 只能通过合法迁移写入（transitionGoalInTx 内部校验状态机并写事件/审计）。
+  await transitionGoalInTx(client, {
+    tenantId,
+    agentId,
+    userId,
+    goalId,
+    toState,
+    expectedVersion,
+    correlationId,
+    actorType: 'agent_runtime',
+  });
+  return goalId;
+}
+
+async function applyRelationship(
+  client: TxClient,
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  proposal: Record<string, unknown>,
+  correlationId?: string,
+): Promise<string> {
+  const patch = (proposal.proposed_patch ?? {}) as Record<string, unknown>;
+  const toState = str(patch.toState);
+  if (!toState) throw AppError.validation('relationship 提案需要 toState');
+  const cur = await client.query<{ id: string; version: number }>(
+    `SELECT id, version FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 FOR UPDATE`,
+    [tenantId, agentId, userId],
+  );
+  if (!cur.rows[0]) throw AppError.notFound('关系状态不存在');
+  const expected = proposal.expected_target_version;
+  const expectedVersion =
+    expected !== null && expected !== undefined ? Number(expected) : cur.rows[0].version;
+  if (expectedVersion !== cur.rows[0].version) {
+    throw AppError.conflict('VERSION_CONFLICT', '关系状态版本已变化，提案已失效', {
+      currentVersion: cur.rows[0].version,
+    });
+  }
+  await transitionRelationshipInTx(client, {
+    tenantId,
+    agentId,
+    userId,
+    toState,
+    expectedVersion,
+    correlationId,
+    actorType: 'agent_runtime',
+  });
+  return cur.rows[0].id;
+}
+
+async function applyWorldState(
+  client: TxClient,
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  proposal: Record<string, unknown>,
+  correlationId?: string,
+): Promise<string> {
+  const patch = (proposal.proposed_patch ?? {}) as Record<string, unknown>;
+  const scopeKey = str(patch.scopeKey) ?? 'default';
+  const facts = Array.isArray(patch.facts) ? patch.facts : undefined;
+  if (!facts) throw AppError.validation('world_state 提案需要 facts 数组');
+  const cur = await client.query<{ id: string; version: number }>(
+    `SELECT id, version FROM world_states
+     WHERE tenant_id=$1 AND agent_id=$2 AND scope_key=$3 AND (user_id=$4 OR user_id IS NULL)
+     ORDER BY (user_id IS NULL) ASC
+     LIMIT 1 FOR UPDATE`,
+    [tenantId, agentId, scopeKey, userId],
+  );
+  const expected = proposal.expected_target_version;
+  if (!cur.rows[0]) {
+    if (expected !== null && expected !== undefined && Number(expected) !== 0) {
+      throw AppError.conflict('VERSION_CONFLICT', '世界状态版本已变化，提案已失效');
+    }
+    const id = newId();
+    await client.query(
+      `INSERT INTO world_states(id, tenant_id, agent_id, user_id, scope_key, facts, version)
+       VALUES ($1,$2,$3,$4,$5,$6,1)`,
+      [id, tenantId, agentId, userId, scopeKey, JSON.stringify(facts)],
+    );
+    await appendEvent(client, {
+      tenantId,
+      agentId,
+      userId,
+      correlationId: correlationId ?? null,
+      eventType: 'world_state.updated',
+      aggregateType: 'world_state',
+      aggregateId: id,
+      aggregateVersion: 1,
+      payload: { scopeKey, proposalId: proposal.id },
+    });
+    return id;
+  }
+  const current = cur.rows[0];
+  if (expected !== null && expected !== undefined && Number(expected) !== current.version) {
+    throw AppError.conflict('VERSION_CONFLICT', '世界状态版本已变化，提案已失效', {
+      currentVersion: current.version,
+    });
+  }
+  const upd = await client.query(
+    `UPDATE world_states SET facts=$4, version=version+1, updated_at=now()
+     WHERE id=$1 AND tenant_id=$2 AND version=$3
+     RETURNING id`,
+    [current.id, tenantId, current.version, JSON.stringify(facts)],
+  );
+  if ((upd.rowCount ?? 0) === 0) throw AppError.conflict('VERSION_CONFLICT', '世界状态版本冲突');
+  await appendEvent(client, {
+    tenantId,
+    agentId,
+    userId,
+    correlationId: correlationId ?? null,
+    eventType: 'world_state.updated',
+    aggregateType: 'world_state',
+    aggregateId: current.id,
+    aggregateVersion: current.version + 1,
+    payload: { scopeKey, proposalId: proposal.id },
+  });
+  return current.id;
+}
+
+async function applyInterest(
+  client: TxClient,
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  proposal: Record<string, unknown>,
+  correlationId?: string,
+): Promise<string> {
+  const patch = (proposal.proposed_patch ?? {}) as Record<string, unknown>;
+  const topicKey = str(patch.topicKey);
+  if (!topicKey) throw AppError.validation('interest 提案需要 topicKey');
+  const displayName = str(patch.displayName) ?? topicKey;
+  const evidenceRefs = Array.isArray(proposal.evidence_refs) ? (proposal.evidence_refs as string[]) : [];
+
+  const cur = await client.query<{ id: string; version: number; state: string; display_name: string; evidence_refs: unknown }>(
+    `SELECT id, version, state, display_name, evidence_refs FROM interest_profiles
+     WHERE tenant_id=$1 AND agent_id=$2 AND topic_key=$3 AND (user_id=$4 OR user_id IS NULL)
+     ORDER BY (user_id IS NULL) ASC
+     LIMIT 1 FOR UPDATE`,
+    [tenantId, agentId, topicKey, userId],
+  );
+  if (!cur.rows[0]) {
+    if (proposal.operation === 'retract' || proposal.operation === 'supersede') {
+      throw AppError.notFound('目标兴趣不存在');
+    }
+    const created = (await createInterest(
+      tenantId,
+      agentId,
+      userId,
+      { topicKey, displayName, evidenceRefs },
+      correlationId,
+      client,
+    )) as Record<string, unknown>;
+    const id = String(created.id);
+    const state = str(patch.state);
+    if (state && state !== 'discovered') {
+      await transitionInterest(tenantId, agentId, userId, id, state, 1, correlationId, client);
+    }
+    return id;
+  }
+  const interest = cur.rows[0];
+  const expected = proposal.expected_target_version;
+  if (expected !== null && expected !== undefined && Number(expected) !== interest.version) {
+    throw AppError.conflict('VERSION_CONFLICT', '兴趣版本已变化，提案已失效', {
+      currentVersion: interest.version,
+    });
+  }
+  const oldEvidence = Array.isArray(interest.evidence_refs) ? (interest.evidence_refs as string[]) : [];
+  const mergedEvidence = [...new Set([...oldEvidence, ...evidenceRefs, String(proposal.id)])];
+  const upd = await client.query(
+    `UPDATE interest_profiles
+     SET display_name=$4, evidence_refs=$5::jsonb, version=version+1, updated_at=now()
+     WHERE tenant_id=$1 AND agent_id=$2 AND id=$3 AND version=$6
+     RETURNING version`,
+    [tenantId, agentId, interest.id, displayName, JSON.stringify(mergedEvidence), interest.version],
+  );
+  if ((upd.rowCount ?? 0) === 0) throw AppError.conflict('VERSION_CONFLICT', '兴趣版本冲突');
+  await appendEvent(client, {
+    tenantId,
+    agentId,
+    userId,
+    correlationId: correlationId ?? null,
+    eventType: 'interest.updated',
+    aggregateType: 'interest',
+    aggregateId: interest.id,
+    aggregateVersion: interest.version + 1,
+    payload: { proposalId: proposal.id, operation: proposal.operation },
+  });
+  const toState = str(patch.state);
+  if (toState && toState !== interest.state) {
+    await transitionInterest(
+      tenantId,
+      agentId,
+      userId,
+      interest.id,
+      toState,
+      interest.version + 1,
+      correlationId,
+      client,
+    );
+  }
+  return interest.id;
+}
+
+/** 在提案批准事务内应用 patch；任何校验/版本冲突都抛出并回滚整笔事务。 */
+async function applyPatch(
+  client: TxClient,
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  proposal: Record<string, unknown>,
+  correlationId?: string,
+): Promise<string> {
+  switch (String(proposal.target_type)) {
+    case 'identity':
+      return applyIdentity(client, tenantId, agentId, userId, proposal, correlationId);
+    case 'memory':
+      return applyMemory(client, tenantId, agentId, userId, proposal, correlationId);
+    case 'goal_strategy':
+      return applyGoalStrategy(client, tenantId, agentId, userId, proposal, correlationId);
+    case 'relationship':
+      return applyRelationship(client, tenantId, agentId, userId, proposal, correlationId);
+    case 'world_state':
+      return applyWorldState(client, tenantId, agentId, userId, proposal, correlationId);
+    case 'interest':
+      return applyInterest(client, tenantId, agentId, userId, proposal, correlationId);
+    default:
+      throw AppError.validation(`不支持的提案目标类型：${String(proposal.target_type)}`);
+  }
+}
+
+/**
+ * 批准提案（FIX-11/17）：proposed → validating → applied 在同一事务内完成，
+ * 应用失败整体回滚（不会出现“已批准但未落地”或“伪造 applied”），并写 approved 事件与审计。
+ */
+export async function approveProposal(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  proposalId: string,
+  correlationId?: string,
+) {
+  return withTransaction(async (client) => {
+    const cur = await client.query(
+      `SELECT ${PROPOSAL_COLUMNS} FROM reflection_proposals
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 FOR UPDATE`,
+      [proposalId, tenantId, agentId],
+    );
+    if (!cur.rows[0]) throw AppError.notFound('提案不存在');
+    const proposal = camelRow(cur.rows[0]);
+    if (proposal.userId && proposal.userId !== userId) {
+      throw new AppError('FORBIDDEN', '该提案不属于当前用户');
+    }
+    if (proposal.state !== 'proposed') {
+      throw AppError.conflict('VERSION_CONFLICT', `当前提案状态为 ${String(proposal.state)}，不可批准`);
+    }
+
+    await client.query(
+      `UPDATE reflection_proposals SET state='validating', reviewed_at=now(), updated_at=now()
+       WHERE id=$1 AND tenant_id=$2 AND state='proposed'`,
+      [proposalId, tenantId],
+    );
+
+    const resultRef = await applyPatch(client, tenantId, agentId, userId, proposal, correlationId);
+
+    const upd = await client.query(
+      `UPDATE reflection_proposals
+       SET state='applied', result_ref=$3, applied_at=now(), updated_at=now()
+       WHERE id=$1 AND tenant_id=$2 AND state='validating'
+       RETURNING ${PROPOSAL_COLUMNS}`,
+      [proposalId, tenantId, resultRef],
+    );
+    if ((upd.rowCount ?? 0) === 0) throw AppError.conflict('VERSION_CONFLICT', '提案状态已变化');
+
+    await appendEvent(client, {
+      tenantId,
+      agentId,
+      userId,
+      correlationId: correlationId ?? null,
+      eventType: 'reflection.approved',
+      aggregateType: 'reflection_proposal',
+      aggregateId: proposalId,
+      aggregateVersion: 1,
+      idempotencyKey: `proposal-approved:${proposalId}`,
+      payload: { targetType: proposal.targetType, operation: proposal.operation, resultRef },
+    });
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'user',
+      actorId: userId,
+      action: 'proposal.approve',
+      targetType: 'reflection_proposal',
+      targetId: proposalId,
+      outcome: 'success',
+      correlationId: correlationId ?? null,
+      metadata: { targetType: proposal.targetType, operation: proposal.operation, resultRef },
+    });
+    return camelRow(upd.rows[0] as Record<string, unknown>);
+  });
+}
+
+/** 拒绝提案（FIX-11）：写 reflection.rejected 事件与审计（原实现无事件）。 */
+export async function rejectProposal(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  proposalId: string,
+  reason?: string,
+  correlationId?: string,
+) {
+  return withTransaction(async (client) => {
+    const cur = await client.query(
+      `SELECT ${PROPOSAL_COLUMNS} FROM reflection_proposals
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 FOR UPDATE`,
+      [proposalId, tenantId, agentId],
+    );
+    if (!cur.rows[0]) throw AppError.notFound('提案不存在');
+    const proposal = camelRow(cur.rows[0]);
+    if (proposal.userId && proposal.userId !== userId) {
+      throw new AppError('FORBIDDEN', '该提案不属于当前用户');
+    }
+    if (!['proposed', 'validating'].includes(String(proposal.state))) {
+      throw AppError.conflict('VERSION_CONFLICT', `当前提案状态为 ${String(proposal.state)}，不可拒绝`);
+    }
+    const upd = await client.query(
+      `UPDATE reflection_proposals
+       SET state='rejected', reviewed_at=now(), updated_at=now()
+       WHERE id=$1 AND tenant_id=$2 AND state IN ('proposed','validating')
+       RETURNING ${PROPOSAL_COLUMNS}`,
+      [proposalId, tenantId],
+    );
+    if ((upd.rowCount ?? 0) === 0) throw AppError.conflict('VERSION_CONFLICT', '提案状态已变化');
+    const safeReason = (reason ?? '').slice(0, 500);
+    await appendEvent(client, {
+      tenantId,
+      agentId,
+      userId,
+      correlationId: correlationId ?? null,
+      eventType: 'reflection.rejected',
+      aggregateType: 'reflection_proposal',
+      aggregateId: proposalId,
+      aggregateVersion: 1,
+      idempotencyKey: `proposal-rejected:${proposalId}`,
+      payload: { targetType: proposal.targetType, reason: safeReason },
+    });
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'user',
+      actorId: userId,
+      action: 'proposal.reject',
+      targetType: 'reflection_proposal',
+      targetId: proposalId,
+      outcome: 'success',
+      correlationId: correlationId ?? null,
+      metadata: { targetType: proposal.targetType, reason: safeReason },
+    });
+    return camelRow(upd.rows[0] as Record<string, unknown>);
+  });
+}

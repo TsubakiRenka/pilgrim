@@ -1,0 +1,96 @@
+import React, { createContext, useContext, useEffect } from 'react';
+import { Navigate } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { api, setCsrfToken } from '../api/client';
+import { Spinner } from '../components/ui';
+
+export interface Me {
+  user: { id: string; username: string; role: string };
+  tenantId: string;
+  agent: { id: string; name: string } | null;
+  csrfToken: string;
+}
+
+interface AuthCtx {
+  me: Me | null;
+  isLoading: boolean;
+  refresh: () => Promise<Me | undefined>;
+  applySession: (data: Me) => void;
+  logout: () => Promise<void>;
+}
+
+const Ctx = createContext<AuthCtx | null>(null);
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const qc = useQueryClient();
+  const query = useQuery({
+    queryKey: ['me'],
+    queryFn: () => api.get<Me>('/auth/me'),
+    retry: false,
+    staleTime: 60_000,
+  });
+
+  useEffect(() => {
+    if (query.data?.csrfToken) setCsrfToken(query.data.csrfToken);
+  }, [query.data]);
+
+  // 任意业务请求返回 401 时清理登录态。
+  // 注意：不能 qc.clear()——移除正被 AuthProvider 观察的 ['me'] 查询会立刻触发重新请求，
+  // 若会话确实失效会形成 401 → clear → refetch → 401 的死循环。
+  useEffect(() => {
+    const onUnauth = () => {
+      setCsrfToken(null);
+      qc.setQueryData(['me'], null);
+      qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'me' });
+    };
+    window.addEventListener('companion:unauthorized', onUnauth);
+    return () => window.removeEventListener('companion:unauthorized', onUnauth);
+  }, [qc]);
+
+  const applySession = (data: Me) => {
+    setCsrfToken(data.csrfToken);
+    qc.setQueryData(['me'], data);
+  };
+
+  const logout = async () => {
+    try {
+      await api.post('/auth/logout');
+    } catch {
+      // 即使接口失败也清理本地状态。
+    }
+    setCsrfToken(null);
+    qc.clear();
+    window.location.href = '/login';
+  };
+
+  return (
+    <Ctx.Provider
+      value={{
+        me: query.data ?? null,
+        isLoading: query.isLoading,
+        refresh: query.refetch as unknown as () => Promise<Me | undefined>,
+        applySession,
+        logout,
+      }}
+    >
+      {children}
+    </Ctx.Provider>
+  );
+}
+
+export function useAuth() {
+  const ctx = useContext(Ctx);
+  if (!ctx) throw new Error('useAuth 必须在 AuthProvider 内使用');
+  return ctx;
+}
+
+export function RequireAuth({ children }: { children: React.ReactNode }) {
+  const { me, isLoading } = useAuth();
+  if (isLoading) return <Spinner text="正在验证登录状态…" />;
+  if (!me) {
+    // 用路由跳转回到登录页并保留来源（避免整页刷新导致重复探测）。
+    const next = encodeURIComponent(window.location.pathname + window.location.search);
+    return <Navigate to={`/login?next=${next}`} replace />;
+  }
+  return <>{children}</>;
+}

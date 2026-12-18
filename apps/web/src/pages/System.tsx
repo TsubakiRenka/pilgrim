@@ -1,0 +1,724 @@
+import { useEffect, useRef, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import type {
+  ProviderDTO,
+  UpsertProviderRequest,
+  ChangePasswordRequest,
+  CreateExportRequest,
+} from '@companion/contracts';
+import { api, getCsrfToken } from '../api/client';
+import { useAuth } from '../auth/auth';
+import {
+  PageHeader,
+  Card,
+  Button,
+  Field,
+  Input,
+  Select,
+  Badge,
+  StatusBadge,
+  Empty,
+  Spinner,
+  ErrorText,
+  formatDate,
+} from '../components/ui';
+
+/* ================= 隐私与数据 ================= */
+
+interface ExportItem {
+  id: string;
+  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'expired';
+  types?: string[];
+  expiresAt?: string | null;
+  createdAt?: string;
+  requestedAt?: string;
+  completedAt?: string | null;
+  errorCode?: string | null;
+}
+
+interface DeletionItem {
+  id: string;
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  scope?: { types?: string[]; all?: boolean };
+  receipt?: Record<string, unknown> | null;
+  createdAt?: string;
+  requestedAt?: string;
+  completedAt?: string | null;
+}
+
+export function Privacy() {
+  const qc = useQueryClient();
+  const [error, setError] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false);
+  const [delType, setDelType] = useState('memory');
+
+  const exports = useQuery({
+    queryKey: ['exports'],
+    queryFn: () => api.get<{ items: ExportItem[] }>('/privacy/exports'),
+  });
+  const deletions = useQuery({
+    queryKey: ['deletions'],
+    queryFn: () => api.get<{ items: DeletionItem[] }>('/privacy/deletions'),
+  });
+
+  const createExport = async () => {
+    setError(null);
+    setBusy(true);
+    try {
+      const body: CreateExportRequest = { types: ['profile', 'memories', 'conversations'] };
+      await api.post('/privacy/exports', body);
+      qc.invalidateQueries({ queryKey: ['exports'] });
+    } catch (e) {
+      setError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const requestDeletion = async () => {
+    if (
+      !confirm(
+        `将请求删除「${delType}」数据。删除会立即解除检索能力并异步传播到向量/派生数据，确定继续？`,
+      )
+    )
+      return;
+    setError(null);
+    setBusy(true);
+    try {
+      // FIX-20：若未显式传 all:true，后端要求 ids 非空；这里的下拉是“全部类型”语义。
+      await api.post('/privacy/deletions', { types: [delType], all: true });
+      qc.invalidateQueries({ queryKey: ['deletions'] });
+    } catch (e) {
+      setError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const download = async (id: string, fileName?: string | null) => {
+    const res = await fetch(`/api/privacy/exports/${id}/download`, {
+      credentials: 'include',
+      headers: getCsrfToken() ? { 'X-CSRF-Token': getCsrfToken() as string } : {},
+    });
+    if (!res.ok) {
+      alert('下载失败：文件可能尚未生成或已过期');
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName || `export-${id}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div>
+      <PageHeader title="隐私与数据" description="数据导出为 JSON；删除采用立即墓碑 + 异步传播，保证可审计。" />
+      <ErrorText error={error} />
+
+      <div className="grid gap-4 md:grid-cols-2">
+        <Card className="space-y-3">
+          <div className="text-base font-semibold text-slate-800">导出我的数据</div>
+          <p className="text-sm text-slate-500">
+            后台任务生成包含资料、记忆与对话的 JSON 文件，完成后可在此下载；导出文件到期会自动清理。
+          </p>
+          <Button onClick={createExport} loading={busy}>
+            请求导出
+          </Button>
+          <div className="space-y-2">
+            {exports.isLoading ? (
+              <Spinner />
+            ) : exports.data?.items?.length ? (
+              exports.data.items.map((x) => (
+                <div
+                  key={x.id}
+                  className="flex items-center justify-between rounded-lg border border-slate-100 px-3 py-2 text-sm"
+                >
+                  <div>
+                    <StatusBadge status={x.status} />
+                    <span className="ml-2 text-xs text-slate-400">
+                      {formatDate(x.requestedAt ?? x.createdAt)}
+                      {x.expiresAt ? ` · 到期 ${formatDate(x.expiresAt)}` : ''}
+                    </span>
+                  </div>
+                  {x.status === 'succeeded' ? (
+                    <Button variant="secondary" onClick={() => download(x.id)}>
+                      下载
+                    </Button>
+                  ) : null}
+                </div>
+              ))
+            ) : (
+              <Empty text="暂无导出任务" />
+            )}
+          </div>
+        </Card>
+
+        <Card className="space-y-3 border-rose-100">
+          <div className="text-base font-semibold text-rose-700">删除数据</div>
+          <p className="text-sm text-slate-500">
+            删除请求会立即对应用不可见，并生成传播任务清理向量与派生数据；完成后才会标记 completed。
+          </p>
+          <Field label="删除范围">
+            <Select value={delType} onChange={(e) => setDelType(e.target.value)}>
+              <option value="memory">全部记忆</option>
+              <option value="conversation">全部对话</option>
+              <option value="observation">全部观察记录</option>
+              <option value="goal">全部目标</option>
+              <option value="all">上述全部数据</option>
+            </Select>
+          </Field>
+          <Button variant="danger" onClick={requestDeletion} loading={busy}>
+            请求删除
+          </Button>
+          <div className="space-y-2">
+            {deletions.data?.items?.map((d) => (
+              <div
+                key={d.id}
+                className="flex items-center justify-between rounded-lg border border-slate-100 px-3 py-2 text-sm"
+              >
+                <span className="text-slate-600">
+                  {d.scope?.all ? '全部数据' : (d.scope?.types ?? []).join('、')}
+                </span>
+                <StatusBadge status={d.status} />
+              </div>
+            ))}
+          </div>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+/* ================= 审计 ================= */
+
+interface AuditItem {
+  id: string;
+  action: string;
+  actorType?: string;
+  actorId?: string | null;
+  targetType?: string | null;
+  targetId?: string | null;
+  outcome?: string;
+  reasonCode?: string | null;
+  metadataRedacted?: Record<string, unknown>;
+  createdAt?: string;
+}
+
+export function Audit() {
+  const [action, setAction] = useState('');
+  const list = useQuery({
+    queryKey: ['audit', action],
+    queryFn: () =>
+      api.get<{ items: AuditItem[]; nextCursor?: string | null }>(
+        `/audit?limit=100${action ? `&action=${encodeURIComponent(action)}` : ''}`,
+      ),
+  });
+
+  return (
+    <div>
+      <PageHeader title="审计日志" description="记录认证、授权、提案审批、行动执行与删除等关键操作（仅所有者可见）。" />
+      <div className="mb-4">
+        <Input
+          className="max-w-xs"
+          placeholder="按动作类型过滤，如 memory.approved"
+          value={action}
+          onChange={(e) => setAction(e.target.value)}
+        />
+      </div>
+      <Card className="overflow-x-auto p-0">
+        {list.isLoading ? (
+          <Spinner />
+        ) : list.data?.items?.length ? (
+          <table className="w-full text-sm">
+            <thead className="border-b border-slate-100 text-left text-xs text-slate-400">
+              <tr>
+                <th className="px-4 py-3">时间</th>
+                <th className="px-4 py-3">动作</th>
+                <th className="px-4 py-3">操作者</th>
+                <th className="px-4 py-3">详情</th>
+              </tr>
+            </thead>
+            <tbody>
+              {list.data.items.map((r) => (
+                <tr key={r.id} className="border-b border-slate-50 align-top">
+                  <td className="whitespace-nowrap px-4 py-3 text-xs text-slate-400">
+                    {formatDate(r.createdAt)}
+                  </td>
+                  <td className="px-4 py-3">
+                    <Badge>{r.action}</Badge>
+                  </td>
+                  <td className="px-4 py-3 text-xs text-slate-500">
+                    {r.actorId ? String(r.actorId).slice(0, 8) : r.actorType ?? '系统'}
+                  </td>
+                  <td className="max-w-md px-4 py-3">
+                    <pre className="whitespace-pre-wrap break-all text-xs text-slate-500">
+                      {JSON.stringify(
+                        {
+                          target: r.targetType ? `${r.targetType}:${r.targetId ?? ''}` : undefined,
+                          outcome: r.outcome,
+                          reasonCode: r.reasonCode ?? undefined,
+                          ...(r.metadataRedacted ?? {}),
+                        },
+                        null,
+                        0,
+                      )}
+                    </pre>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <Empty text="暂无审计记录" />
+        )}
+      </Card>
+    </div>
+  );
+}
+
+/* ================= 运维与用量 ================= */
+
+interface JobItem {
+  id: string;
+  jobType: string;
+  status: string;
+  attempts: number;
+  maxAttempts?: number;
+  lastErrorCode?: string | null;
+  updatedAt?: string;
+}
+
+interface DeadLetterItem {
+  id: string;
+  consumerName?: string | null;
+  jobType?: string | null;
+  eventId?: string | null;
+  errorCode?: string | null;
+  errorDetail?: string | null;
+  createdAt?: string;
+  requeuedAt?: string | null;
+}
+
+export function Ops() {
+  const qc = useQueryClient();
+  const [error, setError] = useState<unknown>(null);
+  const stats = useQuery({ queryKey: ['ops-stats'], queryFn: () => api.get<Record<string, any>>('/ops/stats') });
+  const jobs = useQuery({
+    queryKey: ['ops-jobs'],
+    queryFn: () => api.get<{ items: JobItem[]; nextCursor?: string | null }>('/ops/jobs?limit=50'),
+  });
+  const dead = useQuery({
+    queryKey: ['dead-letters'],
+    queryFn: () => api.get<{ items: DeadLetterItem[]; nextCursor?: string | null }>('/ops/dead-letters'),
+  });
+  const usage = useQuery({
+    queryKey: ['usage'],
+    queryFn: () => api.get<Record<string, any>>('/usage?days=30'),
+  });
+
+  const requeue = async (id: string) => {
+    setError(null);
+    try {
+      await api.post(`/ops/dead-letters/${id}/requeue`);
+    } catch (e) {
+      setError(e);
+    } finally {
+      qc.invalidateQueries();
+    }
+  };
+
+  const flatStats: [string, string][] = [];
+  if (stats.data) {
+    for (const [k, v] of Object.entries(stats.data)) {
+      if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+        for (const [k2, v2] of Object.entries(v as Record<string, unknown>)) {
+          flatStats.push([`${k}.${k2}`, String(v2)]);
+        }
+      } else {
+        flatStats.push([k, String(v)]);
+      }
+    }
+  }
+
+  return (
+    <div className="space-y-5">
+      <PageHeader title="运维与用量" description="后台任务、死信队列与模型 Token 用量。" />
+      <ErrorText error={error} />
+
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {stats.isLoading ? (
+          <Spinner />
+        ) : (
+          flatStats.map(([k, v]) => (
+            <Card key={k}>
+              <div className="text-xs text-slate-400">{k}</div>
+              <div className="mt-1 text-2xl font-semibold text-slate-800">{v}</div>
+            </Card>
+          ))
+        )}
+      </div>
+
+      <Card>
+        <div className="mb-3 text-base font-semibold text-slate-800">近 30 天用量</div>
+        {usage.isLoading ? (
+          <Spinner />
+        ) : (
+          <pre className="overflow-auto rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
+            {JSON.stringify(usage.data, null, 2)}
+          </pre>
+        )}
+      </Card>
+
+      <Card className="overflow-x-auto p-0">
+        <div className="px-5 pt-5 text-base font-semibold text-slate-800">任务队列</div>
+        {jobs.data?.items?.length ? (
+          <table className="w-full text-sm">
+            <thead className="text-left text-xs text-slate-400">
+              <tr>
+                <th className="px-5 py-2">类型</th>
+                <th className="px-5 py-2">状态</th>
+                <th className="px-5 py-2">尝试</th>
+                <th className="px-5 py-2">错误码</th>
+                <th className="px-5 py-2">时间</th>
+              </tr>
+            </thead>
+            <tbody>
+              {jobs.data.items.map((j) => (
+                <tr key={j.id} className="border-t border-slate-50">
+                  <td className="px-5 py-2 font-mono text-xs">{j.jobType}</td>
+                  <td className="px-5 py-2">
+                    <StatusBadge status={j.status} />
+                  </td>
+                  <td className="px-5 py-2 text-xs">
+                    {j.attempts}
+                    {j.maxAttempts ? ` / ${j.maxAttempts}` : ''}
+                  </td>
+                  <td className="max-w-xs truncate px-5 py-2 text-xs text-rose-500">
+                    {j.lastErrorCode ?? '—'}
+                  </td>
+                  <td className="whitespace-nowrap px-5 py-2 text-xs text-slate-400">
+                    {formatDate(j.updatedAt)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <Empty text="暂无任务" />
+        )}
+      </Card>
+
+      <Card className="overflow-x-auto p-0">
+        <div className="px-5 pt-5 text-base font-semibold text-rose-700">死信队列</div>
+        {dead.data?.items?.length ? (
+          <table className="w-full text-sm">
+            <thead className="text-left text-xs text-slate-400">
+              <tr>
+                <th className="px-5 py-2">消费者 / 类型</th>
+                <th className="px-5 py-2">失败原因</th>
+                <th className="px-5 py-2">时间</th>
+                <th className="px-5 py-2"></th>
+              </tr>
+            </thead>
+            <tbody>
+              {dead.data.items.map((d) => (
+                <tr key={d.id} className="border-t border-slate-50">
+                  <td className="px-5 py-2 font-mono text-xs">
+                    {d.consumerName ?? d.jobType ?? 'outbox'}
+                  </td>
+                  <td className="max-w-md truncate px-5 py-2 text-xs text-rose-500">
+                    {[d.errorCode, d.errorDetail].filter(Boolean).join('：') || '—'}
+                  </td>
+                  <td className="whitespace-nowrap px-5 py-2 text-xs text-slate-400">
+                    {formatDate(d.createdAt)}
+                  </td>
+                  <td className="px-5 py-2">
+                    {d.requeuedAt ? (
+                      <Badge>已重新入队</Badge>
+                    ) : (
+                      <Button variant="secondary" onClick={() => requeue(d.id)}>
+                        重新入队
+                      </Button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <Empty text="没有死信 🎉" />
+        )}
+      </Card>
+    </div>
+  );
+}
+
+/* ================= 模型设置 ================= */
+
+export function Settings() {
+  const { me } = useAuth();
+  const qc = useQueryClient();
+  const [providerId, setProviderId] = useState('openai_compatible');
+  const [displayName, setDisplayName] = useState('OpenAI 兼容服务');
+  const [baseUrl, setBaseUrl] = useState('');
+  const [chatModel, setChatModel] = useState('');
+  const [embeddingModel, setEmbeddingModel] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [enabled, setEnabled] = useState(true);
+  const [error, setError] = useState<unknown>(null);
+  const [saved, setSaved] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const [pw, setPw] = useState({ current: '', next: '', confirm: '' });
+  const [pwMsg, setPwMsg] = useState<unknown>(null);
+  const [pwBusy, setPwBusy] = useState(false);
+
+  const providers = useQuery({
+    queryKey: ['providers'],
+    queryFn: () => api.get<{ items: ProviderDTO[] }>('/settings/providers'),
+  });
+  const activeProvider = useQuery({
+    queryKey: ['active-provider'],
+    queryFn: () => api.get<{ activeProviderId: string | null }>('/settings/active-provider'),
+  });
+  const activeId = activeProvider.data?.activeProviderId ?? null;
+
+  // B3：打开页面/切换 Provider 时按已保存配置回填表单；首次加载优先定位到当前生效的 Provider。
+  const initializedRef = useRef(false);
+  useEffect(() => {
+    const items = providers.data?.items;
+    if (!items) return;
+    if (!initializedRef.current) {
+      if (!activeProvider.data && !activeProvider.isError) return; // 等待 active-provider 返回
+      initializedRef.current = true;
+      const active = items.find((p) => p.providerId === activeId);
+      if (active && active.providerId !== providerId) {
+        setProviderId(active.providerId);
+        return; // providerId 变化后会再次进入本 effect 完成回填
+      }
+    }
+    const p = items.find((x) => x.providerId === providerId);
+    if (p) {
+      setDisplayName(p.displayName);
+      setBaseUrl(p.baseUrl ?? '');
+      setChatModel(p.chatModel ?? '');
+      setEmbeddingModel(p.embeddingModel ?? '');
+      setEnabled(p.enabled);
+    } else if (providerId === 'fake') {
+      setDisplayName('Fake 离线模型');
+      setBaseUrl('');
+      setChatModel('');
+      setEmbeddingModel('');
+      setEnabled(true);
+    } else {
+      setDisplayName('OpenAI 兼容服务');
+      setBaseUrl('');
+      setChatModel('');
+      setEmbeddingModel('');
+      setEnabled(true);
+    }
+  }, [providers.data, activeProvider.data, activeProvider.isError, activeId, providerId]);
+
+  const isEditingExisting = !!providers.data?.items?.some((p) => p.providerId === providerId);
+
+  const save = async () => {
+    setError(null);
+    setSaved(false);
+    setBusy(true);
+    try {
+      const body: UpsertProviderRequest = {
+        displayName,
+        kind: providerId === 'fake' ? 'fake' : 'openai_compatible',
+        baseUrl: providerId === 'fake' ? '' : baseUrl,
+        chatModel: chatModel || undefined,
+        embeddingModel: embeddingModel || undefined,
+        apiKey: apiKey || undefined,
+        enabled,
+        config: {},
+      };
+      await api.put(`/settings/providers/${providerId}`, body);
+      await api.put('/settings/active-provider', { providerId });
+      setSaved(true);
+      setApiKey('');
+      qc.invalidateQueries({ queryKey: ['providers'] });
+      qc.invalidateQueries({ queryKey: ['active-provider'] });
+    } catch (e) {
+      // Provider 保存与设为当前是两步：后者可能因缺少 cloud.llm 授权失败，仍需刷新列表。
+      qc.invalidateQueries({ queryKey: ['providers'] });
+      qc.invalidateQueries({ queryKey: ['active-provider'] });
+      setError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const changePassword = async () => {
+    setPwMsg(null);
+    if (pw.next.length < 10) {
+      setPwMsg(new Error('新密码至少 10 位'));
+      return;
+    }
+    if (pw.next !== pw.confirm) {
+      setPwMsg(new Error('两次输入的新密码不一致'));
+      return;
+    }
+    setPwBusy(true);
+    try {
+      const body: ChangePasswordRequest = {
+        currentPassword: pw.current,
+        newPassword: pw.next,
+      };
+      await api.post('/auth/password', body);
+      setPw({ current: '', next: '', confirm: '' });
+      setPwMsg('密码已更新');
+    } catch (e) {
+      setPwMsg(e);
+    } finally {
+      setPwBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <PageHeader
+        title="模型设置"
+        description="Provider 密钥使用主密钥 AES-256-GCM（绑定租户/Provider/BaseURL 的 AAD）加密存储，界面仅显示掩码。"
+      />
+
+      <Card className="space-y-4">
+        <ErrorText error={error} />
+        {saved && (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+            已保存 Provider（设为当前需要对应的 cloud.llm 授权）
+          </div>
+        )}
+
+        <div className="text-sm font-medium text-slate-700">
+            Provider 配置
+            <span className="ml-2 text-xs font-normal text-slate-400">
+              {isEditingExisting ? '编辑已有 Provider（表单已回填已保存配置）' : '新增 Provider（保存后创建）'}
+            </span>
+          </div>
+          <div className="grid gap-3 md:grid-cols-2">
+          <Field label="Provider 标识">
+            <Select value={providerId} onChange={(e) => setProviderId(e.target.value)}>
+              <option value="openai_compatible">openai_compatible</option>
+              <option value="fake">fake（离线测试，无需密钥）</option>
+            </Select>
+          </Field>
+          <Field label="显示名称">
+            <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
+          </Field>
+          <Field label="API Base URL" hint="仅允许 https 公网地址，例如 https://api.openai.com/v1">
+            <Input
+              value={baseUrl}
+              disabled={providerId === 'fake'}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              placeholder="https://…"
+            />
+          </Field>
+          <Field label="对话模型名">
+            <Input
+              value={chatModel}
+              disabled={providerId === 'fake'}
+              onChange={(e) => setChatModel(e.target.value)}
+              placeholder="gpt-4o-mini 等"
+            />
+          </Field>
+          <Field label="嵌入模型名（可选）" hint="用于记忆向量检索，需支持 /embeddings">
+            <Input
+              value={embeddingModel}
+              disabled={providerId === 'fake'}
+              onChange={(e) => setEmbeddingModel(e.target.value)}
+              placeholder="text-embedding-3-small 等"
+            />
+          </Field>
+          <Field label="API Key" hint="留空表示不修改已保存的密钥；修改 Base URL 时必须重新填写">
+            <Input
+              type="password"
+              value={apiKey}
+              disabled={providerId === 'fake'}
+              onChange={(e) => setApiKey(e.target.value)}
+              autoComplete="new-password"
+            />
+          </Field>
+          <Field label="启用">
+            <label className="flex h-[38px] items-center gap-2 text-sm text-slate-600">
+              <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+              启用该 Provider
+            </label>
+          </Field>
+        </div>
+        <Button onClick={save} loading={busy}>
+          保存并设为当前
+        </Button>
+
+        <div className="space-y-2 border-t border-slate-100 pt-4">
+          <div className="text-sm font-medium text-slate-700">已配置</div>
+          {providers.data?.items?.length ? (
+            providers.data.items.map((p) => (
+              <div
+                key={p.id}
+                className="flex items-center justify-between rounded-lg border border-slate-100 px-3 py-2 text-sm"
+              >
+                <span>
+                  {p.displayName}
+                  <span className="ml-2 font-mono text-xs text-slate-400">{p.providerId}</span>
+                </span>
+                <span className="flex items-center gap-2">
+                  {p.keyHint && <Badge>{p.keyHint}</Badge>}
+                  {!p.hasApiKey && p.kind !== 'fake' && <Badge tone="amber">未绑定密钥</Badge>}
+                  {activeId === p.providerId ? <Badge tone="green">当前</Badge> : null}
+                </span>
+              </div>
+            ))
+          ) : (
+            <span className="text-xs text-slate-400">尚未配置</span>
+          )}
+        </div>
+      </Card>
+
+      <Card className="max-w-md space-y-3">
+        <div className="text-base font-semibold text-slate-800">修改密码</div>
+        {typeof pwMsg === 'string' ? (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+            {pwMsg}
+          </div>
+        ) : (
+          <ErrorText error={pwMsg} />
+        )}
+        <Field label="当前密码">
+          <Input
+            type="password"
+            value={pw.current}
+            onChange={(e) => setPw((s) => ({ ...s, current: e.target.value }))}
+            autoComplete="current-password"
+          />
+        </Field>
+        <Field label="新密码（至少 10 位）">
+          <Input
+            type="password"
+            value={pw.next}
+            onChange={(e) => setPw((s) => ({ ...s, next: e.target.value }))}
+            autoComplete="new-password"
+          />
+        </Field>
+        <Field label="确认新密码">
+          <Input
+            type="password"
+            value={pw.confirm}
+            onChange={(e) => setPw((s) => ({ ...s, confirm: e.target.value }))}
+            autoComplete="new-password"
+          />
+        </Field>
+        <Button variant="secondary" onClick={changePassword} loading={pwBusy}>
+          更新密码
+        </Button>
+        <div className="text-xs text-slate-400">当前登录用户：{me?.user.username}</div>
+      </Card>
+    </div>
+  );
+}
