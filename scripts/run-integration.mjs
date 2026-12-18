@@ -400,6 +400,213 @@ async function main() {
     'B1：兴趣列表应带 user_id 归属',
   );
 
+  // ---------- 5.6) M5.6 反馈闭环（action 终态 → memory candidate + Goal evidence）+ 反思生成 ----------
+  {
+    const goalRes = await apiCall('POST', '/goals', {
+      title: 'M5.6 反馈闭环目标',
+      description: '验证 ActionResult 写入 evidence_refs',
+      priority: 50,
+    });
+    assert(goalRes.ok && goalRes.data?.id, `M5.6 创建目标失败 ${goalRes.status} ${JSON.stringify(goalRes.data)}`);
+    const goalId = goalRes.data.id;
+
+    const fbProp = await apiCall('POST', '/actions/proposals', {
+      toolName: 'web.fetch_readonly',
+      arguments: { url: 'https://example.com' },
+      rationale: 'M5.6 反馈闭环测试',
+      evidenceRefs: [],
+      goalId,
+    });
+    assert(fbProp.ok && fbProp.data?.request?.id, `M5.6 创建带 goalId 动作失败 ${JSON.stringify(fbProp.data)}`);
+    const fbActionId = fbProp.data.request.id;
+    assert(fbProp.data.request.goalId === goalId, `action_requests.goal_id 未回显：${JSON.stringify(fbProp.data.request)}`);
+
+    const fbExec = await apiCall('POST', `/actions/${fbActionId}/execute`, {}, { 'Idempotency-Key': `it-fb-${Date.now()}` });
+    assert(fbExec.ok, `M5.6 执行关联动作失败 ${fbExec.status} ${JSON.stringify(fbExec.data)}`);
+    const fbState = fbExec.data?.request?.state;
+    assert(['succeeded', 'failed'].includes(fbState), `M5.6 动作未进入终态：${JSON.stringify(fbExec.data?.request)}`);
+    const fbResultId = fbExec.data?.result?.id;
+    assert(fbResultId, 'M5.6 执行结果缺少 result.id');
+
+    const fbJob = await poll(
+      () => apiCall('GET', '/ops/jobs?limit=100'),
+      (r) => r.ok && r.data.items.some((j) => j.jobType === 'feedback.apply' && j.status === 'succeeded'),
+      'feedback.apply Job 成功',
+      40_000,
+    );
+    const fbJobRow = fbJob.data.items.find((j) => j.jobType === 'feedback.apply' && j.status === 'succeeded');
+    const singleJob = await apiCall('GET', `/jobs/${fbJobRow.id}`);
+    assert(singleJob.ok && singleJob.data?.id === fbJobRow.id && singleJob.data?.status === 'succeeded', `GET /jobs/:id 返回错误：${JSON.stringify(singleJob.data)}`);
+
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+    try {
+      const tenantId = me.data.tenantId;
+      const userId = me.data.user.id;
+      const agentId = me.data.agent.id;
+
+      const fbMem = await poll(
+        async () =>
+          (
+            await pool.query(
+              `SELECT id, status, memory_type, provenance_type, confidence, source_refs, evidence_refs
+               FROM memory_records WHERE tenant_id=$1 AND source_refs @> $2::jsonb LIMIT 1`,
+              [tenantId, JSON.stringify([fbActionId])],
+            )
+          ).rows[0] ?? null,
+        (row) => !!row,
+        'feedback.apply 写入记忆候选',
+        40_000,
+      );
+      assert(fbMem.memory_type === 'procedural', `反馈记忆类型应为 procedural，实际=${fbMem.memory_type}`);
+      assert(fbMem.provenance_type === 'tool_result', `反馈记忆来源应为 tool_result，实际=${fbMem.provenance_type}`);
+      assert(fbMem.status === 'candidate', `反馈记忆应为 candidate，实际=${fbMem.status}`);
+      assert(Number(fbMem.confidence) <= 0.5, `反馈记忆应为低置信度，实际=${fbMem.confidence}`);
+      assert(Array.isArray(fbMem.source_refs) && fbMem.source_refs.includes(fbActionId), '反馈记忆 source_refs 缺少 actionId');
+      assert(Array.isArray(fbMem.evidence_refs) && fbMem.evidence_refs.includes(fbResultId), '反馈记忆 evidence_refs 缺少 resultId');
+
+      const goalRow = await poll(
+        async () => (await pool.query(`SELECT evidence_refs, version FROM goals WHERE id=$1`, [goalId])).rows[0],
+        (row) => row && Array.isArray(row.evidence_refs) && row.evidence_refs.includes(fbResultId),
+        'Goal evidence_refs 追加 ActionResult id',
+        20_000,
+      );
+      assert(goalRow.version >= 2, `Goal evidence 追加后版本未递增：${goalRow.version}`);
+      const fbEvents = await pool.query(
+        `SELECT event_type FROM events WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type IN ('feedback.applied','goal.evidence_added')`,
+        [tenantId, fbActionId],
+      );
+      const fbEventTypes = fbEvents.rows.map((r) => r.event_type);
+      assert(fbEventTypes.includes('feedback.applied'), '缺少 feedback.applied 事件');
+      const goalEv = await pool.query(
+        `SELECT 1 FROM events WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='goal.evidence_added'`,
+        [tenantId, goalId],
+      );
+      assert((goalEv.rowCount ?? 0) >= 1, '缺少 goal.evidence_added 事件');
+      const fbAudit = await pool.query(
+        `SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='feedback.apply' AND target_id=$2`,
+        [tenantId, fbActionId],
+      );
+      assert((fbAudit.rowCount ?? 0) >= 1, '缺少 feedback.apply 审计记录');
+
+      // 重复消费同一 action 的 feedback.apply Job（不同幂等键）：不得重复写记忆或重复追加 evidence。
+      const dupJobId = randomUUID();
+      await pool.query(
+        `INSERT INTO jobs(id, tenant_id, job_type, aggregate_id, partition_key, idempotency_key, payload, priority, max_attempts, available_at)
+         VALUES ($1,$2,'feedback.apply',$3,'test-feedback-dup',$4,$5,100,3,now())`,
+        [
+          dupJobId,
+          tenantId,
+          fbActionId,
+          `feedback-dup-${dupJobId}`,
+          JSON.stringify({ actionId: fbActionId, goalId, agentId, userId }),
+        ],
+      );
+      await poll(
+        async () => (await pool.query(`SELECT status FROM jobs WHERE id=$1`, [dupJobId])).rows[0]?.status,
+        (s) => s === 'succeeded',
+        '重复 feedback.apply Job 成功（幂等跳过）',
+        30_000,
+      );
+      const memCount = await pool.query(
+        `SELECT count(*)::int AS n FROM memory_records WHERE tenant_id=$1 AND source_refs @> $2::jsonb`,
+        [tenantId, JSON.stringify([fbActionId])],
+      );
+      assert(memCount.rows[0].n === 1, `重复 feedback Job 产生了重复记忆：${memCount.rows[0].n}`);
+      const goalRow2 = await pool.query(`SELECT evidence_refs FROM goals WHERE id=$1`, [goalId]);
+      const occ = goalRow2.rows[0].evidence_refs.filter((x) => x === fbResultId).length;
+      assert(occ === 1, `重复 feedback Job 重复追加了 Goal evidence（${occ} 次）`);
+    } finally {
+      await pool.end();
+    }
+
+    // 3) 手动反思生成：返回 jobId → 轮询成功 → 落 proposed 提案（带 evidenceRefs），重复生成不重复落库。
+    const gen1 = await apiCall('POST', '/reflections/generate', { trigger: 'manual', conversationId: conv.id });
+    assert(gen1.status === 202 && gen1.data?.jobId, `POST /reflections/generate 应返回 202+jobId：${gen1.status} ${JSON.stringify(gen1.data)}`);
+    const job1 = await poll(
+      () => apiCall('GET', `/jobs/${gen1.data.jobId}`),
+      (r) => r.ok && ['succeeded', 'dead', 'failed'].includes(r.data.status),
+      '反思生成 Job 完成',
+      40_000,
+    );
+    assert(job1.data.status === 'succeeded', `反思生成 Job 未成功：${JSON.stringify(job1.data)}`);
+
+    const props1 = await apiCall('GET', '/proposals?state=proposed');
+    assert(props1.ok && Array.isArray(props1.data.items), '提案列表结构错误');
+    const reflProps = props1.data.items.filter((p) => p.targetType === 'memory' && p.operation === 'add' && Array.isArray(p.evidenceRefs) && p.rationale?.includes('Fake Provider'));
+    assert(reflProps.length === 1, `应生成 1 条反思提案，实际=${reflProps.length}（${JSON.stringify(props1.data.items.map((p) => p.rationale))}）`);
+    const reflProp = reflProps[0];
+    assert(reflProp.state === 'proposed', `反思提案状态应为 proposed，实际=${reflProp.state}`);
+    assert(reflProp.evidenceRefs.length > 0 && reflProp.evidenceRefs.includes(goalId), `反思提案 evidenceRefs 应包含 goalId：${JSON.stringify(reflProp.evidenceRefs)}`);
+    assert(typeof reflProp.proposedPatch?.content === 'string' && reflProp.proposedPatch.content.length > 0, '反思提案缺少 proposedPatch.content');
+    const idsBefore = props1.data.items.map((p) => p.id).sort();
+
+    const gen2 = await apiCall('POST', '/reflections/generate', { trigger: 'manual' });
+    assert(gen2.status === 202 && gen2.data?.jobId, `第二次反思请求失败：${gen2.status} ${JSON.stringify(gen2.data)}`);
+    const job2 = await poll(
+      () => apiCall('GET', `/jobs/${gen2.data.jobId}`),
+      (r) => r.ok && ['succeeded', 'dead', 'failed'].includes(r.data.status),
+      '第二次反思生成 Job 完成',
+      40_000,
+    );
+    assert(job2.data.status === 'succeeded', `第二次反思 Job 未成功：${JSON.stringify(job2.data)}`);
+    const props2 = await apiCall('GET', '/proposals?state=proposed');
+    const idsAfter = props2.data.items.map((p) => p.id).sort();
+    assert(JSON.stringify(idsAfter) === JSON.stringify(idsBefore), `重复反思生成了重复提案：before=${idsBefore.length} after=${idsAfter.length}`);
+
+    // 4) Fake Provider 返回非法 JSON：不落提案、Job 进死信、审计记录失败。
+    const badConvRes = await apiCall('POST', '/conversations', { title: 'M5.6 非法反思输出' });
+    assert(badConvRes.ok && badConvRes.data?.id, `创建非法反思测试会话失败：${JSON.stringify(badConvRes.data)}`);
+    const badMsgRes = await fetch(`${BASE}/api/conversations/${badConvRes.data.id}/messages`, {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify({
+        content: '[SIMULATE_REFLECTION_INVALID] 触发非法反思输出',
+        clientMessageId: `it-bad-refl-${Date.now()}`,
+      }),
+    });
+    await badMsgRes.text();
+    assert(badMsgRes.ok, `发送非法反思测试消息失败 ${badMsgRes.status}`);
+    const badGen = await apiCall('POST', '/reflections/generate', {
+      trigger: 'manual',
+      conversationId: badConvRes.data.id,
+    });
+    assert(badGen.status === 202 && badGen.data?.jobId, `非法反思请求应入队：${badGen.status} ${JSON.stringify(badGen.data)}`);
+    const badJob = await poll(
+      () => apiCall('GET', `/jobs/${badGen.data.jobId}`),
+      (r) => r.ok && ['succeeded', 'dead', 'failed'].includes(r.data.status),
+      '非法反思 Job 结束',
+      40_000,
+    );
+    assert(badJob.data.status === 'dead', `非法反思输出应使 Job 进入死信，实际=${JSON.stringify(badJob.data)}`);
+    assert(badJob.data.lastErrorCode, '非法反思 Job 缺少 lastErrorCode');
+    const propsBad = await apiCall('GET', '/proposals?state=proposed');
+    assert(
+      JSON.stringify(propsBad.data.items.map((p) => p.id).sort()) === JSON.stringify(idsBefore),
+      '非法反思输出不应落任何提案',
+    );
+    {
+      const { default: pg } = await import('pg');
+      const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+      try {
+        const audit = await pool.query(
+          `SELECT 1 FROM audit_records
+           WHERE tenant_id=$1 AND action='reflection.generate' AND outcome='failure'
+             AND reason_code='INVALID_REFLECTION_OUTPUT'`,
+          [me.data.tenantId],
+        );
+        assert((audit.rowCount ?? 0) >= 1, '非法反思输出未写入失败审计（INVALID_REFLECTION_OUTPUT）');
+        const dl = await pool.query(
+          `SELECT 1 FROM dead_letters WHERE tenant_id=$1 AND job_id=$2 AND consumer_name='reflection.generate'`,
+          [me.data.tenantId, badGen.data.jobId],
+        );
+        assert((dl.rowCount ?? 0) >= 1, '非法反思 Job 未写入死信表');
+      } finally {
+        await pool.end();
+      }
+    }
+  }
+
   // ---------- 6) 导出（按类型、可下载）FIX-19/22 ----------
   const expCreate = await apiCall('POST', '/privacy/exports', { types: ['memories', 'conversations'] });
   assert(expCreate.status === 202 && expCreate.data.id, `导出请求应返回 202：${expCreate.status} ${JSON.stringify(expCreate.data)}`);
@@ -434,7 +641,7 @@ async function main() {
   assert(!dlAfter.ok, '删除后历史导出文件仍可下载');
 
   // ---------- 8) 已删除消息不可导出（FIX-22 校验） ----------
-  console.log('[integration] 通过：setup/login、SSE 与幂等、行动提案→同意→执行/幂等/冲突、Worker outbox/Job、导出下载、删除传播与回执。');
+  console.log('[integration] 通过：setup/login、SSE 与幂等、行动提案→同意→执行/幂等/冲突、Worker outbox/Job、M5.6 反馈闭环（记忆候选+Goal evidence+重复消费幂等）与反思生成（proposed/去重/非法输出进死信+审计）、导出下载、删除传播与回执。');
   cleanup();
   process.exit(0);
 }

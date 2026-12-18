@@ -5,6 +5,7 @@ import { requireAuth, requireCsrf } from '../auth/middleware.js';
 import {
   getStats,
   listJobs,
+  getJob,
   listDeadLetters,
   requeueDeadLetter,
   getUsage,
@@ -38,6 +39,13 @@ export default async function opsRoutes(app: FastifyInstance): Promise<void> {
       limit: q.limit ? Number(q.limit) : 50,
       cursor: q.cursor,
     });
+  });
+
+  // M5.6：单 Job 状态（前端生成反思后轮询）。
+  app.get('/jobs/:id', async (req) => {
+    requireOwner(req);
+    const { id } = req.params as { id: string };
+    return getJob(req.auth!.tenantId, id);
   });
 
   app.get('/ops/dead-letters', async (req) => {

@@ -79,6 +79,8 @@ export const actionProposalSchema = z.object({
     .optional(),
   rationale: z.string().max(2000).default(''),
   evidenceRefs: z.array(z.string()).default([]),
+  /** M5.6：可选关联目标；反馈任务会把 ActionResult 追加到该 Goal 的 evidence_refs。 */
+  goalId: z.string().uuid().optional(),
 });
 
 export const actionConfirmSchema = z.object({

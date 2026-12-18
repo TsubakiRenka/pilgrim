@@ -106,6 +106,7 @@ export default async function governanceRoutes(app: FastifyInstance): Promise<vo
         arguments: body.arguments,
         rationale: body.rationale,
         evidenceRefs: body.evidenceRefs,
+        goalId: body.goalId,
       },
     );
   });

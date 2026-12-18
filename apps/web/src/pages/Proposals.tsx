@@ -33,6 +33,8 @@ export default function Proposals() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [rejecting, setRejecting] = useState<Record<string, string>>({});
   const [rejectOpen, setRejectOpen] = useState<string | null>(null);
+  const [genBusy, setGenBusy] = useState(false);
+  const [genMsg, setGenMsg] = useState<string | null>(null);
 
   const query = useQuery({
     queryKey: ['proposals', state, targetType],
@@ -60,12 +62,57 @@ export default function Proposals() {
     }
   };
 
+  // M5.6：异步生成反思提案（仅创建 proposed，仍需人工审批）。
+  const generateReflection = async () => {
+    setError(null);
+    setGenBusy(true);
+    setGenMsg('已提交反思生成任务，等待处理…');
+    try {
+      const res = await api.post<{ jobId: string }>('/reflections/generate', { trigger: 'manual' });
+      let finished = false;
+      for (let i = 0; i < 30; i++) {
+        const job = await api.get<{ status: string; lastErrorCode?: string | null }>(
+          `/jobs/${res.jobId}`,
+        );
+        if (job.status === 'succeeded') {
+          setGenMsg('反思生成完成，已刷新提案列表');
+          finished = true;
+          break;
+        }
+        if (['dead', 'failed', 'cancelled'].includes(job.status)) {
+          setGenMsg(`反思生成失败（${job.lastErrorCode || job.status}），未产生提案`);
+          finished = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      if (!finished) setGenMsg('反思任务仍在处理中，稍后可刷新列表查看');
+      qc.invalidateQueries({ queryKey: ['proposals'] });
+    } catch (err) {
+      setGenMsg(null);
+      setError(err);
+    } finally {
+      setGenBusy(false);
+    }
+  };
+
   return (
     <div>
       <PageHeader
         title="提案审批"
-        description="模型生成的记忆、身份与关系变更只能以提案形式存在，经你批准后才会应用。"
+        description="模型生成的记忆、身份与关系变更只能以提案形式存在，经你批准后才会应用。可手动触发一次反思，或开启会话自动反思（默认关闭）。"
+        action={
+          <Button loading={genBusy} onClick={generateReflection}>
+            生成反思
+          </Button>
+        }
       />
+
+      {genMsg && (
+        <div className="mb-3 rounded-lg border border-violet-200 bg-violet-50 px-3 py-2 text-sm text-violet-700">
+          {genMsg}
+        </div>
+      )}
 
       <div className="mb-4 flex flex-wrap gap-2">
         <Select value={state} onChange={(e) => setState(e.target.value)} className="w-40">
@@ -109,6 +156,20 @@ export default function Proposals() {
                   </div>
                   {p.rationale && (
                     <p className="mb-2 text-sm text-slate-600">理由：{p.rationale}</p>
+                  )}
+                  {Array.isArray(p.evidenceRefs) && p.evidenceRefs.length > 0 && (
+                    <div className="mb-2 flex flex-wrap items-center gap-1 text-xs text-slate-500">
+                      <span>证据引用：</span>
+                      {p.evidenceRefs.map((ref: unknown) => (
+                        <code
+                          key={String(ref)}
+                          title={String(ref)}
+                          className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600"
+                        >
+                          {String(ref).slice(0, 8)}
+                        </code>
+                      ))}
+                    </div>
                   )}
                   <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
                     {JSON.stringify(p.proposedPatch, null, 2)}

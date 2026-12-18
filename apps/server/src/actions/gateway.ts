@@ -7,9 +7,10 @@ import { appendEvent } from '../events/outbox.js';
 import { writeAudit } from '../lib/audit.js';
 import { evaluatePolicy, getTool, type PolicyResult } from '../policy/engine.js';
 import { assertScopeConsent } from '../privacy/consent-service.js';
+import { enqueueJob } from '../jobs/queue.js';
 import { actionProposalSchema } from '@companion/contracts';
 
-const ACTION_COLUMNS = `id, tenant_id, agent_id, user_id, tool_name, arguments, args_hash,
+const ACTION_COLUMNS = `id, tenant_id, agent_id, user_id, goal_id, tool_name, arguments, args_hash,
   impact_level, rationale, evidence_refs, policy_decision_id, idempotency_key,
   confirmed_by_user_id, confirmed_at, state, expires_at, version, created_at, updated_at`;
 
@@ -31,6 +32,7 @@ interface ActionRow {
   tenant_id: string;
   agent_id: string;
   user_id: string;
+  goal_id: string | null;
   tool_name: string;
   arguments: Record<string, unknown>;
   args_hash: string;
@@ -211,6 +213,7 @@ export async function proposeAction(
     arguments: Record<string, unknown>;
     rationale?: string;
     evidenceRefs?: string[];
+    goalId?: string;
   },
 ) {
   const tool = getTool(input.toolName);
@@ -224,6 +227,18 @@ export async function proposeAction(
   const idempotencyKey = `action:${newId()}`;
 
   return withTransaction(async (client) => {
+    // M5.6：关联目标必须属于当前租户/Agent，且是该用户的 Goal 或 Agent 级 Goal。
+    let goalId: string | null = null;
+    if (input.goalId) {
+      const g = await client.query(
+        `SELECT id FROM goals
+         WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND deleted_at IS NULL
+           AND (user_id=$4 OR user_id IS NULL)`,
+        [input.goalId, tenantId, agentId, actor.userId],
+      );
+      if (!g.rows[0]) throw AppError.validation('关联目标不存在或无权访问');
+      goalId = input.goalId;
+    }
     const actionId = newId();
     const policy = evaluatePolicy({ toolName: input.toolName, arguments: parsed.data });
     const decisionId = await insertDecision(client, {
@@ -241,16 +256,17 @@ export async function proposeAction(
 
     const { rows } = await client.query(
       `INSERT INTO action_requests(
-         id, tenant_id, agent_id, user_id, tool_name, arguments, args_hash,
+         id, tenant_id, agent_id, user_id, goal_id, tool_name, arguments, args_hash,
          impact_level, rationale, evidence_refs, policy_decision_id,
          idempotency_key, state, expires_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
        RETURNING ${ACTION_COLUMNS}`,
       [
         actionId,
         tenantId,
         agentId,
         actor.userId,
+        goalId,
         input.toolName,
         JSON.stringify(parsed.data),
         argsHash,
@@ -942,6 +958,22 @@ export async function executeAction(
          WHERE tenant_id=$1 AND user_id=$2 AND idempotency_key=$3`,
         [tenantId, actor.userId, idemKey, JSON.stringify(payload)],
       );
+    }
+    // M5.6：进入反馈闭环（与终态同一事务入队；unknown_external_outcome 不反馈）。
+    if (status !== 'unknown_external_outcome') {
+      await enqueueJob(client, {
+        tenantId,
+        jobType: 'feedback.apply',
+        idempotencyKey: `feedback:${actionId}`,
+        payload: {
+          actionId,
+          goalId: action.goal_id ?? null,
+          agentId: action.agent_id,
+          userId: action.user_id,
+        },
+        aggregateId: actionId,
+        partitionKey: `action:${actionId}`,
+      });
     }
     return { fenced: false as const, payload };
   });

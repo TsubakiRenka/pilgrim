@@ -62,6 +62,18 @@ export async function listJobs(
   return sliced;
 }
 
+/** M5.6：按 ID 查询单个 Job 状态（供前端轮询反思生成进度）。 */
+export async function getJob(tenantId: string, jobId: string) {
+  const { rows } = await query(
+    `SELECT id, job_type, status, attempts, max_attempts, priority,
+            available_at, locked_by, locked_until, last_error_code, created_at, updated_at
+     FROM jobs WHERE id=$1 AND tenant_id=$2 LIMIT 1`,
+    [jobId, tenantId],
+  );
+  if (!rows[0]) throw AppError.notFound('任务不存在');
+  return camelRows(rows)[0];
+}
+
 export async function listDeadLetters(
   tenantId: string,
   opts: { limit?: number; cursor?: string; includeRequeued?: boolean } = {},

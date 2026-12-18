@@ -100,6 +100,9 @@ class FakeLlm implements LlmPort {
     if (taskType === 'memory_extraction') {
       return FakeLlm.extractMemories(messages);
     }
+    if (taskType === 'reflection') {
+      return FakeLlm.reflect(messages);
+    }
     const lastUser = [...messages].reverse().find((m) => m.role === 'user');
     const input = (lastUser?.content ?? '').trim();
     if (!input) return '我在。';
@@ -142,6 +145,37 @@ class FakeLlm implements LlmPort {
       }
     }
     return JSON.stringify({ memories: candidates.slice(0, 3) });
+  }
+
+  /** M5.6：确定性反思提案，仅引用提示中 EVIDENCE_IDS 的第一条证据，便于集成测试。 */
+  private static reflect(messages: ChatMessage[]): string {
+    const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+    const text = lastUser?.content ?? '';
+    // 集成测试：会话含指定标记时模拟模型返回非法反思输出（用于验证不落提案并进死信/审计）。
+    if (text.includes('[SIMULATE_REFLECTION_INVALID]')) {
+      return '这不是合法的 JSON 反思输出';
+    }
+    const line = /^EVIDENCE_IDS:\s*(.*)$/m.exec(text)?.[1] ?? '';
+    const ids = line
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter((s) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s));
+    if (ids.length === 0) return JSON.stringify({ proposals: [] });
+    return JSON.stringify({
+      proposals: [
+        {
+          targetType: 'memory',
+          operation: 'add',
+          proposedPatch: {
+            content: '反思提案（演示）：最近一次行动与对话留下了可复用的操作经验。',
+            memoryType: 'procedural',
+          },
+          evidenceRefs: [ids[0]],
+          confidence: 0.35,
+          rationale: 'Fake Provider 基于最近行动结果与引用证据生成的待审批反思提案。',
+        },
+      ],
+    });
   }
 
   async *streamChat(args: ChatArgs): AsyncIterable<StreamChunk> {

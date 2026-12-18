@@ -108,6 +108,13 @@ export const createReflectionSchema = z.object({
   expectedTargetVersion: z.number().int().nonnegative().optional(),
 });
 
+/** M5.6：手动/会话触发反思生成（异步 Job，结果仅落 proposed 提案）。 */
+export const generateReflectionSchema = z.object({
+  trigger: z.enum(['manual', 'session']).default('manual'),
+  conversationId: z.string().uuid().optional(),
+});
+export type GenerateReflectionRequest = z.infer<typeof generateReflectionSchema>;
+
 export const proposalReviewSchema = z.object({
   expectedVersion: z.number().int().nonnegative().optional(),
   reason: z.string().max(1000).optional(),

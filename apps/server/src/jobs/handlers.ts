@@ -7,6 +7,8 @@ import { getLlm } from '../llm/gateway.js';
 import { createMemoryCandidate } from '../domain/proposal-service.js';
 import { propagateDeletion } from '../privacy/deletion-service.js';
 import { runExport, cleanupExpiredExports } from '../privacy/export-service.js';
+import { applyActionFeedback } from '../domain/feedback-service.js';
+import { generateReflection } from '../domain/reflection-service.js';
 import { enqueueJob } from './queue.js';
 import { writeAudit } from '../lib/audit.js';
 import { AppError } from '../lib/errors.js';
@@ -219,6 +221,64 @@ registerJobHandler('privacy.export_cleanup', async (job) => {
   const tenantId = String(job.payload.tenantId ?? job.tenant_id);
   const count = await cleanupExpiredExports(tenantId);
   if (count > 0) logger.info('已清理过期导出', { tenantId, count });
+});
+
+/** M5.6：动作终态反馈（记忆候选 + Goal evidence / transition_proposed），全程幂等单事务。 */
+registerJobHandler('feedback.apply', async (job) => {
+  const p = job.payload as unknown as {
+    actionId?: string;
+    goalId?: string | null;
+    agentId?: string;
+    userId?: string;
+  };
+  if (!p.actionId || !p.agentId || !p.userId) {
+    throw new NonRetryableError('feedback.apply 缺少 actionId/agentId/userId');
+  }
+  const res = await applyActionFeedback(
+    job.tenant_id,
+    p.agentId,
+    p.userId,
+    p.actionId,
+    null,
+    p.goalId ?? null,
+  );
+  if (res.applied) {
+    logger.info('动作反馈已应用', {
+      actionId: p.actionId,
+      memoryId: res.memoryId ?? null,
+      goalId: res.goalId ?? null,
+      goalEvidenceAdded: res.goalEvidenceAdded ?? false,
+    });
+  }
+});
+
+/** M5.6：反思生成。输出不合法/证据缺失/违反策略 → NonRetryableError（进死信并已有失败审计），不落提案。 */
+registerJobHandler('reflection.generate', async (job) => {
+  const p = job.payload as unknown as {
+    agentId?: string;
+    userId?: string;
+    trigger?: string;
+    conversationId?: string | null;
+    correlationId?: string | null;
+  };
+  if (!p.agentId || !p.userId) {
+    throw new NonRetryableError('reflection.generate 缺少 agentId/userId');
+  }
+  const trigger = p.trigger === 'session' ? 'session' : 'manual';
+  const res = await generateReflection(
+    job.tenant_id,
+    p.agentId,
+    p.userId,
+    trigger,
+    p.conversationId ?? null,
+    p.correlationId ?? null,
+  );
+  if (res.status === 'invalid') {
+    throw new NonRetryableError(`反思输出被拒绝：${res.error ?? 'unknown'}`);
+  }
+  if (res.status === 'skipped_consent') {
+    logger.info('跳过反思生成：缺少模型同意', { jobId: job.id });
+  }
 });
 
 // ---------------- 事件消费者（FIX-13：memory / identity / goal 相关） ----------------

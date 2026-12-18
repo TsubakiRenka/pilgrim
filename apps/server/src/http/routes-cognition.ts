@@ -7,6 +7,7 @@ import {
   interestTransitionSchema,
   relationshipTransitionSchema,
   createReflectionSchema,
+  generateReflectionSchema,
   deletionScopeSchema,
 } from '@companion/contracts';
 import { parse } from './validate.js';
@@ -37,6 +38,7 @@ import {
   approveProposal,
   rejectProposal,
 } from '../domain/proposal-service.js';
+import { requestReflection } from '../domain/reflection-service.js';
 import {
   requestDeletion,
   listDeletions,
@@ -197,6 +199,22 @@ export default async function cognitionRoutes(app: FastifyInstance): Promise<voi
         targetType: q.targetType,
       }),
     };
+  });
+
+  // M5.6：异步生成反思提案（仅入队 Job；提案仍为 proposed，必须人工审批）。
+  app.post('/reflections/generate', async (req, reply) => {
+    const a = req.auth!;
+    if (a.role !== 'owner') throw AppError.forbidden('仅所有者可生成反思');
+    const body = parse(generateReflectionSchema, req.body ?? {});
+    const result = await requestReflection(
+      a.tenantId,
+      agentOf(req),
+      a.userId,
+      body,
+      req.correlationId,
+    );
+    reply.status(202);
+    return result;
   });
 
   app.post('/reflections', async (req) => {

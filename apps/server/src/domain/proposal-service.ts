@@ -61,10 +61,34 @@ export async function createProposal(
     confidence?: number;
     rationale?: string;
     expectedTargetVersion?: number | null;
+    /** M5.6：幂等键（同一键返回既有提案，不重复落库/发事件）。 */
+    idempotencyKey?: string;
+    /** M5.6：审计主体覆盖（默认 user）。反思任务使用 agent_runtime。 */
+    actorType?: 'user' | 'agent_runtime' | 'system' | 'worker';
+    actorId?: string;
   },
   correlationId?: string,
 ) {
   return withTransaction(async (client) => {
+    if (input.idempotencyKey) {
+      // 同一幂等键串行化，避免并发双写提案后事件键冲突留下孤儿行。
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+        `${tenantId}:${input.idempotencyKey}`,
+      ]);
+      const prior = await client.query<{ aggregate_id: string }>(
+        `SELECT aggregate_id FROM events
+         WHERE tenant_id=$1 AND idempotency_key=$2 LIMIT 1`,
+        [tenantId, input.idempotencyKey],
+      );
+      if (prior.rows[0]) {
+        const existing = await client.query(
+          `SELECT ${PROPOSAL_COLUMNS} FROM reflection_proposals
+           WHERE id=$1 AND tenant_id=$2 LIMIT 1`,
+          [prior.rows[0].aggregate_id, tenantId],
+        );
+        if (existing.rows[0]) return camelRow(existing.rows[0] as Record<string, unknown>);
+      }
+    }
     const id = newId();
     const { rows } = await client.query(
       `INSERT INTO reflection_proposals(
@@ -95,13 +119,13 @@ export async function createProposal(
       aggregateType: 'reflection_proposal',
       aggregateId: id,
       aggregateVersion: 1,
-      idempotencyKey: `proposal-created:${id}`,
+      idempotencyKey: input.idempotencyKey ?? `proposal-created:${id}`,
       payload: { targetType: input.targetType, operation: input.operation },
     });
     await writeAudit(client, {
       tenantId,
-      actorType: 'user',
-      actorId: userId,
+      actorType: input.actorType ?? 'user',
+      actorId: input.actorId ?? userId,
       action: 'proposal.create',
       targetType: 'reflection_proposal',
       targetId: id,
@@ -129,6 +153,8 @@ export async function createMemoryCandidate(
     memoryType: string;
     evidenceRefs?: string[];
     provenanceType?: string;
+    /** M5.6：来源引用（如反馈闭环写入 actionId），用于按来源幂等检索。 */
+    sourceRefs?: string[];
   },
 ): Promise<{ id: string; conflicted: boolean } | null> {
   const dedupeKey = dedupeKeyOf(input.content);
@@ -166,8 +192,8 @@ export async function createMemoryCandidate(
   await client.query(
     `INSERT INTO memory_records(
        id, tenant_id, agent_id, user_id, memory_type, status, content,
-       provenance_type, evidence_refs, confidence, importance, dedupe_key
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0.5,$11)`,
+       provenance_type, source_refs, evidence_refs, confidence, importance, dedupe_key
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,0.5,$12)`,
     [
       id,
       input.tenantId,
@@ -177,6 +203,7 @@ export async function createMemoryCandidate(
       status,
       input.content,
       input.provenanceType ?? 'agent_inference',
+      JSON.stringify(input.sourceRefs ?? []),
       JSON.stringify(input.evidenceRefs ?? []),
       0.5,
       dedupeKey,

@@ -17,6 +17,7 @@ import { assertLlmConsent } from '../privacy/consent-service.js';
 import { requestDeletion } from '../privacy/deletion-service.js';
 import { getLlm } from '../llm/gateway.js';
 import { proposeAction, parseActionProposals } from '../actions/gateway.js';
+import { maybeEnqueueSessionReflection } from '../domain/reflection-service.js';
 import { AppError } from '../lib/errors.js';
 
 /** 正在生成的流式响应 AbortController 注册表（供 POST /conversations/:id/stop 主动取消）。 */
@@ -339,6 +340,17 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           send('action_proposal', item);
         }
       }
+    }
+
+    // M5.6：会话自动反思（开关反射默认关闭；每 N 条用户消息幂等入队）。失败不影响回复。
+    if (auth.agentId && !savedDuplicate) {
+      void maybeEnqueueSessionReflection(
+        auth.tenantId,
+        auth.agentId,
+        auth.userId,
+        conversationId,
+        req.correlationId,
+      ).catch((err) => req.log.warn({ err }, '入队会话反思失败'));
     }
 
     send('done', {
