@@ -1,13 +1,13 @@
 import React, { createContext, useContext, useEffect } from 'react';
 import { Navigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, setCsrfToken } from '../api/client';
+import { api, setCsrfToken, setActiveAgentId } from '../api/client';
 import { Spinner } from '../components/ui';
 
 export interface Me {
   user: { id: string; username: string; role: string };
   tenantId: string;
-  agent: { id: string; name: string } | null;
+  agent: { id: string; name: string; avatarUrl?: string | null; tagline?: string | null } | null;
   csrfToken: string;
 }
 
@@ -32,6 +32,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (query.data?.csrfToken) setCsrfToken(query.data.csrfToken);
+    setActiveAgentId(query.data?.agent?.id ?? null);
   }, [query.data]);
 
   // 任意业务请求返回 401 时清理登录态。
@@ -40,6 +41,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const onUnauth = () => {
       setCsrfToken(null);
+      setActiveAgentId(null);
       qc.setQueryData(['me'], null);
       qc.removeQueries({ predicate: (q) => q.queryKey[0] !== 'me' });
     };
@@ -49,6 +51,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const applySession = (data: Me) => {
     setCsrfToken(data.csrfToken);
+    setActiveAgentId(data.agent?.id ?? null);
     qc.setQueryData(['me'], data);
   };
 
@@ -59,6 +62,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // 即使接口失败也清理本地状态。
     }
     setCsrfToken(null);
+    setActiveAgentId(null);
     qc.clear();
     window.location.href = '/login';
   };

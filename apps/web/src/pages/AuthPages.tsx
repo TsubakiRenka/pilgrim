@@ -40,7 +40,6 @@ export function Setup() {
   const navigate = useNavigate();
   const { applySession } = useAuth();
   const [username, setUsername] = useState('owner');
-  const [agentName, setAgentName] = useState('小伴');
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [error, setError] = useState<unknown>(null);
@@ -58,8 +57,8 @@ export function Setup() {
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    // FIX-01/19：与后端共享同一份校验规则（用户名 ≥3、密码 ≥10、必填 agentName）。
-    const parsed = setupRequestSchema.safeParse({ username, password, agentName } satisfies SetupRequest);
+    // 与后端共享同一份校验规则（用户名 ≥3、密码 ≥10）；伙伴在初始化后单独创建。
+    const parsed = setupRequestSchema.safeParse({ username, password } satisfies SetupRequest);
     if (!parsed.success) {
       setError(new Error(parsed.error.issues[0]?.message ?? '输入不合法'));
       return;
@@ -72,7 +71,7 @@ export function Setup() {
     try {
       const data = await api.post<AuthPayload>('/auth/setup', parsed.data);
       applySession(data);
-      navigate('/chat', { replace: true });
+      navigate('/partners?onboarding=1', { replace: true });
     } catch (err) {
       setError(err);
     } finally {
@@ -87,15 +86,7 @@ export function Setup() {
         <Field label="管理员用户名" hint="至少 3 位，仅支持字母、数字、下划线、点和连字符">
           <Input value={username} onChange={(e) => setUsername(e.target.value)} required />
         </Field>
-        <Field label="伙伴名称" hint="你的 AI 伙伴的显示名称，之后可由身份提案调整">
-          <Input
-            value={agentName}
-            onChange={(e) => setAgentName(e.target.value)}
-            placeholder="例如：小伴"
-            required
-          />
-        </Field>
-        <Field label="登录密码" hint="至少 10 位，建议使用密码管理器生成">
+                <Field label="登录密码" hint="至少 10 位，建议使用密码管理器生成">
           <Input
             type="password"
             value={password}
@@ -147,6 +138,10 @@ export function Login() {
     try {
       const data = await api.post<AuthPayload>('/auth/login', { username, password });
       applySession(data);
+      if (!data.agent) {
+        navigate('/partners?onboarding=1', { replace: true });
+        return;
+      }
       const next = safeNext(params.get('next'));
       navigate(next, { replace: true });
     } catch (err) {

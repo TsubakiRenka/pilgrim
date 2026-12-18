@@ -10,6 +10,7 @@ import chatRoutes from './routes-chat.js';
 import cognitionRoutes from './routes-cognition.js';
 import governanceRoutes from './routes-governance.js';
 import capabilityRoutes from './routes-capabilities.js';
+import partnerRoutes from './routes-partners.js';
 import opsRoutes from './routes-ops.js';
 
 export async function buildApp() {
@@ -108,6 +109,7 @@ export async function buildApp() {
       await api.register(cognitionRoutes);
       await api.register(governanceRoutes);
       await api.register(capabilityRoutes);
+      await api.register(partnerRoutes);
       await api.register(opsRoutes);
     },
     { prefix: '/api' },

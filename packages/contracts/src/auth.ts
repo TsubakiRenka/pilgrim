@@ -14,10 +14,10 @@ export const passwordSchema = z
 
 export const agentNameSchema = z.string().trim().min(1, '请填写 Agent 名称').max(64);
 
+/** 初始化只创建所有者账号；伙伴改由「创建伙伴」流程单独创建（P/D-01）。 */
 export const setupRequestSchema = z.object({
   username: usernameSchema,
   password: passwordSchema,
-  agentName: agentNameSchema,
 });
 
 export const loginRequestSchema = z.object({

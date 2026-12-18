@@ -159,7 +159,7 @@ async function main() {
     fail(`轮询超时：${label}，最后结果=${JSON.stringify(last)?.slice(0, 800)}`);
   }
 
-  // ---------- 1) setup / login（FIX-01：agentName + 密码 ≥10） ----------
+  // ---------- 1) setup / login（M8：setup 只创建账号，伙伴单独创建） ----------
   const statusRes = await fetch(`${BASE}/api/auth/status`);
   const status = await statusRes.json();
   const username = process.env.INTEGRATION_USERNAME || 'owner';
@@ -168,7 +168,7 @@ async function main() {
 
   let auth;
   if (!status.initialized) {
-    auth = await apiCall('POST', '/auth/setup', { username, password, agentName });
+    auth = await apiCall('POST', '/auth/setup', { username, password });
   } else {
     auth = await apiCall('POST', '/auth/login', { username, password });
   }
@@ -177,9 +177,17 @@ async function main() {
   csrf = auth.data.csrfToken;
   assert(cookie && csrf, '未获得会话 Cookie 或 CSRF Token');
 
-  const me = await apiCall('GET', '/auth/me');
+  let me = await apiCall('GET', '/auth/me');
   assert(me.ok && me.data.user?.username === username, '/auth/me 失败');
-  assert(me.data.agent?.name, '/auth/me 未返回已创建的 Agent');
+  if (!me.data.agent) {
+    const firstAgent = await apiCall('POST', '/agents', { name: agentName });
+    assert(
+      firstAgent.ok,
+      `首次创建伙伴失败 ${firstAgent.status} ${JSON.stringify(firstAgent.data)}`,
+    );
+    me = await apiCall('GET', '/auth/me');
+  }
+  assert(me.data.agent?.name, '/auth/me 未返回当前伙伴 Agent');
 
   // A5：非法 x-correlation-id 不应导致 500；响应头回传合法 UUID。
   const badCorr = await apiCall('GET', '/auth/me', undefined, { 'x-correlation-id': 'not-a-uuid' });
@@ -1255,6 +1263,256 @@ async function main() {
     void pathToFileURL;
   }
 
+  // ---------- 5.9) M8：伙伴系统（多伙伴/人设卡版本/记忆卡/单对话/删除） ----------
+  {
+    const originalAgentId = me.data.agent.id;
+    const originalAgentName = me.data.agent.name;
+    const stamp = Date.now();
+    const m8Name = `M8测试伙伴${stamp}`;
+    const createM8 = await apiCall('POST', '/agents', {
+      name: m8Name,
+      tagline: '温柔而可靠',
+      background: '来自测试世界的伙伴',
+      coreValues: ['真诚', '尊重边界', '真诚'],
+      personalityTraits: ['温和', '好奇'],
+      selfConcept: ['我是你的长期伙伴'],
+      speakingStyle: { tone: '温柔', pace: '舒缓', notes: '少用感叹号' },
+      boundaries: ['不替用户做重大决定'],
+      sceneTones: { web: '轻松自然' },
+      initialMemories: [
+        { section: 'about_user', content: '我喜欢在深夜写代码', pinned: true },
+        { section: 'commitments', content: '每周日一起复盘', pinned: true },
+      ],
+    });
+    assert(
+      createM8.ok && createM8.data?.id,
+      `M8：创建伙伴失败 ${createM8.status} ${JSON.stringify(createM8.data)}`,
+    );
+    const m8 = createM8.data;
+    assert(m8.persona?.version === 1, `M8：新伙伴人设卡版本应为 1：${JSON.stringify(m8.persona)}`);
+    assert(m8.counts?.memories >= 2, `M8：初始记忆未写入：${JSON.stringify(m8.counts)}`);
+
+    const dupAgent = await apiCall('POST', '/agents', { name: m8Name });
+    assert(
+      dupAgent.status === 409 && dupAgent.data?.error?.code === 'AGENT_NAME_CONFLICT',
+      `M8：重名伙伴应返回 409 AGENT_NAME_CONFLICT：${dupAgent.status} ${JSON.stringify(dupAgent.data)}`,
+    );
+
+    const agentList = await apiCall('GET', '/agents?includeArchived=true');
+    assert(
+      agentList.ok && agentList.data.items.some((a) => a.id === m8.id),
+      'M8：伙伴列表未包含新伙伴',
+    );
+
+    // 人设卡版本：更新 -> 冲突 -> 回滚
+    const newPersonaName = `${m8Name}改`;
+    const persona2 = await apiCall('PUT', `/agents/${m8.id}/persona-card`, {
+      expectedVersion: 1,
+      name: newPersonaName,
+      tagline: '新签名',
+      background: '更新后的背景',
+      coreValues: ['真诚', '成长'],
+      personalityTraits: ['温和', '坚定'],
+      selfConcept: ['我是你的长期伙伴'],
+      speakingStyle: { tone: '温和', pace: '轻快' },
+      boundaries: ['不越界'],
+      sceneTones: { web: '自然' },
+    });
+    assert(
+      persona2.ok && persona2.data?.version === 2 && persona2.data?.name === newPersonaName && persona2.data?.tagline === '新签名',
+      `M8：人设卡更新失败：${persona2.status} ${JSON.stringify(persona2.data)}`,
+    );
+    assert(
+      Array.isArray(persona2.data.invariants) && persona2.data.invariants.length > 0,
+      'M8：人设卡缺少不可变量 invariants',
+    );
+
+    const stalePersona = await apiCall('PUT', `/agents/${m8.id}/persona-card`, {
+      expectedVersion: 1,
+      tagline: '过期写入',
+    });
+    assert(
+      stalePersona.status === 409 && stalePersona.data?.error?.code === 'VERSION_CONFLICT',
+      `M8：过期 expectedVersion 应返回 409 VERSION_CONFLICT：${stalePersona.status} ${JSON.stringify(stalePersona.data)}`,
+    );
+
+    const versionsRes = await apiCall('GET', `/agents/${m8.id}/persona-card/versions`);
+    assert(
+      versionsRes.ok && versionsRes.data.items.length >= 2 && versionsRes.data.items.some((v) => v.version === 1),
+      `M8：人设卡版本历史错误：${versionsRes.status} ${JSON.stringify(versionsRes.data)}`,
+    );
+
+    const rollbackRes = await apiCall('POST', `/agents/${m8.id}/persona-card/rollback`, {
+      toVersion: 1,
+      expectedVersion: 2,
+    });
+    assert(
+      rollbackRes.ok && rollbackRes.data?.version === 3 && rollbackRes.data?.name === m8Name,
+      `M8：人设卡回滚应生成 v3 且恢复原名：${rollbackRes.status} ${JSON.stringify(rollbackRes.data)}`,
+    );
+
+    // 记忆卡：新增/幂等/修订/置顶切换
+    const card0 = await apiCall('GET', `/agents/${m8.id}/memory-card?includePending=true&includeForgotten=true`);
+    assert(
+      card0.ok && card0.data.groups?.about_user?.length >= 1 && card0.data.groups?.commitments?.length >= 1,
+      `M8：记忆卡初始分区错误：${card0.status} ${JSON.stringify(card0.data)?.slice(0, 500)}`,
+    );
+    const initialItem = card0.data.groups.about_user[0];
+    assert(
+      initialItem.pinned === true && initialItem.source === 'manual' && initialItem.clarity === 'vivid',
+      `M8：初始记忆卡条目属性错误：${JSON.stringify(initialItem)}`,
+    );
+
+    const idemKey = `m8-card-${stamp}`;
+    const cardAdd = await apiCall('POST', `/agents/${m8.id}/memory-card`, {
+      section: 'recent',
+      content: '昨晚一起整理了书架',
+      pinned: true,
+      idempotencyKey: idemKey,
+    });
+    assert(
+      cardAdd.ok && cardAdd.data?.id && cardAdd.data?.section === 'recent' && cardAdd.data?.pinned === true,
+      `M8：新增记忆卡条目失败：${cardAdd.status} ${JSON.stringify(cardAdd.data)}`,
+    );
+    const cardReplay = await apiCall('POST', `/agents/${m8.id}/memory-card`, {
+      section: 'recent',
+      content: '昨晚一起整理了书架',
+      pinned: true,
+      idempotencyKey: idemKey,
+    });
+    assert(
+      cardReplay.ok && cardReplay.data?.id === cardAdd.data.id,
+      `M8：记忆卡 idempotencyKey 重放未返回同一条目：${JSON.stringify(cardReplay.data)}`,
+    );
+
+    const cardRevise = await apiCall('PATCH', `/agents/${m8.id}/memory-card/${cardAdd.data.id}`, {
+      content: '昨晚一起整理了书架，还找到了旧相册',
+      expectedVersion: cardAdd.data.version,
+    });
+    assert(
+      cardRevise.ok &&
+        cardRevise.data?.id !== cardAdd.data.id &&
+        cardRevise.data?.content.includes('旧相册') &&
+        cardRevise.data?.version === 1,
+      `M8：记忆卡修订应生成新记录：${cardRevise.status} ${JSON.stringify(cardRevise.data)}`,
+    );
+    const revisedId = cardRevise.data.id;
+    const cardToggle = await apiCall('PATCH', `/agents/${m8.id}/memory-card/${revisedId}`, {
+      pinned: false,
+      expectedVersion: cardRevise.data.version,
+    });
+    assert(
+      cardToggle.ok && cardToggle.data?.pinned === false && cardToggle.data?.version === 2,
+      `M8：取消置顶失败：${cardToggle.status} ${JSON.stringify(cardToggle.data)}`,
+    );
+
+    // 衰减：设置旧 last_seen_at 并清掉当日幂等标记后，GET 记忆卡应触发降一级
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+    try {
+      await pool.query(
+        `UPDATE memory_records
+         SET pinned=false, importance=0.4, clarity='vivid',
+             last_seen_at = now() - interval '30 days', clarity_changed_at = now() - interval '30 days'
+         WHERE id=$1 AND tenant_id=$2`,
+        [revisedId, me.data.tenantId],
+      );
+      await pool.query(
+        `UPDATE user_agent_preferences
+         SET settings = settings - $3
+         WHERE tenant_id=$1 AND user_id=$2`,
+        [me.data.tenantId, me.data.user.id, `memoryDecayDate:${m8.id}`],
+      );
+      const decayedCard = await apiCall('GET', `/agents/${m8.id}/memory-card?includeForgotten=true`);
+      const decayedItem = decayedCard.data?.groups?.recent?.find((x) => x.id === revisedId);
+      assert(
+        decayedCard.ok && decayedItem && decayedItem.clarity === 'clear',
+        `M8：每日衰减应使 30 天未见的 vivid 降为 clear：${JSON.stringify(decayedItem)}`,
+      );
+    } finally {
+      await pool.end();
+    }
+
+    // 激活切换 + 单对话 + 上下文注入（应召回记忆卡）
+    const actM8 = await apiCall('POST', `/agents/${m8.id}/activate`, {});
+    assert(actM8.ok, `M8：激活伙伴失败：${actM8.status} ${JSON.stringify(actM8.data)}`);
+    const meM8 = await apiCall('GET', '/auth/me');
+    assert(meM8.ok && meM8.data.agent?.id === m8.id, `M8：激活后 /auth/me 未切换伙伴：${JSON.stringify(meM8.data?.agent)}`);
+
+    const convA = await apiCall('GET', '/conversation');
+    const convB = await apiCall('GET', '/conversation');
+    assert(
+      convA.ok && convA.data?.conversation?.id && convA.data.conversation.id === convB.data?.conversation?.id,
+      `M8：GET /conversation 应按需创建唯一单对话：${convA.status} ${JSON.stringify(convA.data)?.slice(0, 300)}`,
+    );
+    const convC = await apiCall('POST', '/conversations', { title: '重复创建' });
+    assert(
+      convC.ok && (convC.data.id === convA.data.conversation.id || convC.data.conversation?.id === convA.data.conversation.id),
+      `M8：POST /conversations 应幂等返回同一单对话：${convC.status} ${JSON.stringify(convC.data)?.slice(0, 300)}`,
+    );
+
+    const m8StreamRes = await fetch(`${BASE}/api/conversations/${convA.data.conversation.id}/messages`, {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify({ content: '你好，还记得我喜欢做什么吗？', clientMessageId: `m8-msg-${stamp}` }),
+    });
+    const m8Stream = await m8StreamRes.text();
+    assert(
+      m8StreamRes.ok && m8Stream.includes('event: done'),
+      `M8：新伙伴单对话 SSE 失败：${m8StreamRes.status} ${m8Stream.slice(-800)}`,
+    );
+
+    const cardAfterChat = await apiCall('GET', `/agents/${m8.id}/memory-card?includeForgotten=true`);
+    const recalled = [
+      ...(cardAfterChat.data?.groups?.about_user ?? []),
+      ...(cardAfterChat.data?.groups?.recent ?? []),
+      ...(cardAfterChat.data?.groups?.commitments ?? []),
+    ].some((x) => x.recallCount >= 1);
+    assert(recalled, `M8：上下文注入后未记录记忆卡召回统计：${JSON.stringify(cardAfterChat.data?.counts)}`);
+
+    // 切回原伙伴（避免影响后续用例与最终状态）
+    const actBack = await apiCall('POST', `/agents/${originalAgentId}/activate`, {});
+    assert(actBack.ok, `M8：切回原伙伴失败：${actBack.status} ${JSON.stringify(actBack.data)}`);
+    const meBack = await apiCall('GET', '/auth/me');
+    assert(meBack.ok && meBack.data.agent?.id === originalAgentId, 'M8：切回后 /auth/me 未恢复原伙伴');
+
+    // 归档 / 恢复
+    const arch = await apiCall('POST', `/agents/${m8.id}/archive`, {});
+    assert(arch.ok, `M8：归档伙伴失败：${arch.status} ${JSON.stringify(arch.data)}`);
+    const archivedDetail = await apiCall('GET', `/agents/${m8.id}`);
+    assert(archivedDetail.ok && archivedDetail.data?.isArchived === true, 'M8：归档后 isArchived 应为 true');
+    const restored = await apiCall('POST', `/agents/${m8.id}/restore`, {});
+    assert(restored.ok, `M8：恢复伙伴失败：${restored.status} ${JSON.stringify(restored.data)}`);
+
+    // 永久删除：确认名错误应失败，正确后异步完成
+    const wrongDel = await apiCall('DELETE', `/agents/${m8.id}`, { confirmName: '错误名字' });
+    assert(
+      !wrongDel.ok && wrongDel.status === 400,
+      `M8：删除确认名错误应返回 400：${wrongDel.status} ${JSON.stringify(wrongDel.data)}`,
+    );
+    const delM8 = await apiCall('DELETE', `/agents/${m8.id}`, { confirmName: m8Name });
+    assert(delM8.status === 202 && delM8.data?.id, `M8：删除伙伴应返回 202 任务：${delM8.status} ${JSON.stringify(delM8.data)}`);
+    await poll(
+      () => apiCall('GET', '/privacy/deletions'),
+      (r) => r.ok && r.data.items.some((d) => d.id === delM8.data.id && d.status === 'completed'),
+      'M8 伙伴删除任务完成',
+      60_000,
+    );
+    const listAfterDel = await apiCall('GET', '/agents?includeArchived=true');
+    assert(
+      listAfterDel.ok && !listAfterDel.data.items.some((a) => a.id === m8.id),
+      'M8：删除后伙伴仍在列表中',
+    );
+    const getAfterDel = await apiCall('GET', `/agents/${m8.id}`);
+    assert(!getAfterDel.ok, `M8：删除后详情仍可读取：${getAfterDel.status}`);
+
+    const meFinal = await apiCall('GET', '/auth/me');
+    assert(
+      meFinal.ok && meFinal.data.agent?.id === originalAgentId && meFinal.data.agent?.name === originalAgentName,
+      'M8：伙伴删除后当前伙伴应保持原伙伴',
+    );
+  }
+
   // ---------- 6) 导出（按类型、可下载）FIX-19/22 ----------
   const expCreate = await apiCall('POST', '/privacy/exports', { types: ['memories', 'conversations'] });
   assert(expCreate.status === 202 && expCreate.data.id, `导出请求应返回 202：${expCreate.status} ${JSON.stringify(expCreate.data)}`);
@@ -1289,7 +1547,7 @@ async function main() {
   assert(!dlAfter.ok, '删除后历史导出文件仍可下载');
 
   // ---------- 8) 已删除消息不可导出（FIX-22 校验） ----------
-  console.log('[integration] 通过：setup/login、SSE 与幂等、行动提案→同意→执行/幂等/冲突、Worker outbox/Job、M5.6 反馈闭环（记忆候选+Goal evidence+重复消费幂等）与反思生成（proposed/去重/非法输出进死信+审计）、M6 受控自主性（主动设置/默认预算/调度状态、主动消息门控与幂等、goal.plan 提案与预算阻断、interest.review 提案与无效输出审计）、M7 能力中心（连接/路由/能力状态、fake 连接迁移、同步能力调用、连接 CRUD/版本冲突/引用 409、私有网络策略、用量 connection_id/capability_key）、导出下载、删除传播与回执。');
+  console.log('[integration] 通过：setup/login、SSE 与幂等、行动提案→同意→执行/幂等/冲突、Worker outbox/Job、M5.6 反馈闭环（记忆候选+Goal evidence+重复消费幂等）与反思生成（proposed/去重/非法输出进死信+审计）、M6 受控自主性（主动设置/默认预算/调度状态、主动消息门控与幂等、goal.plan 提案与预算阻断、interest.review 提案与无效输出审计）、M7 能力中心（连接/路由/能力状态、fake 连接迁移、同步能力调用、连接 CRUD/版本冲突/引用 409、私有网络策略、用量 connection_id/capability_key）、M8 伙伴系统（多伙伴创建/重名 409、人设卡版本/冲突/回滚、记忆卡新增/幂等/修订/置顶/每日衰减、单对话与记忆召回注入、切换/归档/恢复/异步删除传播）、导出下载、删除传播与回执。');
   cleanup();
   process.exit(0);
 }

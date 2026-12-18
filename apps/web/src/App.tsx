@@ -3,6 +3,7 @@ import { AuthProvider, RequireAuth } from './auth/auth';
 import Layout from './components/Layout';
 import { Setup, Login } from './pages/AuthPages';
 import Chat from './pages/Chat';
+import Partners from './pages/Partners';
 import {
   Companion,
   Memories,
@@ -29,6 +30,14 @@ export default function App() {
         <Route path="/setup" element={<Setup />} />
         <Route path="/login" element={<Login />} />
 
+        <Route
+          path="/partners"
+          element={
+            <Shell>
+              <Partners />
+            </Shell>
+          }
+        />
         <Route
           path="/chat/:id?"
           element={

@@ -3,6 +3,11 @@ import { newId } from '../lib/ids.js';
 import { getConfig } from '../config.js';
 import { estimateTokens, type ChatMessage } from '../llm/gateway.js';
 import { searchMemories } from '../domain/memory-service.js';
+import {
+  loadMemoryCardForContext,
+  MEMORY_CARD_BUDGET_TOKENS,
+} from '../domain/memory-card-service.js';
+import { recordMemoryRecall } from '../domain/memory-decay-service.js';
 import { getRecentMessages } from '../domain/chat-service.js';
 
 export interface BuiltContext {
@@ -130,12 +135,18 @@ export async function buildConversationContext(params: {
   const identityRes = await query<{
     version: number;
     display_name: string;
+    tagline: string | null;
     background: string;
     core_values: unknown;
     personality_traits: unknown;
+    self_concept: unknown;
+    speaking_style: unknown;
+    boundaries: unknown;
+    scene_tones: unknown;
     invariants: unknown;
   }>(
-    `SELECT version, display_name, background, core_values, personality_traits, invariants
+    `SELECT version, display_name, tagline, background, core_values, personality_traits,
+            self_concept, speaking_style, boundaries, scene_tones, invariants
      FROM identity_snapshots
      WHERE tenant_id=$1 AND agent_id=$2 AND deleted_at IS NULL
      ORDER BY version DESC LIMIT 1`,
@@ -143,10 +154,27 @@ export async function buildConversationContext(params: {
   );
   const identity = identityRes.rows[0];
   const invariants = asStringArray(identity?.invariants ?? DEFAULT_INVARIANTS);
-  // 不可变核心约束始终保留；其余背景字段受分区预算裁剪。
+  const boundaries = asStringArray(identity?.boundaries);
+  const speakingStyle =
+    identity?.speaking_style && typeof identity.speaking_style === 'object' && !Array.isArray(identity.speaking_style)
+      ? (identity.speaking_style as Record<string, unknown>)
+      : {};
+  const sceneTones =
+    identity?.scene_tones && typeof identity.scene_tones === 'object' && !Array.isArray(identity.scene_tones)
+      ? (identity.scene_tones as Record<string, unknown>)
+      : {};
+  // 不可变核心约束与边界始终保留；其余背景字段受分区预算裁剪。
   const identityCore = identity
-    ? `你的名字：${identity.display_name}\n不可修改的核心约束：${invariants.join('；')}`
+    ? `你的名字：${identity.display_name}${identity.tagline ? `\n你的签名：${identity.tagline}` : ''}\n不可修改的核心约束：${invariants.join('；')}${
+        boundaries.length ? `\n不可越过的边界：${boundaries.join('；')}` : ''
+      }`
     : `核心约束：${invariants.join('；')}`;
+  const styleLines = Object.entries(speakingStyle)
+    .filter(([, v]) => typeof v === 'string' && v.trim())
+    .map(([k, v]) => `${k}：${String(v).trim()}`);
+  const sceneLines = Object.entries(sceneTones)
+    .filter(([, v]) => typeof v === 'string' && String(v).trim())
+    .map(([k, v]) => `${k}：${String(v).trim()}`);
   const identityExtra = identity
     ? [
         identity.background ? `背景：${identity.background}` : '',
@@ -156,6 +184,11 @@ export async function buildConversationContext(params: {
         asStringArray(identity.personality_traits).length
           ? `性格特征：${asStringArray(identity.personality_traits).join('；')}`
           : '',
+        asStringArray(identity.self_concept).length
+          ? `自我概念：${asStringArray(identity.self_concept).join('；')}`
+          : '',
+        styleLines.length ? `说话风格：${styleLines.join('；')}` : '',
+        sceneLines.length ? `场景语气：${sceneLines.join('；')}` : '',
       ]
         .filter(Boolean)
         .join('\n')
@@ -248,27 +281,54 @@ export async function buildConversationContext(params: {
   if (interestText) interestText = `[兴趣偏好（推断，非用户事实）]\n${interestText}`;
   sections.push({ name: 'interests', tokenEstimate: estimateTokens(interestText), budget: interestBudget });
 
-  // ---- 记忆检索（仅该用户 active/validated/conflicted，带来源标签与冲突标记）----
-  const memories = await searchMemories({
+  // ---- 记忆卡注入（置顶 > 重要度 > 最近召回；排除 forgotten；800 token 预算）----
+  const cardMemories = await loadMemoryCardForContext({
     tenantId: params.tenantId,
     agentId: params.agentId,
     userId: params.userId,
-    queryText: currentInputMsg?.content ?? '',
-    limit: 12,
+    limit: 16,
   });
-  const memoryBudget = sectionBudget('memories');
+  const memoryBudget = Math.min(
+    MEMORY_CARD_BUDGET_TOKENS,
+    Math.max(256, sectionBudget('memories')),
+  );
   const selectedMemoryRefs: string[] = [];
   let memoryText = '';
-  for (const m of memories) {
-    const label = provenanceLabel(m.provenanceType);
-    const conflictTag = m.status === 'conflicted' ? ' | ⚠冲突待用户确认' : '';
-    const line = `- ${m.content} [来源：memory:${m.id} | ${label} | ${m.createdAt.slice(0, 10)} | 置信度 ${m.confidence.toFixed(2)}${conflictTag}]\n`;
-    if (estimateTokens(memoryText + line) > memoryBudget && selectedMemoryRefs.length > 0) break;
-    memoryText += line;
-    selectedMemoryRefs.push(m.id);
-    provenanceRefs.push(`memory:${m.id}`);
+  if (cardMemories.length > 0) {
+    for (const m of cardMemories) {
+      const label = provenanceLabel(m.provenanceType);
+      const conflictTag = m.status === 'conflicted' ? ' | ⚠冲突待用户确认' : '';
+      const pinnedTag = m.pinned ? ' | 置顶' : '';
+      const line = `- ${m.content} [来源：memory:${m.id} | ${label} | ${m.section} | ${m.clarity}${pinnedTag} | 置信度 ${m.confidence.toFixed(2)}${conflictTag}]\n`;
+      if (estimateTokens(memoryText + line) > memoryBudget && selectedMemoryRefs.length > 0) break;
+      memoryText += line;
+      selectedMemoryRefs.push(m.id);
+      provenanceRefs.push(`memory:${m.id}`);
+    }
+    if (selectedMemoryRefs.length > 0) {
+      // 召回即刷新 last_seen_at / recall_count，并恢复一级清晰度（最多 clear）。
+      await recordMemoryRecall(params.tenantId, selectedMemoryRefs).catch(() => undefined);
+    }
+  } else {
+    // 兼容旧数据：记忆卡为空时回退关键词检索。
+    const memories = await searchMemories({
+      tenantId: params.tenantId,
+      agentId: params.agentId,
+      userId: params.userId,
+      queryText: currentInputMsg?.content ?? '',
+      limit: 12,
+    });
+    for (const m of memories) {
+      const label = provenanceLabel(m.provenanceType);
+      const conflictTag = m.status === 'conflicted' ? ' | ⚠冲突待用户确认' : '';
+      const line = `- ${m.content} [来源：memory:${m.id} | ${label} | ${m.createdAt.slice(0, 10)} | 置信度 ${m.confidence.toFixed(2)}${conflictTag}]\n`;
+      if (estimateTokens(memoryText + line) > memoryBudget && selectedMemoryRefs.length > 0) break;
+      memoryText += line;
+      selectedMemoryRefs.push(m.id);
+      provenanceRefs.push(`memory:${m.id}`);
+    }
   }
-  if (memoryText) memoryText = `[关于用户的记忆（标注来源；冲突项不得当作确定事实）]\n${memoryText}`;
+  if (memoryText) memoryText = `[关于用户的记忆卡（按置顶/重要度/最近召回排序；标注来源、分区与清晰度；冲突项不得当作确定事实）]\n${memoryText}`;
   sections.push({ name: 'memories', tokenEstimate: estimateTokens(memoryText), budget: memoryBudget });
 
   // ---- 近期会话（按预算保留最新部分；每条带来源标签）----

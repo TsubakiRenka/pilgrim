@@ -1,6 +1,15 @@
 // 统一 API 客户端：同源 /api、携带会话 Cookie、写请求自动带 CSRF 头。
 
 let csrfToken: string | null = null;
+let activeAgentId: string | null = null;
+
+export function setActiveAgentId(id: string | null) {
+  activeAgentId = id;
+}
+
+export function getActiveAgentId() {
+  return activeAgentId;
+}
 
 export function setCsrfToken(token: string | null) {
   csrfToken = token;
@@ -27,7 +36,7 @@ export class ApiError extends Error {
   }
 }
 
-type Method = 'GET' | 'POST' | 'PUT' | 'DELETE';
+type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
 interface RequestOptions {
   method?: Method;
@@ -44,6 +53,7 @@ export async function request<T = unknown>(
 ): Promise<T> {
   const method = opts.method ?? 'GET';
   const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+  if (activeAgentId && !headers['X-Agent-Id']) headers['X-Agent-Id'] = activeAgentId;
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
   if (method !== 'GET' && csrfToken) headers['X-CSRF-Token'] = csrfToken;
 
@@ -89,7 +99,10 @@ export const api = {
     request<T>(path, { method: 'POST', body: body ?? {}, headers: extraHeaders }),
   put: <T = unknown>(path: string, body?: unknown) =>
     request<T>(path, { method: 'PUT', body: body ?? {} }),
-  del: <T = unknown>(path: string) => request<T>(path, { method: 'DELETE' }),
+  patch: <T = unknown>(path: string, body?: unknown) =>
+    request<T>(path, { method: 'PATCH', body: body ?? {} }),
+  del: <T = unknown>(path: string, body?: unknown) =>
+    request<T>(path, { method: 'DELETE', body }),
 };
 
 export interface SseHandlers {

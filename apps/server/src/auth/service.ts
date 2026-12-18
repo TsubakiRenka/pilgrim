@@ -19,6 +19,8 @@ export interface AuthUser {
 export interface AgentBrief {
   id: string;
   name: string;
+  avatarUrl?: string | null;
+  tagline?: string | null;
 }
 export interface AuthResult {
   token: string;
@@ -77,19 +79,37 @@ async function createSession(
   return { token, csrfToken, expiresAt };
 }
 
-async function firstAgent(tenantId: string): Promise<AgentBrief | null> {
-  const { rows } = await query<{ id: string; name: string }>(
-    `SELECT id, name FROM agents
-     WHERE tenant_id=$1 AND archived_at IS NULL
+/** 当前用户默认伙伴：优先 user_agent_preferences.active_agent_id，失效时回退最早创建的可用伙伴。 */
+export async function resolveDefaultAgentForUser(
+  tenantId: string,
+  userId: string,
+): Promise<AgentBrief | null> {
+  const pref = await query<{ id: string; name: string; avatar_url: string | null; tagline: string | null }>(
+    `SELECT a.id, a.name, a.avatar_url, a.tagline
+     FROM user_agent_preferences p
+     JOIN agents a ON a.id = p.active_agent_id
+     WHERE p.tenant_id=$1 AND p.user_id=$2
+       AND a.tenant_id=$1 AND a.archived_at IS NULL AND a.deleted_at IS NULL
+     LIMIT 1`,
+    [tenantId, userId],
+  );
+  if (pref.rows[0]) {
+    const a = pref.rows[0];
+    return { id: a.id, name: a.name, avatarUrl: a.avatar_url, tagline: a.tagline };
+  }
+  const { rows } = await query<{ id: string; name: string; avatar_url: string | null; tagline: string | null }>(
+    `SELECT id, name, avatar_url, tagline FROM agents
+     WHERE tenant_id=$1 AND archived_at IS NULL AND deleted_at IS NULL
      ORDER BY created_at ASC LIMIT 1`,
     [tenantId],
   );
-  return rows[0] ? { id: rows[0].id, name: rows[0].name } : null;
+  const a = rows[0];
+  return a ? { id: a.id, name: a.name, avatarUrl: a.avatar_url, tagline: a.tagline } : null;
 }
 
-/** 首次初始化：创建 tenant/owner/agent/会话，仅当系统无任何用户。 */
+/** 首次初始化：只创建 tenant/owner 会话与模型默认配置；伙伴由用户后续单独创建（D-01）。 */
 export async function setup(
-  params: { username: string; password: string; agentName: string } & ClientMeta,
+  params: { username: string; password: string } & ClientMeta,
 ): Promise<AuthResult> {
   return withTransaction(async (client) => {
     // FIX-23：事务级 advisory lock 串行化首次初始化，并发 setup 只成功一个。
@@ -101,7 +121,6 @@ export async function setup(
 
     const tenantId = newId();
     const userId = newId();
-    const agentId = newId();
 
     await client.query(`INSERT INTO tenants(id, name) VALUES ($1,$2)`, [
       tenantId,
@@ -112,11 +131,7 @@ export async function setup(
        VALUES ($1,$2,$3,$4,'owner')`,
       [userId, tenantId, params.username, hashPassword(params.password)],
     );
-    await client.query(
-      `INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,$3)`,
-      [agentId, tenantId, params.agentName],
-    );
-    // 默认内置离线 Provider + v1 身份快照（幂等兜底，新 agent 不再依赖迁移回填）。
+    // 默认内置离线 Provider；伙伴与身份快照由用户创建第一个伙伴时生成。
     await client.query(
       `INSERT INTO provider_configs(id, tenant_id, provider_id, display_name, kind, enabled, config)
        VALUES ($1,$2,'fake','内置演示模型（离线）','fake',true,'{}')
@@ -125,23 +140,6 @@ export async function setup(
     );
     // 连接中心：为新租户初始化 fake 连接与默认 llm.chat / embedding 路由（幂等）。
     await seedConnectionCenterForTenant(client, tenantId);
-    await client.query(
-      `INSERT INTO identity_snapshots(id, tenant_id, agent_id, version, display_name, invariants)
-       VALUES ($1,$2,$3,1,$4,$5::jsonb)
-       ON CONFLICT (agent_id, version) DO NOTHING`,
-      [
-        newId(),
-        tenantId,
-        agentId,
-        params.agentName,
-        JSON.stringify([
-          '尊重用户自主权与可退出权',
-          '区分事实、用户陈述、推断与模型生成',
-          '不绕过权限与安全策略',
-          '不泄露用户隐私与系统秘密',
-        ]),
-      ],
-    );
 
     const { token, csrfToken } = await createSession(client, {
       tenantId,
@@ -166,7 +164,7 @@ export async function setup(
       csrfToken,
       user: { id: userId, username: params.username, role: 'owner' },
       tenantId,
-      agent: { id: agentId, name: params.agentName },
+      agent: null,
     };
   });
 }
@@ -195,7 +193,7 @@ export async function login(
     throw new AppError('UNAUTHENTICATED', '用户名或密码错误');
   }
 
-  const agent = await firstAgent(row.tenant_id);
+  const agent = await resolveDefaultAgentForUser(row.tenant_id, row.id);
 
   return withTransaction(async (client) => {
     const { token, csrfToken } = await createSession(client, {
@@ -248,7 +246,7 @@ export async function resolveSession(token: string): Promise<AuthPrincipal | nul
   // 刷新最近活跃时间（不阻塞返回，失败忽略）。
   query(`UPDATE sessions SET last_seen_at=now() WHERE id=$1`, [row.session_id]).catch(() => undefined);
 
-  const agent = await firstAgent(row.tenant_id);
+  const agent = await resolveDefaultAgentForUser(row.tenant_id, row.user_id);
   return {
     sessionId: row.session_id,
     userId: row.user_id,

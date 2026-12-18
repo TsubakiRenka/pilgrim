@@ -5,3 +5,4 @@ export * from './cognition.js';
 export * from './governance.js';
 export * from './events.js';
 export * from './capabilities.js';
+export * from './partners.js';

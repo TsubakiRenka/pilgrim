@@ -6,8 +6,11 @@ import { cn } from './ui';
 
 const NAV: { group: string; items: { to: string; label: string; icon: string }[] }[] = [
   {
-    group: '对话',
-    items: [{ to: '/chat', label: '聊天', icon: '💬' }],
+    group: '陪伴',
+    items: [
+      { to: '/partners', label: '伙伴与人设卡', icon: '🎭' },
+      { to: '/chat', label: '聊天', icon: '💬' },
+    ],
   },
   {
     group: '认知',
@@ -33,7 +36,7 @@ const NAV: { group: string; items: { to: string; label: string; icon: string }[]
       { to: '/privacy', label: '隐私与数据', icon: '🗑️' },
       { to: '/audit', label: '审计日志', icon: '📜' },
       { to: '/ops', label: '运维与用量', icon: '📊' },
-      { to: '/settings', label: '模型设置', icon: '🧩' },
+      { to: '/settings', label: '模型与能力', icon: '🧩' },
     ],
   },
 ];
@@ -58,13 +61,25 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex h-full min-h-0 flex-col md:flex-row">
       <aside className="flex shrink-0 flex-col border-b border-slate-200 bg-white md:h-full md:w-60 md:border-b-0 md:border-r">
-        <div className="flex items-center gap-2 px-5 py-4">
-          <span className="text-xl">🌱</span>
-          <div>
-            <div className="text-sm font-semibold text-slate-800">陪伴型 AI</div>
-            <div className="text-xs text-slate-400">{me?.agent?.name ?? '本地实例'}</div>
+        <NavLink to="/partners" className="flex items-center gap-2 px-5 py-4 hover:bg-slate-50">
+          {me?.agent?.avatarUrl ? (
+            <img
+              src={me.agent.avatarUrl}
+              alt={me.agent.name}
+              className="h-8 w-8 rounded-full object-cover"
+            />
+          ) : (
+            <span className="text-xl">🌱</span>
+          )}
+          <div className="min-w-0">
+            <div className="truncate text-sm font-semibold text-slate-800">
+              {me?.agent?.name ?? '尚未创建伙伴'}
+            </div>
+            <div className="truncate text-xs text-slate-400">
+              {me?.agent?.tagline || '陪伴型 AI'}
+            </div>
           </div>
-        </div>
+        </NavLink>
         <nav className="flex-1 overflow-x-auto px-2 pb-2 md:overflow-y-auto">
           {NAV.map((section) => (
             <div key={section.group} className="mb-2">

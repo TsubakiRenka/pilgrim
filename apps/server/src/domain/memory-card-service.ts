@@ -1,0 +1,571 @@
+import type pg from 'pg';
+import {
+  memoryCardSections,
+  type MemoryCardItemDTO,
+  type MemoryCardResponseDTO,
+  type MemoryCardSection,
+  type MemoryClarity,
+  type CreateMemoryCardEntryRequest,
+  type UpdateMemoryCardEntryRequest,
+} from '@companion/contracts';
+import { getPool, query, withTransaction } from '../db/pool.js';
+import { newId } from '../lib/ids.js';
+import { camelRow } from '../lib/mapper.js';
+import { AppError } from '../lib/errors.js';
+import { appendEvent } from '../events/outbox.js';
+import { writeAudit } from '../lib/audit.js';
+import { dedupeKeyOf, normalizeMemoryContent } from './memory-service.js';
+import {
+  recoverClarityOnRecall,
+  runMemoryDecayIfDue,
+} from './memory-decay-service.js';
+
+export const MEMORY_CARD_BUDGET_TOKENS = 800;
+
+const PROVENANCE_LABELS: Record<string, string> = {
+  user_assertion: '用户明确陈述',
+  user_confirmed: '用户已确认',
+  direct_observation: '直接观察',
+  external_source: '外部资料',
+  inference: 'AI 推断',
+  agent_inference: 'AI 推断',
+  model_generated: '模型生成',
+  tool_result: '工具结果',
+};
+
+const CARD_COLUMNS = `id, tenant_id, agent_id, user_id, memory_type, status, content,
+  provenance_type, source_refs, evidence_refs, relation_refs, confidence, importance,
+  valid_from, valid_until, version, created_at, updated_at,
+  pinned, clarity, clarity_changed_at, last_seen_at, recall_count, card_section, forgotten_at`;
+
+export function deriveCardSection(memoryType: string | null | undefined): MemoryCardSection {
+  switch (memoryType) {
+    case 'relationship':
+      return 'about_us';
+    case 'preference':
+    case 'semantic':
+    case 'procedural':
+      return 'about_user';
+    case 'episodic':
+      return 'recent';
+    default:
+      return 'other';
+  }
+}
+
+function defaultMemoryType(section: MemoryCardSection): string {
+  switch (section) {
+    case 'about_us':
+      return 'relationship';
+    case 'commitments':
+      return 'procedural';
+    case 'recent':
+      return 'episodic';
+    case 'about_user':
+      return 'preference';
+    default:
+      return 'semantic';
+  }
+}
+
+function stringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((v) => (typeof v === 'string' ? v : v && typeof v === 'object' ? String((v as Record<string, unknown>).id ?? '') : ''))
+    .filter(Boolean);
+}
+
+function conflictsOf(relationRefs: unknown): string[] {
+  if (!Array.isArray(relationRefs)) return [];
+  const out: string[] = [];
+  for (const ref of relationRefs) {
+    if (ref && typeof ref === 'object') {
+      const r = ref as Record<string, unknown>;
+      if (String(r.type ?? '').includes('conflict') && typeof r.id === 'string') out.push(r.id);
+    }
+  }
+  return out;
+}
+
+export function toMemoryCardItem(row: Record<string, unknown>): MemoryCardItemDTO {
+  const provenanceType = String(row.provenance_type ?? 'user_assertion');
+  const clarity = (typeof row.clarity === 'string' ? row.clarity : 'vivid') as MemoryClarity;
+  const section = (typeof row.card_section === 'string' ? row.card_section : deriveCardSection(String(row.memory_type ?? ''))) as MemoryCardSection;
+  const sourceRefs = stringArray(row.source_refs);
+  return {
+    id: String(row.id),
+    section,
+    content: String(row.content ?? ''),
+    memoryType: String(row.memory_type ?? 'semantic'),
+    source: provenanceType === 'user_assertion' || sourceRefs.some((s) => s.startsWith('memory_card:manual'))
+      ? 'manual'
+      : 'auto',
+    provenanceType,
+    provenanceLabel: PROVENANCE_LABELS[provenanceType] ?? 'AI 推断',
+    pinned: Boolean(row.pinned),
+    clarity,
+    clarityChangedAt: row.clarity_changed_at ? new Date(row.clarity_changed_at as string | Date).toISOString() : null,
+    importance: Number(row.importance ?? 0.5),
+    confidence: Number(row.confidence ?? 0.5),
+    lastSeenAt: row.last_seen_at ? new Date(row.last_seen_at as string | Date).toISOString() : null,
+    recallCount: Number(row.recall_count ?? 0),
+    status: String(row.status ?? 'active'),
+    conflicts: conflictsOf(row.relation_refs),
+    version: Number(row.version ?? 1),
+    createdAt: row.created_at ? new Date(row.created_at as string | Date).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at as string | Date).toISOString() : new Date().toISOString(),
+    canEdit: !['tombstoned', 'retracted'].includes(String(row.status ?? '')),
+  };
+}
+
+type SimpleDb = { query<T = any>(text: string, params?: unknown[]): Promise<{ rows: T[] }> };
+
+async function assertAgentLiving(
+  db: SimpleDb,
+  tenantId: string,
+  agentId: string,
+): Promise<{ id: string; name: string; archived_at: Date | null; deleted_at: Date | null }> {
+  const { rows } = await db.query<{ id: string; name: string; archived_at: Date | null; deleted_at: Date | null }>(
+    `SELECT id, name, archived_at, deleted_at FROM agents WHERE id=$1 AND tenant_id=$2`,
+    [agentId, tenantId],
+  );
+  const row = rows[0];
+  if (!row || row.deleted_at) throw new AppError('AGENT_NOT_FOUND', '伙伴不存在');
+  if (row.archived_at) throw new AppError('AGENT_ARCHIVED', '伙伴已归档，请先恢复后再修改记忆卡');
+  return row;
+}
+
+function escapeIlike(input: string): string {
+  return input.replace(/[\\%_]/g, (c) => `\\${c}`);
+}
+
+export interface MemoryCardListOptions {
+  section?: string;
+  clarity?: string;
+  q?: string;
+  includeForgotten?: boolean;
+  includePending?: boolean;
+  runDecay?: boolean;
+}
+
+export async function listMemoryCard(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  opts: MemoryCardListOptions = {},
+): Promise<MemoryCardResponseDTO> {
+  await assertAgentLiving(getPool() as unknown as SimpleDb, tenantId, agentId);
+  if (opts.runDecay !== false) {
+    await runMemoryDecayIfDue(tenantId, agentId, userId).catch(() => undefined);
+  }
+
+  const cond = [
+    'tenant_id=$1',
+    'agent_id=$2',
+    'user_id=$3',
+    'deleted_at IS NULL',
+    `status <> 'tombstoned'`,
+    `status <> 'retracted'`,
+    `status <> 'superseded'`,
+  ];
+  const params: unknown[] = [tenantId, agentId, userId];
+  let idx = 4;
+  if (!opts.includePending) {
+    cond.push(`status IN ('active','validated','conflicted')`);
+  }
+  if (!opts.includeForgotten) cond.push(`clarity <> 'forgotten'`);
+  if (opts.section) {
+    cond.push(`card_section = $${idx++}`);
+    params.push(opts.section);
+  }
+  if (opts.clarity) {
+    cond.push(`clarity = $${idx++}`);
+    params.push(opts.clarity);
+  }
+  if (opts.q && opts.q.trim()) {
+    cond.push(`content ILIKE $${idx++} ESCAPE '\\'`);
+    params.push(`%${escapeIlike(opts.q.trim())}%`);
+  }
+
+  const { rows } = await query<Record<string, unknown>>(
+    `SELECT ${CARD_COLUMNS} FROM memory_records
+     WHERE ${cond.join(' AND ')}
+     ORDER BY pinned DESC, importance DESC, last_seen_at DESC, updated_at DESC, id
+     LIMIT 300`,
+    params,
+  );
+  const items = rows.map(toMemoryCardItem);
+
+  // 统计（不受 section/clarity/q 过滤影响，只受 includeForgotten/includePending 显示语义影响）
+  const stats = await query<{ total: string; pinned: string; pending: string; forgotten: string }>(
+    `SELECT
+       count(*) FILTER (WHERE status IN ('active','validated','conflicted') AND clarity <> 'forgotten') AS total,
+       count(*) FILTER (WHERE status IN ('active','validated','conflicted') AND clarity <> 'forgotten' AND pinned) AS pinned,
+       count(*) FILTER (WHERE status = 'candidate') AS pending,
+       count(*) FILTER (WHERE status IN ('active','validated','conflicted') AND clarity = 'forgotten') AS forgotten
+     FROM memory_records
+     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
+       AND deleted_at IS NULL AND status <> 'tombstoned'`,
+    [tenantId, agentId, userId],
+  );
+  const s = stats.rows[0];
+
+  const groups: MemoryCardResponseDTO['groups'] = {
+    about_user: [],
+    about_us: [],
+    commitments: [],
+    recent: [],
+    other: [],
+  };
+  for (const item of items) {
+    if (!memoryCardSections.includes(item.section)) continue;
+    groups[item.section].push(item);
+  }
+  const totalTokenEstimate = items.reduce(
+    (acc, item) => acc + Math.ceil(item.content.length / 2),
+    0,
+  );
+
+  return {
+    agentId,
+    groups,
+    counts: {
+      total: Number(s?.total ?? 0),
+      pinned: Number(s?.pinned ?? 0),
+      pending: Number(s?.pending ?? 0),
+      forgotten: Number(s?.forgotten ?? 0),
+    },
+    totalTokenEstimate,
+  };
+}
+
+export async function getMemoryCardEntry(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  memoryId: string,
+): Promise<MemoryCardItemDTO> {
+  const { rows } = await query<Record<string, unknown>>(
+    `SELECT ${CARD_COLUMNS} FROM memory_records
+     WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4
+       AND deleted_at IS NULL AND status <> 'tombstoned'`,
+    [memoryId, tenantId, agentId, userId],
+  );
+  if (!rows[0]) throw AppError.notFound('记忆卡条目不存在');
+  return toMemoryCardItem(rows[0]);
+}
+
+export async function createMemoryCardEntry(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  input: CreateMemoryCardEntryRequest,
+  correlationId?: string | null,
+): Promise<MemoryCardItemDTO> {
+  return withTransaction(async (client) => {
+    await assertAgentLiving(client as unknown as SimpleDb, tenantId, agentId);
+    const section = input.section;
+    const memoryType = input.memoryType ?? defaultMemoryType(section);
+    const pinned = input.pinned ?? true;
+    const idemRef = input.idempotencyKey ? `memory_card:idem:${input.idempotencyKey}` : null;
+
+    if (idemRef) {
+      const replay = await client.query<Record<string, unknown>>(
+        `SELECT ${CARD_COLUMNS} FROM memory_records
+         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
+           AND source_refs ? $4 AND deleted_at IS NULL AND status <> 'tombstoned'
+         LIMIT 1`,
+        [tenantId, agentId, userId, idemRef],
+      );
+      if (replay.rows[0]) {
+        if (replay.rows[0].content !== input.content) {
+          throw AppError.conflict('IDEMPOTENCY_CONFLICT', '同一 idempotencyKey 的内容不一致');
+        }
+        return toMemoryCardItem(replay.rows[0]);
+      }
+    }
+
+    const dedupeKey = dedupeKeyOf(input.content);
+    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+      `${tenantId}:${agentId}:${userId}:${dedupeKey}`,
+    ]);
+    const existing = await client.query<Record<string, unknown>>(
+      `SELECT ${CARD_COLUMNS} FROM memory_records
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND dedupe_key=$4
+         AND deleted_at IS NULL AND status <> 'tombstoned'
+       ORDER BY created_at DESC LIMIT 1`,
+      [tenantId, agentId, userId, dedupeKey],
+    );
+    if (existing.rows[0]) {
+      const row = existing.rows[0];
+      const updated = await client.query<Record<string, unknown>>(
+        `UPDATE memory_records
+         SET card_section=$4, pinned = pinned OR $5,
+             last_seen_at=now(), updated_at=now(), version=version+1
+         WHERE id=$1 AND tenant_id=$2 AND version=$3
+         RETURNING ${CARD_COLUMNS}`,
+        [row.id, tenantId, row.version, section, pinned],
+      );
+      return toMemoryCardItem(updated.rows[0] ?? row);
+    }
+
+    const id = newId();
+    const sourceRefs = ['memory_card:manual', ...(idemRef ? [idemRef] : [])];
+    const inserted = await client.query<Record<string, unknown>>(
+      `INSERT INTO memory_records(
+         id, tenant_id, agent_id, user_id, memory_type, status, content,
+         provenance_type, source_refs, confidence, importance, dedupe_key,
+         pinned, clarity, clarity_changed_at, last_seen_at, recall_count, card_section
+       ) VALUES ($1,$2,$3,$4,$5,'active',$6,'user_assertion',$7::jsonb,1,$8,$9,$10,'vivid',now(),now(),0,$11)
+       RETURNING ${CARD_COLUMNS}`,
+      [
+        id,
+        tenantId,
+        agentId,
+        userId,
+        memoryType,
+        input.content,
+        JSON.stringify(sourceRefs),
+        pinned ? 0.9 : 0.8,
+        dedupeKey,
+        pinned,
+        section,
+      ],
+    );
+    await appendEvent(client, {
+      tenantId,
+      agentId,
+      userId,
+      correlationId: correlationId ?? null,
+      eventType: 'memory.card.entry_created',
+      aggregateType: 'memory',
+      aggregateId: id,
+      aggregateVersion: 1,
+      payload: { section, pinned },
+    });
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'user',
+      actorId: userId,
+      action: 'memory_card.entry.create',
+      targetType: 'memory',
+      targetId: id,
+      outcome: 'success',
+      correlationId: correlationId ?? null,
+      metadata: { section, pinned },
+    });
+    return toMemoryCardItem(inserted.rows[0]!);
+  });
+}
+
+export async function updateMemoryCardEntry(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  memoryId: string,
+  input: UpdateMemoryCardEntryRequest,
+  correlationId?: string | null,
+): Promise<MemoryCardItemDTO> {
+  return withTransaction(async (client) => {
+    await assertAgentLiving(client as unknown as SimpleDb, tenantId, agentId);
+    const cur = await client.query<Record<string, unknown>>(
+      `SELECT ${CARD_COLUMNS} FROM memory_records
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4
+         AND deleted_at IS NULL AND status <> 'tombstoned'
+       FOR UPDATE`,
+      [memoryId, tenantId, agentId, userId],
+    );
+    const old = cur.rows[0];
+    if (!old) throw AppError.notFound('记忆卡条目不存在');
+    if (['retracted', 'superseded'].includes(String(old.status))) {
+      throw new AppError('MEMORY_NOT_EDITABLE', '该记忆条目已撤回或被替代，不能编辑');
+    }
+    if (input.expectedVersion !== undefined && Number(old.version) !== input.expectedVersion) {
+      throw AppError.conflict('VERSION_CONFLICT', '记忆版本冲突，请刷新后重试', {
+        currentVersion: Number(old.version),
+      });
+    }
+
+    const oldSection = String(old.card_section ?? 'other') as MemoryCardSection;
+    const nextSection = input.section ?? oldSection;
+    const oldClarity = String(old.clarity ?? 'vivid') as MemoryClarity;
+    const resetClarity = input.reset === true;
+    const contentChanged =
+      input.content !== undefined && normalizeMemoryContent(input.content) !== normalizeMemoryContent(String(old.content));
+
+    if (contentChanged) {
+      // 修订：新建用户断言记录并 supersede 旧记录，保留可回溯链路。
+      const newMemoryId = newId();
+      const promoted = oldClarity === 'forgotten' ? 'clear' : recoverClarityOnRecall(oldClarity);
+      const nextClarity: MemoryClarity = resetClarity ? 'vivid' : input.clarity ?? promoted;
+      await client.query(
+        `UPDATE memory_records
+         SET status='superseded', version=version+1, updated_at=now()
+         WHERE id=$1 AND tenant_id=$2 AND version=$3`,
+        [memoryId, tenantId, old.version],
+      );
+      const dedupeKey = dedupeKeyOf(input.content!);
+      const inserted = await client.query<Record<string, unknown>>(
+        `INSERT INTO memory_records(
+           id, tenant_id, agent_id, user_id, memory_type, status, content,
+           provenance_type, source_refs, evidence_refs, relation_refs, confidence, importance,
+           dedupe_key, pinned, clarity, clarity_changed_at, last_seen_at, recall_count,
+           card_section, forgotten_at
+         ) VALUES ($1,$2,$3,$4,$5,'active',$6,'user_assertion','["memory_card:manual"]'::jsonb,
+                   $7::jsonb,$8::jsonb,1,$9,$10,$11,$12,now(),now(),0,$13,NULL)
+         RETURNING ${CARD_COLUMNS}`,
+        [
+          newMemoryId,
+          tenantId,
+          agentId,
+          userId,
+          String(old.memory_type ?? 'semantic'),
+          input.content,
+          JSON.stringify(old.evidence_refs ?? []),
+          JSON.stringify([{ type: 'supersedes', id: memoryId }]),
+          Number(old.importance ?? 0.8),
+          dedupeKey,
+          input.pinned ?? Boolean(old.pinned),
+          nextClarity,
+          nextSection,
+        ],
+      );
+      await appendEvent(client, {
+        tenantId,
+        agentId,
+        userId,
+        correlationId: correlationId ?? null,
+        eventType: 'memory.card.entry_updated',
+        aggregateType: 'memory',
+        aggregateId: newMemoryId,
+        aggregateVersion: 1,
+        payload: { revisionOf: memoryId, section: nextSection, clarity: nextClarity },
+      });
+      await writeAudit(client, {
+        tenantId,
+        actorType: 'user',
+        actorId: userId,
+        action: 'memory_card.entry.revise',
+        targetType: 'memory',
+        targetId: newMemoryId,
+        outcome: 'success',
+        correlationId: correlationId ?? null,
+        metadata: { revisionOf: memoryId, section: nextSection },
+      });
+      return toMemoryCardItem(inserted.rows[0]!);
+    }
+
+    const nextPinned = input.pinned ?? Boolean(old.pinned);
+    let nextClarity = oldClarity;
+    if (resetClarity) nextClarity = 'vivid';
+    else if (input.clarity) nextClarity = input.clarity;
+    else if (input.pinned === true) nextClarity = recoverClarityOnRecall(oldClarity);
+    const clarityChanged = nextClarity !== oldClarity;
+    const nextForgottenAt =
+      nextClarity === 'forgotten' ? old.forgotten_at ?? new Date() : null;
+    const updated = await client.query<Record<string, unknown>>(
+      `UPDATE memory_records
+       SET pinned=$5, clarity=$6, clarity_changed_at=CASE WHEN $7 THEN now() ELSE clarity_changed_at END,
+           forgotten_at=$8, card_section=$9, last_seen_at=now(), updated_at=now(), version=version+1
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4
+       RETURNING ${CARD_COLUMNS}`,
+      [
+        memoryId,
+        tenantId,
+        agentId,
+        userId,
+        nextPinned,
+        nextClarity,
+        resetClarity || clarityChanged,
+        nextForgottenAt,
+        nextSection,
+      ],
+    );
+    await appendEvent(client, {
+      tenantId,
+      agentId,
+      userId,
+      correlationId: correlationId ?? null,
+      eventType: 'memory.card.entry_updated',
+      aggregateType: 'memory',
+      aggregateId: memoryId,
+      aggregateVersion: Number(old.version) + 1,
+      payload: {
+        pinned: nextPinned,
+        clarity: nextClarity,
+        section: nextSection,
+        clarityChanged,
+      },
+    });
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'user',
+      actorId: userId,
+      action: 'memory_card.entry.update',
+      targetType: 'memory',
+      targetId: memoryId,
+      outcome: 'success',
+      correlationId: correlationId ?? null,
+      metadata: { pin: input.pinned, clarity: nextClarity, section: nextSection },
+    });
+    return toMemoryCardItem(updated.rows[0]!);
+  });
+}
+
+export interface ContextMemoryItem {
+  id: string;
+  content: string;
+  section: MemoryCardSection;
+  clarity: MemoryClarity;
+  status: string;
+  provenanceType: string;
+  pinned: boolean;
+  importance: number;
+  confidence: number;
+  updatedAt: string;
+}
+
+/** 供 ContextBuilder 使用的记忆卡注入（不含 forgotten）。 */
+export async function loadMemoryCardForContext(params: {
+  tenantId: string;
+  agentId: string;
+  userId: string;
+  limit?: number;
+}): Promise<ContextMemoryItem[]> {
+  const limit = Math.min(30, Math.max(1, params.limit ?? 12));
+  const { rows } = await query<{
+    id: string;
+    content: string;
+    memory_type: string;
+    status: string;
+    provenance_type: string;
+    confidence: string | number;
+    importance: string | number;
+    pinned: boolean;
+    clarity: MemoryClarity;
+    card_section: MemoryCardSection;
+    updated_at: Date;
+  }>(
+    `SELECT id, content, memory_type, status, provenance_type, confidence, importance,
+            pinned, clarity, card_section, updated_at
+     FROM memory_records
+     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
+       AND deleted_at IS NULL AND status IN ('active','validated','conflicted')
+       AND clarity <> 'forgotten'
+     ORDER BY pinned DESC, importance DESC, last_seen_at DESC, updated_at DESC, id
+     LIMIT ${limit}`,
+    [params.tenantId, params.agentId, params.userId],
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    content: r.content,
+    section: r.card_section,
+    clarity: r.clarity,
+    status: r.status,
+    provenanceType: r.provenance_type,
+    pinned: r.pinned,
+    importance: Number(r.importance),
+    confidence: Number(r.confidence),
+    updatedAt: new Date(r.updated_at).toISOString(),
+  }));
+}

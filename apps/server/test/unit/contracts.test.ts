@@ -16,16 +16,15 @@ import {
   interestTransitionSchema,
 } from '@companion/contracts';
 
-describe('setup 请求体契约（FIX-01）', () => {
-  it('缺 agentName 被拒绝；8 位密码被拒；10 位通过', () => {
-    expect(setupRequestSchema.safeParse({ username: 'owner', password: '1234567890' }).success).toBe(false);
+describe('setup 请求体契约（M8：仅账号密码）', () => {
+  it('不再要求 agentName；8 位密码被拒；10 位通过', () => {
+    expect(setupRequestSchema.safeParse({ username: 'owner', password: '1234567890' }).success).toBe(true);
     expect(
-      setupRequestSchema.safeParse({ username: 'owner', password: '12345678', agentName: '小伴' }).success,
+      setupRequestSchema.safeParse({ username: 'owner', password: '12345678' }).success,
     ).toBe(false);
     const ok = setupRequestSchema.safeParse({
       username: 'owner',
       password: '1234567890',
-      agentName: '小伴',
     });
     expect(ok.success).toBe(true);
   });

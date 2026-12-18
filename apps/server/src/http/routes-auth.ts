@@ -107,13 +107,27 @@ export default async function authRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/auth/me', { preHandler: [requireAuth] }, async (req) => {
     const auth = req.auth!;
-    let agent: { id: string; name: string } | null = null;
+    let agent: {
+      id: string;
+      name: string;
+      avatarUrl: string | null;
+      tagline: string | null;
+    } | null = null;
     if (auth.agentId) {
-      const { rows } = await query<{ id: string; name: string }>(
-        `SELECT id, name FROM agents WHERE id=$1 AND tenant_id=$2`,
+      const { rows } = await query<{
+        id: string;
+        name: string;
+        avatar_url: string | null;
+        tagline: string | null;
+      }>(
+        `SELECT id, name, avatar_url, tagline FROM agents
+         WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`,
         [auth.agentId, auth.tenantId],
       );
-      agent = rows[0] ? { id: rows[0].id, name: rows[0].name } : null;
+      const a = rows[0];
+      agent = a
+        ? { id: a.id, name: a.name, avatarUrl: a.avatar_url, tagline: a.tagline }
+        : null;
     }
     return {
       user: { id: auth.userId, username: auth.username, role: auth.role },

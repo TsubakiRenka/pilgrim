@@ -58,7 +58,7 @@ export default async function cognitionRoutes(app: FastifyInstance): Promise<voi
   app.addHook('preHandler', requireCsrf);
 
   const agentOf = (req: { auth?: { agentId: string | null } }) => {
-    if (!req.auth?.agentId) throw AppError.validation('尚未初始化 Agent');
+    if (!req.auth?.agentId) throw new AppError('PARTNER_REQUIRED', '请先创建并选择一个伙伴');
     return req.auth.agentId;
   };
 

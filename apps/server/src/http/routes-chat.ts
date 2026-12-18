@@ -7,6 +7,7 @@ import {
   listConversations,
   getConversation,
   listMessages,
+  ensureCanonicalConversation,
   addUserMessage,
   recordAssistantMessage,
   findAssistantReply,
@@ -44,16 +45,34 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
   app.addHook('preHandler', requireAuth);
   app.addHook('preHandler', requireCsrf);
 
+  const agentOf = (req: { auth?: { agentId: string | null } }) => {
+    const id = req.auth?.agentId;
+    if (!id) throw new AppError('PARTNER_REQUIRED', '请先创建并选择一个伙伴');
+    return id;
+  };
+
   // M6-5：导航红点用——最近一条主动消息（当前租户/Agent/用户）。
   app.get('/proactive/latest', async (req) => {
     const auth = req.auth!;
     return { latest: await getLatestProactiveMessage(auth.tenantId, auth.agentId ?? null, auth.userId) };
   });
 
+  // 单对话：不存在时按需创建，返回会话与最近消息。
+  app.get('/conversation', async (req) => {
+    const auth = req.auth!;
+    const agentId = agentOf(req);
+    const conversation = await ensureCanonicalConversation(auth.tenantId, agentId, auth.userId);
+    const recent = await listMessages(auth.tenantId, agentId, auth.userId, String(conversation.id), {
+      limit: 100,
+    });
+    return { conversation, messages: recent.items, nextCursor: recent.nextCursor };
+  });
+
   app.get('/conversations', async (req) => {
     const auth = req.auth!;
+    const agentId = agentOf(req);
     const q = (req.query ?? {}) as { limit?: string; cursor?: string };
-    return listConversations(auth.tenantId, auth.agentId ?? '', auth.userId, {
+    return listConversations(auth.tenantId, agentId, auth.userId, {
       limit: q.limit ? Number(q.limit) : 30,
       cursor: q.cursor,
     });
@@ -61,22 +80,22 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/conversations', async (req) => {
     const auth = req.auth!;
+    const agentId = agentOf(req);
     const body = parse(createConversationSchema, req.body ?? {});
-    if (!auth.agentId) throw AppError.validation('缺少 Agent');
-    return createConversation(auth.tenantId, auth.agentId, auth.userId, body.title);
+    return createConversation(auth.tenantId, agentId, auth.userId, body.title);
   });
 
   app.get('/conversations/:id', async (req) => {
     const auth = req.auth!;
     const { id } = req.params as { id: string };
-    return getConversation(auth.tenantId, auth.agentId ?? '', auth.userId, id);
+    return getConversation(auth.tenantId, agentOf(req), auth.userId, id);
   });
 
   app.get('/conversations/:id/messages', async (req) => {
     const auth = req.auth!;
     const { id } = req.params as { id: string };
     const q = (req.query ?? {}) as { limit?: string; cursor?: string };
-    return listMessages(auth.tenantId, auth.agentId ?? '', auth.userId, id, {
+    return listMessages(auth.tenantId, agentOf(req), auth.userId, id, {
       limit: q.limit ? Number(q.limit) : 50,
       cursor: q.cursor,
     });
@@ -85,7 +104,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
   app.delete('/conversations/:id', async (req, reply) => {
     const auth = req.auth!;
     const { id } = req.params as { id: string };
-    await getConversation(auth.tenantId, auth.agentId ?? '', auth.userId, id);
+    await getConversation(auth.tenantId, agentOf(req), auth.userId, id);
     const job = await requestDeletion(
       auth.tenantId,
       auth.userId,
@@ -103,7 +122,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
   app.post('/conversations/:id/stop', async (req) => {
     const auth = req.auth!;
     const { id } = req.params as { id: string };
-    await getConversation(auth.tenantId, auth.agentId ?? '', auth.userId, id);
+    await getConversation(auth.tenantId, agentOf(req), auth.userId, id);
     const set = activeGenerations.get(id);
     let stopped = 0;
     if (set) {
@@ -122,20 +141,20 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     const auth = req.auth!;
     const { id: conversationId } = req.params as { id: string };
     const body = parse(sendMessageSchema, req.body);
-    if (!auth.agentId) throw AppError.validation('缺少 Agent');
+    const agentId = agentOf(req);
 
     // 1) 外部依赖检查在写消息/写出 SSE 响应头之前完成，便于 CONSENT_REQUIRED 等走统一 JSON 错误体，
     //    且未授权失败时不会落库用户消息（前端可用同一 clientMessageId 重试）。
     const routeMeta = await preflightCapability(
       auth.tenantId,
-      { userId: auth.userId, agentId: auth.agentId, taskType: 'conversation', source: 'chat' },
+      { userId: auth.userId, agentId, taskType: 'conversation', source: 'chat' },
       'llm.chat',
     );
 
     // 2) 归属校验 + 幂等写用户消息（事务；同 clientMessageId 重试/并发返回既有消息）。
     const { message: userMessage, duplicate } = await addUserMessage(
       auth.tenantId,
-      auth.agentId,
+      agentId,
       auth.userId,
       conversationId,
       { content: body.content, clientMessageId: body.clientMessageId ?? null },
@@ -155,7 +174,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       ? null
       : await buildConversationContext({
           tenantId: auth.tenantId,
-          agentId: auth.agentId,
+          agentId,
           userId: auth.userId,
           conversationId,
         });
@@ -215,7 +234,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     try {
       const handle = await streamChatCapability(
         auth.tenantId,
-        { userId: auth.userId, agentId: auth.agentId, taskType: 'conversation', source: 'chat', correlationId: req.correlationId },
+        { userId: auth.userId, agentId, taskType: 'conversation', source: 'chat', correlationId: req.correlationId },
         { messages: context.messages, taskType: 'conversation', signal: controller.signal },
       );
       for await (const chunk of handle.stream) {
@@ -293,7 +312,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       try {
         const saved = await recordAssistantMessage({
           tenantId: auth.tenantId,
-          agentId: auth.agentId,
+          agentId,
           userId: auth.userId,
           conversationId,
           replyToMessageId: String(userMessage.id),
@@ -326,7 +345,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
         try {
           const res = await proposeAction(
             auth.tenantId,
-            auth.agentId,
+            agentId,
             { userId: auth.userId, correlationId: req.correlationId },
             p,
           );
@@ -356,10 +375,10 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     }
 
     // M5.6：会话自动反思（开关反射默认关闭；每 N 条用户消息幂等入队）。失败不影响回复。
-    if (auth.agentId && !savedDuplicate) {
+    if (!savedDuplicate) {
       void maybeEnqueueSessionReflection(
         auth.tenantId,
-        auth.agentId,
+        agentId,
         auth.userId,
         conversationId,
         req.correlationId,

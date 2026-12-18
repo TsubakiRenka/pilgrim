@@ -15,30 +15,85 @@ export async function listConversations(
   opts: { limit?: number; cursor?: string } = {},
 ) {
   const page = pageParams(opts.limit, opts.cursor, 30);
+  // 单伙伴单对话：仅返回未删除的规范会话（每 (tenant, agent, user) 最多一条）。
   const { rows } = await query(
     `SELECT ${CONV_COLUMNS} FROM conversations
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL
+       AND merged_into_id IS NULL
      ORDER BY updated_at DESC, id
-     LIMIT ${page.limit + 1} OFFSET ${page.offset}`,
+     LIMIT 1`,
     [tenantId, agentId, userId],
   );
-  const sliced = slicePage(camelRows(rows), page.limit, page.offset, rows.length);
-  return { items: sliced.items, nextCursor: sliced.nextCursor };
+  return { items: camelRows(rows), nextCursor: null as string | null };
+}
+
+function isUniqueViolation(err: unknown): boolean {
+  return !!err && typeof err === 'object' && (err as { code?: string }).code === '23505';
+}
+
+/**
+ * 单对话：按需创建并返回该 (tenant, agent, user) 的唯一规范会话。
+ * 使用事务级 advisory lock + 部分唯一索引兜底并发。
+ */
+export async function ensureCanonicalConversation(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  title = '我们的对话',
+) {
+  return withTransaction(async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+      `single-conversation:${tenantId}:${agentId}:${userId}`,
+    ]);
+    const existing = await client.query(
+      `SELECT ${CONV_COLUMNS} FROM conversations
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL
+         AND merged_into_id IS NULL
+       ORDER BY created_at ASC, id ASC LIMIT 1`,
+      [tenantId, agentId, userId],
+    );
+    if (existing.rows[0]) return camelRow(existing.rows[0]);
+    const id = newId();
+    try {
+      const inserted = await client.query(
+        `INSERT INTO conversations(id, tenant_id, agent_id, user_id, title)
+         VALUES ($1,$2,$3,$4,$5) RETURNING ${CONV_COLUMNS}`,
+        [id, tenantId, agentId, userId, title],
+      );
+      await appendEvent(client, {
+        tenantId,
+        agentId,
+        userId,
+        eventType: 'conversation.created',
+        aggregateType: 'conversation',
+        aggregateId: id,
+        aggregateVersion: 1,
+        idempotencyKey: `conversation-created:${id}`,
+        payload: { title },
+      });
+      return camelRow(inserted.rows[0]!);
+    } catch (err) {
+      if (!isUniqueViolation(err)) throw err;
+      const again = await client.query(
+        `SELECT ${CONV_COLUMNS} FROM conversations
+         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL
+           AND merged_into_id IS NULL
+         ORDER BY created_at ASC LIMIT 1`,
+        [tenantId, agentId, userId],
+      );
+      if (again.rows[0]) return camelRow(again.rows[0]);
+      throw err;
+    }
+  });
 }
 
 export async function createConversation(
   tenantId: string,
   agentId: string,
   userId: string,
-  title = '新对话',
+  title = '我们的对话',
 ) {
-  const id = newId();
-  const { rows } = await query(
-    `INSERT INTO conversations(id, tenant_id, agent_id, user_id, title)
-     VALUES ($1,$2,$3,$4,$5) RETURNING ${CONV_COLUMNS}`,
-    [id, tenantId, agentId, userId, title],
-  );
-  return camelRow(rows[0]!);
+  return ensureCanonicalConversation(tenantId, agentId, userId, title);
 }
 
 export async function getConversation(
