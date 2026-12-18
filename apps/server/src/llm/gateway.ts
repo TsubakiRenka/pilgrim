@@ -1,5 +1,6 @@
 import type { ResolvedProvider } from '../settings/provider-service.js';
 import { AppError } from '../lib/errors.js';
+import { safeFetch } from '../lib/safe-http.js';
 
 export type ChatRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool';
 export interface ChatMessage {
@@ -21,6 +22,8 @@ export interface ChatArgs {
   messages: ChatMessage[];
   signal?: AbortSignal;
   timeoutMs?: number;
+  temperature?: number;
+  maxOutputTokens?: number;
   taskType?: string;
 }
 
@@ -323,15 +326,20 @@ class OpenAiCompatibleLlm implements LlmPort {
     const { signal, cancel } = this.timeoutSignal(timeoutMs, args.signal);
     let res: Response;
     try {
-      res = await fetch(this.endpoint('/chat/completions'), {
+      res = await safeFetch(this.endpoint('/chat/completions'), {
         method: 'POST',
         headers: this.headers(),
         signal,
+        timeoutMs,
+        maxBytes: 50 * 1024 * 1024,
+        allowAuthorization: true,
         body: JSON.stringify({
           model: this.provider.chatModel ?? 'default',
           messages: args.messages,
           stream: true,
           stream_options: { include_usage: true },
+          ...(args.temperature !== undefined ? { temperature: args.temperature } : {}),
+          ...(args.maxOutputTokens !== undefined ? { max_tokens: args.maxOutputTokens } : {}),
         }),
       });
     } catch (err) {
@@ -415,14 +423,18 @@ class OpenAiCompatibleLlm implements LlmPort {
     const { signal, cancel } = this.timeoutSignal(timeoutMs, args.signal);
     let res: Response;
     try {
-      res = await fetch(this.endpoint('/chat/completions'), {
+      res = await safeFetch(this.endpoint('/chat/completions'), {
         method: 'POST',
         headers: this.headers(),
         signal,
+        timeoutMs,
+        allowAuthorization: true,
         body: JSON.stringify({
           model: this.provider.chatModel ?? 'default',
           messages: args.messages,
           stream: false,
+          ...(args.temperature !== undefined ? { temperature: args.temperature } : {}),
+          ...(args.maxOutputTokens !== undefined ? { max_tokens: args.maxOutputTokens } : {}),
         }),
       });
     } catch (err) {
@@ -471,10 +483,12 @@ class OpenAiCompatibleLlm implements LlmPort {
     try {
       let res: Response;
       try {
-        res = await fetch(this.endpoint('/embeddings'), {
+        res = await safeFetch(this.endpoint('/embeddings'), {
           method: 'POST',
           headers: this.headers(),
           signal,
+          timeoutMs: 30_000,
+          allowAuthorization: true,
           body: JSON.stringify({ model, input }),
         });
       } catch (err) {

@@ -38,8 +38,8 @@ export async function listCapabilityStatuses(tenantId: string): Promise<Capabili
     const routes = rows.filter((r) => r.capability_key === desc.capabilityKey);
     const defaults = routes.filter((r) => r.is_default && r.enabled);
     const chosen =
-      defaults.find((r) => r.task_type === null) ??
       defaults.find((r) => r.task_type === 'conversation') ??
+      defaults.find((r) => r.task_type === null) ??
       defaults[0] ??
       null;
     const connUsable = (r: RouteSummaryRow | null): boolean => {

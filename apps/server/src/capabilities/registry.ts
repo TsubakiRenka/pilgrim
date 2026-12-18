@@ -2,6 +2,8 @@ import { z } from 'zod';
 import {
   capabilityKeys,
   capabilityTaskTypes,
+  connectionAdapters,
+  adapterSupportsCapabilityContract,
   type CapabilityKey,
   type CapabilityTrustLevel,
 } from '@companion/contracts';
@@ -315,11 +317,17 @@ const DESCRIPTORS: Record<CapabilityKey, CapabilityDescriptorInternal> = {
 
 export function getCapabilityDescriptor(key: string): CapabilityDescriptorInternal | null {
   if (!(capabilityKeys as readonly string[]).includes(key)) return null;
-  return DESCRIPTORS[key as CapabilityKey] ?? null;
+  const desc = DESCRIPTORS[key as CapabilityKey] ?? null;
+  if (!desc) return null;
+  // R-01：allowedAdapters 从契约adapterCapabilities 单一来源派生。
+  return {
+    ...desc,
+    allowedAdapters: connectionAdapters.filter((a) => adapterSupportsCapabilityContract(a, desc.capabilityKey)),
+  };
 }
 
 export function listCapabilityDescriptors(): CapabilityDescriptorInternal[] {
-  return capabilityKeys.map((k) => DESCRIPTORS[k]);
+  return capabilityKeys.map((k) => getCapabilityDescriptor(k)!);
 }
 
 export function estimateTokensFromText(text: string): number {

@@ -1,5 +1,6 @@
 import type pg from 'pg';
 import { query, withTransaction } from '../db/pool.js';
+import { safeFetch } from '../lib/safe-http.js';
 import { newId, isUuid } from '../lib/ids.js';
 import { encryptSecret, decryptSecret } from '../lib/crypto.js';
 import { getConfig } from '../config.js';
@@ -9,7 +10,10 @@ import { writeAudit } from '../lib/audit.js';
 import { appendEvent } from '../events/outbox.js';
 import {
   capabilityKeys,
+  adapterCapabilities as contractAdapterCapabilities,
+  connectionPricingSchema,
   type CapabilityKey,
+  type ConnectionPricing,
   type ConnectionDTO,
   type ConnectionTestResultDTO,
   type CreateConnectionRequest,
@@ -19,11 +23,9 @@ import {
 export type CapabilityAdapterId = 'fake' | 'openai_compatible' | 'http_operation';
 
 /** adapter 支持的能力白名单；fake 支持全部 5 个首版能力用于离线验证。 */
-export const ADAPTER_CAPABILITIES: Record<string, CapabilityKey[]> = {
-  fake: [...capabilityKeys],
-  openai_compatible: ['llm.chat', 'embedding'],
-  http_operation: [],
-};
+export const ADAPTER_CAPABILITIES: Record<string, CapabilityKey[]> = Object.fromEntries(
+  Object.entries(contractAdapterCapabilities).map(([k, v]) => [k, [...v] as CapabilityKey[]]),
+);
 
 export function adapterSupportsCapability(adapter: string, capabilityKey: string): boolean {
   return (ADAPTER_CAPABILITIES[adapter] ?? []).includes(capabilityKey as CapabilityKey);
@@ -72,6 +74,13 @@ function normalizeCapabilities(raw: unknown): CapabilityKey[] {
 }
 
 /** 连接视图绝不返回密文/明文密钥，仅返回 hasSecret 与不可逆掩码提示。 */
+export function extractPricing(config: Record<string, unknown> | null | undefined): ConnectionPricing | null {
+  const raw = config && typeof config === 'object' ? (config as Record<string, unknown>).pricing : null;
+  if (!raw || typeof raw !== 'object') return null;
+  const parsed = connectionPricingSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
 export function toConnectionView(row: ConnectionRecord): ConnectionDTO {
   const dp = (row.data_policy ?? {}) as Record<string, unknown>;
   return {
@@ -86,6 +95,7 @@ export function toConnectionView(row: ConnectionRecord): ConnectionDTO {
     hasSecret: !!row.secret_encrypted,
     secretHint: row.secret_hint ?? (row.secret_encrypted ? '已配置' : null),
     declaredCapabilities: normalizeCapabilities(row.declared_capabilities),
+    pricing: extractPricing(row.config),
     config: row.config ?? {},
     dataPolicy: {
       processingLocation: String(dp.processingLocation ?? 'approved_cloud'),
@@ -237,7 +247,11 @@ export async function createConnection(
   assertAdapterAndCapabilities(input.adapter, declared);
   const dataPolicy = normalizeDataPolicy(input.dataPolicy);
   const baseUrl = assertUrlAndPrivatePolicy(input.adapter, input.baseUrl?.trim() || null, dataPolicy);
-  const config = input.config ?? {};
+  const config: Record<string, unknown> = { ...(input.config ?? {}) };
+  if (input.pricing) config.pricing = input.pricing;
+  if (input.adapter === 'fake' && !config.pricing) {
+    config.pricing = { version: 'fake-zero', currency: 'USD', inputPer1k: 0, outputPer1k: 0, perImage: 0, perAudioSecond: 0, perCharacter: 0 };
+  }
   const secretPlain = input.secret?.trim() || '';
   if (authNeedsSecret(input.authType, config) && !secretPlain) {
     throw AppError.validation('当前鉴权方式必须提供密钥（或显式设置 config.allowNoAuth=true / authType=none）');
@@ -332,6 +346,7 @@ export async function updateConnection(
   actor: { userId: string; correlationId?: string },
 ): Promise<ConnectionDTO> {
   return withTransaction(async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`connection:${tenantId}:${id}`]);
     const cur = await client.query<ConnectionRecord>(
       `SELECT * FROM connections WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL FOR UPDATE`,
       [tenantId, id],
@@ -347,7 +362,12 @@ export async function updateConnection(
     const dataPolicy = normalizeDataPolicy(input.dataPolicy, existing.data_policy);
     const baseUrlInput = input.baseUrl !== undefined ? input.baseUrl.trim() || null : existing.base_url;
     const baseUrl = adapter === 'fake' ? null : assertUrlAndPrivatePolicy(adapter, baseUrlInput, dataPolicy);
-    const config = input.config ?? existing.config ?? {};
+    const config: Record<string, unknown> = { ...(input.config ?? existing.config ?? {}) };
+    if (input.pricing === null) delete config.pricing;
+    else if (input.pricing) config.pricing = input.pricing;
+    if (adapter === 'fake' && !config.pricing) {
+      config.pricing = { version: 'fake-zero', currency: 'USD', inputPer1k: 0, outputPer1k: 0, perImage: 0, perAudioSecond: 0, perCharacter: 0 };
+    }
     const authType = input.authType ?? existing.auth_type;
     const baseUrlChanged = (existing.base_url ?? null) !== (baseUrl ?? null);
     const newSecret = input.secret?.trim() || null;
@@ -490,6 +510,7 @@ export async function deleteConnection(
   actor: { userId: string; correlationId?: string },
 ): Promise<void> {
   await withTransaction(async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`connection:${tenantId}:${id}`]);
     const cur = await client.query<ConnectionRecord>(
       `SELECT * FROM connections WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL FOR UPDATE`,
       [tenantId, id],
@@ -590,7 +611,18 @@ export async function testConnection(
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 5000);
         try {
-          const res = await fetch(url, { method: 'GET', headers, signal: controller.signal, redirect: 'manual' });
+          const dp = (row.data_policy ?? {}) as Record<string, unknown>;
+          const allowPrivate = dp.allowPrivateNetwork === true && dp.processingLocation === 'local_only';
+          const res = await safeFetch(url, {
+            method: 'GET',
+            headers,
+            signal: controller.signal,
+            timeoutMs: 5000,
+            maxRedirects: 0,
+            allowPrivateNetwork: allowPrivate,
+            allowHttp: allowPrivate,
+            allowAuthorization: true,
+          });
           // 不读取/返回上游响应体。
           void res.body?.cancel().catch(() => undefined);
           if (res.status >= 200 && res.status < 400) {

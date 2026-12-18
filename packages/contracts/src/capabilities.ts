@@ -27,6 +27,32 @@ export type ConnectionKind = (typeof connectionKinds)[number];
 export const connectionAdapters = ['fake', 'openai_compatible', 'http_operation'] as const;
 export type ConnectionAdapter = (typeof connectionAdapters)[number];
 
+/** R-01：能力→适配器支持矩阵单一事实源（连接校验、能力描述符、状态页与 UI 均从此推导）。 */
+export const adapterCapabilities = {
+  fake: ['llm.chat', 'embedding', 'vision.analyze', 'audio.transcribe', 'audio.synthesize'],
+  openai_compatible: ['llm.chat', 'embedding', 'vision.analyze', 'audio.transcribe', 'audio.synthesize'],
+  http_operation: [],
+} as const satisfies Record<ConnectionAdapter, readonly CapabilityKey[]>;
+
+export function adapterSupportsCapabilityContract(adapter: string, capabilityKey: string): boolean {
+  const list = (adapterCapabilities as Record<string, readonly string[]>)[adapter];
+  return !!list && list.includes(capabilityKey);
+}
+
+/** R-05：连接级版本化价格表；缺字段表示该计费项成本未知。 */
+export const connectionPricingSchema = z
+  .object({
+    version: z.string().trim().min(1).max(60),
+    currency: z.string().trim().min(1).max(12),
+    inputPer1k: z.number().min(0).optional(),
+    outputPer1k: z.number().min(0).optional(),
+    perImage: z.number().min(0).optional(),
+    perAudioSecond: z.number().min(0).optional(),
+    perCharacter: z.number().min(0).optional(),
+  })
+  .strict();
+export type ConnectionPricing = z.infer<typeof connectionPricingSchema>;
+
 export const connectionAuthTypes = ['none', 'bearer', 'api_key_header', 'api_key_query', 'basic'] as const;
 export type ConnectionAuthType = (typeof connectionAuthTypes)[number];
 
@@ -62,6 +88,7 @@ export const createConnectionSchema = z.object({
   authConfig: z.record(z.string(), z.unknown()).default({}),
   secret: z.string().max(4000).optional(),
   declaredCapabilities: z.array(z.enum(capabilityKeys)).default([]),
+  pricing: connectionPricingSchema.optional(),
   config: z.record(z.string(), z.unknown()).default({}),
   dataPolicy: connectionDataPolicySchema.optional(),
   enabled: z.boolean().default(true),
@@ -77,6 +104,7 @@ export const updateConnectionSchema = z.object({
   secret: z.string().max(4000).optional(),
   clearSecret: z.boolean().optional(),
   declaredCapabilities: z.array(z.enum(capabilityKeys)).optional(),
+  pricing: connectionPricingSchema.nullable().optional(),
   config: z.record(z.string(), z.unknown()).optional(),
   dataPolicy: connectionDataPolicySchema.partial().optional(),
   enabled: z.boolean().optional(),
@@ -87,6 +115,14 @@ export const testConnectionSchema = z.object({
   capabilityKey: z.enum(capabilityKeys).optional(),
   model: z.string().trim().max(160).optional(),
 });
+
+/** 能力标识：5 个核心能力 + 已登记的扩展命名空间（op/tool/channel）。 */
+export const capabilityKeyIdentifierSchema = z
+  .string()
+  .regex(
+    /^(llm\.chat|embedding|vision\.analyze|audio\.transcribe|audio\.synthesize|(op|tool|channel)\.[a-z0-9][a-z0-9_.-]{0,119})$/,
+    '能力标识不符合命名规则',
+  );
 
 export const routeFallbackSchema = z.object({
   connectionId: z.string().uuid(),
@@ -105,7 +141,7 @@ export const capabilityRouteConstraintsSchema = z
 
 export const createCapabilityRouteSchema = z.object({
   routeName: z.string().trim().min(1).max(120),
-  capabilityKey: z.enum(capabilityKeys),
+  capabilityKey: capabilityKeyIdentifierSchema,
   taskType: z.enum(capabilityTaskTypes).nullable().optional(),
   primaryConnectionId: z.string().uuid(),
   primaryModel: z.string().trim().max(160).optional(),
@@ -131,33 +167,144 @@ export const updateCapabilityRouteSchema = z.object({
 
 /* ---------- 预留插件标准契约（阶段 C 实现宿主前先固化共享 Schema） ---------- */
 
-export const pluginManifestSchema = z.object({
-  apiVersion: z.literal('1'),
-  pluginId: z
-    .string()
-    .min(2)
-    .max(100)
-    .regex(/^[a-z0-9][a-z0-9._-]*$/),
-  name: z.string().trim().min(1).max(120),
-  version: z.string().trim().min(1).max(40),
-  trustLevel: z.enum(capabilityTrustLevels).default('untrusted_quarantined'),
-  runtime: z.literal('declarative'),
-  permissions: z.object({
-    capabilities: z.array(z.enum(capabilityKeys)).default([]),
-    networkHosts: z.array(z.string().max(200)).max(50).default([]),
-    storageQuotaBytes: z.number().int().min(0).max(1024 * 1024 * 1024).default(0),
-    maxExecutionMs: z.number().int().min(100).max(120_000).default(15_000),
-  }),
-  configSchema: z.record(z.string(), z.unknown()).default({}),
-  inputSchema: z.record(z.string(), z.unknown()).default({}),
-  outputSchema: z.record(z.string(), z.unknown()).default({}),
-});
+
+const SENSITIVE_CONFIG_KEY_RE =
+  /^(api[_-]?key|secret|token|password|passwd|credential|credentials|authorization|auth[_-]?token|access[_-]?token|private[_-]?key)$/i;
+
+/** 递归扫描 configSchema：禁止 apiKey/secret/token/password 等敏感字段名。 */
+export function findSensitiveConfigKey(node: unknown, path = '$'): string | null {
+  if (!node || typeof node !== 'object') return null;
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) {
+      const hit = findSensitiveConfigKey(node[i], `${path}[${i}]`);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  const obj = node as Record<string, unknown>;
+  const props = obj.properties;
+  if (props && typeof props === 'object' && !Array.isArray(props)) {
+    for (const [k, v] of Object.entries(props as Record<string, unknown>)) {
+      if (SENSITIVE_CONFIG_KEY_RE.test(k)) return `${path}.properties.${k}`;
+      const hit = findSensitiveConfigKey(v, `${path}.properties.${k}`);
+      if (hit) return hit;
+    }
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === 'properties') continue;
+    const hit = findSensitiveConfigKey(v, `${path}.${k}`);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+const pluginEntrySchema = z.discriminatedUnion('type', [
+  z
+    .object({
+      type: z.literal('process'),
+      command: z.string().trim().min(1).max(200),
+      args: z.array(z.string().max(500)).max(40).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('http'),
+      port: z.number().int().min(1024).max(65535).optional(),
+    })
+    .strict(),
+]);
+
+/** R-04：插件 manifest v0（严格模式；仅能力权限，禁止 network / networkHosts / runtime 等旧字段）。 */
+export const pluginManifestSchema = z
+  .object({
+    manifestVersion: z.literal(1),
+    id: z.string().regex(/^[a-z0-9][a-z0-9-]{1,63}$/, '插件 id 不合法'),
+    name: z.string().trim().min(1).max(120),
+    version: z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, '必须为 semver 版本'),
+    apiVersion: z.literal('1'),
+    kind: z.enum(['input_channel', 'input_processor', 'output_executor', 'tool']),
+    description: z.string().max(1000).optional(),
+    entry: pluginEntrySchema,
+    requires: z
+      .object({
+        capabilities: z
+          .array(
+            z.object({
+              key: capabilityKeyIdentifierSchema,
+              schemaVersion: z.string().max(20).optional(),
+            }),
+          )
+          .max(50)
+          .default([]),
+      })
+      .strict(),
+    permissions: z
+      .object({
+        capabilities: z.array(capabilityKeyIdentifierSchema).max(50),
+        network: z.literal(false),
+        storage: z.literal('plugin'),
+        maxConcurrentCalls: z.number().int().min(1).max(32),
+        maxExecutionMs: z.number().int().min(100).max(120_000).optional(),
+      })
+      .strict(),
+    configSchema: z.record(z.string(), z.unknown()).default({}),
+    uiSchema: z.record(z.string(), z.unknown()).optional(),
+    limits: z
+      .object({
+        maxInputBytes: z.number().int().min(1).max(50 * 1024 * 1024).optional(),
+        timeoutMs: z.number().int().min(100).max(120_000).optional(),
+      })
+      .strict()
+      .optional(),
+    provides: z
+      .object({
+        actions: z.array(z.string().max(120)).max(50).optional(),
+        tools: z
+          .array(
+            z.object({
+              name: z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,119}$/),
+              description: z.string().max(1000).optional(),
+              inputSchema: z.record(z.string(), z.unknown()).optional(),
+              outputSchema: z.record(z.string(), z.unknown()).optional(),
+              riskLevel: z
+                .enum(['read_only', 'local_reversible', 'external_reversible', 'external_irreversible', 'physical'])
+                .optional(),
+            }),
+          )
+          .max(50)
+          .optional(),
+        channel: z.string().max(60).optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .superRefine((manifest, ctx) => {
+    const required = manifest.requires.capabilities.map((c) => c.key);
+    const missing = required.filter((k) => !manifest.permissions.capabilities.includes(k));
+    if (missing.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['permissions', 'capabilities'],
+        message: `permissions.capabilities 必须覆盖 requires.capabilities：缺少 ${missing.join(', ')}`,
+      });
+    }
+    const sensitive = findSensitiveConfigKey(manifest.configSchema);
+    if (sensitive) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['configSchema'],
+        message: `configSchema 不允许敏感字段：${sensitive}`,
+      });
+    }
+  });
 export type PluginManifest = z.infer<typeof pluginManifestSchema>;
 
-export const inputEnvelopeSchema = z.object({
+/** 能力调用信封（插件/网关→宿主能力调用）。 */
+export const capabilityCallEnvelopeSchema = z.object({
   envelopeId: z.string().uuid(),
   pluginInstanceId: z.string().uuid(),
-  capabilityKey: z.enum(capabilityKeys),
+  capabilityKey: capabilityKeyIdentifierSchema,
   input: z.unknown(),
   context: z
     .object({
@@ -169,6 +316,37 @@ export const inputEnvelopeSchema = z.object({
     })
     .strict(),
   deadlineAt: z.string().datetime().optional(),
+});
+export type CapabilityCallEnvelope = z.infer<typeof capabilityCallEnvelopeSchema>;
+/** 兼容旧名称（阶段 C 前内部调用迁移期间保留别名）。 */
+export const inputEnvelopeLegacyAlias = capabilityCallEnvelopeSchema;
+
+/** 渠道消息入口信封（Input Gateway / 受信任输入插件→宿主）。 */
+export const inputEnvelopeSchema = z.object({
+  envelopeVersion: z.literal('1'),
+  externalEventId: z.string().min(1).max(200),
+  channel: z.string().min(1).max(60),
+  pluginInstanceId: z.string().uuid(),
+  externalUserId: z.string().min(1).max(200),
+  externalConversationId: z.string().max(200).optional(),
+  externalMessageId: z.string().max(200).optional(),
+  modality: z.enum(['text', 'image', 'audio', 'video', 'file', 'event']),
+  text: z.string().max(100_000).optional(),
+  media: z
+    .array(
+      z.object({
+        mediaId: z.string().uuid(),
+        mimeType: z.string().max(120),
+        sizeBytes: z.number().int().positive(),
+        kind: z.enum(['image', 'audio', 'video', 'file']),
+        sha256: z.string().max(128).optional(),
+      }),
+    )
+    .max(4)
+    .optional(),
+  occurredAt: z.string().datetime(),
+  replyTo: z.string().max(200).optional(),
+  raw: z.unknown().optional(),
 });
 export type InputEnvelope = z.infer<typeof inputEnvelopeSchema>;
 
@@ -226,6 +404,7 @@ export interface ConnectionDTO {
   hasSecret: boolean;
   secretHint: string | null;
   declaredCapabilities: CapabilityKey[];
+  pricing?: ConnectionPricing | null;
   config: Record<string, unknown>;
   dataPolicy: {
     processingLocation: string;

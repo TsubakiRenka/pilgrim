@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import { z } from 'zod';
 import {
   createConnectionSchema,
   updateConnectionSchema,
@@ -162,7 +163,8 @@ export default async function capabilityRoutes(app: FastifyInstance): Promise<vo
     const auth = req.auth!;
     requireOwner(req);
     const { id } = req.params as { id: string };
-    return setDefaultCapabilityRoute(auth.tenantId, id, {
+    const body = parse(z.object({ expectedVersion: z.number().int().min(1) }), req.body ?? {});
+    return setDefaultCapabilityRoute(auth.tenantId, id, { expectedVersion: body.expectedVersion }, {
       userId: auth.userId,
       correlationId: req.correlationId,
     });

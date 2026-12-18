@@ -397,25 +397,7 @@ export async function recordAssistantMessage(input: {
     }
     await client.query(`UPDATE conversations SET updated_at=now() WHERE id=$1`, [input.conversationId]);
 
-    await client.query(
-      `INSERT INTO usage_records(
-         id, tenant_id, agent_id, user_id, provider_id, connection_id, capability_key, model, task_type,
-         input_tokens, output_tokens, total_tokens
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'conversation',$9,$10,$11)`,
-      [
-        newId(),
-        input.tenantId,
-        input.agentId,
-        input.userId,
-        input.provider,
-        input.connectionId ?? null,
-        input.capabilityKey ?? 'llm.chat',
-        input.model,
-        input.usage.inputTokens,
-        input.usage.outputTokens,
-        input.usage.totalTokens,
-      ],
-    );
+    // R-02：usage_records 统一由能力网关记账（完整与非流式共用同一口径），此处不再重复插入。
 
     await appendEvent(client, {
       tenantId: input.tenantId,

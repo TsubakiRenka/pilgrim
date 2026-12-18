@@ -105,6 +105,18 @@ export async function getCapabilityRouteRow(
   return rows[0] ?? null;
 }
 
+async function lockConnectionsForRouting(
+  client: Pick<pg.PoolClient, 'query'>,
+  tenantId: string,
+  ids: string[],
+): Promise<void> {
+  // R-06：按 id 升序获取 connection 级 advisory lock，避免连接删除/路由更新并发死锁与悬挂引用。
+  const uniqueSorted = [...new Set(ids)].sort();
+  for (const id of uniqueSorted) {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`connection:${tenantId}:${id}`]);
+  }
+}
+
 async function loadConnectionForRoute(
   db: Pick<pg.PoolClient, 'query'>,
   tenantId: string,
@@ -175,15 +187,20 @@ export async function createCapabilityRoute(
   input: CreateCapabilityRouteRequest,
   actor: { userId: string; correlationId?: string },
 ): Promise<CapabilityRouteDTO> {
-  const capabilityKey = input.capabilityKey;
-  if (!(capabilityKeys as readonly string[]).includes(capabilityKey)) {
+  const rawCapabilityKey = input.capabilityKey;
+  if (!(capabilityKeys as readonly string[]).includes(rawCapabilityKey)) {
     throw new AppError('CAPABILITY_NOT_FOUND', '未知能力');
   }
+  const capabilityKey = rawCapabilityKey as CapabilityKey;
   const taskType = assertTaskType(capabilityKey, input.taskType);
   const fallbackChain = normalizeFallback(input.fallbackChain ?? []);
   const seen = new Set<string>();
   try {
     return await withTransaction(async (client) => {
+      await lockConnectionsForRouting(client, tenantId, [
+        input.primaryConnectionId,
+        ...fallbackChain.map((f) => f.connectionId),
+      ]);
       const primaryConn = await loadConnectionForRoute(client, tenantId, input.primaryConnectionId, capabilityKey);
       assertEmbeddingModelConfigured(primaryConn, capabilityKey, input.primaryModel);
       if (seen.has(input.primaryConnectionId)) throw AppError.validation('主连接与回退连接不能重复');
@@ -296,6 +313,12 @@ export async function updateCapabilityRoute(
     const primaryConnectionId = input.primaryConnectionId ?? existing.primary_connection_id;
     const fallbackChain =
       input.fallbackChain !== undefined ? normalizeFallback(input.fallbackChain) : normalizeFallback(existing.fallback_chain);
+    await lockConnectionsForRouting(client, tenantId, [
+      primaryConnectionId,
+      existing.primary_connection_id,
+      ...fallbackChain.map((f) => f.connectionId),
+      ...normalizeFallback(existing.fallback_chain).map((f) => f.connectionId),
+    ]);
     const primaryConn = await loadConnectionForRoute(client, tenantId, primaryConnectionId, capabilityKey);
     const nextPrimaryModel =
       input.primaryModel !== undefined ? input.primaryModel?.trim() || null : existing.primary_model;
@@ -376,9 +399,13 @@ export async function updateCapabilityRoute(
 export async function setDefaultCapabilityRoute(
   tenantId: string,
   id: string,
+  input: { expectedVersion: number },
   actor: { userId: string; correlationId?: string },
 ): Promise<CapabilityRouteDTO> {
   if (!isUuid(id)) throw new AppError('NOT_FOUND', '路由不存在');
+  if (!Number.isInteger(input?.expectedVersion) || input.expectedVersion < 1) {
+    throw AppError.validation('必须提供 expectedVersion');
+  }
   return withTransaction(async (client) => {
     const cur = await client.query<CapabilityRouteRecord>(
       `SELECT * FROM capability_routes WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL FOR UPDATE`,
@@ -386,14 +413,24 @@ export async function setDefaultCapabilityRoute(
     );
     const existing = cur.rows[0];
     if (!existing) throw new AppError('NOT_FOUND', '路由不存在或已删除');
+    if (existing.version !== input.expectedVersion) {
+      throw new AppError('VERSION_CONFLICT', '路由已被其他操作修改，请刷新后重试');
+    }
+    const previousDefaults = await client.query<{ id: string; route_name: string }>(
+      `SELECT id, route_name FROM capability_routes
+       WHERE tenant_id=$1 AND capability_key=$2 AND COALESCE(task_type, '')=COALESCE($3, '')
+         AND is_default=true AND deleted_at IS NULL AND id<>$4`,
+      [tenantId, existing.capability_key, existing.task_type, id],
+    );
     await clearOtherDefaults(client, tenantId, existing.capability_key, existing.task_type, id);
     const upd = await client.query<CapabilityRouteRecord>(
       `UPDATE capability_routes
        SET is_default=true, enabled=true, version=version+1, updated_at=now()
-       WHERE tenant_id=$1 AND id=$2 RETURNING *`,
-      [tenantId, id],
+       WHERE tenant_id=$1 AND id=$2 AND version=$3 RETURNING *`,
+      [tenantId, id, input.expectedVersion],
     );
-    const row = upd.rows[0]!;
+    if (!upd.rows[0]) throw new AppError('VERSION_CONFLICT', '路由已被其他操作修改，请刷新后重试');
+    const row = upd.rows[0];
     await writeAudit(client, {
       tenantId,
       actorType: 'user',
@@ -408,8 +445,29 @@ export async function setDefaultCapabilityRoute(
         capabilityKey: row.capability_key,
         taskType: row.task_type,
         version: row.version,
+        expectedVersion: input.expectedVersion,
+        demotedDefaults: previousDefaults.rows.map((r) => ({ id: r.id, routeName: r.route_name })),
       },
     });
+    for (const prev of previousDefaults.rows) {
+      await writeAudit(client, {
+        tenantId,
+        actorType: 'system',
+        actorId: 'capability_route',
+        action: 'capability_route.default_demoted',
+        targetType: 'capability_route',
+        targetId: prev.id,
+        outcome: 'success',
+        reasonCode: 'DEFAULT_REPLACED',
+        correlationId: actor.correlationId ?? null,
+        metadata: {
+          routeName: prev.route_name,
+          replacedBy: id,
+          capabilityKey: row.capability_key,
+          taskType: row.task_type,
+        },
+      });
+    }
     await appendEvent(client, {
       tenantId,
       userId: actor.userId,
@@ -424,6 +482,7 @@ export async function setDefaultCapabilityRoute(
         capabilityKey: row.capability_key,
         taskType: row.task_type,
         primaryConnectionId: row.primary_connection_id,
+        demotedDefaultIds: previousDefaults.rows.map((r) => r.id),
       },
     });
     return toRouteDTO(row);
@@ -448,7 +507,33 @@ export async function deleteCapabilityRoute(
     );
     const existing = cur.rows[0];
     if (!existing) throw new AppError('NOT_FOUND', '路由不存在或已删除');
-    // 阶段 C 的插件绑定检查预留：若插件实例引用该路由，将在此拒绝并返回 ROUTE_IN_USE。
+    // R-06：插件实例/绑定仍引用该路由时拒绝（表在 0022 迁移后存在；之前跳过此检查）。
+    const bindTable = await client.query<{ reg: string | null }>(`SELECT to_regclass('public.plugin_route_bindings')::text AS reg`);
+    if (bindTable.rows[0]?.reg) {
+      const bound = await client.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM plugin_route_bindings
+         WHERE tenant_id=$1 AND route_id=$2 AND deleted_at IS NULL`,
+        [tenantId, id],
+      );
+      if ((bound.rows[0]?.n ?? 0) > 0) {
+        throw new AppError('ROUTE_IN_USE', '路由仍被插件实例绑定使用，请先解除绑定');
+      }
+    }
+    if (existing.is_default && existing.enabled) {
+      const others = await client.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM capability_routes
+         WHERE tenant_id=$1 AND capability_key=$2 AND COALESCE(task_type, '')=COALESCE($3, '')
+           AND is_default=true AND enabled=true AND deleted_at IS NULL AND id<>$4`,
+        [tenantId, existing.capability_key, existing.task_type, id],
+      );
+      if ((others.rows[0]?.n ?? 0) === 0) {
+        throw new AppError('ROUTE_IS_DEFAULT', '不能删除最后一个启用的默认路由，请先设置其他默认路由或停用');
+      }
+    }
+    await lockConnectionsForRouting(client, tenantId, [
+      existing.primary_connection_id,
+      ...normalizeFallback(existing.fallback_chain).map((f) => f.connectionId),
+    ]);
     const upd = await client.query<CapabilityRouteRecord>(
       `UPDATE capability_routes
        SET deleted_at=now(), enabled=false, is_default=false, version=version+1, updated_at=now()

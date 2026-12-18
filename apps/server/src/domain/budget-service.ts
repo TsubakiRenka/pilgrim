@@ -222,8 +222,9 @@ export async function enforceGoalBudget(
       state: string;
       version: number;
       resource_budget: unknown;
+      created_at: Date;
     }>(
-      `SELECT id, user_id, state, version, resource_budget FROM goals
+      `SELECT id, user_id, state, version, resource_budget, created_at FROM goals
        WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND deleted_at IS NULL FOR UPDATE`,
       [goalId, tenantId, agentId],
     );
@@ -245,6 +246,20 @@ export async function enforceGoalBudget(
     const budget = normalizeResourceBudget(goal.resource_budget, defaults);
     const usage = await getGoalUsage(tenantId, goalId, client);
     const check = checkGoalBudgetLimits(budget, usage);
+    if (check.ok && budget.maxCost > 0) {
+      // R-05 fail-closed：目标设置了成本上限但窗口内存在未知成本用量时，不得当作 0 继续消耗。
+      const unknown = await client.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM usage_records
+         WHERE tenant_id=$1 AND agent_id=$2 AND cost_known=false AND created_at >= $3`,
+        [tenantId, agentId, goal.created_at],
+      );
+      if ((unknown.rows[0]?.n ?? 0) > 0) {
+        check.ok = false;
+        check.exceeded = true;
+        check.code = 'UNKNOWN_COST';
+        check.reason = '存在未知成本的模型调用，成本预算无法确认，已按 fail-closed 阻断';
+      }
+    }
     if (check.ok) return { ...check, goalState: goal.state };
 
     const correlationId = opts.correlationId ?? null;

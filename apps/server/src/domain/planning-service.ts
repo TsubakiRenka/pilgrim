@@ -912,7 +912,7 @@ export async function runGoalPlan(
     modelCalls: 1,
     inputTokens: res.usage.inputTokens,
     outputTokens: res.usage.outputTokens,
-    cost: 0,
+    ...(res.meta.costKnown && typeof res.meta.cost === 'number' ? { cost: res.meta.cost } : {}),
     durationMs,
   }).catch((e) => {
     logger.warn('记录目标预算用量失败', { goalId, error: e instanceof Error ? e.message : String(e) });

@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   capabilityKeys,
   capabilityTaskTypes,
+  adapterCapabilities,
   type CapabilityDescriptorDTO,
   type CapabilityKey,
   type CapabilityRouteDTO,
@@ -40,6 +41,10 @@ const SAMPLE_INPUTS: Record<CapabilityKey, string> = {
 };
 
 const PROCESSING_LOCATIONS = ['approved_cloud', 'local_only', 'either'] as const;
+
+function allowedCapabilitiesForAdapter(adapter: string): CapabilityKey[] {
+  return [...(((adapterCapabilities as Record<string, readonly CapabilityKey[]>)[adapter]) ?? [])];
+}
 
 function jsonPreview(value: unknown): string {
   try {
@@ -121,6 +126,10 @@ export function ModelCapabilitiesPanel() {
   const [routeEnabled, setRouteEnabled] = useState(true);
   const [routeFallback1, setRouteFallback1] = useState('');
   const [routeFallback2, setRouteFallback2] = useState('');
+  const [routeTimeoutMs, setRouteTimeoutMs] = useState('');
+  const [routeMaxOutputTokens, setRouteMaxOutputTokens] = useState('');
+  const [routeTemperature, setRouteTemperature] = useState('');
+  const [editingRoute, setEditingRoute] = useState<CapabilityRouteDTO | null>(null);
 
   const [invokeInputs, setInvokeInputs] = useState<Record<string, string>>({ ...SAMPLE_INPUTS });
   const [invokeBusy, setInvokeBusy] = useState<string | null>(null);
@@ -217,7 +226,16 @@ export function ModelCapabilitiesPanel() {
   const testConnection = async (c: ConnectionDTO) => {
     setNotice(null);
     try {
-      const res = await api.post<ConnectionTestResultDTO>(`/connections/${c.id}/test`, {});
+      const cfg = c.config ?? {};
+      const capKey = c.declaredCapabilities[0];
+      const model =
+        capKey === 'embedding'
+          ? (typeof cfg.embeddingModel === 'string' ? cfg.embeddingModel : undefined)
+          : (typeof cfg.chatModel === 'string' ? cfg.chatModel : undefined);
+      const res = await api.post<ConnectionTestResultDTO>(`/connections/${c.id}/test`, {
+        ...(capKey ? { capabilityKey: capKey } : {}),
+        ...(model ? { model } : {}),
+      });
       setTestResults((prev) => ({ ...prev, [c.id]: res }));
     } catch (e) {
       setNotice(e);
@@ -228,26 +246,50 @@ export function ModelCapabilitiesPanel() {
     setNotice(null);
     setRouteBusy(true);
     try {
+      const constraints: Record<string, unknown> = {};
+      if (routeTimeoutMs.trim()) constraints.timeoutMs = Number(routeTimeoutMs);
+      if (routeMaxOutputTokens.trim()) constraints.maxOutputTokens = Number(routeMaxOutputTokens);
+      if (routeTemperature.trim()) constraints.temperature = Number(routeTemperature);
       const fallbackChain = [routeFallback1, routeFallback2]
         .filter(Boolean)
         .map((connectionId) => ({ connectionId }));
-      await api.post('/capability-routes', {
-        routeName: routeName.trim(),
-        capabilityKey: routeCapability,
-        taskType: routeTaskType || null,
-        primaryConnectionId: routePrimary,
-        primaryModel: routeModel.trim() || undefined,
-        fallbackChain,
-        constraints: {},
-        isDefault: routeIsDefault,
-        enabled: routeEnabled,
-      });
+      if (editingRoute) {
+        await api.put(`/capability-routes/${editingRoute.id}`, {
+          routeName: routeName.trim(),
+          taskType: routeCapability === 'llm.chat' ? routeTaskType || null : null,
+          primaryConnectionId: routePrimary,
+          primaryModel: routeModel.trim() || null,
+          fallbackChain,
+          constraints,
+          isDefault: routeIsDefault,
+          enabled: routeEnabled,
+          expectedVersion: editingRoute.version,
+        });
+        setNotice('能力路由已更新');
+      } else {
+        await api.post('/capability-routes', {
+          routeName: routeName.trim(),
+          capabilityKey: routeCapability,
+          taskType: routeCapability === 'llm.chat' ? routeTaskType || null : null,
+          primaryConnectionId: routePrimary,
+          primaryModel: routeModel.trim() || undefined,
+          fallbackChain,
+          constraints,
+          isDefault: routeIsDefault,
+          enabled: routeEnabled,
+        });
+        setNotice('能力路由已创建');
+      }
+      setEditingRoute(null);
       setRouteName('');
       setRouteModel('');
       setRouteIsDefault(false);
+      setRouteEnabled(true);
       setRouteFallback1('');
       setRouteFallback2('');
-      setNotice('能力路由已创建');
+      setRouteTimeoutMs('');
+      setRouteMaxOutputTokens('');
+      setRouteTemperature('');
       refreshAll();
     } catch (e) {
       setNotice(e);
@@ -259,7 +301,7 @@ export function ModelCapabilitiesPanel() {
   const setDefaultRoute = async (r: CapabilityRouteDTO) => {
     setNotice(null);
     try {
-      await api.post(`/capability-routes/${r.id}/set-default`, {});
+      await api.post(`/capability-routes/${r.id}/set-default`, { expectedVersion: r.version });
       setNotice(`已将「${r.routeName}」设为默认路由`);
       refreshAll();
     } catch (e) {
@@ -440,9 +482,11 @@ export function ModelCapabilitiesPanel() {
                 value={connForm.adapter}
                 onChange={(e) => {
                   const adapter = e.target.value;
+                  const allowed = allowedCapabilitiesForAdapter(adapter);
                   setConnForm((s) => ({
                     ...s,
                     adapter,
+                    declaredCapabilities: s.declaredCapabilities.filter((k) => allowed.includes(k)),
                     authType: adapter === 'fake' ? 'none' : s.authType === 'none' ? 'bearer' : s.authType,
                     processingLocation: adapter === 'fake' ? 'local_only' : s.processingLocation,
                   }));
@@ -515,7 +559,9 @@ export function ModelCapabilitiesPanel() {
           <div className="space-y-1">
             <div className="text-xs font-medium text-slate-500">声明能力</div>
             <div className="flex flex-wrap gap-3">
-              {capabilityKeys.map((key) => (
+              {capabilityKeys
+                .filter((key) => allowedCapabilitiesForAdapter(connForm.adapter).includes(key))
+                .map((key) => (
                 <label key={key} className="flex items-center gap-1.5 text-sm text-slate-600">
                   <input
                     type="checkbox"
@@ -524,7 +570,7 @@ export function ModelCapabilitiesPanel() {
                       setConnForm((s) => ({
                         ...s,
                         declaredCapabilities: e.target.checked
-                          ? [...s.declaredCapabilities, key]
+                          ? [...s.declaredCapabilities.filter((k) => k !== key), key]
                           : s.declaredCapabilities.filter((k) => k !== key),
                       }))
                     }
@@ -603,6 +649,11 @@ export function ModelCapabilitiesPanel() {
                       {c.baseUrl ?? '本地离线'} · 策略 {c.dataPolicy.processingLocation}
                       {c.dataPolicy.allowPrivateNetwork ? ' · 允许私有网络' : ''} · 能力{' '}
                       {c.declaredCapabilities.length ? c.declaredCapabilities.join('、') : '无'}
+                    </div>
+                    <div className="text-xs text-slate-400">
+                      {c.pricing
+                        ? `价格版本 ${c.pricing.version}（${c.pricing.currency}）`
+                        : '价格未配置：成本未知（CNY/USD 预算将 fail-closed）'}
                     </div>
                     {tr && (
                       <div className={`text-xs ${tr.ok ? 'text-emerald-600' : 'text-rose-600'}`}>
@@ -720,7 +771,16 @@ export function ModelCapabilitiesPanel() {
                 ))}
             </Select>
           </Field>
-          <div className="flex flex-wrap items-center gap-5 md:col-span-2">
+          <Field label="超时 ms（可选）">
+            <Input value={routeTimeoutMs} onChange={(e) => setRouteTimeoutMs(e.target.value)} placeholder="30000" />
+          </Field>
+          <Field label="最大输出 tokens（可选）">
+            <Input value={routeMaxOutputTokens} onChange={(e) => setRouteMaxOutputTokens(e.target.value)} placeholder="2048" />
+          </Field>
+          <Field label="温度（可选，0-2）">
+            <Input value={routeTemperature} onChange={(e) => setRouteTemperature(e.target.value)} placeholder="0.7" />
+          </Field>
+          <div className="flex flex-wrap items-center gap-5 md:col-span-3">
             <label className="flex items-center gap-2 text-sm text-slate-600">
               <input
                 type="checkbox"
@@ -738,10 +798,27 @@ export function ModelCapabilitiesPanel() {
               启用
             </label>
           </div>
-          <div className="md:col-span-3">
+          <div className="flex gap-2 md:col-span-3">
             <Button onClick={submitRoute} loading={routeBusy} disabled={!routeName.trim() || !routePrimary}>
-              创建路由
+              {editingRoute ? '保存路由' : '创建路由'}
             </Button>
+            {editingRoute && (
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setEditingRoute(null);
+                  setRouteName('');
+                  setRouteModel('');
+                  setRouteFallback1('');
+                  setRouteFallback2('');
+                  setRouteTimeoutMs('');
+                  setRouteMaxOutputTokens('');
+                  setRouteTemperature('');
+                }}
+              >
+                取消编辑
+              </Button>
+            )}
           </div>
         </div>
 
@@ -774,6 +851,13 @@ export function ModelCapabilitiesPanel() {
                           .map((f) => connById.get(f.connectionId)?.connectionKey ?? f.connectionKey ?? f.connectionId)
                           .join(' → ')}）`}
                     </div>
+                    {r.constraints && Object.keys(r.constraints).length > 0 && (
+                      <div className="text-xs text-slate-400">
+                        约束：{Object.entries(r.constraints)
+                          .map(([k, v]) => `${k}=${Array.isArray(v) ? v.join('/') : String(v)}`)
+                          .join(' · ')}
+                      </div>
+                    )}
                   </div>
                   <div className="flex gap-2">
                     {!r.isDefault && (
@@ -781,6 +865,29 @@ export function ModelCapabilitiesPanel() {
                         设为默认
                       </Button>
                     )}
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        setEditingRoute(r);
+                        setRouteName(r.routeName);
+                        setRouteCapability(r.capabilityKey);
+                        setRouteTaskType(r.taskType ?? '');
+                        setRoutePrimary(r.primaryConnectionId);
+                        setRouteModel(r.primaryModel ?? '');
+                        setRouteIsDefault(r.isDefault);
+                        setRouteEnabled(r.enabled);
+                        setRouteFallback1(r.fallbackChain[0]?.connectionId ?? '');
+                        setRouteFallback2(r.fallbackChain[1]?.connectionId ?? '');
+                        const cons = (r.constraints ?? {}) as Record<string, unknown>;
+                        setRouteTimeoutMs(typeof cons.timeoutMs === 'number' ? String(cons.timeoutMs) : '');
+                        setRouteMaxOutputTokens(
+                          typeof cons.maxOutputTokens === 'number' ? String(cons.maxOutputTokens) : '',
+                        );
+                        setRouteTemperature(typeof cons.temperature === 'number' ? String(cons.temperature) : '');
+                      }}
+                    >
+                      编辑
+                    </Button>
                     <Button variant="danger" onClick={() => removeRoute(r)}>
                       删除
                     </Button>

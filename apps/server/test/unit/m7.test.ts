@@ -5,6 +5,9 @@ import {
   createConnectionSchema,
   updateConnectionSchema,
   createCapabilityRouteSchema,
+  adapterCapabilities,
+  adapterSupportsCapabilityContract,
+  capabilityCallEnvelopeSchema,
   pluginManifestSchema,
   inputEnvelopeSchema,
   observationCandidateSchema,
@@ -86,26 +89,55 @@ describe('M7-1 能力中心契约', () => {
     ).toBe(false);
   });
 
-  it('插件标准预留契约可解析最小声明式清单与信封', () => {
+  it('插件 manifest v0 与两个信封契约可解析且拒绝旧 declarative 字段', () => {
     const manifest = pluginManifestSchema.parse({
-      apiVersion: '1',
-      pluginId: 'demo.plugin',
+      manifestVersion: 1,
+      id: 'demo-plugin',
       name: 'Demo',
       version: '1.0.0',
-      runtime: 'declarative',
-      permissions: {},
+      apiVersion: '1',
+      kind: 'tool',
+      entry: { type: 'process', command: 'node', args: ['index.js'] },
+      requires: { capabilities: [{ key: 'op.demo.ping' }] },
+      permissions: { capabilities: ['op.demo.ping'], network: false, storage: 'plugin', maxConcurrentCalls: 2 },
+      configSchema: {},
     });
-    expect(manifest.trustLevel).toBe('untrusted_quarantined');
-    expect(manifest.permissions.maxExecutionMs).toBe(15000);
+    expect(manifest.permissions.network).toBe(false);
+    expect(manifest.permissions.storage).toBe('plugin');
+    expect(pluginManifestSchema.safeParse({ ...manifest, runtime: 'declarative' }).success).toBe(false);
+    expect(
+      pluginManifestSchema.safeParse({
+        ...manifest,
+        permissions: { ...manifest.permissions, capabilities: ['op.demo.ping'], networkHosts: ['x'] },
+      }).success,
+    ).toBe(false);
+    expect(
+      pluginManifestSchema.safeParse({
+        ...manifest,
+        configSchema: { type: 'object', properties: { apiKey: { type: 'string' } } },
+      }).success,
+    ).toBe(false);
 
-    const envelope = inputEnvelopeSchema.safeParse({
+    const call = capabilityCallEnvelopeSchema.safeParse({
       envelopeId: '11111111-1111-4111-8111-111111111111',
       pluginInstanceId: '22222222-2222-4222-8222-222222222222',
       capabilityKey: 'llm.chat',
       input: { messages: [] },
       context: { tenantId: '33333333-3333-4333-8333-333333333333' },
     });
-    expect(envelope.success).toBe(true);
+    expect(call.success).toBe(true);
+    const input = inputEnvelopeSchema.parse({
+      envelopeVersion: '1',
+      externalEventId: 'evt-1',
+      channel: 'qq',
+      pluginInstanceId: '22222222-2222-4222-8222-222222222222',
+      externalUserId: '10001',
+      modality: 'text',
+      text: 'hi',
+      occurredAt: '2026-12-19T00:00:00.000Z',
+    });
+    expect(input.text).toBe('hi');
+    expect(inputEnvelopeSchema.safeParse({ ...input, envelopeVersion: '2' }).success).toBe(false);
     expect(observationCandidateSchema.parse({ schemaVersion: '1', kind: 'text', content: 'hi', source: {} }).evidenceRefs).toEqual([]);
     expect(
       outputInvocationSchema.safeParse({
@@ -166,13 +198,17 @@ describe('M7-2 能力注册表与输入校验', () => {
 });
 
 describe('M7-3 适配器能力表与 URL 策略', () => {
-  it('fake 支持全部 5 项能力，openai_compatible 仅 llm/embedding，http_operation 暂为空', () => {
+  it('R-01：适配器能力表与契约单一来源一致，openai_compatible 支持全部 5 项，http_operation 暂为空', () => {
     expect(ADAPTER_CAPABILITIES.fake).toEqual([...capabilityKeys]);
-    expect(ADAPTER_CAPABILITIES.openai_compatible).toEqual(['llm.chat', 'embedding']);
+    expect(ADAPTER_CAPABILITIES.openai_compatible).toEqual([...capabilityKeys]);
     expect(ADAPTER_CAPABILITIES.http_operation).toEqual([]);
     expect(adapterSupportsCapability('fake', 'audio.synthesize')).toBe(true);
-    expect(adapterSupportsCapability('openai_compatible', 'vision.analyze')).toBe(false);
+    expect(adapterSupportsCapability('openai_compatible', 'vision.analyze')).toBe(true);
     expect(adapterSupportsCapability('unknown', 'llm.chat')).toBe(false);
+    for (const key of capabilityKeys) {
+      expect(adapterCapabilities.fake).toContain(key);
+      expect(adapterSupportsCapabilityContract('openai_compatible', key)).toBe(true);
+    }
   });
 
   it('默认只允许 https 公网地址', () => {

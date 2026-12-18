@@ -1,6 +1,8 @@
 import type pg from 'pg';
 import { query } from '../db/pool.js';
 import { AppError } from '../lib/errors.js';
+import { safeFetch } from '../lib/safe-http.js';
+import { computeUsageCost } from './pricing.js';
 import { writeAudit } from '../lib/audit.js';
 import { newId } from '../lib/ids.js';
 import { findActiveConsent } from '../privacy/consent-service.js';
@@ -8,6 +10,7 @@ import {
   decryptConnectionSecret,
   buildConnectionAuthRequest,
   adapterSupportsCapability,
+  extractPricing,
   type ConnectionRecord,
 } from '../connections/connection-service.js';
 import { getCapabilityDescriptor, estimateTokensFromText, type TokenUsage } from './registry.js';
@@ -40,6 +43,10 @@ export interface CapabilityCallMeta {
   taskType: string | null;
   routeId: string | null;
   fallbackUsed: boolean;
+  cost?: number | null;
+  costKnown?: boolean;
+  costCurrency?: string | null;
+  priceVersion?: string | null;
 }
 
 export interface CapabilityCallResult<T = unknown> {
@@ -302,10 +309,12 @@ async function callOpenAiVision(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
   try {
-    const res = await fetch(url, {
+    const res = await safeFetch(url, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
       signal: controller.signal,
+      timeoutMs,
+      allowAuthorization: true,
       body: JSON.stringify({
         model,
         max_tokens: input.maxOutputTokens,
@@ -374,7 +383,17 @@ async function callOpenAiTranscribe(
     form.append('file', new Blob([bytes], { type: input.audio.mimeType }), 'audio');
     form.append('model', model);
     if (input.language) form.append('language', input.language);
-    const res = await fetch(url, { method: 'POST', headers, body: form, signal: controller.signal });
+    const formRes = new Response(form);
+    const formBody = Buffer.from(await formRes.arrayBuffer());
+    const formType = formRes.headers.get('content-type') ?? 'multipart/form-data';
+    const res = await safeFetch(url, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': formType },
+      body: formBody,
+      signal: controller.signal,
+      timeoutMs,
+      allowAuthorization: true,
+    });
     if (!res.ok) {
       void res.body?.cancel().catch(() => undefined);
       throw new AppError('PROVIDER_UNAVAILABLE', `语音转写服务调用失败（${res.status}）`, { retryable: res.status === 429 || res.status >= 500 });
@@ -412,10 +431,12 @@ async function callOpenAiSynthesize(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
   try {
-    const res = await fetch(url, {
+    const res = await safeFetch(url, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
       signal: controller.signal,
+      timeoutMs,
+      allowAuthorization: true,
       body: JSON.stringify({
         model,
         input: input.text,
@@ -470,6 +491,8 @@ async function invokeAdapter(
         messages: input.messages as ChatMessage[],
         taskType: input.taskType as string | undefined,
         timeoutMs,
+        temperature: typeof input.temperature === 'number' ? input.temperature : undefined,
+        maxOutputTokens: typeof input.maxOutputTokens === 'number' ? input.maxOutputTokens : undefined,
         signal,
       });
       return { text: res.text, finishReason: res.finishReason, model, usage: res.usage };
@@ -518,6 +541,8 @@ async function invokeAdapter(
         messages: input.messages as ChatMessage[],
         taskType: input.taskType as string | undefined,
         timeoutMs,
+        temperature: typeof input.temperature === 'number' ? input.temperature : undefined,
+        maxOutputTokens: typeof input.maxOutputTokens === 'number' ? input.maxOutputTokens : undefined,
         signal,
       });
       return { text: res.text, finishReason: res.finishReason, model, usage: res.usage };
@@ -570,23 +595,41 @@ async function recordCapabilityUsage(args: {
   ctx: CapabilityCallContext;
   capabilityKey: string;
   meta: CapabilityCallMeta;
+  conn: ConnectionRecord;
   usage: TokenUsage;
   latencyMs: number;
+  inputData?: Record<string, unknown>;
   inputTokensFallback?: number;
   outputTokensFallback?: number;
-}): Promise<void> {
-  const { tenantId, ctx, capabilityKey, meta, usage } = args;
+}): Promise<{ cost: number | null; costKnown: boolean; costCurrency: string | null; priceVersion: string | null }> {
+  const { tenantId, ctx, capabilityKey, meta, usage, conn } = args;
   const inputTokens = Math.max(0, Math.floor(usage.inputTokens || args.inputTokensFallback || 0));
   const outputTokens = Math.max(0, Math.floor(usage.outputTokens || args.outputTokensFallback || 0));
   const totalTokens = Math.max(inputTokens + outputTokens, Math.floor(usage.totalTokens || 0));
   const taskType =
     ctx.usageTaskType ?? ctx.taskType ?? (capabilityKey === 'llm.chat' ? 'conversation' : capabilityKey);
+  const inputData = args.inputData ?? {};
+  const audioSeconds =
+    typeof inputData.durationSeconds === 'number'
+      ? inputData.durationSeconds
+      : typeof (inputData.audio as Record<string, unknown> | undefined)?.durationSeconds === 'number'
+        ? Number((inputData.audio as Record<string, unknown>).durationSeconds)
+        : undefined;
+  const costInfo = computeUsageCost(extractPricing(conn.config), {
+    capabilityKey,
+    inputTokens,
+    outputTokens,
+    imageCount: capabilityKey === 'vision.analyze' ? 1 : undefined,
+    audioSeconds: capabilityKey === 'audio.transcribe' ? audioSeconds : undefined,
+    characters: capabilityKey === 'audio.synthesize' ? String(inputData.text ?? '').length : undefined,
+  });
   try {
     await query(
       `INSERT INTO usage_records(
          id, tenant_id, agent_id, user_id, provider_id, connection_id, capability_key,
-         model, task_type, input_tokens, output_tokens, total_tokens, latency_ms, usage_estimated
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+         model, task_type, input_tokens, output_tokens, total_tokens, latency_ms, usage_estimated,
+         cost, cost_currency, price_version, cost_known
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
       [
         newId(),
         tenantId,
@@ -602,13 +645,17 @@ async function recordCapabilityUsage(args: {
         totalTokens,
         Math.max(0, Math.round(args.latencyMs)),
         usage.estimated,
+        costInfo.cost,
+        costInfo.costCurrency,
+        costInfo.priceVersion,
+        costInfo.costKnown,
       ],
     );
   } catch {
     // 用量落库失败不影响已完成的模型调用结果。
   }
+  return costInfo;
 }
-
 function extractUsage(output: unknown): TokenUsage {
   if (output && typeof output === 'object') {
     const u = (output as Record<string, unknown>).usage;
@@ -657,13 +704,33 @@ export async function callCapability<T = unknown>(
     let conn: ConnectionRecord | null = null;
     try {
       conn = await checkCandidate(tenantId, ctx, route, capabilityKey, candidate);
-      const model = normalizeModel(conn, capabilityKey, candidate.model);
+      const constraints = (route.constraints ?? {}) as Record<string, unknown>;
+      const routeParams = candidate.params ?? {};
+      const mergedParams: Record<string, unknown> = {
+        ...(typeof constraints.maxOutputTokens === 'number' ? { maxOutputTokens: constraints.maxOutputTokens } : {}),
+        ...(typeof constraints.temperature === 'number' ? { temperature: constraints.temperature } : {}),
+        ...routeParams,
+      };
+      const explicitParams = parsedInput.data as Record<string, unknown>;
+      const effectiveInput: Record<string, unknown> = {
+        ...explicitParams,
+        ...(typeof mergedParams.maxOutputTokens === 'number' && explicitParams.maxOutputTokens === undefined
+          ? { maxOutputTokens: mergedParams.maxOutputTokens }
+          : {}),
+        ...(typeof mergedParams.temperature === 'number' && explicitParams.temperature === undefined
+          ? { temperature: mergedParams.temperature }
+          : {}),
+      };
+      const candidateModel =
+        candidate.model ??
+        (typeof routeParams.model === 'string' && routeParams.model.trim() ? routeParams.model.trim() : null);
+      const model = normalizeModel(conn, capabilityKey, candidateModel);
       const started = Date.now();
       const rawOutput = await invokeAdapter(
         conn,
         capabilityKey,
         model,
-        parsedInput.data as Record<string, unknown>,
+        effectiveInput,
         timeoutMs,
         ctx.signal,
       );
@@ -686,17 +753,29 @@ export async function callCapability<T = unknown>(
         fallbackUsed: i > 0,
       };
       const usage = extractUsage(output);
+      let costInfo: { cost: number | null; costKnown: boolean; costCurrency: string | null; priceVersion: string | null } = {
+        cost: null,
+        costKnown: false,
+        costCurrency: null,
+        priceVersion: null,
+      };
       if (opts.recordUsage !== false) {
-        await recordCapabilityUsage({
+        costInfo = await recordCapabilityUsage({
           tenantId,
           ctx,
           capabilityKey,
           meta,
+          conn,
           usage,
+          inputData: effectiveInput,
           latencyMs: Date.now() - started,
           inputTokensFallback: estimateTokensFromText(JSON.stringify(parsedInput.data)).valueOf(),
           outputTokensFallback: estimateTokensFromText(JSON.stringify(output)).valueOf(),
         });
+        meta.cost = costInfo.cost;
+        meta.costKnown = costInfo.costKnown;
+        meta.costCurrency = costInfo.costCurrency;
+        meta.priceVersion = costInfo.priceVersion;
       }
       return { output, meta };
     } catch (err) {
@@ -818,17 +897,26 @@ export async function embedText(
 
 /**
  * 聊天流式能力调用：首个 delta 之前允许在可重试错误上回退；一旦输出过 token 不再回退。
- * 流式调用的用量由调用方（recordAssistantMessage）在保存助手消息时记账，避免重复与取消时虚记。
+ * R-02：流式 usage 由网关统一记入 usage_records；断流/取消不伪造 done，也不记虚假用量。
  */
 export async function streamChatCapability(
   tenantId: string,
   ctx: CapabilityCallContext,
-  args: { messages: ChatMessage[]; taskType?: string; signal?: AbortSignal; timeoutMs?: number },
+  args: {
+    messages: ChatMessage[];
+    taskType?: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    maxOutputTokens?: number;
+    temperature?: number;
+  },
 ): Promise<CapabilityStreamHandle> {
   const desc = getCapabilityDescriptor('llm.chat')!;
   const inputParsed = desc.inputZod.safeParse({
     messages: args.messages,
     taskType: args.taskType ?? ctx.taskType,
+    ...(args.maxOutputTokens !== undefined ? { maxOutputTokens: args.maxOutputTokens } : {}),
+    ...(args.temperature !== undefined ? { temperature: args.temperature } : {}),
   });
   if (!inputParsed.success) throw new AppError('CAPABILITY_INPUT_INVALID', '对话输入参数不合法');
   const taskType = args.taskType ?? ctx.taskType ?? 'conversation';
@@ -850,7 +938,20 @@ export async function streamChatCapability(
       let conn: ConnectionRecord | null = null;
       try {
         conn = await checkCandidate(tenantId, ctx, route, 'llm.chat', candidate);
-        const model = normalizeModel(conn, 'llm.chat', candidate.model);
+        const constraints = (route.constraints ?? {}) as Record<string, unknown>;
+        const routeParams = candidate.params ?? {};
+        const candidateModel =
+          candidate.model ??
+          (typeof routeParams.model === 'string' && routeParams.model.trim() ? routeParams.model.trim() : null);
+        const model = normalizeModel(conn, 'llm.chat', candidateModel);
+        const temperature =
+          args.temperature ??
+          (typeof routeParams.temperature === 'number' ? routeParams.temperature : undefined) ??
+          (typeof constraints.temperature === 'number' ? constraints.temperature : undefined);
+        const maxOutputTokens =
+          args.maxOutputTokens ??
+          (typeof routeParams.maxOutputTokens === 'number' ? routeParams.maxOutputTokens : undefined) ??
+          (typeof constraints.maxOutputTokens === 'number' ? constraints.maxOutputTokens : undefined);
         const meta: CapabilityCallMeta = {
           capabilityKey: 'llm.chat',
           connectionId: conn.id,
@@ -866,12 +967,15 @@ export async function streamChatCapability(
         const provider = toResolvedProvider(conn, 'llm.chat', model);
         const llm = getLlm(provider);
         let emittedDelta = false;
+        const startedAt = Date.now();
         try {
           for await (const chunk of llm.streamChat({
             messages: args.messages,
             taskType,
             signal: args.signal,
             timeoutMs,
+            ...(temperature !== undefined ? { temperature } : {}),
+            ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
           })) {
             if (chunk.type === 'error') {
               const err = new AppError(
@@ -887,22 +991,29 @@ export async function streamChatCapability(
             } else if (chunk.type === 'done') {
               const finalMeta = { ...meta, model: model || chunk.model };
               currentMeta = finalMeta;
+              const costInfo = await recordCapabilityUsage({
+                tenantId,
+                ctx,
+                capabilityKey: 'llm.chat',
+                meta: finalMeta,
+                conn,
+                usage: chunk.usage,
+                latencyMs: Date.now() - startedAt,
+                inputData: { messages: args.messages },
+              });
+              finalMeta.cost = costInfo.cost;
+              finalMeta.costKnown = costInfo.costKnown;
+              finalMeta.costCurrency = costInfo.costCurrency;
+              finalMeta.priceVersion = costInfo.priceVersion;
               yield { ...chunk, model: finalMeta.model };
               return;
             }
           }
-          // 流意外结束（无 done/error）：
+          // 流意外结束（无 done/error）：断流不伪造完成与 usage。
           if (!emittedDelta) {
             throw new AppError('PROVIDER_UNAVAILABLE', '模型流式响应意外结束', { retryable: true });
           }
-          const u: TokenUsage = {
-            inputTokens: 1,
-            outputTokens: 1,
-            totalTokens: 2,
-            estimated: true,
-          };
-          yield { type: 'done', usage: u, model, finishReason: 'stop' };
-          return;
+          throw new AppError('PROVIDER_UNAVAILABLE', '模型流式响应意外中断', { retryable: true });
         } catch (streamErr) {
           const appErr =
             streamErr instanceof AppError

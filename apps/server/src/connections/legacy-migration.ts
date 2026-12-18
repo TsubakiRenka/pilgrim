@@ -33,6 +33,19 @@ function connectionConfigForLegacy(row: LegacyProviderRow): Record<string, unkno
     ...base,
     ...(row.chat_model ? { chatModel: row.chat_model } : {}),
     ...(row.embedding_model ? { embeddingModel: row.embedding_model } : {}),
+    ...(row.kind === 'fake' && !base.pricing
+      ? {
+          pricing: {
+            version: 'fake-zero',
+            currency: 'USD',
+            inputPer1k: 0,
+            outputPer1k: 0,
+            perImage: 0,
+            perAudioSecond: 0,
+            perCharacter: 0,
+          },
+        }
+      : {}),
   };
 }
 
@@ -103,7 +116,7 @@ async function ensureFakeConnection(client: pg.PoolClient, tenantId: string): Pr
       id,
       tenantId,
       JSON.stringify(['llm.chat', 'embedding'] satisfies CapabilityKey[]),
-      JSON.stringify({ chatModel: 'fake-deterministic', embeddingModel: 'fake-embedding' }),
+      JSON.stringify({ chatModel: 'fake-deterministic', embeddingModel: 'fake-embedding', pricing: { version: 'fake-zero', currency: 'USD', inputPer1k: 0, outputPer1k: 0, perImage: 0, perAudioSecond: 0, perCharacter: 0 } }),
       JSON.stringify({ processingLocation: 'local_only', allowPrivateNetwork: false }),
     ],
   );
@@ -127,8 +140,8 @@ async function ensureDefaultRoute(
   );
   const existing = await client.query<{ id: string }>(
     `SELECT id FROM capability_routes
-     WHERE tenant_id=$1 AND route_name=$2 AND deleted_at IS NULL LIMIT 1`,
-    [tenantId, routeName],
+     WHERE tenant_id=$1 AND capability_key=$3 AND task_type IS NULL AND route_name=$2 AND deleted_at IS NULL LIMIT 1`,
+    [tenantId, routeName, capabilityKey],
   );
   if (existing.rows[0]) {
     await client.query(
@@ -184,6 +197,8 @@ export async function seedConnectionCenterForTenant(
   client: pg.PoolClient,
   tenantId: string,
 ): Promise<void> {
+  // R-06：租户级 advisory lock 串行化 seed，并在拿到锁后重读 marker，避免并发重复建默认路由。
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`seed-connection-center:${tenantId}`]);
   if (await readMigrationMarker(client, tenantId)) return;
   const prov = await client.query<LegacyProviderRow>(
     `SELECT * FROM provider_configs WHERE tenant_id=$1 ORDER BY created_at`,
