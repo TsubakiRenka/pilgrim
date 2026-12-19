@@ -7,10 +7,9 @@ import { writeAudit } from '../lib/audit.js';
 import { enqueueJob } from '../jobs/queue.js';
 import { safeFetch } from '../lib/safe-http.js';
 import {
+  classifyRobotsFetchStatus,
   COLLECTOR_USER_AGENT,
   isPathAllowedByRobots,
-  robotsStatusDisallowsAll,
-  robotsStatusMeansAllowAll,
 } from './robots.js';
 import { readOwnedMedia } from '../media/media-service.js';
 import { readZipEntries } from '../plugins/zip.js';
@@ -395,9 +394,10 @@ export async function collectSourceForJob(
       const host = targetUrl.hostname.toLowerCase();
       await acquireFetchSlot();
       try {
-        await throttleHost(host);
-        // 来源采集遵守 robots.txt（401/403 全禁；404/410 无规则；其他按规则解析），且保留按 host 限速。
-        let robotsAllowed = true;
+        // 来源采集遵守 robots.txt（fail-closed）：网络失败/超时、401/403/429、5xx 均拒绝采集；
+        // 404/410 视为无规则；2xx 按规则解析。每个网络请求独立限速。
+        let robotsAllowed = false;
+        let robotsReason = 'ROBOTS_UNAVAILABLE';
         try {
           await throttleHost(host);
           const robotsUrl = `${targetUrl.origin}/robots.txt`;
@@ -408,20 +408,30 @@ export async function collectSourceForJob(
             maxRedirects: 2,
             timeoutMs: 8_000,
           });
-          if (robotsStatusDisallowsAll(robotsRes.status)) robotsAllowed = false;
-          else if (!robotsStatusMeansAllowAll(robotsRes.status) && robotsRes.status >= 200 && robotsRes.status < 300) {
+          const decision = classifyRobotsFetchStatus(robotsRes.status);
+          if (decision === 'deny') {
+            robotsAllowed = false;
+            robotsReason = `ROBOTS_STATUS_${robotsRes.status}`;
+          } else if (decision === 'allow_all' || decision === 'unavailable_allow') {
+            robotsAllowed = true;
+          } else if (decision === 'parse') {
             const robotsTxt = await robotsRes.text();
             robotsAllowed = isPathAllowedByRobots(robotsTxt, `${targetUrl.pathname}${targetUrl.search}`, COLLECTOR_USER_AGENT);
+            robotsReason = 'ROBOTS_DISALLOWED';
+          } else {
+            robotsAllowed = false;
           }
         } catch {
-          // robots.txt 网络失败时按“允许”处理，但正文抓取仍受 safeFetch 的 SSRF/大小/超时限制。
-          robotsAllowed = true;
+          // robots.txt 获取失败按禁止处理（fail-closed），不放行未确认合规的采集。
+          robotsAllowed = false;
+          robotsReason = 'ROBOTS_UNAVAILABLE';
         }
         if (!robotsAllowed) {
-          throw new AppError('POLICY_DENIED', 'robots.txt 禁止采集该路径', {
-            details: { reasonCode: 'ROBOTS_DISALLOWED', host },
+          throw new AppError('POLICY_DENIED', 'robots.txt 禁止或无法确认允许采集该路径', {
+            details: { reasonCode: robotsReason, host },
           });
         }
+        await throttleHost(host);
         const res = await safeFetch(payload.url, {
           method: 'GET',
           headers: { 'user-agent': `${COLLECTOR_USER_AGENT}/0.3 (+readonly)`, accept: 'text/html,text/plain;q=0.9' },

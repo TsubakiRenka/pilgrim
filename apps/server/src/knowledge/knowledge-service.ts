@@ -616,13 +616,15 @@ export async function embedKnowledgeForJob(
   let skipped = false;
 
   for (const id of [...new Set(itemIds)]) {
-    if (!embedAgentId) continue;
+    // 任务 payload 缺 agentId（旧队列/手动动作历史任务）时由 knowledge_items.agent_id 回退推导；
+    // actorUserId 仍用于 user 私有域的 owner 校验，无法确认归属时拒绝加载该条目。
     const res = await query(
       `SELECT k.* FROM knowledge_items k
-       WHERE k.id=$1 AND k.tenant_id=$2 AND k.agent_id=$3 AND k.deleted_at IS NULL
+       WHERE k.id=$1 AND k.tenant_id=$2 AND k.deleted_at IS NULL
+         AND ($3::uuid IS NULL OR k.agent_id=$3::uuid)
          AND (k.visibility_scope IN ('public','tenant')
-              OR (k.visibility_scope='agent' AND k.agent_id=$3)
-              OR (k.visibility_scope='user' AND k.owner_user_id=$4::uuid))`,
+              OR (k.visibility_scope='agent' AND ($3::uuid IS NULL OR k.agent_id=$3::uuid))
+              OR (k.visibility_scope='user' AND k.owner_user_id=$4::uuid AND ($3::uuid IS NULL OR k.agent_id=$3::uuid)))`,
       [id, tenantId, embedAgentId, embedViewerId],
     );
     const item = res.rows[0] as Record<string, unknown> | undefined;
@@ -896,6 +898,25 @@ export async function getKnowledgeStats(tenantId: string, agentId: string, userI
   };
 }
 
+export function assertCanMutateKnowledge(
+  item: { owner_user_id?: unknown; user_id?: unknown; visibility_scope?: unknown },
+  userId: string,
+  actorRole?: string | null,
+): void {
+  const owner = item.owner_user_id ?? item.user_id ?? null;
+  if (owner) {
+    if (String(owner) !== userId) {
+      throw new AppError('KNOWLEDGE_NOT_FOUND', '知识项不存在或无权操作');
+    }
+    return;
+  }
+  // 无 owner 的 agent/tenant/public 知识项（如自主探索生成）仅租户 owner 可手动变更；
+  // 路由层同样 ownerOnly，这里在服务层兜底，避免非 owner 用户直接调用绕过。
+  if (actorRole !== 'owner') {
+    throw new AppError('KNOWLEDGE_NOT_FOUND', '知识项不存在或无权操作');
+  }
+}
+
 export async function performKnowledgeAction(
   tenantId: string,
   agentId: string,
@@ -903,6 +924,7 @@ export async function performKnowledgeAction(
   itemId: string,
   input: { action: KnowledgeAction; expectedVersion: number; reason?: string },
   correlationId?: string | null,
+  actorRole?: string | null,
 ) {
   assertNeverValidatedTarget(input.action);
   return withTransaction(async (client) => {
@@ -913,10 +935,8 @@ export async function performKnowledgeAction(
     );
     const item = res.rows[0] as Record<string, unknown> | undefined;
     if (!item) throw new AppError('KNOWLEDGE_NOT_FOUND', '知识项不存在或无权访问');
-    const vis = String(item.visibility_scope);
-    if (vis === 'user' && item.owner_user_id !== userId) {
-      throw new AppError('KNOWLEDGE_NOT_FOUND', '知识项不存在或无权访问');
-    }
+    assertCanMutateKnowledge(item, userId, actorRole);
+    const itemAgentId = String(item.agent_id);
     if (Number(item.version) !== input.expectedVersion) {
       throw new AppError('VERSION_CONFLICT', '知识项已被其他操作更新，请刷新后重试', {
         details: { expectedVersion: input.expectedVersion, currentVersion: item.version },
@@ -936,10 +956,13 @@ export async function performKnowledgeAction(
     } else if (input.action === 'revalidate' || input.action === 'mark_conflict_resolved') {
       const evRes = await client.query<{ evidence_role: string; independence_group: string | null; excerpt_hash: string | null }>(
         `SELECT e.evidence_role, e.independence_group, e.excerpt_hash
-         FROM knowledge_evidence e JOIN external_sources s ON s.id = e.external_source_id
+         FROM knowledge_evidence e JOIN external_sources s ON s.id = e.external_source_id AND s.tenant_id=e.tenant_id
          WHERE e.tenant_id=$1 AND e.knowledge_item_id=$2
-           AND s.deleted_at IS NULL AND s.source_status = 'available'`,
-        [tenantId, itemId],
+           AND s.deleted_at IS NULL AND s.source_status = 'available'
+           AND (s.visibility_scope IN ('public','tenant')
+                OR (s.visibility_scope='agent' AND s.agent_id=$3)
+                OR (s.visibility_scope='user' AND s.owner_user_id=$4::uuid))`,
+        [tenantId, itemId, itemAgentId, userId],
       );
       const result = evaluateValidation(
         evRes.rows.map((r) => ({
@@ -1014,7 +1037,7 @@ export async function performKnowledgeAction(
         jobType: 'knowledge.embed',
         idempotencyKey: `knowledge.embed:revalidate:${itemId}:v${nextVersion}`,
         aggregateId: itemId,
-        payload: { itemIds: [itemId], actorUserId: userId, correlationId: corr },
+        payload: { itemIds: [itemId], agentId: itemAgentId, actorUserId: userId, correlationId: corr },
       });
     }
     return { item: mapItemRow(updated.rows[0] as Record<string, unknown>), publicStatusNotice: 'supported 表示有支持证据，不等于已验证事实' };

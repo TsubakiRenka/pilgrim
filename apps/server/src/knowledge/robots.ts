@@ -93,11 +93,25 @@ export function isPathAllowedByRobots(
   return best ? best.allow : true;
 }
 
-/** 从 robots.txt HTTP 状态判断：401/403 全禁止；404/410 无规则；其余交给内容解析。 */
+/**
+ * 从 robots.txt HTTP 状态判断（RFC 9309 fail-closed 口径）：
+ * 401/403/429 与 5xx 一律按禁止处理（获取被拒/限流/服务器异常）；404/410 视为无规则允许。
+ */
 export function robotsStatusDisallowsAll(status: number): boolean {
-  return status === 401 || status === 403;
+  return status === 401 || status === 403 || status === 429 || status >= 500;
 }
 
 export function robotsStatusMeansAllowAll(status: number): boolean {
   return status === 404 || status === 410;
+}
+
+export type RobotsFetchDecision = 'deny' | 'allow_all' | 'parse' | 'unavailable_allow';
+
+/** 抓取 robots.txt 后的处置（网络异常/超时由调用方按 deny 处理）。 */
+export function classifyRobotsFetchStatus(status: number): RobotsFetchDecision {
+  if (robotsStatusDisallowsAll(status)) return 'deny';
+  if (robotsStatusMeansAllowAll(status)) return 'allow_all';
+  if (status >= 200 && status < 300) return 'parse';
+  if (status >= 400 && status < 500) return 'unavailable_allow';
+  return 'deny';
 }

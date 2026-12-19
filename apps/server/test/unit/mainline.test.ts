@@ -5,7 +5,13 @@ import {
 } from '@companion/contracts';
 import { isKnowledgeVisible } from '../../src/knowledge/retrieval-service.js';
 import { isExplicitLocalPrivateIp } from '../../src/lib/safe-http.js';
-import { isPathAllowedByRobots, robotsStatusDisallowsAll, robotsStatusMeansAllowAll } from '../../src/knowledge/robots.js';
+import {
+  classifyRobotsFetchStatus,
+  isPathAllowedByRobots,
+  robotsStatusDisallowsAll,
+  robotsStatusMeansAllowAll,
+} from '../../src/knowledge/robots.js';
+import { assertCanMutateKnowledge } from '../../src/knowledge/knowledge-service.js';
 
 const baseCreate = {
   capabilityKey: 'op.demo.get',
@@ -95,5 +101,21 @@ describe('主干收尾：可见域与出站安全行为', () => {
     expect(isPathAllowedByRobots('', '/anything')).toBe(true);
     expect(robotsStatusDisallowsAll(403)).toBe(true);
     expect(robotsStatusMeansAllowAll(404)).toBe(true);
+    // P2 fail-closed：5xx / 429 拒绝，404/410 无规则，2xx 解析，网络失败由调用方 deny。
+    expect(classifyRobotsFetchStatus(500)).toBe('deny');
+    expect(classifyRobotsFetchStatus(503)).toBe('deny');
+    expect(classifyRobotsFetchStatus(429)).toBe('deny');
+    expect(classifyRobotsFetchStatus(401)).toBe('deny');
+    expect(classifyRobotsFetchStatus(404)).toBe('allow_all');
+    expect(classifyRobotsFetchStatus(410)).toBe('allow_all');
+    expect(classifyRobotsFetchStatus(200)).toBe('parse');
+    expect(classifyRobotsFetchStatus(400)).toBe('unavailable_allow');
+  });
+
+  it('知识手动动作权限：owner 与他人/无 owner 场景明确判定', () => {
+    expect(() => assertCanMutateKnowledge({ owner_user_id: 'u1', user_id: 'u1' }, 'u1', 'member')).not.toThrow();
+    expect(() => assertCanMutateKnowledge({ owner_user_id: 'u2', user_id: 'u2' }, 'u1', 'owner')).toThrow();
+    expect(() => assertCanMutateKnowledge({ owner_user_id: null, user_id: null }, 'u1', 'member')).toThrow();
+    expect(() => assertCanMutateKnowledge({ owner_user_id: null, user_id: null }, 'u1', 'owner')).not.toThrow();
   });
 });

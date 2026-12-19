@@ -100,7 +100,7 @@
 - 契约：`packages/contracts/src/{capabilities,channels,common,index,knowledge,operations,...}.ts`。
 - 服务端：`apps/server/src/{capabilities,channels,knowledge,operations,autonomy,perception,ops,policy,actions,plugins,privacy,domain,jobs,http,lib,...}` 对应实现；`http/routes-{knowledge,operations,channels,feedback,autonomy}.ts`。
 - 前端：`apps/web/src/pages/{KnowledgeBase,Channels,OperationCapabilities,Growth,SystemHub,...}.tsx`；`components/Layout.tsx`；`App.tsx`；`pages/{Chat,ModelCapabilities,System}.tsx`；`public/{manifest.webmanifest,sw.js,icon.svg}`。
-- 插件：`plugins/sdk/index.js`；`plugins/first-party/qq-onebot/`、`web-expression/`、`fake-device/`（含 dist 强制入库）；既有 vision/audio/voice-output。
+- 插件：`plugins/sdk/index.js`；`plugins/experimental/qq-onebot/`、`web-expression/`、`fake-device/`（含 dist 强制入库）；既有 vision/audio/voice-output。
 - 脚本/部署：`scripts/{data-migrate.mjs,verify-data-migrations.sql,backup.sh,restore.sh,restore-drill.sh,replay.mjs,verify.sh}`、`scripts/fixtures/replay-v03.json`；`deploy/{Dockerfile,Caddyfile,Caddyfile.https.example,compose.yaml,...}`；`.github/workflows/ci.yml`。
 - 测试：`apps/server/test/unit/{m72,m73,m74,m75,m76,...}.test.ts`（共 16 files / 178 tests）。
 - 文档：`docs/progress/{V03_COMPAT,V03_KNOWLEDGE,V03_AUTONOMY,P6-vision,V03_MIGRATIONS,V03_FINAL_REPORT,BACKLOG}.md`；`docs/architecture/{V03_DECISIONS,v03-knowledge-engine}.md`；`docs/plugins/expression-device.md`；`README.md`。
@@ -190,3 +190,12 @@
 - **主干（需真实 DB+Fake Provider 证据才算 PASS）**：K-01~K-08、K-10~K-12 当前仅规则/单测/静态部分验证，真实 DB 集成未跑；K-09 私聊过滤已改为 private+owner（群聊需显式 group 作用域），SQL 静态/单测覆盖，真实 DB 未验证。
 - **OUT-OF-SCOPE（随 QQ/渠道延后）**：K-09 中依赖渠道群聊接入/投递的验收，以及 QQ OneBot 反向 WS/媒体/群聊过滤等全部渠道项。
 - 任何未跑项在矩阵中只写“未验证/部分验证”，不得标 PASS。
+
+
+### 12.6 复核补丁（P1/P2，第二轮）
+- **P1 embed 任务**：`performKnowledgeAction` 入队 payload 增加 `agentId`；`embedKnowledgeForJob` 在 payload 缺 `agentId`（旧队列/手动动作历史任务）时按 `knowledge_items` 查询 fallback，不再直接跳过，同时保留 user 私有域 owner ACL。新增任务级行为测试 `embed-job.test.ts`（缺 agentId 回退、非 owner 跳过、显式 agent 过滤、revalidate 证据 ACL 与入队 payload agentId）。
+- **P1 手动动作 ACL**：`performKnowledgeAction` 证据查询增加来源可见域/owner 过滤；新增 `assertCanMutateKnowledge`：有 owner 时仅 owner 本人可操作；无 owner 的 agent/tenant/public 项仅租户 owner 角色可操作，路由传入 `auth.role` 并在服务层兜底。
+- **P2 robots fail-closed**：robots.txt 获取异常/超时、401/403/429/5xx 一律拒绝采集（`ROBOTS_UNAVAILABLE`/`ROBOTS_STATUS_*`），404/410 视为无规则，2xx 按规则解析；`throttleHost` 每请求调用一次（robots 与正文各一次），不再连续重复调用。`web.fetch_readonly` 不检查 robots 仍作为已登记遗留项。
+- **P2 测试/集成**：`run-integration.mjs` 在 0024–0029 schema 块增加多用户私密来源/知识 ACL、其他用户手动动作拒绝、归属成员验证成功、revalidate 后 `knowledge.embed` 任务 payload `agentId` 的真实 DB 场景（待隔离库执行）；修正文档中的旧 QQ 插件路径。
+- **本轮本地验证**：`npm run build` 通过；`npm test` 19 文件 / 196 项通过；`npm run replay` 5/5 无失败；`node --check scripts/run-integration.mjs` 通过。真实 DB 集成/Docker/E2E 仍未执行（环境缺失，保持未验证）。
+

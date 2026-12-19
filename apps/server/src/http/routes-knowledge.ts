@@ -108,6 +108,7 @@ export default async function knowledgeRoutes(app: FastifyInstance): Promise<voi
       id,
       body,
       req.correlationId ?? null,
+      auth.role ?? null,
     );
   });
 }

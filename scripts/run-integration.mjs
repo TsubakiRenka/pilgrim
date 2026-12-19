@@ -20,7 +20,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -1727,6 +1727,100 @@ async function main() {
       assert(fk.rowCount === 1, '缺少 messages.source_plugin_instance_id 外键');
       const uq = await migClient.query(`SELECT 1 FROM pg_indexes WHERE tablename='messages' AND indexname='messages_channel_external_uq'`);
       assert(uq.rowCount === 1, '缺少 messages_channel_external_uq 唯一索引');
+
+      // 多用户知识 ACL / 隐藏来源 / 重新验证入队 agentId 的隔离库集成场景。
+      const base = (await migClient.query(
+        `SELECT u.tenant_id, u.id AS user_id, a.id AS agent_id
+         FROM users u JOIN agents a ON a.tenant_id=u.tenant_id
+         WHERE u.role='owner' ORDER BY u.created_at, a.created_at LIMIT 1`,
+      )).rows[0];
+      assert(base, '知识 ACL 集成：缺少租户 owner 用户与伙伴');
+      const memberId = randomUUID();
+      const sourceId = randomUUID();
+      const itemId = randomUUID();
+      const evidenceId = randomUUID();
+      await migClient.query(
+        `INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!acl-test','member')`,
+        [memberId, base.tenant_id, `acl_member_${memberId.slice(0, 8)}`],
+      );
+      await migClient.query(
+        `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, canonical_url, title, visibility_scope, source_status)
+         VALUES ($1,$2,$3,$4,'user','web','https://example.invalid/private-acl','私密来源','user','available')`,
+        [sourceId, base.tenant_id, base.agent_id, memberId],
+      );
+      await migClient.query(
+        `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, knowledge_type, statement, epistemic_status, visibility_scope, dedupe_key)
+         VALUES ($1,$2,$3,$4,$4,'fact','仅成员可见的知识陈述','candidate','user','acl-integration-test')`,
+        [itemId, base.tenant_id, base.agent_id, memberId],
+      );
+      await migClient.query(
+        `INSERT INTO knowledge_evidence(id, tenant_id, knowledge_item_id, external_source_id, evidence_role, excerpt_hash, independence_group)
+         VALUES ($1,$2,$3,$4,'supports','acl-hash-1','acl-group-1')`,
+        [evidenceId, base.tenant_id, itemId, sourceId],
+      );
+      process.env.APP_MASTER_KEY = process.env.APP_MASTER_KEY || sharedEnv.APP_MASTER_KEY;
+      process.env.NODE_ENV = process.env.NODE_ENV || 'test';
+      const ks = await import(pathToFileURL(join(root, 'apps/server/dist/knowledge/knowledge-service.js')).href);
+      const poolMod = await import(pathToFileURL(join(root, 'apps/server/dist/db/pool.js')).href);
+      try {
+        // 1) 其他用户（即使是租户 owner）不能验证成员私密知识，也不能统计到该隐藏来源证据。
+        const hiddenValidate = await ks.validateKnowledgeForJob(base.tenant_id, {
+          itemIds: [itemId],
+          agentId: base.agent_id,
+          actorUserId: base.user_id,
+          correlationId: null,
+        });
+        assert(hiddenValidate.validated === 0, `隐藏私有知识不应被其他用户验证：${JSON.stringify(hiddenValidate)}`);
+        // 2) 手动动作明确权限：非 owner 角色/非归属用户均拒绝。
+        let denied = false;
+        try {
+          await ks.performKnowledgeAction(
+            base.tenant_id,
+            base.agent_id,
+            base.user_id,
+            itemId,
+            { action: 'revalidate', expectedVersion: 1 },
+            null,
+            'owner',
+          );
+        } catch (err) {
+          denied = err && err.code === 'KNOWLEDGE_NOT_FOUND';
+        }
+        assert(denied, '其他用户不应能对成员私有知识执行手动动作');
+        // 3) 归属成员可验证；单支持证据 => supported。
+        const ownValidate = await ks.validateKnowledgeForJob(base.tenant_id, {
+          itemIds: [itemId],
+          agentId: base.agent_id,
+          actorUserId: memberId,
+          correlationId: null,
+        });
+        assert(ownValidate.validated === 1 && ownValidate.changed === 1, `归属成员验证应成功：${JSON.stringify(ownValidate)}`);
+        // 4) 成员 revalidate 通过，且 knowledge.embed 任务 payload 必须携带 agentId。
+        const acted = await ks.performKnowledgeAction(
+          base.tenant_id,
+          base.agent_id,
+          memberId,
+          itemId,
+          { action: 'revalidate', expectedVersion: 2 },
+          null,
+          'member',
+        );
+        assert(acted.item.version === 3, `revalidate 后版本应为 3，实际 ${acted.item.version}`);
+        const jobRow = (await migClient.query(
+          `SELECT payload FROM jobs WHERE tenant_id=$1 AND aggregate_id=$2 AND job_type='knowledge.embed' ORDER BY created_at DESC LIMIT 1`,
+          [base.tenant_id, itemId],
+        )).rows[0];
+        assert(jobRow?.payload?.agentId === base.agent_id, `knowledge.embed 入队 payload 缺少/错误 agentId：${JSON.stringify(jobRow?.payload)}`);
+      } finally {
+        await poolMod.closePool();
+        await migClient.query(`DELETE FROM jobs WHERE tenant_id=$1 AND aggregate_id=$2`, [base.tenant_id, itemId]);
+        await migClient.query(`DELETE FROM knowledge_embeddings WHERE knowledge_item_id=$1`, [itemId]);
+        await migClient.query(`DELETE FROM knowledge_evidence WHERE knowledge_item_id=$1`, [itemId]);
+        await migClient.query(`DELETE FROM knowledge_relations WHERE from_knowledge_id=$1 OR to_knowledge_id=$1`, [itemId]);
+        await migClient.query(`DELETE FROM knowledge_items WHERE id=$1`, [itemId]);
+        await migClient.query(`DELETE FROM external_sources WHERE id=$1`, [sourceId]);
+        await migClient.query(`DELETE FROM users WHERE id=$1`, [memberId]);
+      }
     } finally {
       await migClient.end();
     }

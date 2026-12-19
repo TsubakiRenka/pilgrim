@@ -14,7 +14,7 @@
 | BL-08 | **备份/恢复/保留期未演练**：`backup.sh`/`restore.sh`/`restore-drill.sh` 未真实执行；Retention dry-run/apply 未在真实库验证（外键/派生数据风险，特别是 messages/audit 删除）；导出磁盘文件清理需与 retention 联动 | `scripts/{backup,restore,restore-drill}.sh`、`ops/retention-service.ts` | 恢复能力与保留期策略未验证；不可直接用于生产 | lead 在隔离环境演练并确认默认天数 |
 | BL-09 | **K-01~K-12 多项端到端未验证**（详见 `V03_FINAL_REPORT.md` 第 5 节）：缺 30 天成长场景 FakeClock+Fake Provider 回放以及真实 DB 集成（知识链、群聊隔离、删除传播、Provider 切换连续性等） | K 验收矩阵/回放脚本 | 不能声明 v0.3 发布门通过 | lead 复核 + 后续集成/回放补强 |
 | BL-10 | R2+ 动态操作能力未接 ActionGateway 确认执行（当前网关一律 `POLICY_DENIED`）；R1 直调未建 Action 记录 | `operations/operation-service.ts`、`actions/gateway.ts` | 操作能力仅 R0/R1 可直调，R2+ 功能未闭环 | 后续迭代（需 lead 决策安全边界） |
-| BL-11 | 渠道限制：QQ OneBot 未 fake 网关/真机端到端；无群聊 @/命令过滤、心跳/重连/分片/CQ 码解析；出站仅文本；投递策略未落 action_requests/action_results | `plugins/first-party/qq-onebot/`、`channels/channel-service.ts` | 真实渠道可用性与验收 K-09 不足 | 后续阶段/lead 决策 |
+| BL-11 | 渠道限制：QQ OneBot 未 fake 网关/真机端到端；无群聊 @/命令过滤、心跳/重连/分片/CQ 码解析；出站仅文本；投递策略未落 action_requests/action_results | `plugins/experimental/qq-onebot/`、`channels/channel-service.ts` | 真实渠道可用性与验收 K-09 不足 | 后续阶段/lead 决策 |
 | BL-12 | 消息反馈未显式映射 goal/reflection；注意力仅生成 interest 提案；`world_entries` 无独立审批 UI（现有 world_state 提案走 `/proposals`）；`expression.play` 用服务端内置执行器而非子进程插件；`fake-device` 未运行 | `domain/message-feedback-service.ts`、`autonomy/`、`policy/engine.ts` | 功能覆盖与插件化不完全 | 后续迭代 |
 | BL-13 | 产品壳未做浏览器自动化 E2E/PWA 安装/375px/axe；D-19 旧路由仍保留直达；`deploy/Caddyfile.https.example` 未实跑；0027 文件名/合并范围与权威表建议不同待确认；0028 为全注释草稿未执行 | `apps/web/`、`deploy/`、`0027_ops_vision.sql`、`0028_contract_draft.sql` | 产品体验/部署未验证；契约迁移待 lead 决策 | lead 复核 |
 ## 复核门禁轮次更新（本轮）
@@ -33,3 +33,4 @@
 | 真实 PG16+pgvector 空库/升级/幂等迁移与集成 | 未验证（本机/云主机无 PG/Docker）；待隔离库执行 |
 | 备份恢复演练、Docker 构建、浏览器 E2E、CI 实跑 | 未验证（缺 pg_dump/restore/Docker/Playwright） |
 | R2+ 动态行动、第三方插件沙箱 token | 本轮未实现/延后，文档与验收矩阵明确标注 |
+
