@@ -52,7 +52,8 @@ export default async function capabilityRoutes(app: FastifyInstance): Promise<vo
       const auth = req.auth!;
       requireOwner(req);
       const { key } = req.params as { key: string };
-      if (!(capabilityKeys as readonly string[]).includes(key) || !getCapabilityDescriptor(key)) {
+      const isOp = /^op\.[a-z0-9][a-z0-9_.-]{0,115}$/.test(key);
+      if (!isOp && (!(capabilityKeys as readonly string[]).includes(key) || !getCapabilityDescriptor(key))) {
         throw new AppError('CAPABILITY_NOT_FOUND', `未知能力：${key}`);
       }
       const body = (req.body ?? {}) as { input?: unknown; taskType?: string };

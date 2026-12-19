@@ -17,6 +17,7 @@ import { getCapabilityDescriptor, estimateTokensFromText, type TokenUsage } from
 import { getLlm, type ChatMessage, type StreamChunk } from '../llm/gateway.js';
 import type { ResolvedProvider } from '../settings/provider-service.js';
 import { getCapabilityRouteRow, type CapabilityRouteRecord } from '../capability-routes/route-service.js';
+import { callOperationCapability } from '../operations/operation-service.js';
 
 export interface CapabilityCallContext {
   agentId?: string | null;
@@ -701,6 +702,21 @@ export async function callCapability<T = unknown>(
   input: unknown,
   opts: { recordUsage?: boolean } = {},
 ): Promise<CapabilityCallResult<T>> {
+  if (capabilityKey.startsWith('op.')) {
+    const res = await callOperationCapability(tenantId, ctx, capabilityKey, input, { routeId: ctx.routeId });
+    return {
+      output: res.output as T,
+      meta: {
+        ...res.meta,
+        connectionId: res.meta.connectionId,
+        connectionKey: res.meta.connectionKey,
+        model: res.meta.model,
+        latencyMs: res.meta.latencyMs,
+        finishReason: 'stop',
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimated: true },
+      },
+    } as unknown as CapabilityCallResult<T>;
+  }
   const desc = getCapabilityDescriptor(capabilityKey);
   if (!desc) throw new AppError('CAPABILITY_NOT_FOUND', `未知能力：${capabilityKey}`);
   const parsedInput = desc.inputZod.safeParse(input);

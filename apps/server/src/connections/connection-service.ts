@@ -11,6 +11,7 @@ import { appendEvent } from '../events/outbox.js';
 import {
   capabilityKeys,
   adapterCapabilities as contractAdapterCapabilities,
+  adapterSupportsCapabilityContract,
   connectionPricingSchema,
   type CapabilityKey,
   type ConnectionPricing,
@@ -20,15 +21,15 @@ import {
   type UpdateConnectionRequest,
 } from '@companion/contracts';
 
-export type CapabilityAdapterId = 'fake' | 'openai_compatible' | 'http_operation';
+export type CapabilityAdapterId = 'fake' | 'openai_compatible' | 'http_operation' | 'platform_credential';
 
-/** adapter 支持的能力白名单；fake 支持全部 5 个首版能力用于离线验证。 */
-export const ADAPTER_CAPABILITIES: Record<string, CapabilityKey[]> = Object.fromEntries(
-  Object.entries(contractAdapterCapabilities).map(([k, v]) => [k, [...v] as CapabilityKey[]]),
+/** adapter 支持的能力白名单；扩展命名空间（op. 与 channel. 前缀）由契约函数统一判定。 */
+export const ADAPTER_CAPABILITIES: Record<string, string[]> = Object.fromEntries(
+  Object.entries(contractAdapterCapabilities).map(([k, v]) => [k, [...v] as string[]]),
 );
 
 export function adapterSupportsCapability(adapter: string, capabilityKey: string): boolean {
-  return (ADAPTER_CAPABILITIES[adapter] ?? []).includes(capabilityKey as CapabilityKey);
+  return adapterSupportsCapabilityContract(adapter, capabilityKey);
 }
 
 export interface ConnectionRecord {
@@ -44,7 +45,7 @@ export interface ConnectionRecord {
   secret_encrypted: string | null;
   secret_hint: string | null;
   secret_bound_base_url: string | null;
-  declared_capabilities: CapabilityKey[];
+  declared_capabilities: string[];
   config: Record<string, unknown>;
   data_policy: Record<string, unknown>;
   enabled: boolean;
@@ -64,13 +65,16 @@ function secretAad(tenantId: string, connectionKey: string, baseUrl: string | nu
   return `${tenantId}:${connectionKey}:${baseUrl ?? ''}`;
 }
 
-function normalizeCapabilities(raw: unknown): CapabilityKey[] {
+function normalizeCapabilities(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const set = new Set<string>();
   for (const item of raw) {
-    if (typeof item === 'string' && (capabilityKeys as readonly string[]).includes(item)) set.add(item);
+    if (typeof item !== 'string') continue;
+    if ((capabilityKeys as readonly string[]).includes(item) || /^(op|tool|channel)\.[a-z0-9][a-z0-9_.-]{0,119}$/.test(item)) {
+      set.add(item);
+    }
   }
-  return [...set] as CapabilityKey[];
+  return [...set];
 }
 
 /** 连接视图绝不返回密文/明文密钥，仅返回 hasSecret 与不可逆掩码提示。 */
@@ -201,13 +205,12 @@ function normalizeDataPolicy(
   return out;
 }
 
-function assertAdapterAndCapabilities(adapter: string, declared: CapabilityKey[]): void {
+function assertAdapterAndCapabilities(adapter: string, declared: string[]): void {
   if (!(adapter in ADAPTER_CAPABILITIES)) {
     throw AppError.validation(`不支持的连接适配器：${adapter}`);
   }
-  const supported = new Set<string>(ADAPTER_CAPABILITIES[adapter] ?? []);
   for (const cap of declared) {
-    if (!supported.has(cap)) {
+    if (!adapterSupportsCapability(adapter, cap)) {
       throw AppError.validation(`适配器 ${adapter} 不支持能力 ${cap}`);
     }
   }
@@ -582,7 +585,7 @@ export function buildConnectionAuthRequest(
 export async function testConnection(
   tenantId: string,
   id: string,
-  input: { capabilityKey?: CapabilityKey; model?: string },
+  input: { capabilityKey?: string; model?: string },
   actor?: { userId: string; correlationId?: string },
 ): Promise<ConnectionTestResultDTO> {
   const row = await mustGetConnection(tenantId, id);

@@ -81,11 +81,27 @@ export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
     parameters: fetchArgsSchema,
     execute: async (args, ctx) => {
       const cfg = getConfig();
-      return safeFetchText(String(args.url), {
+      const data = await safeFetchText(String(args.url), {
         timeoutMs: cfg.WEB_FETCH_TIMEOUT_MS,
         maxBytes: cfg.WEB_FETCH_MAX_BYTES,
         audit: ctx,
       });
+      // Phase 5c：只读抓取接入来源/观察/事件与知识抽取（失败不影响已完成的只读结果）。
+      try {
+        const { recordReadonlyFetch } = await import('../autonomy/autonomy-service.js');
+        await recordReadonlyFetch(
+          {
+            tenantId: ctx?.tenantId ?? '',
+            agentId: ctx?.agentId ?? '',
+            userId: ctx?.userId ?? '',
+            correlationId: ctx?.correlationId ?? null,
+          },
+          data,
+        );
+      } catch {
+        /* 记录来源失败不否定本次安全只读抓取，审计/日志不泄露正文 */
+      }
+      return data;
     },
   },
   'communication.voice': {

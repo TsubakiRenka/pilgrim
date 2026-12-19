@@ -1,0 +1,654 @@
+import type pg from 'pg';
+import {
+  channelInputEnvelopeSchema,
+  channelDeliveryResultSchema,
+  type ChannelDeliveryResult,
+} from '@companion/contracts';
+import { getPool, query, withTransaction } from '../db/pool.js';
+import { newId, isUuid } from '../lib/ids.js';
+import { AppError } from '../lib/errors.js';
+import { writeAudit } from '../lib/audit.js';
+import { appendEvent } from '../events/outbox.js';
+import { enqueueJob } from '../jobs/queue.js';
+import { ensureCanonicalConversationInTx, recordAssistantMessage } from '../domain/chat-service.js';
+import { buildConversationContext } from '../context/builder.js';
+import { completeChat } from '../capabilities/gateway.js';
+import { deliverViaPluginInstance } from '../plugins/manager.js';
+
+interface PluginInstanceLite {
+  id: string;
+  instance_key: string;
+  enabled: boolean;
+  platform_binding: Record<string, unknown>;
+}
+
+async function getInstanceLite(tenantId: string, pluginInstanceId: string): Promise<PluginInstanceLite> {
+  const { rows } = await query<PluginInstanceLite>(
+    `SELECT id, instance_key, enabled, platform_binding
+     FROM plugin_instances WHERE id=$1 AND tenant_id=$2`,
+    [pluginInstanceId, tenantId],
+  );
+  if (!rows[0]) throw new AppError('PLUGIN_NOT_FOUND', '渠道插件实例不存在');
+  return rows[0];
+}
+
+async function resolveChannelBinding(
+  tenantId: string,
+  pluginInstanceId: string,
+  channel: string,
+  instanceKey: string,
+): Promise<{ bindingId: string; agentId: string; channelKey: string; pluginInstanceId: string }> {
+  const candidates = [`${channel}:${instanceKey}`, channel];
+  const { rows } = await query<{
+    id: string;
+    agent_id: string;
+    channel_key: string;
+    plugin_instance_id: string | null;
+    enabled: boolean;
+  }>(
+    `SELECT id, agent_id, channel_key, plugin_instance_id, enabled
+     FROM channel_agent_bindings
+     WHERE tenant_id=$1 AND enabled=true
+       AND (plugin_instance_id=$2 OR (plugin_instance_id IS NULL AND channel_key = ANY($3::text[])))
+     ORDER BY (plugin_instance_id=$2) DESC NULLS LAST
+     LIMIT 1`,
+    [tenantId, pluginInstanceId, candidates],
+  );
+  const binding = rows[0];
+  if (!binding) throw new AppError('CHANNEL_NOT_FOUND', '该渠道尚未绑定伙伴（channel_agent_bindings）');
+  // 旧绑定没有 plugin_instance_id 时补全，确保投递路由明确到实例。
+  if (!binding.plugin_instance_id) {
+    await query(
+      `UPDATE channel_agent_bindings SET plugin_instance_id=$3, updated_at=now() WHERE id=$1 AND tenant_id=$2 AND plugin_instance_id IS NULL`,
+      [binding.id, tenantId, pluginInstanceId],
+    );
+  }
+  return { bindingId: binding.id, agentId: binding.agent_id, channelKey: binding.channel_key, pluginInstanceId };
+}
+
+export interface IngestResult {
+  accepted: boolean;
+  duplicate: boolean;
+  messageId: string;
+  conversationId: string;
+  enqueued?: boolean;
+}
+
+/** 宿主 RPC ingest 入口：只接受受信任 input_channel 信封，写入 canonical 会话并排队回复。 */
+export async function ingestChannelEnvelope(
+  tenantId: string,
+  pluginInstanceId: string,
+  manifest: { id: string; kind: string; provides?: Record<string, unknown> },
+  rawParams: unknown,
+): Promise<IngestResult> {
+  if (manifest.kind !== 'input_channel') {
+    throw new AppError('POLICY_DENIED', '只有 input_channel 插件可以提交渠道消息');
+  }
+  const env = channelInputEnvelopeSchema.parse(rawParams);
+  const channel = String(manifest.provides?.channel ?? env.channel);
+  if (env.channel !== channel) throw AppError.validation('信封 channel 与插件声明不一致');
+  const inst = await getInstanceLite(tenantId, pluginInstanceId);
+  if (!inst.enabled) throw new AppError('CHANNEL_NOT_FOUND', '渠道插件实例已停用');
+  const binding = await resolveChannelBinding(tenantId, pluginInstanceId, channel, inst.instance_key);
+
+  const identity = await query<{ user_id: string }>(
+    `SELECT user_id FROM channel_identity_bindings
+     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND external_user_id=$3`,
+    [tenantId, pluginInstanceId, env.externalUserId],
+  );
+  if (!identity.rows[0]) {
+    await writeAudit(getPool(), {
+      tenantId,
+      actorType: 'system',
+      actorId: `channel:${channel}`,
+      action: 'channel.ingest.rejected',
+      targetType: 'channel_identity',
+      targetId: env.externalUserId.slice(0, 120),
+      outcome: 'denied',
+      reasonCode: 'CHANNEL_USER_UNBOUND',
+      metadata: { channel, pluginInstanceId, group: env.conversationType === 'group' },
+    }).catch(() => undefined);
+    throw new AppError('CHANNEL_USER_UNBOUND', '外部渠道用户尚未绑定本地用户，消息已拒绝');
+  }
+  const userId = identity.rows[0].user_id;
+  // 群聊默认只接受已绑定用户（上面已强制要求 identity 绑定）；其它陌生人直接拒绝并记安全审计。
+  const isGroup = env.conversationType === 'group';
+  const visibilityScope = isGroup ? 'group' : 'private';
+  const groupId = isGroup ? env.externalConversationId : null;
+  const threadId = env.externalThreadId || env.externalConversationId;
+
+  const mediaCheck = await Promise.all(
+    env.media.map(async (m) => {
+      const r = await query(
+        `SELECT id FROM media_objects WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND deleted_at IS NULL`,
+        [m.mediaId, tenantId, binding.agentId],
+      );
+      if (!r.rows[0]) throw new AppError('MEDIA_NOT_FOUND', `渠道附件 ${m.mediaId} 不存在或不属于当前伙伴`);
+      return m;
+    }),
+  );
+
+  const result = await withTransaction(async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+      `${tenantId}:channel:${pluginInstanceId}:${env.externalMessageId}`,
+    ]);
+    const prior = await client.query<{ id: string; conversation_id: string }>(
+      `SELECT id, conversation_id FROM messages
+       WHERE tenant_id=$1 AND source_channel=$2 AND external_message_id=$3 LIMIT 1`,
+      [tenantId, channel, env.externalMessageId],
+    );
+    if (prior.rows[0]) {
+      // 重复投递：仅补写外部投递映射，不重复建消息/入队。
+      return {
+        accepted: false,
+        duplicate: true,
+        messageId: prior.rows[0].id,
+        conversationId: prior.rows[0].conversation_id,
+      } satisfies IngestResult;
+    }
+
+    const conv = await ensureCanonicalConversationInTx(client, tenantId, binding.agentId, userId, `${channel} 渠道会话`);
+    const conversationId = String((conv as Record<string, unknown>).id);
+    const messageId = newId();
+
+    await client.query(
+      `INSERT INTO external_conversation_refs(
+         id, tenant_id, agent_id, user_id, plugin_instance_id, external_conversation_id, conversation_id, last_seen_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,now())
+       ON CONFLICT (tenant_id, plugin_instance_id, external_conversation_id)
+       DO UPDATE SET conversation_id=EXCLUDED.conversation_id, last_seen_at=now(), updated_at=now()`,
+      [newId(), tenantId, binding.agentId, userId, pluginInstanceId, env.externalConversationId, conversationId],
+    );
+
+    const text = env.text.trim();
+    await client.query(
+      `INSERT INTO messages(
+         id, tenant_id, conversation_id, role, content, meta,
+         visibility_scope, owner_user_id, group_id, audience_user_ids, external_thread_id,
+         source_channel, source_plugin_instance_id, external_message_id
+       ) VALUES ($1,$2,$3,'user',$4,$5::jsonb,$6,$7,$8,$9::jsonb,$10,$11,$12,$13)`,
+      [
+        messageId,
+        tenantId,
+        conversationId,
+        text,
+        JSON.stringify({
+          channel,
+          accountKey: env.accountKey ?? inst.instance_key,
+          externalEventId: env.externalEventId,
+          externalConversationId: env.externalConversationId,
+          conversationType: env.conversationType,
+          externalUserId: env.externalUserId,
+          externalThreadId: threadId,
+          untrusted: true,
+          media: mediaCheck,
+        }),
+        visibilityScope,
+        userId,
+        groupId,
+        JSON.stringify([userId]),
+        threadId,
+        channel,
+        pluginInstanceId,
+        env.externalMessageId,
+      ],
+    );
+
+    await client.query(
+      `INSERT INTO observations(
+         id, tenant_id, agent_id, user_id, session_id, modality, observation_type, content,
+         provenance_type, source_ref, provenance_source, provenance_processing, epistemic_status,
+         visibility_scope, group_id, privacy_scope, sensitivity
+       ) VALUES ($1,$2,$3,$4,$5,'text','channel_message',$6::jsonb,'direct_observation',$7,
+                 'user_input',$8::jsonb,'asserted',$9,$10,'agent_local','personal')`,
+      [
+        newId(),
+        tenantId,
+        binding.agentId,
+        userId,
+        conversationId,
+        JSON.stringify({ text, channel, externalConversationId: env.externalConversationId, untrusted: true, sourceChannel: channel }),
+        `channel:${channel}:${env.externalMessageId}`,
+        JSON.stringify(['parsed']),
+        visibilityScope,
+        groupId,
+      ],
+    );
+    for (const m of mediaCheck) {
+      await client.query(
+        `INSERT INTO observations(
+           id, tenant_id, agent_id, user_id, session_id, modality, observation_type, content,
+           provenance_type, source_ref, provenance_source, provenance_processing, epistemic_status,
+           visibility_scope, group_id, privacy_scope, sensitivity
+         ) VALUES ($1,$2,$3,$4,$5,$6,'channel_media',$7::jsonb,'direct_observation',$8,
+                   'user_input',$9::jsonb,'asserted',$10,$11,'agent_local','personal')`,
+        [
+          newId(),
+          tenantId,
+          binding.agentId,
+          userId,
+          conversationId,
+          m.kind === 'audio' ? 'audio' : 'image',
+          JSON.stringify({ mediaId: m.mediaId, mimeType: m.mimeType, filename: m.filename ?? null, untrusted: true, channel }),
+          `channel:${channel}:${env.externalMessageId}:${m.mediaId}`,
+          JSON.stringify(['parsed']),
+          visibilityScope,
+          groupId,
+        ],
+      );
+    }
+
+    await client.query(`UPDATE conversations SET updated_at=now() WHERE id=$1`, [conversationId]);
+    await appendEvent(client, {
+      tenantId,
+      agentId: binding.agentId,
+      userId,
+      sessionId: conversationId,
+      correlationId: null,
+      eventType: 'channel.message_ingested',
+      aggregateType: 'message',
+      aggregateId: messageId,
+      aggregateVersion: 1,
+      idempotencyKey: `channel-ingest:${pluginInstanceId}:${env.externalMessageId}`,
+      payload: {
+        channel,
+        externalConversationId: env.externalConversationId,
+        conversationType: env.conversationType,
+        visibilityScope,
+      },
+    });
+    const job = await enqueueJob(client, {
+      tenantId,
+      jobType: 'channel.reply',
+      idempotencyKey: `channel-reply:${messageId}`,
+      payload: {
+        tenantId,
+        messageId,
+        conversationId,
+        agentId: binding.agentId,
+        userId,
+        pluginInstanceId,
+        channel,
+        externalConversationId: env.externalConversationId,
+        conversationType: env.conversationType,
+        visibilityScope,
+        correlationId: null,
+      },
+      aggregateId: messageId,
+    });
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'system',
+      actorId: `channel:${channel}`,
+      action: 'channel.message_ingested',
+      targetType: 'message',
+      targetId: messageId,
+      outcome: 'success',
+      metadata: { channel, visibilityScope, group: isGroup, pluginInstanceId },
+    });
+    return {
+      accepted: true,
+      duplicate: false,
+      messageId,
+      conversationId,
+      enqueued: job === true,
+    } satisfies IngestResult;
+  });
+  return result;
+}
+
+/** 回复/投递策略：绑定+用户绑定+渠道启用+插件受信任才放行；返回 allow_with_constraints 或 deny。 */
+export async function evaluateChannelDeliveryPolicy(
+  tenantId: string,
+  input: { pluginInstanceId: string; agentId: string; userId: string; externalConversationId: string },
+): Promise<{ decision: 'allow_with_constraints' | 'deny'; reasons: string[]; constraints?: Record<string, unknown> }> {
+  const reasons: string[] = [];
+  const inst = await query(
+    `SELECT i.id, i.enabled, i.platform_binding, pi.trust_level, pi.manifest
+     FROM plugin_instances i
+     JOIN plugin_installations pi ON pi.id=i.installation_id AND pi.tenant_id=i.tenant_id
+     WHERE i.id=$1 AND i.tenant_id=$2`,
+    [input.pluginInstanceId, tenantId],
+  );
+  const row = inst.rows[0] as Record<string, unknown> | undefined;
+  if (!row) reasons.push('渠道插件实例不存在');
+  else {
+    if (row.enabled !== true) reasons.push('渠道插件实例已停用');
+    if (row.trust_level !== 'first_party') reasons.push('只有受信任的第一方渠道插件可收发消息');
+    const manifest = (row.manifest ?? {}) as Record<string, unknown>;
+    if (manifest.kind !== 'input_channel') reasons.push('插件类型不是 input_channel');
+  }
+  const binding = await query(
+    `SELECT id FROM channel_agent_bindings
+     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND agent_id=$3 AND enabled=true`,
+    [tenantId, input.pluginInstanceId, input.agentId],
+  );
+  if (!binding.rows[0]) reasons.push('渠道未绑定当前伙伴或绑定已停用');
+  const identity = await query(
+    `SELECT id FROM channel_identity_bindings
+     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND user_id=$3`,
+    [tenantId, input.pluginInstanceId, input.userId],
+  );
+  if (!identity.rows[0]) reasons.push('当前用户未绑定该渠道身份');
+  if (reasons.length > 0) return { decision: 'deny', reasons };
+  return {
+    decision: 'allow_with_constraints',
+    reasons: ['渠道绑定与身份校验通过'],
+    constraints: {
+      channelOnly: true,
+      externalConversationId: input.externalConversationId,
+      noCrossChannelLeak: true,
+    },
+  };
+}
+
+/** channel.reply worker 主体：构建上下文、调用 llm.chat、落库助手消息并入队投递。 */
+export async function handleChannelReplyJob(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const tenantId = String(payload.tenantId ?? '');
+  const messageId = String(payload.messageId ?? '');
+  const conversationId = String(payload.conversationId ?? '');
+  const agentId = String(payload.agentId ?? '');
+  const userId = String(payload.userId ?? '');
+  const pluginInstanceId = String(payload.pluginInstanceId ?? '');
+  const channel = String(payload.channel ?? '');
+  const externalConversationId = String(payload.externalConversationId ?? '');
+  const conversationType = String(payload.conversationType ?? 'private');
+  const visibilityScope = String(payload.visibilityScope ?? (conversationType === 'group' ? 'group' : 'private'));
+  const correlationId = isUuid(payload.correlationId) ? String(payload.correlationId) : null;
+  if (!tenantId || !messageId || !conversationId || !agentId || !userId || !pluginInstanceId) {
+    throw AppError.validation('channel.reply 任务载荷不完整');
+  }
+
+  const lockClient = await getPool().connect();
+  try {
+    await lockClient.query(`SELECT pg_advisory_lock(hashtextextended($1, 0))`, [
+      `${tenantId}:conversation:${conversationId}`,
+    ]);
+    const inbound = await query<{
+      id: string;
+      content: string;
+      visibility_scope: string;
+      group_id: string | null;
+    }>(
+      `SELECT id, content, visibility_scope, group_id FROM messages
+       WHERE id=$1 AND tenant_id=$2 AND conversation_id=$3 AND role='user' AND deleted_at IS NULL`,
+      [messageId, tenantId, conversationId],
+    );
+    if (!inbound.rows[0]) throw new AppError('NOT_FOUND', '渠道入站消息不存在');
+    const existingReply = await query<{ id: string }>(
+      `SELECT id FROM messages WHERE tenant_id=$1 AND conversation_id=$2 AND reply_to_message_id=$3
+       AND role='assistant' AND deleted_at IS NULL LIMIT 1`,
+      [tenantId, conversationId, messageId],
+    );
+
+    let assistantMessageId = existingReply.rows[0]?.id ?? '';
+    if (!assistantMessageId) {
+      const visibility =
+        inbound.rows[0].visibility_scope === 'group' && inbound.rows[0].group_id
+          ? ({ scope: 'group', groupId: inbound.rows[0].group_id } as const)
+          : null;
+      const context = await buildConversationContext({
+        tenantId,
+        agentId,
+        userId,
+        conversationId,
+        visibility,
+      });
+      const result = await completeChat(
+        tenantId,
+        { userId, agentId, taskType: 'conversation', source: 'channel', correlationId },
+        { messages: context.messages, taskType: 'conversation' },
+      );
+      const saved = await recordAssistantMessage({
+        tenantId,
+        agentId,
+        userId,
+        conversationId,
+        replyToMessageId: messageId,
+        content: result.text,
+        contextPackageId: context.contextPackageId,
+        provider: result.meta.connectionKey,
+        connectionId: result.meta.connectionId,
+        capabilityKey: 'llm.chat',
+        model: result.model,
+        usage: result.usage,
+        finishReason: result.finishReason,
+        correlationId: correlationId ?? undefined,
+      });
+      assistantMessageId = saved.id;
+    }
+    if (!assistantMessageId) throw new AppError('INTERNAL_ERROR', '渠道助手回复未能落库');
+    // 助手回复与触发消息保持相同可见域与外部线程，群聊回复只回该群。
+    await query(
+      `UPDATE messages SET
+         visibility_scope=$3,
+         owner_user_id=COALESCE(owner_user_id,$4),
+         group_id=$5,
+         external_thread_id=$6,
+         source_channel=$7,
+         source_plugin_instance_id=$8,
+         meta = meta || $9::jsonb
+       WHERE id=$1 AND tenant_id=$2`,
+      [
+        assistantMessageId,
+        tenantId,
+        visibilityScope,
+        userId,
+        visibilityScope === 'group' ? externalConversationId : null,
+        externalConversationId,
+        channel,
+        pluginInstanceId,
+        JSON.stringify({ externalConversationId, channel, conversationType }),
+      ],
+    );
+    const pol = await evaluateChannelDeliveryPolicy(tenantId, {
+      pluginInstanceId,
+      agentId,
+      userId,
+      externalConversationId,
+    });
+    await writeAudit(getPool(), {
+      tenantId,
+      actorType: 'system',
+      actorId: 'channel.policy',
+      action: 'channel.delivery.policy',
+      targetType: 'message',
+      targetId: assistantMessageId,
+      outcome: pol.decision === 'allow_with_constraints' ? 'success' : 'denied',
+      reasonCode: pol.decision === 'deny' ? 'CHANNEL_POLICY_DENIED' : null,
+      correlationId,
+      metadata: { decision: pol.decision, reasons: pol.reasons, channel },
+    }).catch(() => undefined);
+    if (pol.decision === 'deny') {
+      await query(`UPDATE messages SET meta = meta || $3::jsonb WHERE id=$1 AND tenant_id=$2`, [
+        assistantMessageId,
+        tenantId,
+        JSON.stringify({ delivery: 'denied', reasons: pol.reasons }),
+      ]);
+      return { assistantMessageId, delivered: false, decision: 'deny', reasons: pol.reasons };
+    }
+    const job = await withTransaction((client) =>
+      enqueueJob(client, {
+        tenantId,
+        jobType: 'channel.deliver',
+        idempotencyKey: `channel-delivery-job:${assistantMessageId}`,
+        payload: {
+          tenantId,
+          pluginInstanceId,
+          messageId: assistantMessageId,
+          externalConversationId,
+          conversationType,
+          correlationId,
+          policy: pol.decision,
+          constraints: pol.constraints ?? {},
+        },
+        aggregateId: assistantMessageId,
+      }),
+    );
+    return { assistantMessageId, decision: pol.decision, enqueued: job === true };
+  } finally {
+    await lockClient.query(`SELECT pg_advisory_unlock(hashtextextended($1, 0))`, [
+      `${tenantId}:conversation:${conversationId}`,
+    ]).catch(() => undefined);
+    lockClient.release();
+  }
+}
+
+/** channel.deliver worker：幂等投递，未知外部结果不盲重试。 */
+export async function handleChannelDeliverJob(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const tenantId = String(payload.tenantId ?? '');
+  const pluginInstanceId = String(payload.pluginInstanceId ?? '');
+  const messageId = String(payload.messageId ?? '');
+  const externalConversationId = String(payload.externalConversationId ?? '');
+  const conversationType = payload.conversationType === 'group' ? 'group' : 'private';
+  const correlationId = isUuid(payload.correlationId) ? String(payload.correlationId) : null;
+  if (!tenantId || !pluginInstanceId || !messageId || !externalConversationId) {
+    throw AppError.validation('channel.deliver 任务载荷不完整');
+  }
+  const msg = await query<{ content: string; role: string }>(
+    `SELECT content, role FROM messages WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`,
+    [messageId, tenantId],
+  );
+  if (!msg.rows[0]) throw new AppError('NOT_FOUND', '待投递消息不存在');
+  const idempotencyKey = `channel-deliver:${messageId}`;
+
+  const receipt = await withTransaction(async (client) => {
+    const prior = await client.query<{ id: string; status: string; error_code: string | null }>(
+      `SELECT id, status, error_code FROM channel_delivery_receipts
+       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND message_id=$3 FOR UPDATE`,
+      [tenantId, pluginInstanceId, messageId],
+    );
+    if (prior.rows[0]) {
+      if (prior.rows[0].status === 'sent') return { skip: true as const, status: 'sent' as const };
+      if (prior.rows[0].status === 'unknown' || prior.rows[0].error_code === 'unknown_external_outcome') {
+        return { skip: true as const, status: 'unknown' as const };
+      }
+      await client.query(
+        `UPDATE channel_delivery_receipts SET status='pending', attempts=attempts+1, updated_at=now()
+         WHERE id=$1 AND tenant_id=$2`,
+        [prior.rows[0].id, tenantId],
+      );
+      return { skip: false as const, receiptId: prior.rows[0].id };
+    }
+    const receiptId = newId();
+    await client.query(
+      `INSERT INTO channel_delivery_receipts(
+         id, tenant_id, plugin_instance_id, message_id, external_conversation_id, idempotency_key, status, attempts
+       ) VALUES ($1,$2,$3,$4,$5,$6,'pending',1)
+       ON CONFLICT (tenant_id, plugin_instance_id, message_id) DO UPDATE SET attempts=channel_delivery_receipts.attempts+1, updated_at=now()`,
+      [receiptId, tenantId, pluginInstanceId, messageId, externalConversationId, idempotencyKey],
+    );
+    return { skip: false as const, receiptId };
+  });
+
+  if (receipt.skip) {
+    if (receipt.status === 'unknown') {
+      throw new AppError('UNKNOWN_EXTERNAL_OUTCOME', '外部投递结果未知，需人工对账，禁止自动重试');
+    }
+    return { messageId, status: 'sent', idempotentReplay: true };
+  }
+
+  let result: ChannelDeliveryResult;
+  try {
+    const raw = await deliverViaPluginInstance(tenantId, pluginInstanceId, {
+      externalConversationId,
+      conversationType,
+      text: msg.rows[0].content,
+      idempotencyKey,
+      messageId,
+    });
+    const parsed = channelDeliveryResultSchema.safeParse(raw);
+    if (!parsed.success) {
+      result = { ok: false, errorCode: 'INVALID_DELIVERY_RESULT', retryable: false };
+    } else {
+      result = parsed.data;
+    }
+  } catch (err) {
+    const code = err instanceof AppError ? err.code : 'DELIVERY_FAILED';
+    const timeoutLike = code === 'PROVIDER_TIMEOUT' || /timeout|超时/i.test(err instanceof Error ? err.message : '');
+    result = timeoutLike
+      ? { ok: false, errorCode: 'unknown_external_outcome', unknownOutcome: true, retryable: false }
+      : { ok: false, errorCode: code, retryable: err instanceof AppError ? err.retryable : true };
+  }
+
+  if (result.ok) {
+    await withTransaction(async (client) => {
+      await client.query(
+        `UPDATE channel_delivery_receipts SET status='sent', external_message_id=$3, error_code=NULL, updated_at=now()
+         WHERE id=$1 AND tenant_id=$2`,
+        [receipt.receiptId, tenantId, result.externalMessageId ?? null],
+      );
+      await client.query(`UPDATE messages SET meta = meta || $3::jsonb WHERE id=$1 AND tenant_id=$2`, [
+        messageId,
+        tenantId,
+        JSON.stringify({ delivery: 'sent', externalMessageId: result.externalMessageId ?? null }),
+      ]);
+      await appendEvent(client, {
+        tenantId,
+        correlationId,
+        eventType: 'channel.delivered',
+        aggregateType: 'message',
+        aggregateId: messageId,
+        aggregateVersion: 1,
+        idempotencyKey: `channel-delivered:${messageId}`,
+        payload: { pluginInstanceId, externalConversationId, externalMessageId: result.externalMessageId ?? null },
+      });
+      await writeAudit(client, {
+        tenantId,
+        actorType: 'system',
+        actorId: 'channel.deliver',
+        action: 'channel.deliver',
+        targetType: 'message',
+        targetId: messageId,
+        outcome: 'success',
+        correlationId,
+        metadata: { pluginInstanceId, externalConversationId, externalMessageId: result.externalMessageId ?? null },
+      });
+    });
+    return { messageId, status: 'sent', externalMessageId: result.externalMessageId ?? null };
+  }
+
+  if (result.unknownOutcome || result.errorCode === 'unknown_external_outcome') {
+    await query(
+      `UPDATE channel_delivery_receipts SET status='unknown', error_code='unknown_external_outcome', updated_at=now()
+       WHERE id=$1 AND tenant_id=$2`,
+      [receipt.receiptId, tenantId],
+    );
+    await writeAudit(getPool(), {
+      tenantId,
+      actorType: 'system',
+      actorId: 'channel.deliver',
+      action: 'channel.deliver',
+      targetType: 'message',
+      targetId: messageId,
+      outcome: 'failure',
+      reasonCode: 'unknown_external_outcome',
+      correlationId,
+      metadata: { pluginInstanceId, externalConversationId },
+    }).catch(() => undefined);
+    throw new AppError('UNKNOWN_EXTERNAL_OUTCOME', '渠道投递结果未知，已标记待对账，不自动重试');
+  }
+
+  await query(
+    `UPDATE channel_delivery_receipts SET status='failed', error_code=$3, updated_at=now() WHERE id=$1 AND tenant_id=$2`,
+    [receipt.receiptId, tenantId, result.errorCode ?? 'DELIVERY_FAILED'],
+  );
+  await writeAudit(getPool(), {
+    tenantId,
+    actorType: 'system',
+    actorId: 'channel.deliver',
+    action: 'channel.deliver',
+    targetType: 'message',
+    targetId: messageId,
+    outcome: 'failure',
+    reasonCode: result.errorCode ?? 'DELIVERY_FAILED',
+    correlationId,
+    metadata: { pluginInstanceId, externalConversationId, retryable: result.retryable === true },
+  }).catch(() => undefined);
+  if (result.retryable) {
+    throw new AppError('PROVIDER_UNAVAILABLE', `渠道投递暂时失败：${result.errorCode ?? 'DELIVERY_FAILED'}`, {
+      retryable: true,
+    });
+  }
+  throw new AppError('UNKNOWN_EXTERNAL_OUTCOME', `渠道投递永久失败：${result.errorCode ?? 'DELIVERY_FAILED'}`);
+}

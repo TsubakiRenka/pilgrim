@@ -12,6 +12,7 @@ import {
 } from '@companion/contracts';
 import { api } from '../api/client';
 import { Button, Card, Field, Input, Select, Badge, Spinner, ErrorText } from '../components/ui';
+import OperationCapabilitiesPanel from './OperationCapabilities';
 
 const CAPABILITY_LABELS: Record<CapabilityKey, string> = {
   'llm.chat': '大语言模型对话',
@@ -42,8 +43,8 @@ const SAMPLE_INPUTS: Record<CapabilityKey, string> = {
 
 const PROCESSING_LOCATIONS = ['approved_cloud', 'local_only', 'either'] as const;
 
-function allowedCapabilitiesForAdapter(adapter: string): CapabilityKey[] {
-  return [...(((adapterCapabilities as Record<string, readonly CapabilityKey[]>)[adapter]) ?? [])];
+function allowedCapabilitiesForAdapter(adapter: string): string[] {
+  return [...(((adapterCapabilities as Record<string, readonly string[]>)[adapter]) ?? [])];
 }
 
 function jsonPreview(value: unknown): string {
@@ -63,7 +64,7 @@ interface ConnectionFormState {
   authType: string;
   secret: string;
   clearSecret: boolean;
-  declaredCapabilities: CapabilityKey[];
+  declaredCapabilities: string[];
   chatModel: string;
   embeddingModel: string;
   processingLocation: string;
@@ -118,7 +119,7 @@ export function ModelCapabilitiesPanel() {
 
   const [routeBusy, setRouteBusy] = useState(false);
   const [routeName, setRouteName] = useState('');
-  const [routeCapability, setRouteCapability] = useState<CapabilityKey>('llm.chat');
+  const [routeCapability, setRouteCapability] = useState<string>('llm.chat');
   const [routeTaskType, setRouteTaskType] = useState('');
   const [routePrimary, setRoutePrimary] = useState('');
   const [routeModel, setRouteModel] = useState('');
@@ -321,7 +322,7 @@ export function ModelCapabilitiesPanel() {
     }
   };
 
-  const invokeCapability = async (key: CapabilityKey) => {
+  const invokeCapability = async (key: string) => {
     setInvokeBusy(key);
     let input: unknown;
     try {
@@ -898,6 +899,7 @@ export function ModelCapabilitiesPanel() {
           </div>
         )}
       </Card>
+      <OperationCapabilitiesPanel />
     </div>
   );
 }

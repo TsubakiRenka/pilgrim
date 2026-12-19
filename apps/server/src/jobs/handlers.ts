@@ -6,6 +6,13 @@ import { createMemoryCandidate } from '../domain/proposal-service.js';
 import { propagateDeletion } from '../privacy/deletion-service.js';
 import { runExport, cleanupExpiredExports } from '../privacy/export-service.js';
 import { applyActionFeedback } from '../domain/feedback-service.js';
+import { applyMessageFeedback } from '../domain/message-feedback-service.js';
+import { handleChannelReplyJob, handleChannelDeliverJob } from '../channels/channel-service.js';
+import {
+  evaluateAttention,
+  attentionJobPayloadFromEvent,
+  runWorldExtractJob,
+} from '../autonomy/autonomy-service.js';
 import { generateReflection } from '../domain/reflection-service.js';
 import { runInterestReview, runGoalPlan } from '../domain/planning-service.js';
 import { runProactiveMessage } from '../domain/proactive-service.js';
@@ -257,17 +264,29 @@ registerJobHandler('privacy.export_cleanup', async (job) => {
 registerJobHandler('feedback.apply', async (job) => {
   const p = job.payload as unknown as {
     actionId?: string;
+    feedbackId?: string;
     goalId?: string | null;
     agentId?: string;
     userId?: string;
     correlationId?: string | null;
   };
+  const correlationId =
+    typeof p.correlationId === 'string' && isUuid(p.correlationId) ? p.correlationId : null;
+  // Phase 5c：消息级反馈与动作终态反馈共用 feedback.apply，按 payload 分支处理。
+  if (p.feedbackId) {
+    if (!p.agentId || !p.userId) throw new NonRetryableError('feedback.apply 缺少 agentId/userId');
+    const res = await applyMessageFeedback(job.tenant_id, p.feedbackId, p.agentId, p.userId, correlationId);
+    logger.info('消息反馈已映射', {
+      feedbackId: p.feedbackId,
+      applied: res.applied === true,
+      memoryId: res.memoryId ?? null,
+    });
+    return;
+  }
   if (!p.actionId || !p.agentId || !p.userId) {
     throw new NonRetryableError('feedback.apply 缺少 actionId/agentId/userId');
   }
   // 保留触发 execute 请求的 correlationId，保证反馈链路的审计/事件可按请求串联。
-  const correlationId =
-    typeof p.correlationId === 'string' && isUuid(p.correlationId) ? p.correlationId : null;
   const res = await applyActionFeedback(
     job.tenant_id,
     p.agentId,
@@ -492,3 +511,109 @@ registerEventConsumer('goal-lifecycle-observer', (type) => type.startsWith('goal
     metadata: { eventType: event.event_type, version: event.aggregate_version },
   });
 });
+
+// ---------------- Phase 5：渠道 / 注意力 / 世界模型 / 消息反馈 ----------------
+
+registerJobHandler('channel.reply', async (job) => {
+  const rawPayload = (job.payload ?? {}) as Record<string, unknown>;
+  const payload: Record<string, unknown> = { ...rawPayload, tenantId: job.tenant_id };
+  if (typeof payload.messageId !== 'string' || !payload.messageId) {
+    throw new NonRetryableError('channel.reply 缺少 messageId');
+  }
+  await handleChannelReplyJob(payload);
+});
+
+registerJobHandler('channel.deliver', async (job) => {
+  const rawPayload = (job.payload ?? {}) as Record<string, unknown>;
+  const payload: Record<string, unknown> = { ...rawPayload, tenantId: job.tenant_id };
+  const messageId = typeof payload.messageId === 'string' ? payload.messageId : '';
+  const pluginInstanceId = typeof payload.pluginInstanceId === 'string' ? payload.pluginInstanceId : '';
+  if (!messageId || !pluginInstanceId) {
+    throw new NonRetryableError('channel.deliver 缺少 messageId/pluginInstanceId');
+  }
+  try {
+    await handleChannelDeliverJob(payload);
+  } catch (err) {
+    // 未知外部结果/永久失败绝不自动重试；仅 retryable=true 的临时错误交给 worker 退避重试。
+    if (err instanceof AppError && !err.retryable) throw new NonRetryableError(err.message);
+    throw err;
+  }
+});
+
+registerJobHandler('attention.evaluate', async (job) => {
+  const p = (job.payload ?? {}) as Record<string, unknown>;
+  const agentId = typeof p.agentId === 'string' ? p.agentId : '';
+  if (!agentId || typeof p.eventType !== 'string' || typeof p.dedupeKey !== 'string') {
+    throw new NonRetryableError('attention.evaluate 载荷不完整');
+  }
+  const res = await evaluateAttention(
+    job.tenant_id,
+    agentId,
+    typeof p.userId === 'string' ? p.userId : null,
+    {
+      eventType: p.eventType as never,
+      dedupeKey: p.dedupeKey,
+      causationId: isUuid(p.causationId) ? String(p.causationId) : null,
+      eventDepth: typeof p.eventDepth === 'number' ? Math.trunc(p.eventDepth) : 0,
+      payload: (p.payload && typeof p.payload === 'object' ? p.payload : {}) as Record<string, unknown>,
+      correlationId: isUuid(p.correlationId) ? String(p.correlationId) : null,
+    },
+    isUuid(p.correlationId) ? String(p.correlationId) : null,
+  );
+  logger.info('注意力事件已评估', { decision: res.decision, reason: res.reason, eventType: res.eventType });
+});
+
+registerJobHandler('world.extract', async (job) => {
+  const p = (job.payload ?? {}) as Record<string, unknown>;
+  await runWorldExtractJob({
+    ...p,
+    tenantId: job.tenant_id,
+  });
+});
+
+registerEventConsumer(
+  'autonomy-attention',
+  (type) =>
+    [
+      'external_source.collected',
+      'knowledge.supported',
+      'knowledge.conflicted',
+      'interest.evidence_added',
+      'action.succeeded',
+    ].includes(type),
+  async (client, event: EventRow) => {
+    const payload = attentionJobPayloadFromEvent({
+      ...event,
+      id: event.event_id,
+    });
+    if (!payload) return;
+    await enqueueJob(client, {
+      tenantId: event.tenant_id,
+      jobType: 'attention.evaluate',
+      idempotencyKey: `attention-event:${event.event_id}`,
+      payload,
+      aggregateId: event.aggregate_id,
+      partitionKey: `attention:${event.agent_id ?? 'none'}`,
+    });
+  },
+);
+
+registerEventConsumer(
+  'world-extract-on-message',
+  ['chat.user_message', 'channel.message_ingested'],
+  async (client, event: EventRow) => {
+    if (!event.agent_id) return;
+    await enqueueJob(client, {
+      tenantId: event.tenant_id,
+      jobType: 'world.extract',
+      idempotencyKey: `world-extract:${event.aggregate_id}`,
+      payload: {
+        agentId: event.agent_id,
+        userId: event.user_id,
+        messageId: event.aggregate_id,
+      },
+      aggregateId: event.aggregate_id,
+      partitionKey: `world:${event.agent_id}`,
+    });
+  },
+);

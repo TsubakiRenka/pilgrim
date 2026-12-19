@@ -116,6 +116,7 @@ export function definePlugin(handlers) {
       runtime.requestHost('capabilities.call', { capabilityKey, input, ...opts }, opts.timeoutMs ?? 60_000),
     mediaGet: (mediaId) => runtime.requestHost('media.get', { mediaId }),
     mediaPut: (media) => runtime.requestHost('media.put', media),
+    ingest: (envelope) => runtime.requestHost('ingest', envelope),
     log: (level, message, meta) => {
       try {
         process.stdout.write(

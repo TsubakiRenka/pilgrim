@@ -8,7 +8,7 @@ import {
   type PluginManifest,
 } from '@companion/contracts';
 import { getConfig } from '../config.js';
-import { query, withTransaction } from '../db/pool.js';
+import { getPool, query, withTransaction } from '../db/pool.js';
 import { AppError } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { camelRows, camelRow } from '../lib/mapper.js';
@@ -21,6 +21,8 @@ import { assertPluginRunnable, buildSandboxCommand, getSandboxStatus } from './s
 import { PluginProcess } from './host.js';
 import { resolveStoragePath, storeMedia } from '../media/media-service.js';
 import { readFile as readFsFile } from 'node:fs/promises';
+import { decryptConnectionSecret, getConnectionRow } from '../connections/connection-service.js';
+import { ingestChannelEnvelope } from '../channels/channel-service.js';
 
 const OWNER_COLUMNS =
   'id, tenant_id, plugin_id, version, manifest, checksum, source, trust_level, approved_permissions, created_at, deleted_at';
@@ -476,13 +478,36 @@ export async function startInstance(tenantId: string, instanceId: string): Promi
       return handleHostRequest(entry, method, params);
     },
   });
-  const initParams = {
+  // 受信任渠道插件：由宿主从连接中心解析平台凭据并注入 init（绝不下发 DATABASE_URL/APP_MASTER_KEY，且审计不记录密文）。
+  let platformInjected: Record<string, unknown> | undefined;
+  if (manifest.kind === 'input_channel' && trustLevel === 'first_party') {
+    const binding = (instance.platform_binding ?? {}) as Record<string, unknown>;
+    const connectionId = typeof binding.connectionId === 'string' ? binding.connectionId : null;
+    if (connectionId) {
+      const conn = await getConnectionRow(tenantId, connectionId);
+      if (!conn || conn.deleted_at) throw new AppError('CONNECTION_NOT_FOUND', '渠道平台凭据连接不存在');
+      if (conn.kind !== 'channel' || conn.adapter !== 'platform_credential') {
+        throw new AppError('PLUGIN_INSTALL_INVALID', 'platformBinding 必须指向 kind=channel、adapter=platform_credential 的连接');
+      }
+      if (!conn.enabled) throw new AppError('CONNECTION_DISABLED', '渠道平台凭据连接已停用');
+      const secret = decryptConnectionSecret(tenantId, conn);
+      const cfg = (conn.config ?? {}) as Record<string, unknown>;
+      platformInjected = {
+        baseUrl: conn.base_url,
+        wsUrl: typeof cfg.wsUrl === 'string' ? cfg.wsUrl : null,
+        accessToken: secret,
+        authType: conn.auth_type,
+      };
+    }
+  }
+  const initParams: Record<string, unknown> = {
     instanceId,
     pluginId: manifest.id,
     kind: manifest.kind,
     config,
     apiVersion: '1',
   };
+  if (platformInjected) initParams.platform = platformInjected;
   try {
     await proc.start(initParams, 10_000);
     runtimes.set(instanceId, {
@@ -501,6 +526,18 @@ export async function startInstance(tenantId: string, instanceId: string): Promi
       `UPDATE plugin_instances SET health=$3::jsonb, updated_at=now() WHERE id=$1 AND tenant_id=$2`,
       [instanceId, tenantId, JSON.stringify({ status: 'ok', checkedAt: new Date().toISOString(), error: null })],
     );
+    if (platformInjected) {
+      await writeAudit(getPool(), {
+        tenantId,
+        actorType: 'system',
+        actorId: 'plugin.manager',
+        action: 'channel.credential.injected',
+        targetType: 'plugin_instance',
+        targetId: instanceId,
+        outcome: 'success',
+        metadata: { pluginId: manifest.id, connectionId: String(((instance.platform_binding ?? {}) as Record<string, unknown>).connectionId ?? '') },
+      }).catch(() => undefined);
+    }
   } catch (err) {
     await proc.stop().catch(() => undefined);
     const message = err instanceof Error ? err.message.slice(0, 300) : '启动失败';
@@ -521,6 +558,26 @@ export async function stopInstance(instanceId: string): Promise<void> {
 
 export async function stopAllPlugins(): Promise<void> {
   for (const id of [...runtimes.keys()]) await stopInstance(id);
+}
+
+/** 宿主→受信任渠道插件的投递 RPC（deliver）；第三方插件永远不可走此通道。 */
+export async function deliverViaPluginInstance(
+  tenantId: string,
+  instanceId: string,
+  params: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const inst = await getInstance(tenantId, instanceId);
+  if (inst.enabled !== true) throw new AppError('CHANNEL_NOT_FOUND', '渠道插件实例已停用');
+  const installation = await getInstallation(tenantId, String(inst.installation_id));
+  const manifest = parseManifest(installation.manifest);
+  if (installation.trust_level !== 'first_party' || manifest.kind !== 'input_channel') {
+    throw new AppError('POLICY_DENIED', '只有受信任的第一方渠道插件可以投递外部消息');
+  }
+  if (!runtimes.get(instanceId)?.proc.running) await startInstance(tenantId, instanceId);
+  const entry = runtimes.get(instanceId);
+  if (!entry) throw new AppError('PLUGIN_UNHEALTHY', '渠道插件实例未运行');
+  const raw = await entry.proc.request('deliver', params, 15_000);
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
 }
 
 /** 插件→宿主 RPC 的唯一入口：严格校验能力声明 + 路由绑定 + 媒体归属。 */
@@ -599,11 +656,11 @@ async function handleHostRequest(entry: RuntimeEntry, method: string, params: Re
     return { ok: true };
   }
   if (method === 'ingest') {
-    // Phase 5 渠道宿主入口；Phase 3 先拒绝第三方，仅允许 first_party input_channel 声明。
+    // 仅受信任第一方 input_channel 插件可通过宿主 RPC 提交 InputEnvelope；第三方不可直接收发。
     if (trustLevel !== 'first_party' || manifest.kind !== 'input_channel') {
       throw new AppError('POLICY_DENIED', '仅受信任渠道插件可提交 ingest');
     }
-    throw new AppError('VALIDATION_ERROR', '渠道 ingest 将在 Phase 5 启用');
+    return ingestChannelEnvelope(tenantId, entry.instanceId, manifest, params.envelope ?? params);
   }
   throw new AppError('POLICY_DENIED', `插件无权调用宿主方法：${method.slice(0, 60)}`);
 }

@@ -24,7 +24,7 @@ export type CapabilityTaskType = (typeof capabilityTaskTypes)[number];
 export const connectionKinds = ['model_api', 'tool_api', 'media_api', 'channel'] as const;
 export type ConnectionKind = (typeof connectionKinds)[number];
 
-export const connectionAdapters = ['fake', 'openai_compatible', 'http_operation'] as const;
+export const connectionAdapters = ['fake', 'openai_compatible', 'http_operation', 'platform_credential'] as const;
 export type ConnectionAdapter = (typeof connectionAdapters)[number];
 
 /** R-01：能力→适配器支持矩阵单一事实源（连接校验、能力描述符、状态页与 UI 均从此推导）。 */
@@ -32,12 +32,17 @@ export const adapterCapabilities = {
   fake: ['llm.chat', 'embedding', 'vision.analyze', 'audio.transcribe', 'audio.synthesize'],
   openai_compatible: ['llm.chat', 'embedding', 'vision.analyze', 'audio.transcribe', 'audio.synthesize'],
   http_operation: [],
+  platform_credential: [],
 } as const satisfies Record<ConnectionAdapter, readonly CapabilityKey[]>;
 
 export function adapterSupportsCapabilityContract(adapter: string, capabilityKey: string): boolean {
+  // v0.3 Phase 5：http_operation 承载 op.* 操作能力；platform_credential 承载 channel.* 通道平台凭据。
+  if (adapter === 'http_operation') return /^op\.[a-z0-9][a-z0-9_.-]{0,115}$/.test(capabilityKey);
+  if (adapter === 'platform_credential') return /^channel\.[a-z0-9][a-z0-9_.-]{0,115}$/.test(capabilityKey);
   const list = (adapterCapabilities as Record<string, readonly string[]>)[adapter];
   return !!list && list.includes(capabilityKey);
 }
+
 
 /** R-05：连接级版本化价格表；缺字段表示该计费项成本未知。 */
 export const connectionPricingSchema = z
@@ -78,6 +83,14 @@ export const connectionDataPolicySchema = z.object({
   notes: z.string().max(500).optional(),
 });
 
+/** 能力标识：5 个核心能力 + 已登记的扩展命名空间（op/tool/channel）。 */
+export const capabilityKeyIdentifierSchema = z
+  .string()
+  .regex(
+    /^(llm\.chat|embedding|vision\.analyze|audio\.transcribe|audio\.synthesize|(op|tool|channel)\.[a-z0-9][a-z0-9_.-]{0,119})$/,
+    '能力标识不符合命名规则',
+  );
+
 export const createConnectionSchema = z.object({
   connectionKey: connectionKeySchema,
   displayName: z.string().trim().min(1).max(120),
@@ -87,7 +100,7 @@ export const createConnectionSchema = z.object({
   authType: z.enum(connectionAuthTypes).default('none'),
   authConfig: z.record(z.string(), z.unknown()).default({}),
   secret: z.string().max(4000).optional(),
-  declaredCapabilities: z.array(z.enum(capabilityKeys)).default([]),
+  declaredCapabilities: z.array(capabilityKeyIdentifierSchema).default([]),
   pricing: connectionPricingSchema.optional(),
   config: z.record(z.string(), z.unknown()).default({}),
   dataPolicy: connectionDataPolicySchema.optional(),
@@ -103,7 +116,7 @@ export const updateConnectionSchema = z.object({
   authConfig: z.record(z.string(), z.unknown()).optional(),
   secret: z.string().max(4000).optional(),
   clearSecret: z.boolean().optional(),
-  declaredCapabilities: z.array(z.enum(capabilityKeys)).optional(),
+  declaredCapabilities: z.array(capabilityKeyIdentifierSchema).optional(),
   pricing: connectionPricingSchema.nullable().optional(),
   config: z.record(z.string(), z.unknown()).optional(),
   dataPolicy: connectionDataPolicySchema.partial().optional(),
@@ -112,17 +125,9 @@ export const updateConnectionSchema = z.object({
 });
 
 export const testConnectionSchema = z.object({
-  capabilityKey: z.enum(capabilityKeys).optional(),
+  capabilityKey: capabilityKeyIdentifierSchema.optional(),
   model: z.string().trim().max(160).optional(),
 });
-
-/** 能力标识：5 个核心能力 + 已登记的扩展命名空间（op/tool/channel）。 */
-export const capabilityKeyIdentifierSchema = z
-  .string()
-  .regex(
-    /^(llm\.chat|embedding|vision\.analyze|audio\.transcribe|audio\.synthesize|(op|tool|channel)\.[a-z0-9][a-z0-9_.-]{0,119})$/,
-    '能力标识不符合命名规则',
-  );
 
 export const routeFallbackSchema = z.object({
   connectionId: z.string().uuid(),
@@ -447,7 +452,7 @@ export interface ConnectionDTO {
   authConfig: Record<string, unknown>;
   hasSecret: boolean;
   secretHint: string | null;
-  declaredCapabilities: CapabilityKey[];
+  declaredCapabilities: string[];
   pricing?: ConnectionPricing | null;
   config: Record<string, unknown>;
   dataPolicy: {
@@ -465,7 +470,7 @@ export interface ConnectionDTO {
 export interface CapabilityRouteDTO {
   id: string;
   routeName: string;
-  capabilityKey: CapabilityKey;
+  capabilityKey: string;
   taskType: string | null;
   primaryConnectionId: string;
   primaryConnectionKey?: string;
@@ -493,7 +498,7 @@ export interface CapabilityDefaultRouteSummaryDTO {
 }
 
 export interface CapabilityDescriptorDTO {
-  capabilityKey: CapabilityKey;
+  capabilityKey: string;
   schemaVersion: string;
   title: string;
   description: string;

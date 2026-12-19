@@ -1,0 +1,29 @@
+{
+  "manifestVersion": 1,
+  "id": "qq-onebot",
+  "name": "QQ OneBot v11 渠道（第一方）",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "kind": "input_channel",
+  "description": "通过 OneBot v11 反向 WebSocket 接收 QQ 私聊/群消息并经宿主 ingest 进入统一对话；平台地址与令牌由连接中心注入。",
+  "entry": { "type": "process", "command": "node", "args": ["dist/index.js"] },
+  "requires": { "capabilities": [] },
+  "permissions": {
+    "capabilities": [],
+    "network": false,
+    "storage": "plugin",
+    "maxConcurrentCalls": 4,
+    "maxExecutionMs": 60000
+  },
+  "provides": { "channel": "qq" },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "accountKey": { "type": "string", "default": "main", "title": "账号标识（channel_key 为 qq:<accountKey>）" },
+      "listenPort": { "type": "number", "default": 8090, "title": "OneBot 反向 WebSocket 监听端口" },
+      "wsPath": { "type": "string", "default": "/onebot/v11/ws", "title": "反向 WebSocket 路径" },
+      "selfId": { "type": "string", "default": "", "title": "机器人 QQ 号（可选，用于忽略自身消息）" }
+    }
+  },
+  "limits": { "timeoutMs": 30000 }
+}

@@ -428,6 +428,27 @@ function MessageBubble({
   const [ttsBusy, setTtsBusy] = useState(false);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [ttsError, setTtsError] = useState<string | null>(null);
+  const [feedbackBusy, setFeedbackBusy] = useState(false);
+  const [feedbackDone, setFeedbackDone] = useState<string | null>(null);
+
+  const sendFeedback = async (signal: 'positive' | 'negative' | 'correction' | 'preference') => {
+    if (!id || feedbackBusy) return;
+    let note: string | undefined;
+    if (signal === 'correction') {
+      const input = window.prompt('请填写纠正说明（可选，将脱敏后作为候选记忆，不会写入知识库）');
+      if (input === null) return;
+      note = input.trim() || undefined;
+    }
+    setFeedbackBusy(true);
+    try {
+      await api.post(`/messages/${id}/feedback`, { signal, ...(note ? { note } : {}) });
+      setFeedbackDone(signal);
+    } catch (err) {
+      setTtsError(err instanceof Error ? err.message : '反馈提交失败');
+    } finally {
+      setFeedbackBusy(false);
+    }
+  };
 
   const speak = async () => {
     if (!id || ttsBusy) return;
@@ -530,6 +551,34 @@ function MessageBubble({
             >
               {ttsBusy ? '生成语音…' : '🔊 朗读'}
             </button>
+            <button
+              type="button"
+              disabled={feedbackBusy}
+              onClick={() => void sendFeedback('positive')}
+              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-500 hover:bg-white disabled:opacity-50"
+              title="这条回复有帮助"
+            >
+              👍
+            </button>
+            <button
+              type="button"
+              disabled={feedbackBusy}
+              onClick={() => void sendFeedback('negative')}
+              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-500 hover:bg-white disabled:opacity-50"
+              title="这条回复不满意"
+            >
+              👎
+            </button>
+            <button
+              type="button"
+              disabled={feedbackBusy}
+              onClick={() => void sendFeedback('correction')}
+              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-500 hover:bg-white disabled:opacity-50"
+              title="纠正这条回复"
+            >
+              ✏️ 纠正
+            </button>
+            {feedbackDone && <span className="text-emerald-700">反馈已记录，待后台映射为候选记忆</span>}
             {ttsError && <span className="text-rose-600">{ttsError}</span>}
             {audioUrl && <audio controls autoPlay src={audioUrl} className="h-8 max-w-[220px]" />}
           </div>

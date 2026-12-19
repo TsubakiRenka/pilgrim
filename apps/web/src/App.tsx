@@ -16,6 +16,7 @@ import { Consents, Actions } from './pages/Governance';
 import { Privacy, Audit, Ops, Settings } from './pages/System';
 import Plugins from './pages/Plugins';
 import KnowledgeBase from './pages/KnowledgeBase';
+import Channels from './pages/Channels';
 
 function Shell({ children }: { children: React.ReactNode }) {
   return (
@@ -158,6 +159,14 @@ export default function App() {
           element={
             <Shell>
               <Plugins />
+            </Shell>
+          }
+        />
+        <Route
+          path="/channels"
+          element={
+            <Shell>
+              <Channels />
             </Shell>
           }
         />

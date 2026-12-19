@@ -162,16 +162,23 @@ export async function getRecentMessages(
   userId: string,
   conversationId: string,
   limit: number,
+  visibility?: { scope: 'group'; groupId: string } | null,
 ) {
+  const params: unknown[] = [conversationId, tenantId, userId, agentId, Math.min(200, Math.max(1, limit))];
+  let visibilitySql = '';
+  if (visibility?.scope === 'group') {
+    visibilitySql = ` AND (m.visibility_scope='public' OR (m.visibility_scope='group' AND m.group_id=$6))`;
+    params.push(visibility.groupId);
+  }
   const { rows } = await query(
     `SELECT m.id, m.role, m.content, m.meta, m.created_at
      FROM messages m
      JOIN conversations c ON c.id = m.conversation_id
      WHERE m.conversation_id=$1 AND m.tenant_id=$2 AND c.user_id=$3
-       AND c.agent_id=$4 AND m.deleted_at IS NULL
+       AND c.agent_id=$4 AND m.deleted_at IS NULL${visibilitySql}
      ORDER BY m.created_at DESC, m.id DESC
      LIMIT $5`,
-    [conversationId, tenantId, userId, agentId, Math.min(200, Math.max(1, limit))],
+    params,
   );
   return camelRows(rows).reverse() as {
     id: string;

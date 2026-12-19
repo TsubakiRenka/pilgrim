@@ -110,6 +110,8 @@ export async function buildConversationContext(params: {
   agentId: string;
   userId: string;
   conversationId: string;
+  /** 群聊回复只使用该群/公共 scope 上下文，禁止带入私聊消息。 */
+  visibility?: { scope: 'group'; groupId: string } | null;
   /** 当前轮多模态附件产生的观察（模型推断，带来源标签，不当作事实）。 */
   currentObservations?: Array<{ id: string; modality: string; content: string; label: string; mediaId: string }>;
   mediaFailures?: Array<{ mediaId: string; code: string; message: string }>;
@@ -131,6 +133,7 @@ export async function buildConversationContext(params: {
     params.userId,
     params.conversationId,
     60,
+    params.visibility ?? null,
   );
   // 最后一条 user 消息是“当前输入”，单独放在最后并预留专属预算；近期历史不重复包含它。
   let currentInputIdx = -1;

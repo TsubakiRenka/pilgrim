@@ -2,6 +2,7 @@ import { query } from '../db/pool.js';
 import type { CapabilityDescriptorDTO, CapabilityKey } from '@companion/contracts';
 import { listCapabilityDescriptors } from './registry.js';
 import { adapterSupportsCapability } from '../connections/connection-service.js';
+import { listOperationDescriptors } from '../operations/operation-service.js';
 
 interface RouteSummaryRow {
   id: string;
@@ -34,7 +35,7 @@ export async function listCapabilityStatuses(tenantId: string): Promise<Capabili
      ORDER BY r.capability_key, r.is_default DESC, r.updated_at DESC`,
     [tenantId],
   );
-  return listCapabilityDescriptors().map((desc) => {
+  const core = listCapabilityDescriptors().map((desc) => {
     const routes = rows.filter((r) => r.capability_key === desc.capabilityKey);
     const defaults = routes.filter((r) => r.is_default && r.enabled);
     const chosen =
@@ -87,4 +88,6 @@ export async function listCapabilityStatuses(tenantId: string): Promise<Capabili
       defaultRoute,
     };
   });
+  const ops = await listOperationDescriptors(tenantId);
+  return [...core, ...ops];
 }
