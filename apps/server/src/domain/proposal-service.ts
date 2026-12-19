@@ -24,6 +24,31 @@ const PROPOSAL_COLUMNS = `id, tenant_id, agent_id, user_id, target_type, operati
 
 type TxClient = pg.PoolClient;
 
+/**
+ * A1：数据库行在事务内部保持明确的 snake_case 类型；
+ * 仅在响应边界通过 camelRow 转成 API 字段，避免事务逻辑混用两种命名。
+ */
+export interface ProposalRow {
+  id: string;
+  tenant_id: string;
+  agent_id: string;
+  user_id: string | null;
+  target_type: string;
+  operation: string;
+  proposed_patch: Record<string, unknown>;
+  evidence_refs: string[];
+  confidence: number;
+  rationale: string;
+  state: string;
+  expected_target_version: number | null;
+  policy_decision_id: string | null;
+  result_ref: string | null;
+  created_at: Date | string;
+  reviewed_at: Date | string | null;
+  applied_at: Date | string | null;
+  updated_at: Date | string;
+}
+
 export async function listProposals(
   tenantId: string,
   agentId: string,
@@ -289,7 +314,7 @@ async function applyIdentity(
   tenantId: string,
   agentId: string,
   userId: string,
-  proposal: Record<string, unknown>,
+  proposal: ProposalRow,
   correlationId?: string,
 ): Promise<string> {
   const operation = String(proposal.operation);
@@ -395,7 +420,7 @@ async function applyMemory(
   tenantId: string,
   agentId: string,
   userId: string,
-  proposal: Record<string, unknown>,
+  proposal: ProposalRow,
   correlationId?: string,
 ): Promise<string> {
   const operation = String(proposal.operation);
@@ -534,7 +559,7 @@ async function applyGoalStrategy(
   tenantId: string,
   agentId: string,
   userId: string,
-  proposal: Record<string, unknown>,
+  proposal: ProposalRow,
   correlationId?: string,
 ): Promise<string> {
   const patch = (proposal.proposed_patch ?? {}) as Record<string, unknown>;
@@ -576,7 +601,7 @@ async function applyRelationship(
   tenantId: string,
   agentId: string,
   userId: string,
-  proposal: Record<string, unknown>,
+  proposal: ProposalRow,
   correlationId?: string,
 ): Promise<string> {
   const patch = (proposal.proposed_patch ?? {}) as Record<string, unknown>;
@@ -612,7 +637,7 @@ async function applyWorldState(
   tenantId: string,
   agentId: string,
   userId: string,
-  proposal: Record<string, unknown>,
+  proposal: ProposalRow,
   correlationId?: string,
 ): Promise<string> {
   const patch = (proposal.proposed_patch ?? {}) as Record<string, unknown>;
@@ -682,7 +707,7 @@ async function applyInterest(
   tenantId: string,
   agentId: string,
   userId: string,
-  proposal: Record<string, unknown>,
+  proposal: ProposalRow,
   correlationId?: string,
 ): Promise<string> {
   const patch = (proposal.proposed_patch ?? {}) as Record<string, unknown>;
@@ -767,10 +792,10 @@ async function applyPatch(
   tenantId: string,
   agentId: string,
   userId: string,
-  proposal: Record<string, unknown>,
+  proposal: ProposalRow,
   correlationId?: string,
 ): Promise<string> {
-  switch (String(proposal.target_type)) {
+  switch (proposal.target_type) {
     case 'identity':
       return applyIdentity(client, tenantId, agentId, userId, proposal, correlationId);
     case 'memory':
@@ -800,34 +825,37 @@ export async function approveProposal(
   correlationId?: string,
 ) {
   return withTransaction(async (client) => {
-    const cur = await client.query(
+    const cur = await client.query<ProposalRow>(
       `SELECT ${PROPOSAL_COLUMNS} FROM reflection_proposals
        WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 FOR UPDATE`,
       [proposalId, tenantId, agentId],
     );
     if (!cur.rows[0]) throw AppError.notFound('提案不存在');
-    const proposal = camelRow(cur.rows[0]);
-    if (proposal.userId && proposal.userId !== userId) {
+    const proposal = cur.rows[0];
+    if (proposal.user_id && proposal.user_id !== userId) {
       throw new AppError('FORBIDDEN', '该提案不属于当前用户');
     }
     if (proposal.state !== 'proposed') {
-      throw AppError.conflict('VERSION_CONFLICT', `当前提案状态为 ${String(proposal.state)}，不可批准`);
+      throw AppError.conflict('VERSION_CONFLICT', `当前提案状态为 ${proposal.state}，不可批准`);
     }
 
-    await client.query(
+    const validating = await client.query(
       `UPDATE reflection_proposals SET state='validating', reviewed_at=now(), updated_at=now()
-       WHERE id=$1 AND tenant_id=$2 AND state='proposed'`,
-      [proposalId, tenantId],
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND state='proposed'`,
+      [proposalId, tenantId, agentId],
     );
+    if ((validating.rowCount ?? 0) === 0) {
+      throw AppError.conflict('VERSION_CONFLICT', '提案状态已变化');
+    }
 
     const resultRef = await applyPatch(client, tenantId, agentId, userId, proposal, correlationId);
 
-    const upd = await client.query(
+    const upd = await client.query<ProposalRow>(
       `UPDATE reflection_proposals
        SET state='applied', result_ref=$3, applied_at=now(), updated_at=now()
-       WHERE id=$1 AND tenant_id=$2 AND state='validating'
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$4 AND state='validating'
        RETURNING ${PROPOSAL_COLUMNS}`,
-      [proposalId, tenantId, resultRef],
+      [proposalId, tenantId, resultRef, agentId],
     );
     if ((upd.rowCount ?? 0) === 0) throw AppError.conflict('VERSION_CONFLICT', '提案状态已变化');
 
@@ -841,7 +869,7 @@ export async function approveProposal(
       aggregateId: proposalId,
       aggregateVersion: 1,
       idempotencyKey: `proposal-approved:${proposalId}`,
-      payload: { targetType: proposal.targetType, operation: proposal.operation, resultRef },
+      payload: { targetType: proposal.target_type, operation: proposal.operation, resultRef },
     });
     await writeAudit(client, {
       tenantId,
@@ -852,9 +880,9 @@ export async function approveProposal(
       targetId: proposalId,
       outcome: 'success',
       correlationId: correlationId ?? null,
-      metadata: { targetType: proposal.targetType, operation: proposal.operation, resultRef },
+      metadata: { targetType: proposal.target_type, operation: proposal.operation, resultRef },
     });
-    return camelRow(upd.rows[0] as Record<string, unknown>);
+    return camelRow(upd.rows[0] as unknown as Record<string, unknown>);
   });
 }
 
@@ -868,25 +896,25 @@ export async function rejectProposal(
   correlationId?: string,
 ) {
   return withTransaction(async (client) => {
-    const cur = await client.query(
+    const cur = await client.query<ProposalRow>(
       `SELECT ${PROPOSAL_COLUMNS} FROM reflection_proposals
        WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 FOR UPDATE`,
       [proposalId, tenantId, agentId],
     );
     if (!cur.rows[0]) throw AppError.notFound('提案不存在');
-    const proposal = camelRow(cur.rows[0]);
-    if (proposal.userId && proposal.userId !== userId) {
+    const proposal = cur.rows[0];
+    if (proposal.user_id && proposal.user_id !== userId) {
       throw new AppError('FORBIDDEN', '该提案不属于当前用户');
     }
-    if (!['proposed', 'validating'].includes(String(proposal.state))) {
-      throw AppError.conflict('VERSION_CONFLICT', `当前提案状态为 ${String(proposal.state)}，不可拒绝`);
+    if (!['proposed', 'validating'].includes(proposal.state)) {
+      throw AppError.conflict('VERSION_CONFLICT', `当前提案状态为 ${proposal.state}，不可拒绝`);
     }
-    const upd = await client.query(
+    const upd = await client.query<ProposalRow>(
       `UPDATE reflection_proposals
        SET state='rejected', reviewed_at=now(), updated_at=now()
-       WHERE id=$1 AND tenant_id=$2 AND state IN ('proposed','validating')
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND state IN ('proposed','validating')
        RETURNING ${PROPOSAL_COLUMNS}`,
-      [proposalId, tenantId],
+      [proposalId, tenantId, agentId],
     );
     if ((upd.rowCount ?? 0) === 0) throw AppError.conflict('VERSION_CONFLICT', '提案状态已变化');
     const safeReason = (reason ?? '').slice(0, 500);
@@ -900,7 +928,7 @@ export async function rejectProposal(
       aggregateId: proposalId,
       aggregateVersion: 1,
       idempotencyKey: `proposal-rejected:${proposalId}`,
-      payload: { targetType: proposal.targetType, reason: safeReason },
+      payload: { targetType: proposal.target_type, reason: safeReason },
     });
     await writeAudit(client, {
       tenantId,
@@ -911,8 +939,8 @@ export async function rejectProposal(
       targetId: proposalId,
       outcome: 'success',
       correlationId: correlationId ?? null,
-      metadata: { targetType: proposal.targetType, reason: safeReason },
+      metadata: { targetType: proposal.target_type, reason: safeReason },
     });
-    return camelRow(upd.rows[0] as Record<string, unknown>);
+    return camelRow(upd.rows[0] as unknown as Record<string, unknown>);
   });
 }
