@@ -110,17 +110,18 @@ export async function applyMessageFeedback(
     if (cur.rows[0]?.status === 'applied') return { applied: false, duplicate: true };
 
     const shortId = fb.message_id.slice(-8);
-    const note = fb.note_redacted ?? '';
-    const signalLabel: Record<string, string> = {
-      positive: '认可',
-      negative: '不满',
-      correction: '纠正',
-      preference: '偏好说明',
+    const note = (fb.note_redacted ?? '').trim();
+    // A4：摘要必须忠实反映原始 signal，备注只作为补充；不得把点踩/纠正误写成“认可”。
+    const signalSummary: Record<string, string> = {
+      positive: `认可助手消息 ${shortId} 的回复`,
+      negative: `对助手消息 ${shortId} 的回复表达不满`,
+      correction: `纠正助手消息 ${shortId} 中的说法`,
+      preference: `针对助手消息 ${shortId} 说明了自己的偏好`,
     };
-    const label = signalLabel[fb.signal] ?? fb.signal;
+    const summary = signalSummary[fb.signal] ?? `对助手消息 ${shortId} 提供了反馈（${fb.signal}）`;
     const memoryType = fb.signal === 'negative' || fb.signal === 'correction' ? 'procedural' : 'preference';
     const content = sanitizeFeedbackText(
-      `用户对助手消息 ${shortId} 的反馈（${label}）${note ? `：${note}` : '，表示认可。'}`,
+      `用户${summary}${note ? `；补充：${note}` : '。'}`,
       600,
     );
     const mem = await createMemoryCandidate(client, {
