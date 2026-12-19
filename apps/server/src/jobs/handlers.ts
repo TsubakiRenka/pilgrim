@@ -250,10 +250,16 @@ registerJobHandler('media.cleanup', async (job) => {
   const { cleanupExpiredMedia, purgeMediaObject } = await import('../media/media-service.js');
   const mediaId = typeof job.payload.mediaId === 'string' ? job.payload.mediaId : null;
   if (mediaId) {
-    await purgeMediaObject(job.tenant_id, mediaId);
+    const result = await purgeMediaObject(job.tenant_id, mediaId);
+    if (result.found && !result.purged) {
+      throw new Error(`媒体物理清理失败：${result.error ?? 'unknown'}`);
+    }
     return;
   }
-  await cleanupExpiredMedia(200);
+  const result = await cleanupExpiredMedia(200);
+  if (result.failed > 0) {
+    throw new Error(`媒体批量清理有 ${result.failed} 项失败（已清理 ${result.cleaned} 项）`);
+  }
 });
 
 registerJobHandler('ops.retention.dry_run', async (job) => {

@@ -184,7 +184,7 @@ export function Memories() {
           onChange={(e) => setContent(e.target.value)}
         />
         <div className="flex flex-wrap items-center gap-2">
-          <Select value={memoryType} onChange={(e) => setMemoryType(e.target.value)} className="w-36">
+          <Select aria-label="记忆类型" value={memoryType} onChange={(e) => setMemoryType(e.target.value)} className="w-36">
             {MEMORY_TYPES.map(([v, l]) => (
               <option key={v} value={v}>
                 {l}
@@ -198,7 +198,7 @@ export function Memories() {
       </Card>
 
       <div className="mb-3 flex gap-2">
-        <Select value={status} onChange={(e) => setStatus(e.target.value)} className="w-40">
+        <Select aria-label="按状态筛选记忆" value={status} onChange={(e) => setStatus(e.target.value)} className="w-40">
           <option value="">全部状态</option>
           <option value="candidate">候选</option>
           <option value="validated">已校验</option>
@@ -207,7 +207,7 @@ export function Memories() {
           <option value="superseded">已替代</option>
           <option value="retracted">已撤回</option>
         </Select>
-        <Select value={type} onChange={(e) => setType(e.target.value)} className="w-40">
+        <Select aria-label="按类型筛选记忆" value={type} onChange={(e) => setType(e.target.value)} className="w-40">
           <option value="">全部类型</option>
           {MEMORY_TYPES.map(([v, l]) => (
             <option key={v} value={v}>
@@ -421,6 +421,7 @@ export function Goals() {
                 </div>
                 <div className="flex items-center gap-2">
                   <Select
+                    aria-label={`迁移目标状态 ${g.title ?? g.id}`}
                     className="w-36"
                     value={target[g.id] ?? ''}
                     onChange={(e) => setTarget((t) => ({ ...t, [g.id]: e.target.value }))}
@@ -532,6 +533,7 @@ export function Interests() {
                 </div>
                 <div className="flex items-center gap-2">
                   <Select
+                    aria-label={`迁移兴趣状态 ${it.displayName ?? it.topicKey ?? it.id}`}
                     className="w-32"
                     value={target[it.id] ?? ''}
                     onChange={(e) => setTarget((t) => ({ ...t, [it.id]: e.target.value }))}

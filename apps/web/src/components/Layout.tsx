@@ -216,9 +216,9 @@ export default function Layout({ children }: { children: React.ReactNode }) {
             </div>
           )}
         </div>
-        <nav aria-label="主导航" className="flex-1 overflow-x-auto px-2 pb-2 md:overflow-y-auto">
+        <nav aria-label="主导航" className="flex gap-1 overflow-x-auto px-2 pb-2 md:block md:flex-1 md:overflow-y-auto">
           {NAV.map((section) => (
-            <div key={section.group} className="mb-2">
+            <div key={section.group} className="flex shrink-0 gap-1 md:mb-2 md:block">
               <div className="hidden px-3 py-1 text-xs font-medium text-slate-600 md:block">
                 {section.group}
               </div>

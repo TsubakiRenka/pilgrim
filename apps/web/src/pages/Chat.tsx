@@ -305,7 +305,7 @@ export default function Chat() {
   }
 
   return (
-    <div className="flex h-[calc(100dvh-7rem)] flex-col rounded-xl border border-slate-200 bg-white md:h-[calc(100dvh-5.5rem)]">
+    <div className="flex h-[calc(100dvh-8.5rem)] flex-col rounded-xl border border-slate-200 bg-white md:h-[calc(100dvh-5.5rem)]">
       <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
         <div className="flex items-center gap-2 text-sm">
           <span className="font-medium text-slate-700">{me?.agent?.name ?? '对话'}</span>
@@ -430,6 +430,7 @@ export default function Chat() {
             {uploading ? '…' : '📎'}
           </button>
           <textarea
+            aria-label="输入消息"
             className="max-h-32 min-h-[44px] flex-1 resize-none rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
             placeholder={conversationId ? '输入消息，Enter 发送，Shift+Enter 换行（可附带图片/语音）' : '正在准备对话…'}
             value={draft}

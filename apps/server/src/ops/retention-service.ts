@@ -5,11 +5,13 @@
  * - 每次执行写 retention_runs 回执 + 审计（dry-run 只统计不删除）；
  * - 注意：审计/对话/知识/来源的保留期删除是不可逆数据操作，生产使用前必须先在隔离库演练。
  */
+import { stat } from 'node:fs/promises';
 import { getPool, query, withTransaction } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { writeAudit } from '../lib/audit.js';
 import { AppError } from '../lib/errors.js';
-import { purgeMediaObject } from '../media/media-service.js';
+import { logger } from '../lib/logger.js';
+import { purgeMediaObject, resolveStoragePath } from '../media/media-service.js';
 
 export type RetentionRuleId =
   | 'usage_records'
@@ -150,6 +152,13 @@ export interface RetentionDbResult {
   dryRun: boolean;
 }
 
+export interface RetentionMediaCleanup {
+  attempted: number;
+  purged: number;
+  failed: number;
+  errors: { mediaId: string; error: string }[];
+}
+
 export interface RetentionReport {
   tenantId: string;
   dryRun: boolean;
@@ -157,6 +166,7 @@ export interface RetentionReport {
   results: RetentionDbResult[];
   totalDeleted: number;
   runId: string | null;
+  mediaCleanup?: RetentionMediaCleanup;
 }
 
 /**
@@ -248,9 +258,28 @@ export async function runRetention(
       });
     }
   });
-  // 事务提交后 best-effort 删除媒体文件（数据库行已软删并保留回执；文件删除失败可由 media.cleanup 兜底）。
-  for (const id of mediaIdsToUnlink) {
-    await purgeMediaObject(tenantId, id).catch(() => undefined);
+  // 事务提交后清理媒体文件；失败不再吞掉，记录到报告并写 media_objects.metadata.purgeStatus，
+  // 由对账（soft_deleted_media_pending_cleanup / media_purge_failures_recorded）与 media.cleanup 重试兜底。
+  let mediaCleanup: RetentionMediaCleanup | undefined;
+  if (mediaIdsToUnlink.length > 0) {
+    mediaCleanup = { attempted: mediaIdsToUnlink.length, purged: 0, failed: 0, errors: [] };
+    for (const id of mediaIdsToUnlink) {
+      try {
+        const result = await purgeMediaObject(tenantId, id);
+        if (result.found && result.purged) {
+          mediaCleanup.purged++;
+        } else if (result.found) {
+          mediaCleanup.failed++;
+          mediaCleanup.errors.push({ mediaId: id, error: result.error ?? 'PURGE_FAILED' });
+          logger.error('保留期媒体文件清理失败', { tenantId, mediaId: id, error: result.error ?? 'PURGE_FAILED' });
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200);
+        mediaCleanup.failed++;
+        mediaCleanup.errors.push({ mediaId: id, error: message });
+        logger.error('保留期媒体文件清理异常', { tenantId, mediaId: id, error: message });
+      }
+    }
   }
 
   return {
@@ -260,6 +289,7 @@ export async function runRetention(
     results,
     totalDeleted: dryRun ? 0 : totalDeleted,
     runId,
+    ...(mediaCleanup ? { mediaCleanup } : {}),
   };
 }
 
@@ -289,9 +319,31 @@ export async function previewRetention(tenantId: string, now = new Date()): Prom
   return runRetention(tenantId, { dryRun: true, now, rules: resolveRetentionRules() });
 }
 
-/** 可观测性：删除对账（检查已删除知识/来源是否仍有残留引用，不修改数据）。 */
+export type ReconcileFindingSeverity = 'residual' | 'info';
+
+export interface ReconcileFinding {
+  id: string;
+  count: number;
+  severity: ReconcileFindingSeverity;
+}
+
+/** 仅统计真实残留；info 项（设计上保留的血缘证据、已记录的清理失败）不计入 residualCount。 */
+export function sumReconcileResidualCount(findings: ReconcileFinding[]): number {
+  return findings.reduce((acc, f) => acc + (f.severity === 'info' ? 0 : f.count), 0);
+}
+
+/**
+ * 可观测性：删除对账（不修改数据）。
+ * 口径：
+ * - 来源证据：excerpt_ref/hash/locator 等仅血缘元数据按保留期设计保留，单独计入 info
+ *   `deleted_sources_lineage_evidence`；只有正文/摘要/URL 等字段未清空才计入 residual
+ *   `deleted_source_content_residuals`；
+ * - 媒体：不再统计软删墓碑总数。仅当对象仍未被标记 purgeStatus='purged' 且文件仍存在
+ *   （或无法 stat）时计入 `soft_deleted_media_pending_cleanup`；已记录失败的另计 info
+ *   `media_purge_failures_recorded`。
+ */
 export async function reconcileDeletionResiduals(tenantId: string) {
-  const [jobs, deletedKnowledgeWithEvidence, deletedKnowledgeWithEmbeddings, deletedSourcesReferenced, orphanMedia] =
+  const [jobs, deletedKnowledgeWithEvidence, deletedKnowledgeWithEmbeddings, deletedSourceContent, deletedSourceLineage, softDeletedMedia] =
     await Promise.all([
       query<{ status: string; n: number }>(
         `SELECT status, count(*)::int AS n FROM deletion_jobs WHERE tenant_id=$1 GROUP BY status`,
@@ -310,29 +362,60 @@ export async function reconcileDeletionResiduals(tenantId: string) {
         [tenantId],
       ),
       query<{ n: number }>(
-        `SELECT count(*)::int AS n FROM knowledge_evidence e
-         JOIN external_sources s ON s.id=e.external_source_id AND s.tenant_id=e.tenant_id
-         WHERE e.tenant_id=$1 AND s.source_status='deleted'`,
+        `SELECT count(*)::int AS n FROM external_sources s
+         WHERE s.tenant_id=$1 AND s.deleted_at IS NOT NULL AND s.source_status='deleted'
+           AND (s.canonical_url IS NOT NULL OR s.summary IS NOT NULL OR s.permitted_excerpt IS NOT NULL
+                OR s.raw_object_ref IS NOT NULL OR s.content_hash IS NOT NULL OR s.last_error IS NOT NULL
+                OR COALESCE(s.title,'') NOT IN ('[已清理]','[已删除]'))`,
         [tenantId],
       ),
       query<{ n: number }>(
-        `SELECT count(*)::int AS n FROM media_objects m
-         WHERE m.tenant_id=$1 AND m.deleted_at IS NOT NULL AND m.retention_class IN ('ephemeral','session')`,
+        `SELECT count(*)::int AS n FROM knowledge_evidence e
+         JOIN external_sources s ON s.id=e.external_source_id AND s.tenant_id=e.tenant_id
+         WHERE e.tenant_id=$1 AND s.source_status='deleted' AND s.deleted_at IS NOT NULL`,
+        [tenantId],
+      ),
+      query<{ id: string; storage_path: string; metadata: Record<string, unknown> | null }>(
+        `SELECT m.id, m.storage_path, m.metadata FROM media_objects m
+         WHERE m.tenant_id=$1 AND m.deleted_at IS NOT NULL`,
         [tenantId],
       ),
     ]);
-  const findings = [
-    { id: 'knowledge_candidates_with_deleted_evidence', count: deletedKnowledgeWithEvidence.rows[0]?.n ?? 0 },
-    { id: 'deleted_knowledge_with_embeddings', count: deletedKnowledgeWithEmbeddings.rows[0]?.n ?? 0 },
-    { id: 'deleted_sources_still_referenced', count: deletedSourcesReferenced.rows[0]?.n ?? 0 },
-    { id: 'soft_deleted_media_pending_cleanup', count: orphanMedia.rows[0]?.n ?? 0 },
+
+  let pendingMedia = 0;
+  let purgeFailures = 0;
+  let statErrors = 0;
+  for (const row of softDeletedMedia.rows) {
+    const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+    if (meta.purgeStatus === 'failed') purgeFailures++;
+    if (meta.purgeStatus === 'purged') continue;
+    try {
+      await stat(resolveStoragePath(String(row.storage_path)));
+      pendingMedia++;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+      // 权限/IO 错误无法确认文件已删，保守计为待清理并记录统计。
+      statErrors++;
+      pendingMedia++;
+    }
+  }
+
+  const findings: ReconcileFinding[] = [
+    { id: 'knowledge_candidates_with_deleted_evidence', count: deletedKnowledgeWithEvidence.rows[0]?.n ?? 0, severity: 'residual' },
+    { id: 'deleted_knowledge_with_embeddings', count: deletedKnowledgeWithEmbeddings.rows[0]?.n ?? 0, severity: 'residual' },
+    { id: 'deleted_source_content_residuals', count: deletedSourceContent.rows[0]?.n ?? 0, severity: 'residual' },
+    { id: 'deleted_sources_lineage_evidence', count: deletedSourceLineage.rows[0]?.n ?? 0, severity: 'info' },
+    { id: 'soft_deleted_media_pending_cleanup', count: pendingMedia, severity: 'residual' },
+    { id: 'media_purge_failures_recorded', count: purgeFailures, severity: 'info' },
   ];
   return {
     tenantId,
     checkedAt: new Date().toISOString(),
     deletionJobs: Object.fromEntries(jobs.rows.map((r) => [r.status, r.n])),
     findings,
-    residualCount: findings.reduce((acc, f) => acc + f.count, 0),
+    residualCount: sumReconcileResidualCount(findings),
+    mediaStatErrors: statErrors,
   };
 }
 

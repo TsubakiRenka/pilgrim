@@ -5,6 +5,7 @@ import { getConfig } from '../config.js';
 import { query, withTransaction } from '../db/pool.js';
 import { AppError } from '../lib/errors.js';
 import { writeAudit } from '../lib/audit.js';
+import { logger } from '../lib/logger.js';
 import { findActiveConsent } from '../privacy/consent-service.js';
 import { enqueueJob } from '../jobs/queue.js';
 import type { MediaRef } from '@companion/contracts';
@@ -347,26 +348,83 @@ export async function deleteMedia(
   return { ok: true, mediaId };
 }
 
-/** 物理清理已墓碑的对象；幂等。 */
-export async function purgeMediaObject(tenantId: string, mediaId: string): Promise<boolean> {
+export interface MediaPurgeResult {
+  found: boolean;
+  purged: boolean;
+  fileDeleted: boolean;
+  alreadyGone: boolean;
+  error?: string;
+}
+
+/**
+ * 物理清理已墓碑的对象；幂等。
+ * 成功时在 metadata 写入 purgeStatus='purged' + purgedAt；失败时写 purgeStatus='failed' + purgeError
+ * 并输出 error 日志，返回结构化结果供 Job/Retention/对账观测（不再吞异常）。
+ */
+export async function purgeMediaObject(tenantId: string, mediaId: string): Promise<MediaPurgeResult> {
   const { rows } = await query(
-    `SELECT id, storage_path, deleted_at FROM media_objects WHERE tenant_id=$1 AND id=$2`,
+    `SELECT id, storage_path, deleted_at, metadata FROM media_objects WHERE tenant_id=$1 AND id=$2`,
     [tenantId, mediaId],
   );
-  const row = rows[0];
-  if (!row) return false;
+  const row = rows[0] as
+    | { id: string; storage_path: string; deleted_at: Date | null; metadata: Record<string, unknown> | null }
+    | undefined;
+  if (!row) {
+    return { found: false, purged: false, fileDeleted: false, alreadyGone: false };
+  }
+  const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+  const alreadyMarked = meta.purgeStatus === 'purged';
   if (!row.deleted_at) {
     await query(`UPDATE media_objects SET deleted_at=now() WHERE id=$1 AND tenant_id=$2`, [mediaId, tenantId]);
   }
-  await unlink(resolveStoragePath(String(row.storage_path))).catch(() => undefined);
-  return true;
+  let fileDeleted = false;
+  let missingFile = false;
+  try {
+    await unlink(resolveStoragePath(String(row.storage_path)));
+    fileDeleted = true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      missingFile = true;
+    } else {
+      const message = err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300);
+      await query(
+        `UPDATE media_objects
+         SET deleted_at=COALESCE(deleted_at, now()),
+             metadata=(COALESCE(metadata,'{}'::jsonb) - 'purgeError' - 'purgeFailedAt')
+               || jsonb_build_object('purgeStatus','failed','purgeError',$3::text,'purgeFailedAt',now()::text)
+         WHERE id=$1 AND tenant_id=$2`,
+        [mediaId, tenantId, message],
+      ).catch(() => undefined);
+      logger.error('媒体物理清理失败', { tenantId, mediaId, code: code ?? null, error: message });
+      return { found: true, purged: false, fileDeleted: false, alreadyGone: false, error: message };
+    }
+  }
+  await query(
+    `UPDATE media_objects
+     SET deleted_at=COALESCE(deleted_at, now()),
+         metadata=(COALESCE(metadata,'{}'::jsonb) - 'purgeError' - 'purgeFailedAt')
+           || jsonb_build_object('purgeStatus','purged','purgedAt',now()::text)
+     WHERE id=$1 AND tenant_id=$2`,
+    [mediaId, tenantId],
+  );
+  return {
+    found: true,
+    purged: true,
+    fileDeleted,
+    alreadyGone: missingFile || (alreadyMarked && !fileDeleted),
+  };
 }
 
-/** 清理过期的 ephemeral（1h）与 session（7d）媒体，返回数量。 */
-export async function cleanupExpiredMedia(limit = 200): Promise<{ cleaned: number }> {
+/** 清理过期的 ephemeral（1h）与 session（7d）媒体及未标记清理完成的墓碑，返回成功/失败统计。 */
+export async function cleanupExpiredMedia(limit = 200): Promise<{
+  cleaned: number;
+  failed: number;
+  errors: { mediaId: string; error: string }[];
+}> {
   const { rows } = await query(
     `SELECT tenant_id, id FROM media_objects
-     WHERE (deleted_at IS NOT NULL) OR (
+     WHERE (deleted_at IS NOT NULL AND COALESCE(metadata->>'purgeStatus','') <> 'purged') OR (
        deleted_at IS NULL AND (
          (retention_class='ephemeral' AND created_at < now() - interval '1 hour')
          OR (retention_class='session' AND created_at < now() - interval '7 days')
@@ -376,9 +434,23 @@ export async function cleanupExpiredMedia(limit = 200): Promise<{ cleaned: numbe
     [limit],
   );
   let cleaned = 0;
+  let failed = 0;
+  const errors: { mediaId: string; error: string }[] = [];
   for (const row of rows) {
-    await purgeMediaObject(String(row.tenant_id), String(row.id));
-    cleaned++;
+    const mediaId = String(row.id);
+    try {
+      const result = await purgeMediaObject(String(row.tenant_id), mediaId);
+      if (result.found && result.purged) cleaned++;
+      else if (result.found) {
+        failed++;
+        errors.push({ mediaId, error: result.error ?? 'PURGE_FAILED' });
+      }
+    } catch (err) {
+      failed++;
+      const message = err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200);
+      errors.push({ mediaId, error: message });
+      logger.error('媒体清理任务异常', { tenantId: String(row.tenant_id), mediaId, error: message });
+    }
   }
-  return { cleaned };
+  return { cleaned, failed, errors };
 }

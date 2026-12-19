@@ -115,14 +115,14 @@ export default function Proposals() {
       )}
 
       <div className="mb-4 flex flex-wrap gap-2">
-        <Select value={state} onChange={(e) => setState(e.target.value)} className="w-40">
+        <Select aria-label="按状态筛选提案" value={state} onChange={(e) => setState(e.target.value)} className="w-40">
           <option value="">全部状态</option>
           <option value="proposed">待处理</option>
           <option value="approved">已批准</option>
           <option value="applied">已应用</option>
           <option value="rejected">已拒绝</option>
         </Select>
-        <Select value={targetType} onChange={(e) => setTargetType(e.target.value)} className="w-40">
+        <Select aria-label="按类型筛选提案" value={targetType} onChange={(e) => setTargetType(e.target.value)} className="w-40">
           <option value="">全部类型</option>
           {Object.entries(TARGET_LABELS).map(([v, l]) => (
             <option key={v} value={v}>

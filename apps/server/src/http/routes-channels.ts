@@ -29,7 +29,7 @@ export default async function channelRoutes(app: FastifyInstance): Promise<void>
     const [bindings, identities, refs, receipts, instances] = await Promise.all([
       query(
         `SELECT b.id, b.channel_key, b.agent_id, b.plugin_instance_id, b.enabled, b.updated_at,
-                a.display_name AS agent_name, i.display_name AS instance_name, i.instance_key
+                a.name AS agent_name, i.display_name AS instance_name, i.instance_key
          FROM channel_agent_bindings b
          LEFT JOIN agents a ON a.id=b.agent_id AND a.tenant_id=b.tenant_id
          LEFT JOIN plugin_instances i ON i.id=b.plugin_instance_id AND i.tenant_id=b.tenant_id
@@ -37,7 +37,7 @@ export default async function channelRoutes(app: FastifyInstance): Promise<void>
         [auth.tenantId],
       ),
       query(
-        `SELECT ci.id, ci.plugin_instance_id, ci.external_user_id, ci.user_id, ci.created_at, u.display_name AS user_name
+        `SELECT ci.id, ci.plugin_instance_id, ci.external_user_id, ci.user_id, ci.created_at, u.username AS user_name
          FROM channel_identity_bindings ci
          LEFT JOIN users u ON u.id=ci.user_id AND u.tenant_id=ci.tenant_id
          WHERE ci.tenant_id=$1 ORDER BY ci.created_at DESC LIMIT 200`,

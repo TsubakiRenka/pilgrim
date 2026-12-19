@@ -326,7 +326,11 @@ function OpsHardeningPanel() {
   });
   const reconcile = useQuery({
     queryKey: ['ops-deletion-reconcile'],
-    queryFn: () => api.get<{ residualCount: number; findings: { id: string; count: number }[] }>('/ops/deletion-reconcile'),
+    queryFn: () =>
+      api.get<{
+        residualCount: number;
+        findings: { id: string; count: number; severity?: 'residual' | 'info' }[];
+      }>('/ops/deletion-reconcile'),
   });
 
   const runRetention = async (dryRun: boolean) => {
@@ -392,7 +396,12 @@ function OpsHardeningPanel() {
       <div className="text-xs text-slate-600">
         删除对账残留：{reconcile.isLoading ? '检查中…' : String(reconcile.data?.residualCount ?? 0)}
         {reconcile.data?.findings?.filter((f) => f.count > 0).map((f) => (
-          <span key={f.id} className="ml-2 text-rose-600">{f.id}={f.count}</span>
+          <span
+            key={f.id}
+            className={`ml-2 ${f.severity === 'info' ? 'text-slate-600' : 'text-rose-600'}`}
+          >
+            {f.id}={f.count}{f.severity === 'info' ? '（信息/设计保留）' : ''}
+          </span>
         ))}
       </div>
     </Card>
@@ -527,7 +536,7 @@ export function Ops() {
                   <td className="px-5 py-2 font-mono text-xs">
                     {d.consumerName ?? d.jobType ?? 'outbox'}
                   </td>
-                  <td className="max-w-md truncate px-5 py-2 text-xs text-rose-500">
+                  <td className="max-w-md truncate px-5 py-2 text-xs text-rose-700">
                     {[d.errorCode, d.errorDetail].filter(Boolean).join('：') || '—'}
                   </td>
                   <td className="whitespace-nowrap px-5 py-2 text-xs text-slate-600">

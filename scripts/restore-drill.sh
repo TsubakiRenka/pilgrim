@@ -26,7 +26,7 @@ if [[ "$ADMIN_DATABASE_URL" == *\?* ]]; then ADMIN_QUERY="?${ADMIN_DATABASE_URL#
 DRILL_URL="${BASE_ADMIN%/*}/$DRILL_DB$ADMIN_QUERY"
 
 echo "==> 3. 恢复到隔离库"
-TARGET_DATABASE_URL="$DRILL_URL" RESTORE_CONFIRM="$DRILL_DB" "$SCRIPT_DIR/restore.sh" "$WORK_DIR/drill.dump"
+TARGET_DATABASE_URL="$DRILL_URL" RESTORE_CONFIRM="$DRILL_DB" bash "$SCRIPT_DIR/restore.sh" "$WORK_DIR/drill.dump"
 
 echo "==> 4. 关键表计数校验（源库 vs 恢复库，至少覆盖核心表）"
 for table in tenants users agents conversations messages memory_records goals relationship_states outbox jobs; do

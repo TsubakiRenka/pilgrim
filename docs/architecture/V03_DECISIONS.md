@@ -40,6 +40,7 @@
 - **R2+ 操作能力**：继续默认拒绝；在 Action Gateway 接入操作能力前不放开。
 - **K-07/K-08**：用户主动请求阅读不得写 `interest.evidence_added`；仅自主探索或用户明确表达兴趣进入兴趣证据链。提案创建失败不得静默丢失（反馈提案已与反馈应用同事务；注意力提案失败删除占位并抛出重试）。
 - **保留期默认值**：作为候选基线；messages 改为 3650 天；修复 SQL 并在隔离库 dry-run 通过前不在生产启用自动清理。每日调度只运行 `ops.retention.dry_run`，不自动 apply。
+- **保留期对账口径（V0.3 主干收尾补充）**：`external_sources` 过期软删清空正文后，`knowledge_evidence` 仅保留 `excerpt_ref`/`excerpt_hash`/`locator` 等血缘元数据属于设计接受的保留，单独计入 info 项 `deleted_sources_lineage_evidence`，不计入 `residualCount`；正文/URL/摘要等未清空仍计入 `deleted_source_content_residuals`。媒体软删墓碑只有在 `metadata.purgeStatus <> 'purged'` 且文件仍存在（或 stat 失败无法确认）时才计入 `soft_deleted_media_pending_cleanup`；已标记 `purgeStatus='purged'` 的墓碑不重复计数；清理失败写入 `metadata.purgeStatus='failed'`/`purgeError` 并记录 `media_purge_failures_recorded`（info），同时由 `media.cleanup` Job 失败可观测/重试兜底。`purgeMediaObject` 返回结构化结果并在日志输出失败，Retention 报告包含 `mediaCleanup` 统计。在上述对账口径验证与生产 apply 明确批准前，仍只运行每日 dry-run。
 - **语义重分类**：只先 dry-run 输出报告，经用户确认再 apply，不得自动删除旧数据。
 - **0028 Contract 迁移**：不批准；等阻断项修复并通过真实隔离库验证后再讨论。
 - **v0.3 状态**：当前不标记完成；须完成隔离库迁移幂等/集成、K-01~K-12、Docker 构建、备份恢复演练、CI 与浏览器 E2E 后再复核。

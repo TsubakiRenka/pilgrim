@@ -216,7 +216,7 @@ function ResultBlock({ result }: { result: ActionResultDTO }) {
         <div className="text-rose-600">错误码：{result.errorCode}</div>
       )}
       {Object.keys(result.outputSummary ?? {}).length > 0 && (
-        <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap text-slate-700">
+        <pre tabIndex={0} aria-label="执行输出摘要" className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap text-slate-700">
           {JSON.stringify(result.outputSummary, null, 2)}
         </pre>
       )}
@@ -251,7 +251,7 @@ function ActionCard({
             <Badge>{a.impactLevel}</Badge>
           </div>
           {a.rationale && <p className="mb-1 text-sm text-slate-600">理由：{a.rationale}</p>}
-          <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
+          <pre tabIndex={0} aria-label="行动提案参数" className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
             {JSON.stringify(a.arguments ?? {}, null, 2)}
           </pre>
           {a.decision && (

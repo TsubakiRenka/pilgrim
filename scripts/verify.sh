@@ -30,11 +30,17 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
   npm run test:integration
   if command -v pg_dump >/dev/null 2>&1 && command -v pg_restore >/dev/null 2>&1 && [[ -n "${ADMIN_DATABASE_URL:-}" ]]; then
     echo "==> 备份/恢复演练（隔离库 drill）"
-    SOURCE_DATABASE_URL="$DATABASE_URL" ADMIN_DATABASE_URL="$ADMIN_DATABASE_URL" ./scripts/restore-drill.sh
+    SOURCE_DATABASE_URL="$DATABASE_URL" ADMIN_DATABASE_URL="$ADMIN_DATABASE_URL" bash ./scripts/restore-drill.sh
   else
     echo "==> 已设置 DATABASE_URL 但缺少 pg_dump/pg_restore 或 ADMIN_DATABASE_URL，跳过备份恢复演练（未验证）"
   fi
 else
   echo "==> 未设置 DATABASE_URL，跳过集成测试与备份恢复演练（未验证；请在隔离库执行）"
+fi
+if [[ "${RUN_BROWSER_E2E:-0}" == "1" ]]; then
+  echo "==> npm run test:e2e（Playwright + Chromium：PWA/导航/聊天/375px/axe）"
+  npm run test:e2e
+else
+  echo "==> 未设置 RUN_BROWSER_E2E=1，跳过浏览器 E2E（未验证；CI 集成任务会执行）"
 fi
 echo "==> verify.sh 完成（未执行的项以“未验证”记录，不代表集成通过）"

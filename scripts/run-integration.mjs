@@ -17,7 +17,7 @@
 //       未设置 DATABASE_URL 时打印跳过说明并以 0 退出（单元测试请运行 npm test）。
 
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -59,6 +59,12 @@ const sharedEnv = {
     process.env.APP_MASTER_KEY ||
     'dGVzdC1tYXN0ZXIta2V5LTMyLWJ5dGVzLXN1cmUhISE=', // 32B base64
 };
+// 本进程后续会动态 import server dist（db/pool、media-service 等）；必须在首次 import 前固定
+// 与被测子进程一致的 DATA_DIR / NODE_ENV / APP_MASTER_KEY，否则 config 单例缓存默认目录。
+process.env.DATA_DIR = DATA_DIR;
+process.env.APP_MASTER_KEY = process.env.APP_MASTER_KEY || sharedEnv.APP_MASTER_KEY;
+process.env.NODE_ENV = 'test';
+process.env.COOKIE_SECURE = 'false';
 
 const children = [];
 let logs = '';
@@ -1849,6 +1855,150 @@ async function main() {
       });
       assert(again.status === 0, `迁移幂等重跑失败：${again.stderr || again.stdout}`);
       assert(/新应用 0 个迁移/.test(again.stdout), `迁移幂等重跑不应有新迁移：${again.stdout}`);
+    }
+  }
+
+  // ---------- 5.10) 保留期对账口径（来源血缘证据 info / 媒体清理标记与文件存在性 / purge 失败可观测） ----------
+  {
+    const pgMod = await import('pg');
+    const PgClient = pgMod.Client ?? pgMod.default?.Client;
+    const migClient = new PgClient({ connectionString: process.env.DATABASE_URL });
+    await migClient.connect();
+    const mediaMod = await import(pathToFileURL(join(root, 'apps/server/dist/media/media-service.js')).href);
+    const retentionMod = await import(pathToFileURL(join(root, 'apps/server/dist/ops/retention-service.js')).href);
+    const poolMod = await import(pathToFileURL(join(root, 'apps/server/dist/db/pool.js')).href);
+    const countOf = (report, id) => report.findings.find((f) => f.id === id)?.count ?? 0;
+    const finding = (report, id) => report.findings.find((f) => f.id === id);
+    const fixtureDir = join(DATA_DIR, 'media', 'retention-fixture');
+    const srcFixtureId = randomUUID();
+    const itemFixtureId = randomUUID();
+    const evFixtureId = randomUUID();
+    const mediaFixtureId = randomUUID();
+    try {
+      const base = (await migClient.query(
+        `SELECT u.tenant_id, u.id AS user_id, a.id AS agent_id
+         FROM users u JOIN agents a ON a.tenant_id=u.tenant_id
+         WHERE u.role='owner' ORDER BY u.created_at, a.created_at LIMIT 1`,
+      )).rows[0];
+      assert(base, '保留期对账集成：缺少租户 owner 用户与伙伴');
+      const baseline = await retentionMod.reconcileDeletionResiduals(base.tenant_id);
+
+      // 1) 来源软删清正文后，evidence 仅保留血缘元数据：info 单独计数，不计入 residualCount。
+      await migClient.query(
+        `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, canonical_url, title,
+          visibility_scope, source_status, deleted_at)
+         VALUES ($1,$2,$3,$4,'user','web',NULL,'[已清理]','user','deleted',now())`,
+        [srcFixtureId, base.tenant_id, base.agent_id, base.user_id],
+      );
+      await migClient.query(
+        `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, knowledge_type, statement, epistemic_status, visibility_scope, dedupe_key)
+         VALUES ($1,$2,$3,$4,$4,'fact','保留期对账夹具','candidate','user','retention-reconcile-fixture')`,
+        [itemFixtureId, base.tenant_id, base.agent_id, base.user_id],
+      );
+      await migClient.query(
+        `INSERT INTO knowledge_evidence(id, tenant_id, knowledge_item_id, external_source_id, evidence_role, excerpt_ref, excerpt_hash, locator, independence_group)
+         VALUES ($1,$2,$3,$4,'supports','lineage:meta','retention-hash','fixture-locator','retention-group')`,
+        [evFixtureId, base.tenant_id, itemFixtureId, srcFixtureId],
+      );
+      const afterLineage = await retentionMod.reconcileDeletionResiduals(base.tenant_id);
+      assert(
+        countOf(afterLineage, 'deleted_sources_lineage_evidence') === countOf(baseline, 'deleted_sources_lineage_evidence') + 1,
+        `来源血缘证据应单独 +1：${JSON.stringify(afterLineage.findings)}`,
+      );
+      assert(
+        finding(afterLineage, 'deleted_sources_lineage_evidence')?.severity === 'info',
+        '来源血缘证据应为 info 严重级',
+      );
+      assert(
+        countOf(afterLineage, 'deleted_source_content_residuals') === countOf(baseline, 'deleted_source_content_residuals'),
+        '已清空正文的软删来源不应计入内容残留',
+      );
+      assert(
+        afterLineage.residualCount === baseline.residualCount,
+        `仅血缘证据不应改变 residualCount：${baseline.residualCount} -> ${afterLineage.residualCount}`,
+      );
+      // 正文/URL 未清空时仍必须计为真实残留。
+      await migClient.query(`UPDATE external_sources SET canonical_url='https://leak.invalid/residual' WHERE id=$1`, [srcFixtureId]);
+      const afterLeak = await retentionMod.reconcileDeletionResiduals(base.tenant_id);
+      assert(
+        countOf(afterLeak, 'deleted_source_content_residuals') === countOf(afterLineage, 'deleted_source_content_residuals') + 1,
+        '软删来源仍有 canonical_url 应计入 deleted_source_content_residuals',
+      );
+      assert(afterLeak.residualCount === afterLineage.residualCount + 1, '内容残留必须计入 residualCount');
+      await migClient.query(`UPDATE external_sources SET canonical_url=NULL WHERE id=$1`, [srcFixtureId]);
+
+      // 2) 媒体对账：文件不存在不计数；文件存在且未标记 purged 才计入 pending；purge 成功后回零。
+      const storagePath = `retention-fixture/${mediaFixtureId}.bin`;
+      const filePath = join(DATA_DIR, 'media', storagePath);
+      await migClient.query(
+        `INSERT INTO media_objects(id, tenant_id, agent_id, user_id, kind, mime, size_bytes, sha256, storage_path,
+          retention_class, metadata, deleted_at)
+         VALUES ($1,$2,$3,$4,'file','application/octet-stream',4,'fixture-hash',$5,'session','{}'::jsonb,now())`,
+        [mediaFixtureId, base.tenant_id, base.agent_id, base.user_id, storagePath],
+      );
+      const m0 = await retentionMod.reconcileDeletionResiduals(base.tenant_id);
+      assert(
+        countOf(m0, 'soft_deleted_media_pending_cleanup') === countOf(afterLineage, 'soft_deleted_media_pending_cleanup'),
+        '文件不存在的软删媒体墓碑不应计为待清理',
+      );
+      mkdirSync(dirname(filePath), { recursive: true });
+      writeFileSync(filePath, 'data');
+      const m1 = await retentionMod.reconcileDeletionResiduals(base.tenant_id);
+      assert(
+        countOf(m1, 'soft_deleted_media_pending_cleanup') === countOf(m0, 'soft_deleted_media_pending_cleanup') + 1,
+        `存在文件的软删媒体应计为待清理：${JSON.stringify(m1.findings)}`,
+      );
+      const purged = await mediaMod.purgeMediaObject(base.tenant_id, mediaFixtureId);
+      assert(purged.found && purged.purged && purged.fileDeleted, `purgeMediaObject 应删除文件：${JSON.stringify(purged)}`);
+      assert(!existsSync(filePath), 'purgeMediaObject 成功后文件仍存在');
+      const metaPurged = (await migClient.query(`SELECT metadata FROM media_objects WHERE id=$1`, [mediaFixtureId])).rows[0]?.metadata;
+      assert(metaPurged?.purgeStatus === 'purged', `清理成功应写 purgeStatus=purged：${JSON.stringify(metaPurged)}`);
+      const m2 = await retentionMod.reconcileDeletionResiduals(base.tenant_id);
+      assert(
+        countOf(m2, 'soft_deleted_media_pending_cleanup') === countOf(m0, 'soft_deleted_media_pending_cleanup'),
+        'purge 成功后不应再计入待清理',
+      );
+
+      // 3) 失败可观测：以目录占用文件路径制造 unlink 失败，必须写 purgeStatus=failed 且对账可见；重试成功清除。
+      await migClient.query(`UPDATE media_objects SET metadata='{}'::jsonb, deleted_at=now() WHERE id=$1`, [mediaFixtureId]);
+      const failBaseline = await retentionMod.reconcileDeletionResiduals(base.tenant_id);
+      mkdirSync(filePath, { recursive: true });
+      const failed = await mediaMod.purgeMediaObject(base.tenant_id, mediaFixtureId);
+      assert(failed.found && !failed.purged && !!failed.error, `purgeMediaObject 失败应返回错误：${JSON.stringify(failed)}`);
+      const metaFailed = (await migClient.query(`SELECT metadata FROM media_objects WHERE id=$1`, [mediaFixtureId])).rows[0]?.metadata;
+      assert(metaFailed?.purgeStatus === 'failed' && !!metaFailed?.purgeError, `清理失败应写 purgeStatus=failed：${JSON.stringify(metaFailed)}`);
+      const mFail = await retentionMod.reconcileDeletionResiduals(base.tenant_id);
+      assert(
+        countOf(mFail, 'soft_deleted_media_pending_cleanup') === countOf(failBaseline, 'soft_deleted_media_pending_cleanup') + 1,
+        '清理失败且文件仍存在应计入待清理',
+      );
+      assert(
+        countOf(mFail, 'media_purge_failures_recorded') === countOf(failBaseline, 'media_purge_failures_recorded') + 1,
+        '清理失败应单独计入 media_purge_failures_recorded',
+      );
+      assert(finding(mFail, 'media_purge_failures_recorded')?.severity === 'info', '清理失败记录应为 info 严重级');
+      rmSync(filePath, { recursive: true, force: true });
+      const retried = await mediaMod.purgeMediaObject(base.tenant_id, mediaFixtureId);
+      assert(retried.found && retried.purged && retried.alreadyGone, `失败后重试应成功：${JSON.stringify(retried)}`);
+      const metaRetried = (await migClient.query(`SELECT metadata FROM media_objects WHERE id=$1`, [mediaFixtureId])).rows[0]?.metadata;
+      assert(metaRetried?.purgeStatus === 'purged' && metaRetried?.purgeError === undefined, `重试成功应清除失败标记：${JSON.stringify(metaRetried)}`);
+      const mRetry = await retentionMod.reconcileDeletionResiduals(base.tenant_id);
+      assert(
+        countOf(mRetry, 'soft_deleted_media_pending_cleanup') === countOf(failBaseline, 'soft_deleted_media_pending_cleanup'),
+        '重试成功后待清理应回零',
+      );
+      assert(
+        countOf(mRetry, 'media_purge_failures_recorded') === countOf(failBaseline, 'media_purge_failures_recorded'),
+        '重试成功后失败记录应清除',
+      );
+    } finally {
+      rmSync(fixtureDir, { recursive: true, force: true });
+      await migClient.query(`DELETE FROM knowledge_evidence WHERE id=$1`, [evFixtureId]).catch(() => undefined);
+      await migClient.query(`DELETE FROM knowledge_items WHERE id=$1`, [itemFixtureId]).catch(() => undefined);
+      await migClient.query(`DELETE FROM external_sources WHERE id=$1`, [srcFixtureId]).catch(() => undefined);
+      await migClient.query(`DELETE FROM media_objects WHERE id=$1`, [mediaFixtureId]).catch(() => undefined);
+      await poolMod.closePool().catch(() => undefined);
+      await migClient.end();
     }
   }
 
