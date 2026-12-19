@@ -503,7 +503,7 @@ export function Ops() {
                     {j.attempts}
                     {j.maxAttempts ? ` / ${j.maxAttempts}` : ''}
                   </td>
-                  <td className="max-w-xs truncate px-5 py-2 text-xs text-rose-500">
+                  <td className="max-w-xs truncate px-5 py-2 text-xs text-rose-700">
                     {j.lastErrorCode ?? '—'}
                   </td>
                   <td className="whitespace-nowrap px-5 py-2 text-xs text-slate-600">
