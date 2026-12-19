@@ -231,7 +231,7 @@ export async function extractKnowledgeForJob(
         jobType: 'knowledge.validate',
         idempotencyKey: `knowledge.validate:${sourceId}:${created + attached}`,
         aggregateId: sourceId,
-        payload: { sourceId, itemIds: touchedItemIds, actorUserId: ownerUserId, correlationId },
+        payload: { sourceId, itemIds: touchedItemIds, agentId, actorUserId: ownerUserId, correlationId },
       });
     }
   });
@@ -397,16 +397,34 @@ async function persistCandidate(
 
 export async function validateKnowledgeForJob(
   tenantId: string,
-  payload: { sourceId?: string; itemIds?: string[]; actorUserId?: string | null; correlationId?: string | null },
+  payload: { sourceId?: string; itemIds?: string[]; agentId?: string | null; actorUserId?: string | null; correlationId?: string | null },
 ): Promise<{ validated: number; changed: number }> {
   const correlationId = typeof payload.correlationId === 'string' && /^[0-9a-f-]{36}$/i.test(payload.correlationId)
     ? payload.correlationId
     : null;
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const viewerId = typeof payload.actorUserId === 'string' && uuidRe.test(payload.actorUserId) ? payload.actorUserId : null;
+  let agentId = typeof payload.agentId === 'string' && uuidRe.test(payload.agentId) ? payload.agentId : null;
+  if (!agentId && payload.sourceId) {
+    const src = await query<{ agent_id: string }>(
+      `SELECT agent_id FROM external_sources WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL LIMIT 1`,
+      [payload.sourceId, tenantId],
+    );
+    agentId = src.rows[0]?.agent_id ?? null;
+  }
   let itemIds = Array.isArray(payload.itemIds) ? payload.itemIds.filter((x) => typeof x === 'string') : [];
-  if (itemIds.length === 0 && payload.sourceId) {
+  if (itemIds.length === 0 && payload.sourceId && agentId) {
     const { rows } = await query<{ knowledge_item_id: string }>(
-      `SELECT DISTINCT knowledge_item_id FROM knowledge_evidence WHERE tenant_id=$1 AND external_source_id=$2`,
-      [tenantId, payload.sourceId],
+      `SELECT DISTINCT e.knowledge_item_id FROM knowledge_evidence e
+       JOIN knowledge_items k ON k.id=e.knowledge_item_id AND k.tenant_id=e.tenant_id
+       JOIN external_sources s ON s.id=e.external_source_id AND s.tenant_id=e.tenant_id
+       WHERE e.tenant_id=$1 AND e.external_source_id=$2 AND k.agent_id=$3 AND k.deleted_at IS NULL
+         AND s.deleted_at IS NULL AND (
+           s.visibility_scope IN ('public','tenant')
+           OR (s.visibility_scope='agent' AND s.agent_id=$3)
+           OR (s.visibility_scope='user' AND s.owner_user_id=$4::uuid)
+         )`,
+      [tenantId, payload.sourceId, agentId, viewerId],
     );
     itemIds = rows.map((r) => r.knowledge_item_id);
   }
@@ -416,12 +434,20 @@ export async function validateKnowledgeForJob(
 
   await withTransaction(async (client) => {
     for (const id of [...new Set(itemIds)]) {
-      const res = await client.query(`SELECT * FROM knowledge_items WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL FOR UPDATE`, [
-        id,
-        tenantId,
-      ]);
+      if (!agentId) continue; // 缺少 Agent/用户作用域时 fail-closed，不验证
+      // 与列表/详情一致的作用域：tenant + agent + 可见域/owner。
+      const res = await client.query(
+        `SELECT k.* FROM knowledge_items k
+         WHERE k.id=$1 AND k.tenant_id=$2 AND k.agent_id=$3 AND k.deleted_at IS NULL
+           AND (k.visibility_scope IN ('public','tenant')
+                OR (k.visibility_scope='agent' AND k.agent_id=$3)
+                OR (k.visibility_scope='user' AND k.owner_user_id=$4::uuid))
+         FOR UPDATE`,
+        [id, tenantId, agentId, viewerId],
+      );
       const item = res.rows[0] as Record<string, unknown> | undefined;
       if (!item) continue;
+      const itemAgentId = String(item.agent_id);
       const current = String(item.epistemic_status) as KnowledgeStatus;
       if (['superseded', 'retracted', 'archived'].includes(current)) continue;
       const evRows = await client.query<{
@@ -431,10 +457,13 @@ export async function validateKnowledgeForJob(
         excerpt_hash: string | null;
       }>(
         `SELECT e.id, e.evidence_role, e.independence_group, e.excerpt_hash
-         FROM knowledge_evidence e JOIN external_sources s ON s.id = e.external_source_id
+         FROM knowledge_evidence e JOIN external_sources s ON s.id = e.external_source_id AND s.tenant_id=e.tenant_id
          WHERE e.tenant_id=$1 AND e.knowledge_item_id=$2
-           AND s.deleted_at IS NULL AND s.source_status = 'available'`,
-        [tenantId, id],
+           AND s.deleted_at IS NULL AND s.source_status = 'available'
+           AND (s.visibility_scope IN ('public','tenant')
+                OR (s.visibility_scope='agent' AND s.agent_id=$3)
+                OR (s.visibility_scope='user' AND s.owner_user_id=$4::uuid))`,
+        [tenantId, id, itemAgentId, viewerId],
       );
       const evidence: EvidenceLite[] = evRows.rows.map((r) => ({
         role: r.evidence_role as EvidenceLite['role'],
@@ -451,9 +480,16 @@ export async function validateKnowledgeForJob(
           `SELECT k2.id FROM knowledge_items k2
            WHERE k2.tenant_id=$1 AND k2.agent_id=$2 AND k2.id<>$3 AND k2.deleted_at IS NULL
              AND k2.epistemic_status IN ('supported','validated','conflicted')
-             AND EXISTS (SELECT 1 FROM knowledge_evidence e2 JOIN external_sources s2 ON s2.id=e2.external_source_id
-                         WHERE e2.knowledge_item_id=k2.id AND e2.evidence_role='supports'
-                           AND s2.deleted_at IS NULL AND s2.source_status='available')
+             AND (k2.visibility_scope IN ('public','tenant')
+                  OR (k2.visibility_scope='agent' AND k2.agent_id=$2)
+                  OR (k2.visibility_scope='user' AND k2.owner_user_id=$8::uuid))
+             AND EXISTS (SELECT 1 FROM knowledge_evidence e2
+                         JOIN external_sources s2 ON s2.id=e2.external_source_id AND s2.tenant_id=e2.tenant_id
+                         WHERE e2.knowledge_item_id=k2.id AND e2.tenant_id=$1 AND e2.evidence_role='supports'
+                           AND s2.deleted_at IS NULL AND s2.source_status='available'
+                           AND (s2.visibility_scope IN ('public','tenant')
+                                OR (s2.visibility_scope='agent' AND s2.agent_id=$2)
+                                OR (s2.visibility_scope='user' AND s2.owner_user_id=$8::uuid)))
              AND (
                (k2.subject=$4 AND k2.predicate=$5 AND COALESCE(k2.object::text,'') <> COALESCE($6::text,'')
                 AND k2.statement <> $7)
@@ -473,6 +509,7 @@ export async function validateKnowledgeForJob(
             item.predicate,
             item.object === null || item.object === undefined ? 'null' : JSON.stringify(item.object),
             item.statement,
+            viewerId,
           ],
         );
         if (conflictRes.rows[0] && result.independentSupportCount > 0) {
@@ -556,7 +593,7 @@ export async function validateKnowledgeForJob(
         jobType: 'knowledge.embed',
         idempotencyKey: `knowledge.embed:${payload.sourceId ?? 'batch'}:${toEmbed.length}:${Date.now()}`,
         aggregateId: payload.sourceId ?? null,
-        payload: { itemIds: toEmbed, actorUserId: payload.actorUserId ?? null, correlationId },
+        payload: { itemIds: toEmbed, agentId, actorUserId: payload.actorUserId ?? null, correlationId },
       });
     }
   });
@@ -565,9 +602,12 @@ export async function validateKnowledgeForJob(
 
 export async function embedKnowledgeForJob(
   tenantId: string,
-  payload: { itemIds?: string[]; actorUserId?: string | null; correlationId?: string | null },
+  payload: { itemIds?: string[]; agentId?: string | null; actorUserId?: string | null; correlationId?: string | null },
 ): Promise<{ embedded: number; skipped: boolean; warnings: string[] }> {
   const itemIds = Array.isArray(payload.itemIds) ? payload.itemIds : [];
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const embedAgentId = typeof payload.agentId === 'string' && uuidRe.test(payload.agentId) ? payload.agentId : null;
+  const embedViewerId = typeof payload.actorUserId === 'string' && uuidRe.test(payload.actorUserId) ? payload.actorUserId : null;
   const correlationId = typeof payload.correlationId === 'string' && /^[0-9a-f-]{36}$/i.test(payload.correlationId)
     ? payload.correlationId
     : null;
@@ -576,7 +616,15 @@ export async function embedKnowledgeForJob(
   let skipped = false;
 
   for (const id of [...new Set(itemIds)]) {
-    const res = await query(`SELECT * FROM knowledge_items WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`, [id, tenantId]);
+    if (!embedAgentId) continue;
+    const res = await query(
+      `SELECT k.* FROM knowledge_items k
+       WHERE k.id=$1 AND k.tenant_id=$2 AND k.agent_id=$3 AND k.deleted_at IS NULL
+         AND (k.visibility_scope IN ('public','tenant')
+              OR (k.visibility_scope='agent' AND k.agent_id=$3)
+              OR (k.visibility_scope='user' AND k.owner_user_id=$4::uuid))`,
+      [id, tenantId, embedAgentId, embedViewerId],
+    );
     const item = res.rows[0] as Record<string, unknown> | undefined;
     if (!item) continue;
     if (['archived', 'retracted', 'superseded'].includes(String(item.epistemic_status))) continue;

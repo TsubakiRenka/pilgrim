@@ -180,8 +180,11 @@ export default function Channels() {
 
   return (
     <div className="space-y-4">
+      <div className="rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" role="status">
+        渠道接入（含 QQ OneBot v11）为实验性后续内容，本轮主干验收未启用，不提供安装引导；此页面仅保留兼容直达。
+      </div>
       <Card>
-        <div className="mb-2 font-semibold">渠道与消息（QQ OneBot v11 等第一方受信任渠道）</div>
+        <div className="mb-2 font-semibold">渠道与消息（实验性，未启用）</div>
         <ErrorText error={err} />
         {notice && <div className="mb-2 rounded bg-emerald-50 p-2 text-sm text-emerald-800">{notice}</div>}
         <p className="mb-3 text-sm text-slate-600">
@@ -190,7 +193,7 @@ export default function Channels() {
         {!data && <div className="text-sm text-slate-500">加载中…</div>}
         {data && data.instances.length === 0 && (
           <div className="rounded border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
-            尚未安装/启用受信任的第一方渠道插件。请先在「插件管理」安装 qq-onebot（第一方内置安装），并在连接中心创建 kind=channel、adapter=platform_credential 的连接后，在插件实例的 platformBinding 中填写 connectionId。
+            尚未安装/启用渠道插件。渠道适配器（QQ OneBot 等）本轮延后，暂不提供安装与配置引导。
           </div>
         )}
         <div className="mb-4 space-y-2">

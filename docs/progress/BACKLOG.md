@@ -23,3 +23,13 @@
 - 已补：Critical 真实库 schema 修复（0029）、隐私安全高危修复、保留期/备份恢复/日志脱敏/操作契约/TTS/预算/提案原子性修复；`run-integration.mjs` 已补 0024–0029 断言与迁移幂等重跑；新增 `m77.test.ts`。
 - 仍未验证：真实 PG16+pgvector 0016–0029 两次迁移幂等、真实聊天/多模态/数据迁移 smoke、K-01~K-12（重点 K-09/10/03/07/08）、Docker 构建、备份恢复演练、CI 实际执行、浏览器 E2E。
 - 待办：在隔离库执行集成与演练、浏览器 E2E；0028 不批准不执行；v0.3 不标记完成。
+
+## 主干收尾轮次待办（2026-12-19）
+
+| 事项 | 状态/说明 |
+| --- | --- |
+| 知识验证 ACL、操作能力 PATCH、robots、descriptor 声明校验 | 代码与行为单测已补；真实 DB 跨用户 ACL 集成未跑 |
+| QQ OneBot/渠道 | 移至 `plugins/experimental/qq-onebot/`，入口隐藏；修复 `plugin.mediaPut` 上下文、fake 网关、分片/心跳、CQ 码、出站媒体、投递策略落库、渠道索引去重与页面引导均延后 |
+| 真实 PG16+pgvector 空库/升级/幂等迁移与集成 | 未验证（本机/云主机无 PG/Docker）；待隔离库执行 |
+| 备份恢复演练、Docker 构建、浏览器 E2E、CI 实跑 | 未验证（缺 pg_dump/restore/Docker/Playwright） |
+| R2+ 动态行动、第三方插件沙箱 token | 本轮未实现/延后，文档与验收矩阵明确标注 |

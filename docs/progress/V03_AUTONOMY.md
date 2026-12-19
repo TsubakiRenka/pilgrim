@@ -61,7 +61,7 @@
 - 路由 `routes-channels.ts`（owner + CSRF）：`GET /api/channels/overview`、`PUT /api/channels/bindings`、`POST /api/channels/identities`、`DELETE /api/channels/identities/:id`、`POST /api/channels/test-send`。
 - 前端 `Channels.tsx`（导航「渠道与消息」）：平台凭据连接创建（写入连接中心，密钥输入框只写不回显）、渠道→伙伴绑定、外部用户→owner 绑定、测试发送、外部线程引用只读列表、投递回执（未知结果红字提示人工对账）。
 
-### 第一方 QQ OneBot v11 插件 `plugins/first-party/qq-onebot`
+### 第一方 QQ OneBot v11 插件 `plugins/experimental/qq-onebot`
 - `plugin.json`：`kind=input_channel`、`provides.channel='qq'`、`requires/permissions.capabilities=[]`、`network=false`；`configSchema` 仅 `accountKey/listenPort/wsPath/selfId`，无敏感字段（token/URL 由连接中心通过宿主注入）。
 - `dist/index.js`（零第三方依赖）：
   - 反向 WebSocket server（node:http + 手工握手/掩码帧解析）：校验路径与 `access_token`/`Authorization: Bearer`（与注入凭据一致）；解析 OneBot v11 私聊/群消息事件，忽略自身消息；文本/@/图片/语音段；图片/语音经 `fetch` 下载后 `plugin.mediaPut` 入库再随信封提交；`externalConversationId` 规范化为 `private:<QQ>` / `group:<群号>`；调用 `plugin.ingest(envelope)`。
@@ -111,7 +111,7 @@
 - 运行结果：
   - `npm run build`（contracts/server/web）通过；web 产物 `apps/web/dist/assets/index-DdJ1JC3L.js`。
   - `npm test`：15 files / 169 tests 全部通过。
-  - 插件语法 `node --check plugins/first-party/qq-onebot/dist/index.js`、`lib.js`、`plugins/sdk/index.js` 通过。
+  - 插件语法 `node --check plugins/experimental/qq-onebot/dist/index.js`、`lib.js`、`plugins/sdk/index.js` 通过。
   - `scripts/data-migrate.mjs` 本轮未改。
 - 未验证 / 已知未完成（需 lead 复核或后续 Phase）：
   - `0024–0026` 未在任何真实 PostgreSQL 执行，也未跑 `npm run test:integration`；本地无 PostgreSQL。

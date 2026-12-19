@@ -688,6 +688,7 @@ export async function listOperationDescriptors(tenantId: string): Promise<Capabi
      FROM capability_routes r
      JOIN connections c ON c.id=r.primary_connection_id AND c.tenant_id=r.tenant_id AND c.deleted_at IS NULL
      WHERE r.tenant_id=$1 AND r.enabled=true AND c.enabled=true AND c.adapter='http_operation'
+       AND c.declared_capabilities ? r.capability_key
        AND r.capability_key LIKE 'op.%'`,
     [tenantId],
   );

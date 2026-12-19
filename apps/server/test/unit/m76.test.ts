@@ -297,7 +297,8 @@ describe('Phase 6 Ops hardening / product shell / vision extras', () => {
     expect(iSettings).toBeGreaterThan(-1);
     expect(iKnowledge).toBeGreaterThan(iSettings);
     expect(iPlugins).toBeGreaterThan(iKnowledge);
-    expect(iChannels).toBeGreaterThan(iPlugins);
+    // 主干收尾：渠道为实验性延后范围，主入口隐藏。
+    expect(iChannels).toBe(-1);
     expect(layout).toContain("to: '/growth'");
     expect(layout).toContain("to: '/system'");
     expect(layout).toContain("to: '/capabilities'");

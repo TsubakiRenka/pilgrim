@@ -34,7 +34,7 @@ const NAV: { group: string; items: { to: string; label: string; icon: string }[]
       { to: '/capabilities', label: '模型与能力', icon: '🧩' },
       { to: '/knowledge', label: '知识与来源', icon: '📚' },
       { to: '/plugins', label: '插件管理', icon: '🔌' },
-      { to: '/channels', label: '渠道与消息', icon: '📨' },
+      // 渠道/QQ OneBot 本轮延后（实验性后续内容），主入口隐藏；/channels 路由仅保留兼容直达。
     ],
   },
   {

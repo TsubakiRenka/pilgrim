@@ -160,3 +160,33 @@
 1. 在隔离库 `companion_test`（PG16+pgvector）执行 0016–0029 两次幂等与真实聊天/多模态/数据迁移 smoke，并运行补强后的 `run-integration.mjs`。
 2. 执行备份/恢复演练、Docker 构建、真实 CI、浏览器 E2E、Fake Provider/Clock K-01~K-12（重点 K-09/K-10/K-03/07/08）。
 3. 以上未通过前不批准 0028、不部署、不标记 v0.3 完成。
+
+## 12. 主干收尾轮次（2026-12-19，`主干收尾执行方案.md`）
+
+### 12.1 范围冻结
+- 本轮验收范围**仅主干**；**QQ OneBot v11、第三方 IM 渠道适配、群聊接入、渠道运营与实机联调明确延后**，不作为验收条件。
+- QQ 插件已移至 `plugins/experimental/qq-onebot/`，`seedFirstPartyPlugins()` 仅扫描 `plugins/first-party/`，全新安装不再自动 seed QQ；导航移除 `/channels` 入口，`Channels.tsx` 保留兼容直达并标注“实验性，未启用”，移除安装引导。渠道表/服务/SDK 保留。
+- 第三方插件默认关闭，沙箱 token 问题本轮不处理，列为延后项。
+- R2+ 操作能力保持默认拒绝，动态 ActionGateway 执行**本轮未实现**。
+
+### 12.2 主干代码修复（本轮）
+- **知识验证 ACL**：`validateKnowledgeForJob` 加载 knowledge_items 时校验 tenant + agent + visibility/owner；加载 evidence 时按 `external_sources.visibility_scope/owner_user_id` 过滤；跨条目冲突只可见当前用户/Agent 范围内的条目与来源；`embedKnowledgeForJob` 同等作用域；`retrieval-service` 的 evidence/support 计数补来源 ACL；抽取入队 payload 带 agentId。
+- **操作能力 PATCH 契约**：`updateOperationCapabilitySchema` 允许只传 `enabled:true`/title 等部分更新（服务端合并现有记录后 `assertDefinition` 判定）；创建仍要求合法 allowedHosts；`listOperationDescriptors` 额外要求连接 `declared_capabilities` 声明对应 `op.*`。
+- **来源 robots**：新增 `knowledge/robots.ts`（按 UA 分组、最长匹配、Allow 同长优先、通配符），`collectSourceForJob` 抓取前检查 robots.txt（401/403 全禁、404/410 无规则）并保留 host 限速；`web.fetch_readonly` 仍经 ActionGateway + allowedHosts/safe-http/SSRF 防护，用户主动请求不写兴趣证据。
+- 新增行为测试 `mainline.test.ts`（PATCH 契约、知识可见域、SSRF、robots）并调整旧导航/渠道静态断言。
+
+### 12.3 本轮实际验证
+- `npm run build`：通过。
+- `npm test`：**18 文件 / 191 项通过**。
+- `npm run replay`：5/5 通过（无失败场景）。
+- 脚本 `bash -n`：通过。
+
+### 12.4 仍未验证（阻塞主干验收）
+- 本机与云主机均无 Docker、PostgreSQL/pg 工具，**未执行**：真实 PG16+pgvector 空库 `0001→0029`、升级迁移、幂等复跑、`npm run test:integration`、`scripts/verify.sh`（带 DATABASE_URL）、备份恢复演练、Docker 构建/启动、浏览器 E2E/375px/可访问性、CI 实际运行。
+- 跨用户私密来源的**真实 DB 集成回归**尚未执行（已在 `run-integration.mjs` 预留 0024–0029 schema/幂等断言，仍需补多用户 ACL 场景并在隔离库运行）。
+- 因此 Phase 2/3 的真实 DB 证据未产出，**不标记主干完成、不打正式标签、等待 lead 复核**。
+
+### 12.5 K 矩阵更新（主干范围）
+- **主干（需真实 DB+Fake Provider 证据才算 PASS）**：K-01~K-08、K-10~K-12 当前仅规则/单测/静态部分验证，真实 DB 集成未跑；K-09 私聊过滤已改为 private+owner（群聊需显式 group 作用域），SQL 静态/单测覆盖，真实 DB 未验证。
+- **OUT-OF-SCOPE（随 QQ/渠道延后）**：K-09 中依赖渠道群聊接入/投递的验收，以及 QQ OneBot 反向 WS/媒体/群聊过滤等全部渠道项。
+- 任何未跑项在矩阵中只写“未验证/部分验证”，不得标 PASS。

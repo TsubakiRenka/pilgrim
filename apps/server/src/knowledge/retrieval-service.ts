@@ -108,9 +108,19 @@ export async function retrieveKnowledge(input: RetrieveKnowledgeInput): Promise<
 
   const params: unknown[] = [input.tenantId, input.agentId, input.userId, statuses];
   let sql = `SELECT k.*,
-      (SELECT COUNT(*)::int FROM knowledge_evidence e WHERE e.knowledge_item_id=k.id) AS evidence_count,
+      (SELECT COUNT(*)::int FROM knowledge_evidence e
+         JOIN external_sources s ON s.id=e.external_source_id AND s.tenant_id=e.tenant_id
+       WHERE e.knowledge_item_id=k.id AND e.tenant_id=k.tenant_id AND s.deleted_at IS NULL
+         AND (s.visibility_scope IN ('public','tenant')
+              OR (s.visibility_scope='agent' AND s.agent_id=$2)
+              OR (s.visibility_scope='user' AND s.owner_user_id=$3))) AS evidence_count,
       (SELECT COUNT(DISTINCT COALESCE(e.independence_group, e.id::text))::int
-         FROM knowledge_evidence e WHERE e.knowledge_item_id=k.id AND e.evidence_role='supports') AS independent_support_count
+         FROM knowledge_evidence e
+         JOIN external_sources s ON s.id=e.external_source_id AND s.tenant_id=e.tenant_id
+       WHERE e.knowledge_item_id=k.id AND e.tenant_id=k.tenant_id AND e.evidence_role='supports' AND s.deleted_at IS NULL
+         AND (s.visibility_scope IN ('public','tenant')
+              OR (s.visibility_scope='agent' AND s.agent_id=$2)
+              OR (s.visibility_scope='user' AND s.owner_user_id=$3))) AS independent_support_count
     FROM knowledge_items k
     WHERE k.tenant_id=$1 AND k.agent_id=$2 AND k.deleted_at IS NULL
       AND k.epistemic_status = ANY($4::text[])

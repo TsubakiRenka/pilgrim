@@ -72,6 +72,13 @@ describe('v0.3 复核门禁修复回归（Critical / 隐私安全 / 迁移 / 脚
     expect(k).toContain("visibility_scope=$4");
     expect(k).toContain('JOIN external_sources');
     expect(k).toContain('contradicts');
+    // 验证任务加载条目/证据/跨条目冲突时均带 owner/可见域来源 ACL。
+    const valFn = k.slice(k.indexOf('export async function validateKnowledgeForJob'), k.indexOf('export async function embedKnowledgeForJob'));
+    expect(valFn).toContain('k.visibility_scope');
+    expect(valFn).toContain('s.visibility_scope');
+    expect(valFn).toContain('s2.owner_user_id');
+    expect(serverSrc('knowledge/retrieval-service.ts')).toContain("s.visibility_scope='user' AND s.owner_user_id=$3");
+    expect(serverSrc('operations/operation-service.ts')).toContain('c.declared_capabilities ? r.capability_key');
     const val = serverSrc('knowledge/validation.ts');
     expect(val.indexOf('contentHash')).toBeLessThan(val.indexOf('doi'));
     expect(serverSrc('http/routes-autonomy.ts')).toContain('requireOwner');
@@ -95,7 +102,7 @@ describe('v0.3 复核门禁修复回归（Critical / 隐私安全 / 迁移 / 脚
   });
 
   it('OneBot 插件：默认仅本机监听、无令牌拒绝启动、常量时间鉴权与媒体 SSRF 限制', () => {
-    const plugin = read('plugins/first-party/qq-onebot/dist/index.js');
+    const plugin = read('plugins/experimental/qq-onebot/dist/index.js');
     expect(plugin).toContain("listenHost || '127.0.0.1'");
     expect(plugin).toContain('ACCESS_TOKEN_REQUIRED');
     expect(plugin).toContain('safeTokenEqual');

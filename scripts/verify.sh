@@ -17,8 +17,8 @@ npm run replay
 
 echo "==> plugin syntax"
 node --check plugins/sdk/index.js
-node --check plugins/first-party/qq-onebot/dist/index.js
-node --check plugins/first-party/qq-onebot/lib.js
+node --check plugins/experimental/qq-onebot/dist/index.js
+node --check plugins/experimental/qq-onebot/lib.js
 node --check plugins/first-party/web-expression/dist/index.js
 node --check plugins/first-party/fake-device/dist/index.js
 

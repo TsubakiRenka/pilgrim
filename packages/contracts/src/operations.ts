@@ -59,11 +59,19 @@ export const upsertOperationCapabilitySchema = operationCapabilityFields.superRe
 
 export const createOperationCapabilitySchema = upsertOperationCapabilitySchema;
 
+const operationCapabilityPatchRefine = (value: { enabled?: boolean; allowedHosts?: string[] }, ctx: z.RefinementCtx) => {
+  // PATCH 允许只传 enabled:true（或 title/description 等），是否合法由服务端合并现有记录后 assertDefinition 判定。
+  if (value.enabled === false) return;
+  if (value.allowedHosts !== undefined && value.allowedHosts.length === 0) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['allowedHosts'], message: '启用操作能力至少需要一个 allowedHosts 主机' });
+  }
+};
+
 export const updateOperationCapabilitySchema = operationCapabilityFields
   .omit({ capabilityKey: true })
   .partial()
   .extend({ expectedVersion: z.number().int().min(1) })
-  .superRefine(operationCapabilityRefine);
+  .superRefine(operationCapabilityPatchRefine);
 
 export const operationCapabilitySchema = operationCapabilityFields.extend({
   id: z.string().uuid(),

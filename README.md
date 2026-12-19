@@ -125,3 +125,10 @@ docker save companion-api:latest companion-caddy:latest | gzip > companion-image
 ---
 
 > 历史说明：早期 README 标注“实现到 M0–M6”已过时；本仓库实际已含 M0–M8 与 v0.3 Phase 1–6 代码及 Phase 7 交接草稿，但未验证项以上文与最终报告为准。
+
+## 主干收尾范围（2026-12-19）
+
+- 当前验收范围为主干能力；**QQ OneBot v11 与 IM 渠道适配为实验性后续内容**，插件位于 `plugins/experimental/qq-onebot/`，不再自动 seed，导航不显示 `/channels`（仅兼容直达并标注未启用）。
+- R2+ 操作能力仍默认拒绝，动态 ActionGateway 执行本轮未实现；第三方插件默认关闭，沙箱 token 为延后项。
+- 来源采集在抓取前检查 robots.txt（401/403 全禁、404/410 无规则），保留 host 限速。
+- 主干真实 PostgreSQL/Docker/浏览器 E2E 证据仍需在隔离环境执行（见 `docs/progress/V03_FINAL_REPORT.md` 第 12 节）；不宣称全系统完成。

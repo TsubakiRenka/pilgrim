@@ -6,6 +6,12 @@ import { appendEvent } from '../events/outbox.js';
 import { writeAudit } from '../lib/audit.js';
 import { enqueueJob } from '../jobs/queue.js';
 import { safeFetch } from '../lib/safe-http.js';
+import {
+  COLLECTOR_USER_AGENT,
+  isPathAllowedByRobots,
+  robotsStatusDisallowsAll,
+  robotsStatusMeansAllowAll,
+} from './robots.js';
 import { readOwnedMedia } from '../media/media-service.js';
 import { readZipEntries } from '../plugins/zip.js';
 import { canonicalizeUrl, sha256Hex } from './validation.js';
@@ -385,13 +391,40 @@ export async function collectSourceForJob(
 
     if (sourceType === 'web') {
       if (!payload.url) throw new AppError('VALIDATION_ERROR', '采集任务缺少 url');
-      const host = new URL(payload.url).hostname.toLowerCase();
+      const targetUrl = new URL(payload.url);
+      const host = targetUrl.hostname.toLowerCase();
       await acquireFetchSlot();
       try {
         await throttleHost(host);
+        // 来源采集遵守 robots.txt（401/403 全禁；404/410 无规则；其他按规则解析），且保留按 host 限速。
+        let robotsAllowed = true;
+        try {
+          await throttleHost(host);
+          const robotsUrl = `${targetUrl.origin}/robots.txt`;
+          const robotsRes = await safeFetch(robotsUrl, {
+            method: 'GET',
+            headers: { 'user-agent': COLLECTOR_USER_AGENT, accept: 'text/plain' },
+            maxBytes: 256 * 1024,
+            maxRedirects: 2,
+            timeoutMs: 8_000,
+          });
+          if (robotsStatusDisallowsAll(robotsRes.status)) robotsAllowed = false;
+          else if (!robotsStatusMeansAllowAll(robotsRes.status) && robotsRes.status >= 200 && robotsRes.status < 300) {
+            const robotsTxt = await robotsRes.text();
+            robotsAllowed = isPathAllowedByRobots(robotsTxt, `${targetUrl.pathname}${targetUrl.search}`, COLLECTOR_USER_AGENT);
+          }
+        } catch {
+          // robots.txt 网络失败时按“允许”处理，但正文抓取仍受 safeFetch 的 SSRF/大小/超时限制。
+          robotsAllowed = true;
+        }
+        if (!robotsAllowed) {
+          throw new AppError('POLICY_DENIED', 'robots.txt 禁止采集该路径', {
+            details: { reasonCode: 'ROBOTS_DISALLOWED', host },
+          });
+        }
         const res = await safeFetch(payload.url, {
           method: 'GET',
-          headers: { 'user-agent': 'CompanionAI-KnowledgeCollector/0.3 (+readonly)', accept: 'text/html,text/plain;q=0.9' },
+          headers: { 'user-agent': `${COLLECTOR_USER_AGENT}/0.3 (+readonly)`, accept: 'text/html,text/plain;q=0.9' },
           maxBytes: 2 * 1024 * 1024,
           maxRedirects: 3,
           timeoutMs: 20_000,
