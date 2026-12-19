@@ -268,12 +268,18 @@ async function persistCandidate(
   const excerptText = c.excerpt ?? '';
   const excerptHash = hashExcerpt(excerptText);
   const locator = c.locator ?? null;
+  // 并发抽取同一去重键串行化，并按可见域/owner 隔离复用（禁止跨用户证据污染）。
+  await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+    `knowledge-dedupe:${input.tenantId}:${input.agentId}:${input.visScope}:${input.visScope === 'user' ? input.ownerUserId ?? 'none' : 'shared'}:${dedupeKey}`,
+  ]);
   const existingRes = await client.query(
     `SELECT * FROM knowledge_items
      WHERE tenant_id=$1 AND agent_id=$2 AND dedupe_key=$3 AND deleted_at IS NULL
+       AND visibility_scope=$4
+       AND ($4 <> 'user' OR owner_user_id=$5)
        AND epistemic_status NOT IN ('retracted','archived','superseded')
      ORDER BY created_at ASC LIMIT 1 FOR UPDATE`,
-    [input.tenantId, input.agentId, dedupeKey],
+    [input.tenantId, input.agentId, dedupeKey, input.visScope, input.ownerUserId],
   );
   const existing = existingRes.rows[0] as Record<string, unknown> | undefined;
 
@@ -439,10 +445,47 @@ export async function validateKnowledgeForJob(
       assertNeverValidatedTarget(result.status);
       checked++;
       let target = result.status;
-      // D-11：仅 candidate 可被自动验证为 supported/conflicted；已有 supported/conflicted 仅随证据重算。
-      if (current === 'supported' || current === 'conflicted' || current === 'validated') {
-        if (current === 'validated') target = 'validated';
+      // 跨知识项冲突：同一 subject+predicate 不同 object，或已有 contradicts 关系 → conflicted（双方证据与条目保留）。
+      if (result.status !== 'conflicted' && item.subject && item.predicate) {
+        const conflictRes = await client.query<{ id: string }>(
+          `SELECT k2.id FROM knowledge_items k2
+           WHERE k2.tenant_id=$1 AND k2.agent_id=$2 AND k2.id<>$3 AND k2.deleted_at IS NULL
+             AND k2.epistemic_status IN ('supported','validated','conflicted')
+             AND EXISTS (SELECT 1 FROM knowledge_evidence e2 JOIN external_sources s2 ON s2.id=e2.external_source_id
+                         WHERE e2.knowledge_item_id=k2.id AND e2.evidence_role='supports'
+                           AND s2.deleted_at IS NULL AND s2.source_status='available')
+             AND (
+               (k2.subject=$4 AND k2.predicate=$5 AND COALESCE(k2.object::text,'') <> COALESCE($6::text,'')
+                AND k2.statement <> $7)
+               OR EXISTS (
+                 SELECT 1 FROM knowledge_relations r
+                 WHERE r.tenant_id=$1 AND r.relation_type='contradicts'
+                   AND ((r.from_knowledge_id=$3 AND r.to_knowledge_id=k2.id)
+                     OR (r.to_knowledge_id=$3 AND r.from_knowledge_id=k2.id))
+               )
+             )
+           LIMIT 1`,
+          [
+            tenantId,
+            String(item.agent_id),
+            id,
+            item.subject,
+            item.predicate,
+            item.object === null || item.object === undefined ? 'null' : JSON.stringify(item.object),
+            item.statement,
+          ],
+        );
+        if (conflictRes.rows[0] && result.independentSupportCount > 0) {
+          target = 'conflicted';
+          await client.query(
+            `INSERT INTO knowledge_relations(id, tenant_id, from_knowledge_id, to_knowledge_id, relation_type, reason)
+             VALUES ($1,$2,$3,$4,'contradicts',$5)
+             ON CONFLICT (from_knowledge_id, to_knowledge_id, relation_type) DO NOTHING`,
+            [newId(), tenantId, id, conflictRes.rows[0].id, '自动验证检测到同一主体/谓词的不同陈述'],
+          );
+        }
       }
+      // 已 validated 的旧数据也随证据重算：证据不足/冲突时可降级为 supported/conflicted/candidate/retracted。
       if (target !== current) {
         changed++;
         const nextVersion = Number(item.version) + 1;
@@ -457,7 +500,11 @@ export async function validateKnowledgeForJob(
             ? 'knowledge.supported'
             : target === 'conflicted'
               ? 'knowledge.conflicted'
-              : 'knowledge.validated';
+              : target === 'candidate'
+                ? 'knowledge.candidate_updated'
+                : target === 'validated'
+                  ? 'knowledge.validated'
+                  : 'knowledge.retracted';
         await appendEvent(client, {
           tenantId,
           agentId: String(item.agent_id),
@@ -653,9 +700,15 @@ export async function listKnowledge(
   params.push(limit + 1);
   const { rows } = await query(
     `SELECT k.*,
-            (SELECT COUNT(*)::int FROM knowledge_evidence e WHERE e.knowledge_item_id=k.id) AS evidence_count,
+            (SELECT COUNT(*)::int FROM knowledge_evidence e
+               JOIN external_sources s ON s.id=e.external_source_id AND s.tenant_id=e.tenant_id
+             WHERE e.knowledge_item_id=k.id AND s.deleted_at IS NULL
+               AND (s.visibility_scope IN ('public','tenant') OR (s.visibility_scope='agent' AND s.agent_id=$2) OR (s.visibility_scope='user' AND s.owner_user_id=$3))) AS evidence_count,
             (SELECT COUNT(DISTINCT COALESCE(e.independence_group, e.id::text))::int
-               FROM knowledge_evidence e WHERE e.knowledge_item_id=k.id AND e.evidence_role='supports') AS independent_support_count
+               FROM knowledge_evidence e
+               JOIN external_sources s ON s.id=e.external_source_id AND s.tenant_id=e.tenant_id
+             WHERE e.knowledge_item_id=k.id AND e.evidence_role='supports' AND s.deleted_at IS NULL
+               AND (s.visibility_scope IN ('public','tenant') OR (s.visibility_scope='agent' AND s.agent_id=$2) OR (s.visibility_scope='user' AND s.owner_user_id=$3))) AS independent_support_count
      FROM knowledge_items k WHERE ${where}
      ORDER BY k.created_at DESC, k.id DESC LIMIT $${params.length}`,
     params,
@@ -678,9 +731,15 @@ export async function listKnowledge(
 export async function getKnowledgeItem(tenantId: string, agentId: string, userId: string, itemId: string) {
   const { rows } = await query(
     `SELECT k.*,
-            (SELECT COUNT(*)::int FROM knowledge_evidence e WHERE e.knowledge_item_id=k.id) AS evidence_count,
+            (SELECT COUNT(*)::int FROM knowledge_evidence e
+               JOIN external_sources s ON s.id=e.external_source_id AND s.tenant_id=e.tenant_id
+             WHERE e.knowledge_item_id=k.id AND s.deleted_at IS NULL
+               AND (s.visibility_scope IN ('public','tenant') OR (s.visibility_scope='agent' AND s.agent_id=$3) OR (s.visibility_scope='user' AND s.owner_user_id=$4))) AS evidence_count,
             (SELECT COUNT(DISTINCT COALESCE(e.independence_group, e.id::text))::int
-               FROM knowledge_evidence e WHERE e.knowledge_item_id=k.id AND e.evidence_role='supports') AS independent_support_count
+               FROM knowledge_evidence e
+               JOIN external_sources s ON s.id=e.external_source_id AND s.tenant_id=e.tenant_id
+             WHERE e.knowledge_item_id=k.id AND e.evidence_role='supports' AND s.deleted_at IS NULL
+               AND (s.visibility_scope IN ('public','tenant') OR (s.visibility_scope='agent' AND s.agent_id=$3) OR (s.visibility_scope='user' AND s.owner_user_id=$4))) AS independent_support_count
      FROM knowledge_items k
      WHERE k.id=$1 AND k.tenant_id=$2 AND k.agent_id=$3 AND k.deleted_at IS NULL
        AND (k.visibility_scope='public' OR k.visibility_scope='tenant' OR (k.visibility_scope='agent' AND k.agent_id=$3) OR (k.visibility_scope='user' AND k.owner_user_id=$4))`,
@@ -701,8 +760,10 @@ export async function getKnowledgeItem(tenantId: string, agentId: string, userId
      FROM knowledge_evidence e
      JOIN external_sources s ON s.id = e.external_source_id AND s.tenant_id = e.tenant_id
      WHERE e.tenant_id=$1 AND e.knowledge_item_id=$2
+       AND s.deleted_at IS NULL AND s.source_status <> 'deleted'
+       AND (s.visibility_scope IN ('public','tenant') OR (s.visibility_scope='agent' AND s.agent_id=$3) OR (s.visibility_scope='user' AND s.owner_user_id=$4))
      ORDER BY e.created_at ASC`,
-    [tenantId, itemId],
+    [tenantId, itemId, agentId, userId],
   );
   const evidence = ev.rows.map((r) => {
     const x = r as Record<string, unknown>;

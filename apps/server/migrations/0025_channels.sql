@@ -9,6 +9,18 @@ ALTER TABLE messages
   ADD COLUMN IF NOT EXISTS source_plugin_instance_id uuid REFERENCES plugin_instances(id) ON DELETE SET NULL,
   ADD COLUMN IF NOT EXISTS external_message_id text;
 
+-- 历史重复 external_message_id 会让唯一索引创建失败：保留首条，其余追加 :dup:<id>（幂等，可重复执行）。
+WITH ranked AS (
+  SELECT id,
+         row_number() OVER (PARTITION BY tenant_id, source_channel, external_message_id ORDER BY created_at, id) AS rn
+  FROM messages
+  WHERE external_message_id IS NOT NULL
+)
+UPDATE messages m
+SET external_message_id = m.external_message_id || ':dup:' || m.id::text
+FROM ranked r
+WHERE m.id = r.id AND r.rn > 1;
+
 CREATE UNIQUE INDEX IF NOT EXISTS messages_channel_external_uq
   ON messages (tenant_id, source_channel, external_message_id)
   WHERE external_message_id IS NOT NULL;

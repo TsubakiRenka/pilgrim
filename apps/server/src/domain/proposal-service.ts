@@ -49,92 +49,104 @@ export async function listProposals(
   return camelRows(rows);
 }
 
+export interface CreateProposalInput {
+  targetType: string;
+  operation: string;
+  proposedPatch: Record<string, unknown>;
+  evidenceRefs?: string[];
+  confidence?: number;
+  rationale?: string;
+  expectedTargetVersion?: number | null;
+  /** M5.6：幂等键（同一键返回既有提案，不重复落库/发事件）。 */
+  idempotencyKey?: string;
+  /** M5.6：审计主体覆盖（默认 user）。反思任务使用 agent_runtime。 */
+  actorType?: 'user' | 'agent_runtime' | 'system' | 'worker';
+  actorId?: string;
+}
+
+/** 在调用方事务内创建提案（用于与业务写入/注意力评估同事务，失败一起回滚可重试）。 */
+export async function createProposalInTx(
+  client: TxClient,
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  input: CreateProposalInput,
+  correlationId?: string,
+) {
+  if (input.idempotencyKey) {
+    // 同一幂等键串行化，避免并发双写提案后事件键冲突留下孤儿行。
+    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+      `${tenantId}:${input.idempotencyKey}`,
+    ]);
+    const prior = await client.query<{ aggregate_id: string }>(
+      `SELECT aggregate_id FROM events
+       WHERE tenant_id=$1 AND idempotency_key=$2 LIMIT 1`,
+      [tenantId, input.idempotencyKey],
+    );
+    if (prior.rows[0]) {
+      const existing = await client.query(
+        `SELECT ${PROPOSAL_COLUMNS} FROM reflection_proposals
+         WHERE id=$1 AND tenant_id=$2 LIMIT 1`,
+        [prior.rows[0].aggregate_id, tenantId],
+      );
+      if (existing.rows[0]) return camelRow(existing.rows[0] as Record<string, unknown>);
+    }
+  }
+  const id = newId();
+  const { rows } = await client.query(
+    `INSERT INTO reflection_proposals(
+       id, tenant_id, agent_id, user_id, target_type, operation, proposed_patch,
+       evidence_refs, confidence, rationale, state, expected_target_version
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'proposed',$11)
+     RETURNING ${PROPOSAL_COLUMNS}`,
+    [
+      id,
+      tenantId,
+      agentId,
+      userId,
+      input.targetType,
+      input.operation,
+      JSON.stringify(input.proposedPatch ?? {}),
+      JSON.stringify(input.evidenceRefs ?? []),
+      input.confidence ?? 0.5,
+      input.rationale ?? '',
+      input.expectedTargetVersion ?? null,
+    ],
+  );
+  await appendEvent(client, {
+    tenantId,
+    agentId,
+    userId,
+    correlationId: correlationId ?? null,
+    eventType: 'reflection.proposed',
+    aggregateType: 'reflection_proposal',
+    aggregateId: id,
+    aggregateVersion: 1,
+    idempotencyKey: input.idempotencyKey ?? `proposal-created:${id}`,
+    payload: { targetType: input.targetType, operation: input.operation },
+  });
+  await writeAudit(client, {
+    tenantId,
+    actorType: input.actorType ?? 'user',
+    actorId: input.actorId ?? userId,
+    action: 'proposal.create',
+    targetType: 'reflection_proposal',
+    targetId: id,
+    outcome: 'success',
+    correlationId: correlationId ?? null,
+    metadata: { targetType: input.targetType, operation: input.operation },
+  });
+  return camelRow(rows[0] as Record<string, unknown>);
+}
+
 export async function createProposal(
   tenantId: string,
   agentId: string,
   userId: string,
-  input: {
-    targetType: string;
-    operation: string;
-    proposedPatch: Record<string, unknown>;
-    evidenceRefs?: string[];
-    confidence?: number;
-    rationale?: string;
-    expectedTargetVersion?: number | null;
-    /** M5.6：幂等键（同一键返回既有提案，不重复落库/发事件）。 */
-    idempotencyKey?: string;
-    /** M5.6：审计主体覆盖（默认 user）。反思任务使用 agent_runtime。 */
-    actorType?: 'user' | 'agent_runtime' | 'system' | 'worker';
-    actorId?: string;
-  },
+  input: CreateProposalInput,
   correlationId?: string,
 ) {
-  return withTransaction(async (client) => {
-    if (input.idempotencyKey) {
-      // 同一幂等键串行化，避免并发双写提案后事件键冲突留下孤儿行。
-      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
-        `${tenantId}:${input.idempotencyKey}`,
-      ]);
-      const prior = await client.query<{ aggregate_id: string }>(
-        `SELECT aggregate_id FROM events
-         WHERE tenant_id=$1 AND idempotency_key=$2 LIMIT 1`,
-        [tenantId, input.idempotencyKey],
-      );
-      if (prior.rows[0]) {
-        const existing = await client.query(
-          `SELECT ${PROPOSAL_COLUMNS} FROM reflection_proposals
-           WHERE id=$1 AND tenant_id=$2 LIMIT 1`,
-          [prior.rows[0].aggregate_id, tenantId],
-        );
-        if (existing.rows[0]) return camelRow(existing.rows[0] as Record<string, unknown>);
-      }
-    }
-    const id = newId();
-    const { rows } = await client.query(
-      `INSERT INTO reflection_proposals(
-         id, tenant_id, agent_id, user_id, target_type, operation, proposed_patch,
-         evidence_refs, confidence, rationale, state, expected_target_version
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'proposed',$11)
-       RETURNING ${PROPOSAL_COLUMNS}`,
-      [
-        id,
-        tenantId,
-        agentId,
-        userId,
-        input.targetType,
-        input.operation,
-        JSON.stringify(input.proposedPatch ?? {}),
-        JSON.stringify(input.evidenceRefs ?? []),
-        input.confidence ?? 0.5,
-        input.rationale ?? '',
-        input.expectedTargetVersion ?? null,
-      ],
-    );
-    await appendEvent(client, {
-      tenantId,
-      agentId,
-      userId,
-      correlationId: correlationId ?? null,
-      eventType: 'reflection.proposed',
-      aggregateType: 'reflection_proposal',
-      aggregateId: id,
-      aggregateVersion: 1,
-      idempotencyKey: input.idempotencyKey ?? `proposal-created:${id}`,
-      payload: { targetType: input.targetType, operation: input.operation },
-    });
-    await writeAudit(client, {
-      tenantId,
-      actorType: input.actorType ?? 'user',
-      actorId: input.actorId ?? userId,
-      action: 'proposal.create',
-      targetType: 'reflection_proposal',
-      targetId: id,
-      outcome: 'success',
-      correlationId: correlationId ?? null,
-      metadata: { targetType: input.targetType, operation: input.operation },
-    });
-    return camelRow(rows[0] as Record<string, unknown>);
-  });
+  return withTransaction((client) => createProposalInTx(client, tenantId, agentId, userId, input, correlationId));
 }
 
 /**
@@ -198,9 +210,10 @@ export async function createMemoryCandidate(
       : 0.5;
   await client.query(
     `INSERT INTO memory_records(
-       id, tenant_id, agent_id, user_id, memory_type, status, content,
-       provenance_type, source_refs, evidence_refs, confidence, importance, dedupe_key
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+       id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
+       provenance_type, source_refs, evidence_refs, confidence, importance, dedupe_key,
+       visibility_scope
+     ) VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'private')`,
     [
       id,
       input.tenantId,

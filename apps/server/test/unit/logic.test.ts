@@ -198,7 +198,7 @@ describe('导出与删除范围（FIX-05/19/22）', () => {
     expect(onlyMemories).toEqual({ memories: sections.memories });
     const conv = selectExportSections(sections, ['conversations']);
     // conversations 类型同时包含会话与消息，排除已删除会话在 SQL 层完成
-    expect(conv).toEqual({ conversations: sections.conversations, messages: sections.messages });
+    expect(conv).toEqual({ conversations: sections.conversations, messages: sections.messages, messageFeedback: [] });
   });
 
   it('删除范围：无 ids 时必须显式 all=true 或 types 含 all', () => {

@@ -5,7 +5,7 @@ import { AppError } from '../lib/errors.js';
 import { writeAudit } from '../lib/audit.js';
 import { appendEvent } from '../events/outbox.js';
 import { enqueueJob } from '../jobs/queue.js';
-import { createMemoryCandidate, createProposal } from './proposal-service.js';
+import { createMemoryCandidate, createProposalInTx } from './proposal-service.js';
 import { sanitizeFeedbackText } from './feedback-service.js';
 
 export async function submitMessageFeedback(
@@ -140,46 +140,14 @@ export async function applyMessageFeedback(
         `UPDATE memory_records SET visibility_scope='private', owner_user_id=$4
          WHERE id=$1 AND tenant_id=$2 AND agent_id=$3`,
         [mem.id, tenantId, agentId, userId],
-      ).catch(() => undefined);
+      );
     }
-    await appendEvent(client, {
-      tenantId,
-      agentId,
-      userId,
-      correlationId: isUuid(correlationId) ? correlationId : null,
-      eventType: 'feedback.applied',
-      aggregateType: 'message_feedback',
-      aggregateId: feedbackId,
-      aggregateVersion: 1,
-      idempotencyKey: `message-feedback-applied:${feedbackId}`,
-      payload: { messageId: fb.message_id, signal: fb.signal, memoryId: mem?.id ?? null },
-    });
-    await client.query(
-      `UPDATE message_feedback SET status='applied', applied_at=now(), applied_refs=$3::jsonb
-       WHERE id=$1 AND tenant_id=$2`,
-      [feedbackId, tenantId, JSON.stringify([mem?.id].filter(Boolean))],
-    );
-    await writeAudit(client, {
-      tenantId,
-      actorType: 'system',
-      actorId: 'worker',
-      action: 'feedback.apply_message',
-      targetType: 'message_feedback',
-      targetId: feedbackId,
-      outcome: 'success',
-      correlationId: isUuid(correlationId) ? correlationId : null,
-      metadata: { messageId: fb.message_id, signal: fb.signal, memoryId: mem?.id ?? null, hasNote: !!note },
-    });
-    return { applied: true, memoryId: mem?.id ?? null };
-  });
-
-  // 兴趣提案：仅偏好/认可且带说明时提出候选；需用户审批，不自动改身份或目标。
-  const result = applied as { applied?: boolean; memoryId?: string | null; duplicate?: boolean };
-  let proposalId: string | null = null;
-  if (result.applied && ['preference', 'positive'].includes(fb.signal) && fb.note_redacted) {
-    const topicKey = `feedback-${feedbackId.replace(/-/g, '').slice(0, 16)}`;
-    try {
-      const proposal = await createProposal(
+    let proposalId: string | null = null;
+    if (['preference', 'positive'].includes(fb.signal) && fb.note_redacted) {
+      // 与记忆候选/反馈应用同事务：提案失败整体回滚并由 Worker 重试，不能静默丢失。
+      const topicKey = `feedback-${feedbackId.replace(/-/g, '').slice(0, 16)}`;
+      const proposal = await createProposalInTx(
+        client,
         tenantId,
         agentId,
         userId,
@@ -197,13 +165,38 @@ export async function applyMessageFeedback(
         isUuid(correlationId) ? String(correlationId) : undefined,
       );
       proposalId = String((proposal as Record<string, unknown>).id ?? '') || null;
-    } catch {
-      proposalId = null;
     }
-    await query(
-      `UPDATE message_feedback SET applied_refs = applied_refs || to_jsonb($3::text) WHERE id=$1 AND tenant_id=$2`,
-      [feedbackId, tenantId, proposalId ?? `message_feedback:${feedbackId}`],
-    ).catch(() => undefined);
-  }
-  return { ...result, proposalId };
+    await appendEvent(client, {
+      tenantId,
+      agentId,
+      userId,
+      correlationId: isUuid(correlationId) ? correlationId : null,
+      eventType: 'feedback.applied',
+      aggregateType: 'message_feedback',
+      aggregateId: feedbackId,
+      aggregateVersion: 1,
+      idempotencyKey: `message-feedback-applied:${feedbackId}`,
+      payload: { messageId: fb.message_id, signal: fb.signal, memoryId: mem?.id ?? null, proposalId },
+    });
+    await client.query(
+      `UPDATE message_feedback SET status='applied', applied_at=now(), applied_refs=$3::jsonb
+       WHERE id=$1 AND tenant_id=$2`,
+      [feedbackId, tenantId, JSON.stringify([mem?.id, proposalId].filter(Boolean))],
+    );
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'system',
+      actorId: 'worker',
+      action: 'feedback.apply_message',
+      targetType: 'message_feedback',
+      targetId: feedbackId,
+      outcome: 'success',
+      correlationId: isUuid(correlationId) ? correlationId : null,
+      metadata: { messageId: fb.message_id, signal: fb.signal, memoryId: mem?.id ?? null, hasNote: !!note },
+    });
+    return { applied: true, memoryId: mem?.id ?? null, proposalId };
+  });
+
+  // 反馈应用与兴趣提案已在同一事务提交；这里不再吞掉任何提案异常。
+  return applied as { applied?: boolean; memoryId?: string | null; proposalId?: string | null; duplicate?: boolean };
 }

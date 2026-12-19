@@ -6,7 +6,7 @@ import { AppError } from '../lib/errors.js';
 import { writeAudit } from '../lib/audit.js';
 import { appendEvent } from '../events/outbox.js';
 import { enqueueJob } from '../jobs/queue.js';
-import { createProposal } from '../domain/proposal-service.js';
+import { createProposal, createProposalInTx } from '../domain/proposal-service.js';
 
 export const MAX_EVENT_DEPTH = 4;
 export const ATTENTION_COOLDOWN_MS = 15 * 60 * 1000;
@@ -267,7 +267,10 @@ export async function evaluateAttention(
       [evaluationId, tenantId, JSON.stringify(proposalIds)],
     );
   } catch (err) {
-    // 提案生成失败不改变已接受的注意力记录，写审计便于排查（仍不直接改任何身份/目标）。
+    // 提案生成失败不能静默丢失：撤销本次 accepted 占位（否则 dedupe 会阻止重试）并抛错交给 Worker 退避重试。
+    await query(`DELETE FROM attention_evaluations WHERE id=$1 AND tenant_id=$2`, [evaluationId, tenantId]).catch(
+      () => undefined,
+    );
     await writeAudit(getPool(), {
       tenantId,
       actorType: 'system',
@@ -279,6 +282,7 @@ export async function evaluateAttention(
       correlationId: isUuid(correlationId) ? correlationId : null,
       metadata: { message: err instanceof Error ? err.message.slice(0, 200) : 'unknown' },
     }).catch(() => undefined);
+    throw err;
   }
 
   return {
@@ -341,14 +345,20 @@ export async function runWorldExtractJob(payload: Record<string, unknown>): Prom
   const userId = typeof payload.userId === 'string' && isUuid(payload.userId) ? payload.userId : null;
   const messageId = typeof payload.messageId === 'string' ? payload.messageId : null;
   const conversationId = typeof payload.conversationId === 'string' ? payload.conversationId : null;
-  if (!isUuid(tenantId) || !isUuid(agentId) || !isUuid(messageId)) {
-    throw AppError.validation('world.extract 载荷缺少 tenantId/agentId/messageId');
+  const correlationId = typeof payload.correlationId === 'string' && isUuid(payload.correlationId) ? payload.correlationId : null;
+  if (!isUuid(tenantId) || !isUuid(agentId) || !isUuid(messageId) || !isUuid(userId)) {
+    throw AppError.validation('world.extract 载荷缺少 tenantId/agentId/userId/messageId');
   }
+  // 只允许从“当前用户自己的私聊消息”提取世界候选：排除群聊/他人消息/已删除会话，防私聊群聊内容经 world_entries 泄露。
   const msg = await query<{ content: string }>(
-    `SELECT content FROM messages WHERE id=$1 AND tenant_id=$2 AND role='user' AND deleted_at IS NULL`,
-    [messageId, tenantId],
+    `SELECT m.content FROM messages m
+     JOIN conversations c ON c.id=m.conversation_id AND c.tenant_id=m.tenant_id
+     WHERE m.id=$1 AND m.tenant_id=$2 AND m.role='user' AND m.deleted_at IS NULL
+       AND c.deleted_at IS NULL AND c.agent_id=$3 AND c.user_id=$4
+       AND m.visibility_scope='private' AND (m.owner_user_id=$4 OR m.owner_user_id IS NULL)`,
+    [messageId, tenantId, agentId, userId],
   );
-  if (!msg.rows[0]) return { skipped: true, reason: 'message_not_found', inserted: 0 };
+  if (!msg.rows[0]) return { skipped: true, reason: 'message_not_found_or_forbidden', inserted: 0 };
   const text = msg.rows[0].content ?? '';
   const sentences = text
     .split(/[。！？!?\n]+/)
@@ -362,8 +372,9 @@ export async function runWorldExtractJob(payload: Record<string, unknown>): Prom
   for (const statement of candidates) {
     const dedupeKey = sha256(`${agentId}:${statement}`);
     const entryId = newId();
-    const res = await withTransaction((client) =>
-      client.query(
+    // 候选条目与 world_state 提案同事务：提案失败则条目回滚，Worker 重试不会因幂等静默丢失提案。
+    const didInsert = await withTransaction(async (client) => {
+      const res = await client.query(
         `INSERT INTO world_entries(
            id, tenant_id, agent_id, user_id, conversation_id, message_id, statement, confidence, source_refs, status, dedupe_key
          ) VALUES ($1,$2,$3,$4,$5,$6,$7,0.4,$8::jsonb,'candidate',$9)
@@ -380,40 +391,36 @@ export async function runWorldExtractJob(payload: Record<string, unknown>): Prom
           JSON.stringify([`message:${messageId}`]),
           dedupeKey,
         ],
-      ),
-    );
-    if (res.rowCount && res.rowCount > 0) {
+      );
+      if (!res.rowCount || res.rowCount === 0) return false;
+      await createProposalInTx(
+        client,
+        tenantId,
+        agentId,
+        userId,
+        {
+          targetType: 'world_state',
+          operation: 'add',
+          proposedPatch: {
+            statement,
+            confidence: 0.4,
+            sourceRefs: [`message:${messageId}`],
+            status: 'candidate',
+          },
+          evidenceRefs: [`message:${messageId}`],
+          confidence: 0.4,
+          rationale: '从用户消息抽取的世界状态候选（需审批，不自动覆盖）',
+          idempotencyKey: `world-proposal:${entryId}`,
+          actorType: 'agent_runtime',
+          actorId: 'world.extract',
+        },
+        correlationId ?? undefined,
+      );
+      return true;
+    });
+    if (didInsert) {
       inserted += 1;
-      // Phase 6：候选世界状态进入既有 ReflectionProposal 审批流（world_state），绝不静默写入。
-      if (userId) {
-        try {
-          await createProposal(
-            tenantId,
-            agentId,
-            userId,
-            {
-              targetType: 'world_state',
-              operation: 'add',
-              proposedPatch: {
-                statement,
-                confidence: 0.4,
-                sourceRefs: [`message:${messageId}`],
-                status: 'candidate',
-              },
-              evidenceRefs: [`message:${messageId}`],
-              confidence: 0.4,
-              rationale: '从用户消息抽取的世界状态候选（需审批，不自动覆盖）',
-              idempotencyKey: `world-proposal:${entryId}`,
-              actorType: 'agent_runtime',
-              actorId: 'world.extract',
-            },
-            undefined,
-          );
-          proposalIds += 1;
-        } catch {
-          /* 提案创建失败不影响候选条目留存，后续可重试 */
-        }
-      }
+      proposalIds += 1;
     }
   }
   if (inserted > 0) {
@@ -444,6 +451,7 @@ export async function recordReadonlyFetch(
   if (!text.trim()) return null;
   const sourceId = newId();
   const observationId = newId();
+  const memoryId = newId();
   const contentHash = sha256(text);
   const title = (() => {
     try {
@@ -459,7 +467,7 @@ export async function recordReadonlyFetch(
          id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, canonical_url, title,
          fetched_at, content_hash, permitted_excerpt, summary, provenance_source, provenance_processing,
          visibility_scope, retention_class, source_status
-       ) VALUES ($1,$2,$3,$4,'user','web',$5,$6,now(),$7,$8,$9,'external_web',$10::jsonb,'user','ephemeral','available')`,
+       ) VALUES ($1,$2,$3,$4,'agent','web',$5,$6,now(),$7,$8,$9,'external_web',$10::jsonb,'user','ephemeral','available')`,
       [
         sourceId,
         ctx.tenantId,
@@ -477,9 +485,9 @@ export async function recordReadonlyFetch(
       `INSERT INTO observations(
          id, tenant_id, agent_id, user_id, modality, observation_type, content,
          provenance_type, source_ref, provenance_source, provenance_processing, epistemic_status,
-         visibility_scope, privacy_scope, sensitivity
+         visibility_scope, privacy_scope, sensitivity, owner_user_id
        ) VALUES ($1,$2,$3,$4,'web','readonly_web_fetch',$5::jsonb,'direct_observation',$6,
-                 'external_web',$7::jsonb,'extracted','private','agent_local','internal')`,
+                 'external_web',$7::jsonb,'extracted','private','agent_local','internal',$4)`,
       [
         observationId,
         ctx.tenantId,
@@ -497,6 +505,24 @@ export async function recordReadonlyFetch(
         JSON.stringify(['fetched', 'parsed']),
       ],
     );
+    // K-02：探索经历作为一条 episodic memory 记录探索行为和结果。
+    await client.query(
+      `INSERT INTO memory_records(
+         id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
+         provenance_type, source_refs, evidence_refs, confidence, importance, retention_class,
+         visibility_scope, privacy_scope, provenance_source, provenance_processing, epistemic_status
+       ) VALUES ($1,$2,$3,$4,$4,'episodic','active',$5,'external_source',$6,$7,0.6,0.3,'ephemeral',
+                 'private','agent_local','external_web','["parsed","summarized"]'::jsonb,'extracted')`,
+      [
+        memoryId,
+        ctx.tenantId,
+        ctx.agentId,
+        ctx.userId,
+        `探索记录：自主只读访问「${title ?? '网页'}」（来源 ${sourceId}）`,
+        JSON.stringify([`source:${sourceId}`]),
+        JSON.stringify([sourceId]),
+      ],
+    );
     await appendEvent(client, {
       tenantId: ctx.tenantId,
       agentId: ctx.agentId,
@@ -507,13 +533,26 @@ export async function recordReadonlyFetch(
       aggregateId: sourceId,
       aggregateVersion: 1,
       idempotencyKey: `readonly-source-collected:${sourceId}`,
-      payload: { sourceId, url: result.finalUrl, title, eventDepth: 1, via: 'web.fetch_readonly' },
+      payload: { sourceId, url: result.finalUrl, title, eventDepth: 1, via: 'web.fetch_readonly', mode: 'autonomous_exploration' },
+    });
+    // K-08：只有自主探索写入兴趣证据事件；用户主动请求的阅读不写该事件。
+    await appendEvent(client, {
+      tenantId: ctx.tenantId,
+      agentId: ctx.agentId,
+      userId: ctx.userId,
+      correlationId: isUuid(ctx.correlationId) ? ctx.correlationId : null,
+      eventType: 'interest.evidence_added',
+      aggregateType: 'external_source',
+      aggregateId: sourceId,
+      aggregateVersion: 1,
+      idempotencyKey: `readonly-interest-evidence:${sourceId}`,
+      payload: { sourceId, evidenceRef: `external_source:${sourceId}`, memoryId, topicKey: title, mode: 'autonomous_exploration' },
     });
     await enqueueJob(client, {
       tenantId: ctx.tenantId,
       jobType: 'knowledge.extract',
       idempotencyKey: `knowledge-extract:${sourceId}`,
-      payload: { tenantId: ctx.tenantId, sourceId, correlationId: ctx.correlationId ?? null },
+      payload: { tenantId: ctx.tenantId, sourceId, observationId, actorUserId: ctx.userId, correlationId: ctx.correlationId ?? null },
       aggregateId: sourceId,
     });
     await writeAudit(client, {

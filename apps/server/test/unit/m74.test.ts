@@ -327,7 +327,8 @@ describe('M7.4 Phase 4 Knowledge Engine', () => {
     const source = serverSrc('knowledge/source-service.ts');
     expect(source).toContain("'external_source.collected'");
     expect(source).toContain("'exploration.completed'");
-    expect(source).toContain("'interest.evidence_added'");
+    // K-07：用户主动请求阅读不得写 interest.evidence_added（仅自主探索/明确兴趣表达进入兴趣证据）。
+    expect(source).not.toContain("'interest.evidence_added'");
     expect(source).toContain("memory_type, status, content");
     expect(source).toContain("'episodic','active'");
     expect(source).toContain('safeFetch(');

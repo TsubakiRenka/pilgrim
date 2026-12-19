@@ -45,8 +45,13 @@ const operationCapabilityFields = z.object({
 });
 
 const operationCapabilityRefine = (value: { enabled?: boolean; allowedHosts?: string[] }, ctx: z.RefinementCtx) => {
-  if (value.enabled !== false && (value.allowedHosts ?? []).length === 0) {
+  // 局部更新（PATCH）未同时提供 enabled 时，由服务端按“当前值 + 本次补丁”合并后校验，
+  // 避免省略字段被误判为空 allowedHosts 而无法更新 title/description 等字段。
+  if (value.enabled === false) return;
+  if (value.allowedHosts !== undefined && value.allowedHosts.length === 0) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['allowedHosts'], message: '启用操作能力至少需要一个 allowedHosts 主机' });
+  } else if (value.enabled === true && value.allowedHosts === undefined) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['allowedHosts'], message: '启用操作能力时必须同时提供 allowedHosts' });
   }
 };
 

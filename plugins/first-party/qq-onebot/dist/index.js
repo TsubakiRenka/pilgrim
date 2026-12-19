@@ -3,11 +3,13 @@
 // - 宿主 deliver RPC → OneBot HTTP send_private_msg / send_group_msg；
 // - 平台地址/令牌仅由宿主 initialize 注入到 params.platform，不写入日志/配置文件。
 import http from 'node:http';
-import { createHash } from 'node:crypto';
+import net from 'node:net';
+import dns from 'node:dns/promises';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { definePlugin } from '../../../sdk/index.js';
 import { decodeClientFrames, parseOneBotMessage, normalizeConversation } from '../lib.js';
 
-let config = { accountKey: 'main', listenPort: 8090, wsPath: '/onebot/v11/ws', selfId: '' };
+let config = { accountKey: 'main', listenHost: '127.0.0.1', listenPort: 8090, wsPath: '/onebot/v11/ws', selfId: '' };
 let info = {};
 let platform = { baseUrl: null, wsUrl: null, accessToken: null };
 let server = null;
@@ -41,10 +43,70 @@ function encodeFrame(text) {
   return Buffer.concat([head, payload]);
 }
 
+function safeTokenEqual(a, b) {
+  const x = Buffer.from(String(a ?? ''), 'utf8');
+  const y = Buffer.from(String(b ?? ''), 'utf8');
+  return x.length === y.length && x.length > 0 && timingSafeEqual(x, y);
+}
+
+function isPublicIp(ip) {
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split('.').map(Number);
+    if (a === 10 || a === 127 || a === 0) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false;
+    if (a >= 224) return false;
+    return true;
+  }
+  if (net.isIPv6(ip)) {
+    const low = ip.toLowerCase();
+    if (low === '::1' || low === '::' || low.startsWith('fc') || low.startsWith('fd') || low.startsWith('fe80')) return false;
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(low);
+    if (mapped) return isPublicIp(mapped[1]);
+    return true;
+  }
+  return false;
+}
+
+async function assertPublicMediaUrl(raw) {
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error('media_url_invalid');
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('media_url_invalid');
+  if (u.username || u.password) throw new Error('media_url_invalid');
+  const host = u.hostname.replace(/^\[|\]$/g, '');
+  const addrs = net.isIP(host) ? [{ address: host }] : await dns.lookup(host, { all: true, verbatim: true });
+  if (!addrs.length || addrs.some((a) => !isPublicIp(a.address))) throw new Error('media_url_blocked_private');
+  return u.toString();
+}
+
 async function downloadMedia(url, kind) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(12_000) });
+  const safeUrl = await assertPublicMediaUrl(url);
+  const res = await fetch(safeUrl, { signal: AbortSignal.timeout(12_000), redirect: 'error' });
   if (!res.ok) throw new Error(`download_http_${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
+  // 流式读取并在超限时中止，避免 Content-Length 造假或缺失导致整包读入内存。
+  const declared = Number(res.headers.get('content-length') || 0);
+  if (declared > MAX_MEDIA_BYTES) throw new Error('media_size_invalid');
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error('media_body_missing');
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_MEDIA_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error('media_size_invalid');
+    }
+    chunks.push(Buffer.from(value));
+  }
+  const buf = Buffer.concat(chunks, total);
   if (buf.length === 0 || buf.length > MAX_MEDIA_BYTES) throw new Error('media_size_invalid');
   const mime = (res.headers.get('content-type') ?? (kind === 'audio' ? 'audio/mpeg' : 'image/png')).split(';')[0].trim();
   const stored = await plugin.mediaPut({ dataBase64: buf.toString('base64'), kind, filename: kind });
@@ -108,6 +170,13 @@ function startReverseWsServer() {
   const portRaw = Number(config.listenPort || (platform.wsUrl ? new URL(platform.wsUrl).port : 0) || 8090);
   const port = Number.isFinite(portRaw) ? portRaw : 8090;
   const wsPath = String(config.wsPath || '/onebot/v11/ws');
+  const listenHost = String(config.listenHost || '127.0.0.1');
+  const token = platform.accessToken ? String(platform.accessToken) : '';
+  // 反向 WS 默认只监听 127.0.0.1，且必须配置 accessToken；无令牌拒绝启动，防止默认无认证裸奔。
+  if (!token) {
+    safeLog('error', 'channel.onebot_ws_refused', { reason: 'ACCESS_TOKEN_REQUIRED' });
+    return;
+  }
   server = http.createServer((_req, res) => {
     res.writeHead(426, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: false, error: 'websocket_required' }));
@@ -119,16 +188,14 @@ function startReverseWsServer() {
         socket.destroy();
         return;
       }
-      const token = platform.accessToken ? String(platform.accessToken) : null;
-      if (token) {
-        const queryToken = url.searchParams.get('access_token');
+      const queryToken = url.searchParams.get('access_token') ?? '';
         const header = String(req.headers.authorization ?? '');
         const headerToken = header.startsWith('Bearer ') ? header.slice(7) : header;
-        if (queryToken !== token && headerToken !== token) {
-          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
-          socket.destroy();
-          return;
-        }
+      // 查询串 token 常见于 OneBot，但可能进入代理日志；优先 Authorization，同时保持兼容并做常量时间比较。
+      if (!safeTokenEqual(headerToken, token) && !safeTokenEqual(queryToken, token)) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
       }
       const key = String(req.headers['sec-websocket-key'] ?? '');
       if (!key) {
@@ -176,8 +243,8 @@ function startReverseWsServer() {
       socket.destroy();
     }
   });
-  server.listen(port, '0.0.0.0', () => {
-    safeLog('info', 'channel.onebot_ws_listening', { port, path: wsPath });
+  server.listen(port, listenHost, () => {
+    safeLog('info', 'channel.onebot_ws_listening', { host: listenHost, port, path: wsPath });
   });
   server.on('error', (err) => {
     safeLog('error', 'channel.onebot_ws_error', { code: err?.code ?? 'LISTEN_FAILED' });

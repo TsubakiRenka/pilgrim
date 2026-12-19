@@ -1,6 +1,9 @@
 // @companion/plugin-sdk（轻量运行时，零外部依赖）
 // 协议：stdio 换行分隔 JSON-RPC 2.0。宿主→插件请求与插件→宿主请求共用同一通道。
 import readline from 'node:readline';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+const hostCallStore = new AsyncLocalStorage();
 
 export class PluginError extends Error {
   constructor(code, message, data) {
@@ -64,7 +67,9 @@ export class PluginRuntime {
       return;
     }
     try {
-      const result = await handler(msg.params ?? {}, { signal: undefined, raw: msg });
+      const result = await hostCallStore.run({ hostCallId: msg.id }, () =>
+        handler(msg.params ?? {}, { signal: undefined, raw: msg }),
+      );
       if (msg.id !== undefined) this.#send({ jsonrpc: '2.0', id: msg.id, result: result ?? {} });
       if (msg.method === 'shutdown') {
         setTimeout(() => process.exit(0), 10);
@@ -103,7 +108,14 @@ export class PluginRuntime {
           reject(e);
         },
       });
-      this.#send({ jsonrpc: '2.0', id, method, params });
+      const call = hostCallStore.getStore();
+      this.#send({
+        jsonrpc: '2.0',
+        id,
+        method,
+        params,
+        ...(call && call.hostCallId !== undefined ? { host_call_id: call.hostCallId } : {}),
+      });
     });
   }
 }

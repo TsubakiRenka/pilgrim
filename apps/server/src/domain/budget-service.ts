@@ -184,13 +184,32 @@ export async function checkGoalBudget(
 ): Promise<GoalBudgetCheck> {
   const run = async (client: Queryable): Promise<GoalBudgetCheck> => {
     const defaults = await getBudgetDefaults(tenantId, client);
-    const g = await client.query<{ resource_budget: unknown }>(
-      `SELECT resource_budget FROM goals WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL LIMIT 1`,
+    const g = await client.query<{ resource_budget: unknown; agent_id: string; created_at: Date }>(
+      `SELECT resource_budget, agent_id, created_at FROM goals WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL LIMIT 1`,
       [goalId, tenantId],
     );
     const budget = normalizeResourceBudget(g.rows[0]?.resource_budget, defaults);
     const usage = await getGoalUsage(tenantId, goalId, client);
-    return checkGoalBudgetLimits(budget, usage);
+    const check = checkGoalBudgetLimits(budget, usage);
+    if (check.ok && budget.maxCost > 0 && g.rows[0]) {
+      // 未知价格（cost_known=false）不能按 0 计入预算：存在未知成本用量时 fail-closed 阻断。
+      const unknown = await client.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM usage_records
+         WHERE tenant_id=$1 AND agent_id=$2 AND cost_known=false AND created_at >= $3`,
+        [tenantId, g.rows[0].agent_id, g.rows[0].created_at],
+      );
+      if ((unknown.rows[0]?.n ?? 0) > 0) {
+        return {
+          ok: false,
+          exceeded: true,
+          code: 'UNKNOWN_COST',
+          reason: '存在未知成本的模型调用，成本预算无法确认，已按 fail-closed 阻断',
+          budget,
+          usage,
+        };
+      }
+    }
+    return check;
   };
   if (db) return run(db);
   return withTransaction(run);

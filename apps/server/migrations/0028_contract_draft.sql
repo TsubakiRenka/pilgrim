@@ -25,12 +25,12 @@
 -- 候选 Contract 变更（全部注释，未执行；按风险从低到高）：
 --
 -- 1) 移除仅用于兼容回填的触发器（确认 0018–0020 双写应用代码已覆盖所有写入路径）：
---    DROP TRIGGER IF EXISTS v03_fill_provenance_axes_trg ON observations;
---    DROP TRIGGER IF EXISTS v03_fill_provenance_axes_trg ON memory_records;
+--    DROP TRIGGER IF EXISTS observations_fill_provenance_axes ON observations;
+--    DROP TRIGGER IF EXISTS memory_records_fill_provenance_axes ON memory_records;
 --    DROP FUNCTION IF EXISTS v03_fill_provenance_axes();
---    DROP TRIGGER IF EXISTS v03_fill_message_owner_trg ON messages;
+--    DROP TRIGGER IF EXISTS messages_fill_owner ON messages;
 --    DROP FUNCTION IF EXISTS v03_fill_message_owner();
---    DROP TRIGGER IF EXISTS v03_fill_goal_fields_trg ON goals;
+--    DROP TRIGGER IF EXISTS goals_fill_fields ON goals;
 --    DROP FUNCTION IF EXISTS v03_fill_goal_fields();
 --
 -- 2) 收紧新列约束（仅在回填 + 双写验证通过后；NOT VALID 方案需 lead 确认）：

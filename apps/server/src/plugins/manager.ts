@@ -472,10 +472,10 @@ export async function startInstance(tenantId: string, instanceId: string): Promi
     token,
     env,
     maxConcurrentCalls: manifest.permissions.maxConcurrentCalls,
-    onHostRequest: async ({ method, params }) => {
+    onHostRequest: async ({ method, params, context }) => {
       const entry = runtimes.get(instanceId);
       if (!entry) throw new AppError('PLUGIN_NOT_FOUND', '插件实例未运行');
-      return handleHostRequest(entry, method, params);
+      return handleHostRequest(entry, method, params, context);
     },
   });
   // 受信任渠道插件：由宿主从连接中心解析平台凭据并注入 init（绝不下发 DATABASE_URL/APP_MASTER_KEY，且审计不记录密文）。
@@ -580,8 +580,22 @@ export async function deliverViaPluginInstance(
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
 }
 
+function actorFromHostContext(ctx: Record<string, unknown>): { userId: string; agentId: string } | null {
+  const userId = typeof ctx.userId === 'string' ? ctx.userId : '';
+  const agentId = typeof ctx.agentId === 'string' ? ctx.agentId : '';
+  if (!userId || !agentId) return null;
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId)) return null;
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(agentId)) return null;
+  return { userId, agentId };
+}
+
 /** 插件→宿主 RPC 的唯一入口：严格校验能力声明 + 路由绑定 + 媒体归属。 */
-async function handleHostRequest(entry: RuntimeEntry, method: string, params: Record<string, unknown>): Promise<unknown> {
+async function handleHostRequest(
+  entry: RuntimeEntry,
+  method: string,
+  params: Record<string, unknown>,
+  hostContext: Record<string, unknown> = {},
+): Promise<unknown> {
   const { tenantId, manifest, trustLevel } = entry;
   if (method === 'capabilities.call' || method === 'capabilities.stream') {
     const capabilityKey = String(params.capabilityKey ?? '');
@@ -593,14 +607,32 @@ async function handleHostRequest(entry: RuntimeEntry, method: string, params: Re
     if (method === 'capabilities.stream') {
       throw new AppError('POLICY_DENIED', '插件能力调用暂不支持流式通道');
     }
-    const binding = await query(
+    const actor = actorFromHostContext(hostContext);
+    if (!actor) throw new AppError('POLICY_DENIED', '插件能力调用缺少可信用户/伙伴上下文');
+    await query(
+      `SELECT 1 FROM users u JOIN agents a ON a.tenant_id=u.tenant_id AND a.deleted_at IS NULL
+       WHERE u.tenant_id=$1 AND u.id=$2 AND u.disabled_at IS NULL AND a.id=$3`,
+      [tenantId, actor.userId, actor.agentId],
+    ).then((r) => {
+      if (!r.rows[0]) throw new AppError('POLICY_DENIED', '插件能力调用上下文不属于当前租户');
+    });
+    let binding = await query(
       `SELECT route_id FROM plugin_route_bindings WHERE tenant_id=$1 AND plugin_instance_id=$2 AND capability_key=$3`,
       [tenantId, entry.instanceId, capabilityKey],
     );
     if (!binding.rows[0]) {
-      throw new AppError('POLICY_DENIED', `插件能力 ${capabilityKey} 尚未绑定路由，请先在插件管理中绑定`);
+      // null 绑定表示“使用系统默认路由”：按当前租户该能力的默认启用路由回退，而不是直接判死。
+      const fallback = await query<{ id: string }>(
+        `SELECT id FROM capability_routes
+         WHERE tenant_id=$1 AND capability_key=$2 AND enabled=true AND deleted_at IS NULL
+         ORDER BY is_default DESC, updated_at DESC LIMIT 1`,
+        [tenantId, capabilityKey],
+      );
+      if (fallback.rows[0]) binding = { rows: [{ route_id: fallback.rows[0].id }] } as never;
     }
-    const actor = await resolvePluginActor(tenantId);
+    if (!binding.rows[0]) {
+      throw new AppError('POLICY_DENIED', `插件能力 ${capabilityKey} 尚未绑定路由且无系统默认路由`);
+    }
     const res = await callCapability(
       tenantId,
       {
@@ -620,20 +652,28 @@ async function handleHostRequest(entry: RuntimeEntry, method: string, params: Re
   if (method === 'media.get') {
     const mediaId = String(params.mediaId ?? '');
     if (!mediaId) throw AppError.validation('缺少 mediaId');
+    const actor = actorFromHostContext(hostContext);
+    if (trustLevel === 'third_party') {
+      if (!entry.allowedMediaIds.has(mediaId)) throw new AppError('POLICY_DENIED', '第三方插件只能读取本次调用传入的媒体');
+    } else {
+      if (!actor) throw new AppError('POLICY_DENIED', '第一方插件读取媒体缺少可信用户上下文');
+      const owned = await query(
+        `SELECT id FROM media_objects WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND deleted_at IS NULL`,
+        [mediaId, tenantId, actor.userId],
+      );
+      if (!owned.rows[0]) throw new AppError('MEDIA_NOT_FOUND', '媒体不存在或无权访问');
+    }
     const row = await query(
       `SELECT id FROM media_objects WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`,
       [mediaId, tenantId],
     );
     if (!row.rows[0]) throw new AppError('MEDIA_NOT_FOUND', '媒体不存在或已删除');
-    if (trustLevel === 'third_party' && !entry.allowedMediaIds.has(mediaId)) {
-      throw new AppError('POLICY_DENIED', '第三方插件只能读取本次调用传入的媒体');
-    }
     const { buffer, mimeType } = await readTenantMedia(tenantId, mediaId);
     return { mimeType, dataBase64: buffer.toString('base64'), sha256: createHash('sha256').update(buffer).digest('hex') };
   }
   if (method === 'media.put') {
-    const actor = await resolvePluginActor(tenantId);
-    if (!actor.userId || !actor.agentId) throw new AppError('POLICY_DENIED', '缺少媒体归属上下文');
+    const actor = actorFromHostContext(hostContext);
+    if (!actor) throw new AppError('POLICY_DENIED', '缺少可信的媒体归属上下文');
     const dataBase64 = String(params.dataBase64 ?? '');
     if (!dataBase64 || dataBase64.length > 40 * 1024 * 1024) throw new AppError('MEDIA_TOO_LARGE', '生成媒体数据非法');
     const buffer = Buffer.from(dataBase64, 'base64');
@@ -684,7 +724,12 @@ async function readTenantMedia(tenantId: string, mediaId: string): Promise<{ buf
 export async function processWithInstance(
   tenantId: string,
   instanceId: string,
-  params: { mediaRef: { mediaId: string; mimeType: string; kind: string; sizeBytes?: number; sha256?: string; durationMs?: number }; modality: string; hints?: Record<string, unknown> },
+  params: {
+    mediaRef: { mediaId: string; mimeType: string; kind: string; sizeBytes?: number; sha256?: string; durationMs?: number };
+    modality: string;
+    hints?: Record<string, unknown>;
+    actor: { userId: string; agentId: string };
+  },
 ) {
   if (!runtimes.get(instanceId)?.proc.running) await startInstance(tenantId, instanceId);
   const entry = runtimes.get(instanceId);
@@ -703,6 +748,7 @@ export async function processWithInstance(
       'process',
       { ...params, deadlineMs: timeoutMs },
       timeoutMs + 1000,
+      { userId: params.actor.userId, agentId: params.actor.agentId },
     )) as Record<string, unknown>;
     if (raw?.error && typeof raw.error === 'object') {
       const e = raw.error as Record<string, unknown>;
@@ -750,7 +796,12 @@ export async function executeWithInstance(
     }
   }
   const timeoutMs = Math.min(entry.manifest.permissions.maxExecutionMs ?? 60_000, params.deadlineMs ?? 60_000);
-  const raw = (await entry.proc.request('execute', { ...params, deadlineMs: timeoutMs }, timeoutMs + 1000)) as Record<string, unknown>;
+  const raw = (await entry.proc.request(
+    'execute',
+    { ...params, deadlineMs: timeoutMs },
+    timeoutMs + 1000,
+    params.context ?? {},
+  )) as Record<string, unknown>;
   const status = String(raw?.status ?? 'failed');
   if (!['succeeded', 'failed', 'unknown_external_outcome'].includes(status)) {
     throw new AppError('CAPABILITY_OUTPUT_INVALID', '插件返回了非法 ActionResult 状态');

@@ -259,6 +259,23 @@ export async function scanSchedulesForTenant(
     if (ok) result.enqueued += 1;
   }
 
+  // 4.5) 每日维护清理入口：过期媒体文件、过期导出文件、保留期 dry-run（绝不自动 apply 删除）。
+  {
+    const dayKey = localDateKey(now, settings.quietHours.timezone);
+    for (const jobType of ['media.cleanup', 'privacy.export_cleanup', 'ops.retention.dry_run']) {
+      const ok = await enqueueJob(db, {
+        tenantId,
+        jobType,
+        idempotencyKey: `${jobType}:${tenantId}:${dayKey}`,
+        payload: { tenantId, dryRun: true },
+        aggregateId: null,
+        partitionKey: 'maintenance',
+        availableAt: now,
+      });
+      if (ok) result.enqueued += 1;
+    }
+  }
+
   await db.query(
     `INSERT INTO scheduler_state(tenant_id, last_tick_at, last_error, updated_at)
      VALUES ($1,$2,NULL,$2)

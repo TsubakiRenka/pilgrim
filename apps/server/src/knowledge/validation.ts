@@ -77,10 +77,11 @@ export function independenceGroupFor(source: {
   contentHash?: string | null;
   rawObjectRef?: string | null;
 }): string {
+  // 内容哈希优先：不同域名的镜像转载（同正文）必须归入同一独立性组，不能误计独立证据（K-05）。
+  if (source.contentHash) return `sha:${source.contentHash}`;
   const doi = source.canonicalUrl ? /doi\.org\/(10\.\S+)/i.exec(source.canonicalUrl)?.[1] : undefined;
   if (doi) return `doi:${doi.toLowerCase()}`;
   if (source.canonicalUrl) return `url:${sha256Hex(canonicalizeUrl(source.canonicalUrl)).slice(0, 32)}`;
-  if (source.contentHash) return `sha:${source.contentHash}`;
   if (source.platformSourceId) return `platform:${source.platformSourceId}`;
   return `src:${source.id}`;
 }

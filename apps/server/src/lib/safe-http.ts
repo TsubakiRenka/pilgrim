@@ -5,6 +5,7 @@ import net from 'node:net';
 import { PassThrough, Readable } from 'node:stream';
 import { AppError } from './errors.js';
 import { classifyBlockedIp, validateFetchUrl, type ValidatedUrl } from '../policy/ssrf.js';
+import { parseIpv4ToBigInt, parseIpv6ToBigInt } from '../policy/ssrf.js';
 
 /**
  * R-03：统一安全出站 HTTP（禁止业务代码裸 fetch）。
@@ -25,6 +26,31 @@ export interface SafeFetchInit {
   allowPrivateNetwork?: boolean;
   allowHttp?: boolean;
   allowAuthorization?: boolean;
+  /** 可选：每一跳重定向后都要求目标主机仍在此白名单内（操作能力必须传入 allowedHosts）。 */
+  allowedHosts?: string[];
+}
+
+/**
+ * local_only 显式模式（allowPrivateNetwork+allowHttp，仅管理员配置的本地连接）放行：
+ * RFC1918、IPv4/IPv6 环回、IPv6 ULA；链路本地/元数据(169.254/fe80)/CGNAT/组播等仍拒绝。
+ */
+export function isExplicitLocalPrivateIp(ip: string): boolean {
+  const v4 = parseIpv4ToBigInt(ip);
+  if (v4 !== null) {
+    const inNet = (netNum: bigint, prefix: number) => (v4 >> BigInt(32 - prefix)) === (netNum >> BigInt(32 - prefix));
+    return (
+      inNet(0x0a000000n, 8) ||
+      inNet(0xac100000n, 12) ||
+      inNet(0xc0a80000n, 16) ||
+      inNet(0x7f000000n, 8)
+    );
+  }
+  const v6 = parseIpv6ToBigInt(ip);
+  if (v6 !== null) {
+    // fc00::/7（ULA）与 ::1（本机回环）。其余 IPv6 链路本地/映射地址一律拒绝。
+    return (v6 >> 121n) === 0x7en || v6 === 1n;
+  }
+  return false;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -75,7 +101,12 @@ async function validateOutbound(rawUrl: string, init: SafeFetchInit): Promise<Va
     if (addresses.length === 0) {
       throw new AppError('PROVIDER_UNAVAILABLE', '域名解析失败', { details: { reasonCode: 'DNS_FAILED', hostname } });
     }
-    return { url: parsed, addresses, chosenIp: addresses[0]!, skipPrivateCheck: true };
+    if (!addresses.every((ip) => isExplicitLocalPrivateIp(ip))) {
+      throw new AppError('POLICY_DENIED', 'local_only 出站仅允许解析到显式私网/本机环回地址，已拦截链路本地/元数据/CGNAT 等地址', {
+        details: { reasonCode: 'BLOCKED_IP' },
+      });
+    }
+    return { url: parsed, addresses, chosenIp: addresses[0]!, skipPrivateCheck: false };
   }
   if (parsed.protocol !== 'https:') {
     throw new AppError('POLICY_DENIED', '默认仅允许 https 出站请求', { details: { reasonCode: 'BLOCKED_PROTOCOL' } });
@@ -160,6 +191,8 @@ function requestOnce(
 /** 统一安全出站，返回标准 Response（可 .json/.text/.arrayBuffer 或流式读取 .body）。 */
 export async function safeFetch(rawUrl: string, init: SafeFetchInit = {}): Promise<Response> {
   const timeoutMs = init.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  // 先做请求头静态校验，避免网络/DNS 失败掩盖本应 POLICY_DENIED 的非法头。
+  sanitizeHeaders(init.headers, init.allowAuthorization === true);
   const maxBytes = init.maxBytes ?? DEFAULT_MAX_BYTES;
   const maxRedirects = init.maxRedirects ?? 3;
   const controller = new AbortController();
@@ -179,12 +212,32 @@ export async function safeFetch(rawUrl: string, init: SafeFetchInit = {}): Promi
   let current = rawUrl;
   let method = (init.method ?? 'GET').toUpperCase();
   let body = init.body;
+  let allowAuth = init.allowAuthorization === true;
+  const allowedHostSet = init.allowedHosts?.length
+    ? new Set(init.allowedHosts.map((h) => h.trim().toLowerCase()))
+    : null;
   try {
     for (let hop = 0; hop <= maxRedirects; hop++) {
       const validated = await validateOutbound(current, init);
+      if (allowedHostSet && !allowedHostSet.has(validated.url.hostname.toLowerCase())) {
+        throw new AppError('POLICY_DENIED', `出站主机 ${validated.url.hostname} 不在允许的主机白名单中`, {
+          details: { reasonCode: 'HOST_NOT_ALLOWED' },
+        });
+      }
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw new AppError('PROVIDER_TIMEOUT', '出站请求超时', { retryable: true });
-      const res = await requestOnce(validated, { ...init, method, body }, controller.signal, remaining);
+      const hopHeaders = { ...(init.headers ?? {}) };
+      if (!allowAuth) {
+        for (const key of Object.keys(hopHeaders)) {
+          if (key.toLowerCase() === 'authorization') delete hopHeaders[key];
+        }
+      }
+      const res = await requestOnce(
+        validated,
+        { ...init, method, body, headers: hopHeaders, allowAuthorization: allowAuth },
+        controller.signal,
+        remaining,
+      );
       const status = res.statusCode ?? 0;
 
       if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
@@ -192,7 +245,15 @@ export async function safeFetch(rawUrl: string, init: SafeFetchInit = {}): Promi
         res.resume();
         if (!loc) throw new AppError('PROVIDER_UNAVAILABLE', '重定向响应缺少 Location');
         if (hop === maxRedirects) throw AppError.validation('重定向次数过多');
-        current = new URL(loc, validated.url).toString();
+        const nextUrl = new URL(loc, validated.url);
+        // 跨域（协议/主机/端口任一变化）绝不转发 Authorization 凭据；配置了 allowedHosts 时逐跳重验。
+        if (nextUrl.origin !== validated.url.origin) allowAuth = false;
+        if (allowedHostSet && !allowedHostSet.has(nextUrl.hostname.toLowerCase())) {
+          throw new AppError('POLICY_DENIED', `重定向目标主机 ${nextUrl.hostname} 不在允许的主机白名单中`, {
+            details: { reasonCode: 'REDIRECT_HOST_NOT_ALLOWED' },
+          });
+        }
+        current = nextUrl.toString();
         if (status === 303 || ((status === 301 || status === 302) && method === 'POST')) {
           method = 'GET';
           body = undefined;

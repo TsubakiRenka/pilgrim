@@ -17,3 +17,9 @@
 | BL-11 | 渠道限制：QQ OneBot 未 fake 网关/真机端到端；无群聊 @/命令过滤、心跳/重连/分片/CQ 码解析；出站仅文本；投递策略未落 action_requests/action_results | `plugins/first-party/qq-onebot/`、`channels/channel-service.ts` | 真实渠道可用性与验收 K-09 不足 | 后续阶段/lead 决策 |
 | BL-12 | 消息反馈未显式映射 goal/reflection；注意力仅生成 interest 提案；`world_entries` 无独立审批 UI（现有 world_state 提案走 `/proposals`）；`expression.play` 用服务端内置执行器而非子进程插件；`fake-device` 未运行 | `domain/message-feedback-service.ts`、`autonomy/`、`policy/engine.ts` | 功能覆盖与插件化不完全 | 后续迭代 |
 | BL-13 | 产品壳未做浏览器自动化 E2E/PWA 安装/375px/axe；D-19 旧路由仍保留直达；`deploy/Caddyfile.https.example` 未实跑；0027 文件名/合并范围与权威表建议不同待确认；0028 为全注释草稿未执行 | `apps/web/`、`deploy/`、`0027_ops_vision.sql`、`0028_contract_draft.sql` | 产品体验/部署未验证；契约迁移待 lead 决策 | lead 复核 |
+## 复核门禁轮次更新（本轮）
+
+- BL-06/07/08/09 仍为未关闭：本机与云主机均缺 Docker/PostgreSQL/pg 工具。
+- 已补：Critical 真实库 schema 修复（0029）、隐私安全高危修复、保留期/备份恢复/日志脱敏/操作契约/TTS/预算/提案原子性修复；`run-integration.mjs` 已补 0024–0029 断言与迁移幂等重跑；新增 `m77.test.ts`。
+- 仍未验证：真实 PG16+pgvector 0016–0029 两次迁移幂等、真实聊天/多模态/数据迁移 smoke、K-01~K-12（重点 K-09/10/03/07/08）、Docker 构建、备份恢复演练、CI 实际执行、浏览器 E2E。
+- 待办：在隔离库执行集成与演练、浏览器 E2E；0028 不批准不执行；v0.3 不标记完成。

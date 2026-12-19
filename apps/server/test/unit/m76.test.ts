@@ -145,10 +145,8 @@ describe('Phase 6 Ops hardening / product shell / vision extras', () => {
     expect(ci).toContain('node-version: \'22\'');
     expect(ci).toContain('npm ci');
     expect(ci).toContain('pgvector/pgvector:pg16');
-    expect(ci).toContain('npm run build');
-    expect(ci).toContain('npm test');
-    expect(ci).toContain('npm run replay');
-    expect(ci).toContain('npm run test:integration');
+    expect(ci).toContain('bash scripts/verify.sh');
+    expect(ci).toContain('VERIFY_SKIP_BUILD_TEST=0');
     const replay = read('scripts/replay.mjs');
     expect(replay).toContain('fixtures/replay-v03.json');
     expect(replay).toContain('relationship-guards.js');

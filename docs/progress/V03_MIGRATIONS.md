@@ -67,3 +67,8 @@ SOURCE_DATABASE_URL="$TEST_DB_URL" ADMIN_DATABASE_URL="$ADMIN_URL" ./scripts/res
 - 迁移前备份：`scripts/backup.sh`（pg_dump custom + 可选加密 + sha256）。
 - 恢复：`scripts/restore.sh` 仅允许隔离库名（含 test/restore/drill）或显式 `RESTORE_ALLOW_NON_TEST=1`；生产回滚建议“镜像 tag 回退 + 备份恢复”，因 0028 未执行，本轮尚无破坏性 Contract 变更。
 - 恢复演练：`scripts/restore-drill.sh` 未在本轮运行（本地无 pg 工具/隔离库）。
+## 5. 0029 复核修复迁移（本轮新增，未在真实库验证）
+
+- `apps/server/migrations/0029_review_fixes.sql`（Expand/数据修复）：`observations`、`memory_records` 增 `owner_user_id` 并回填；补 `messages_source_plugin_instance_id_fkey`；历史重复 `external_message_id` 加 `:dup:<id>` 后建 `messages_channel_external_uq`；`external_sources.consent_ref` 转 uuid 并清理非法值；补 world_entries/message_feedback/attention_evaluations 辅助索引。
+- `0028_contract_draft.sql` 仍为全注释草稿、被迁移器排除、未获批准、严禁执行。
+- `scripts/run-integration.mjs` 已补 0024–0029 表/列/索引/外键/迁移台账断言与迁移幂等两次重跑断言；尚未在真实 PG16+pgvector 执行。

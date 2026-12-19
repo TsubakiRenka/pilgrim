@@ -97,7 +97,7 @@ SOURCE_DATABASE_URL="$TEST_DB_URL" ADMIN_DATABASE_URL="$ADMIN_URL" bash scripts/
 ### 安全与运维注意
 
 - 非 owner 前端隐藏管理写入口，后端仍强制 owner 校验 + CSRF + 会话；所有新 API 走统一错误体。
-- 日志脱敏：`apps/server/src/lib/log-redaction.ts` + Fastify logger `redact` 路径（Authorization/Cookie/密码/令牌/反馈原文等不落日志）；仍应避免主动记录正文/密钥。
+- 日志脱敏：`apps/server/src/lib/log-redaction.ts` 提供键/字符串/错误摘要脱敏；`lib/logger.ts` 的 emit 输出前统一调用 `redactForLog`/`redactLogString`（Authorization/Cookie/密码/令牌/反馈原文等不落日志，单测覆盖）；仍应避免主动记录正文/密钥。
 - 插件：仅第一方/Core 插件可被宿主信任；第三方插件 manifest v0 仅能力权限、无网络权限；详细接口见 `docs/plugins/expression-device.md`、`docs/architecture/V03_DECISIONS.md`（D-18）。
 - 当前环境未执行依赖/镜像漏洞扫描（人工/CI 待补）；未接入真实高风险设备控制（`device.control` 始终 R4 拒绝，仅 fake-device 模拟器契约）。
 

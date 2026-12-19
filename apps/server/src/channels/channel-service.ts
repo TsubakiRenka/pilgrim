@@ -134,8 +134,8 @@ export async function ingestChannelEnvelope(
     ]);
     const prior = await client.query<{ id: string; conversation_id: string }>(
       `SELECT id, conversation_id FROM messages
-       WHERE tenant_id=$1 AND source_channel=$2 AND external_message_id=$3 LIMIT 1`,
-      [tenantId, channel, env.externalMessageId],
+       WHERE tenant_id=$1 AND source_channel=$2 AND external_message_id=$3 AND source_plugin_instance_id=$4 LIMIT 1`,
+      [tenantId, channel, env.externalMessageId, pluginInstanceId],
     );
     if (prior.rows[0]) {
       // 重复投递：仅补写外部投递映射，不重复建消息/入队。
@@ -198,9 +198,9 @@ export async function ingestChannelEnvelope(
       `INSERT INTO observations(
          id, tenant_id, agent_id, user_id, session_id, modality, observation_type, content,
          provenance_type, source_ref, provenance_source, provenance_processing, epistemic_status,
-         visibility_scope, group_id, privacy_scope, sensitivity
+         visibility_scope, group_id, privacy_scope, sensitivity, owner_user_id
        ) VALUES ($1,$2,$3,$4,$5,'text','channel_message',$6::jsonb,'direct_observation',$7,
-                 'user_input',$8::jsonb,'asserted',$9,$10,'agent_local','personal')`,
+                 'user_input',$8::jsonb,'asserted',$9,$10,'agent_local','personal',$4)`,
       [
         newId(),
         tenantId,
@@ -219,9 +219,9 @@ export async function ingestChannelEnvelope(
         `INSERT INTO observations(
            id, tenant_id, agent_id, user_id, session_id, modality, observation_type, content,
            provenance_type, source_ref, provenance_source, provenance_processing, epistemic_status,
-           visibility_scope, group_id, privacy_scope, sensitivity
+           visibility_scope, group_id, privacy_scope, sensitivity, owner_user_id
          ) VALUES ($1,$2,$3,$4,$5,$6,'channel_media',$7::jsonb,'direct_observation',$8,
-                   'user_input',$9::jsonb,'asserted',$10,$11,'agent_local','personal')`,
+                   'user_input',$9::jsonb,'asserted',$10,$11,'agent_local','personal',$4)`,
         [
           newId(),
           tenantId,

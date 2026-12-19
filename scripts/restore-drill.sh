@@ -18,18 +18,26 @@ echo "==> 2. 创建隔离恢复库 $DRILL_DB"
 psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"$DRILL_DB\" WITH (FORCE)" >/dev/null
 psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$DRILL_DB\"" >/dev/null
 
-BASE_ADMIN="${ADMIN_DATABASE_URL%/*}"
-DRILL_URL="$BASE_ADMIN/$DRILL_DB"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+BASE_ADMIN="${ADMIN_DATABASE_URL%%\?*}"
+ADMIN_QUERY=""
+if [[ "$ADMIN_DATABASE_URL" == *\?* ]]; then ADMIN_QUERY="?${ADMIN_DATABASE_URL#*\?}"; fi
+DRILL_URL="${BASE_ADMIN%/*}/$DRILL_DB$ADMIN_QUERY"
 
 echo "==> 3. 恢复到隔离库"
-TARGET_DATABASE_URL="$DRILL_URL" RESTORE_CONFIRM="$DRILL_DB" ./scripts/restore.sh "$WORK_DIR/drill.dump"
+TARGET_DATABASE_URL="$DRILL_URL" RESTORE_CONFIRM="$DRILL_DB" "$SCRIPT_DIR/restore.sh" "$WORK_DIR/drill.dump"
 
 echo "==> 4. 关键表计数校验（源库 vs 恢复库，至少覆盖核心表）"
 for table in tenants users agents conversations messages memory_records goals relationship_states outbox jobs; do
-  a="$(psql "$SOURCE_DATABASE_URL" -Atc "SELECT count(*) FROM $table" 2>/dev/null || echo NA)"
-  b="$(psql "$DRILL_URL" -Atc "SELECT count(*) FROM $table" 2>/dev/null || echo NA)"
+  a="$(psql "$SOURCE_DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "SELECT count(*) FROM $table" 2>/dev/null || echo NA)"
+  b="$(psql "$DRILL_URL" -v ON_ERROR_STOP=1 -Atc "SELECT count(*) FROM $table" 2>/dev/null || echo NA)"
   echo "  $table: source=$a restored=$b"
-  if [[ "$a" != "$b" && "$a" != "NA" ]]; then
+  # 修复：NA 不能当作相等；任何一端查询失败/非数字都直接判失败。
+  if [[ ! "$a" =~ ^[0-9]+$ || ! "$b" =~ ^[0-9]+$ ]]; then
+    echo "恢复计数校验失败（查询出错或表缺失）：$table source=$a restored=$b" >&2
+    exit 1
+  fi
+  if [[ "$a" != "$b" ]]; then
     echo "恢复计数不一致：$table" >&2
     exit 1
   fi

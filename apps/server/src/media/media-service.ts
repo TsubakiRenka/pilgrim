@@ -5,6 +5,7 @@ import { getConfig } from '../config.js';
 import { query, withTransaction } from '../db/pool.js';
 import { AppError } from '../lib/errors.js';
 import { writeAudit } from '../lib/audit.js';
+import { findActiveConsent } from '../privacy/consent-service.js';
 import { enqueueJob } from '../jobs/queue.js';
 import type { MediaRef } from '@companion/contracts';
 
@@ -197,6 +198,23 @@ export async function storeMedia(input: UploadMediaInput) {
     if (!conv.rows[0]) throw AppError.notFound('对话不存在');
   }
   const id = randomUUID();
+  // 媒体同意：图片/音频必须绑定有效 media.image / media.audio 同意；Web 上传缺同意直接拒绝，其它来源记录已存在同意。
+  const consentScope = sniffed.kind === 'image' ? 'media.image' : sniffed.kind === 'audio' ? 'media.audio' : null;
+  let consentRef: string | null = input.consentRef ?? null;
+  if (consentRef) {
+    const valid = await query(
+      `SELECT id FROM consent_grants WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > now())`,
+      [consentRef, input.tenantId, input.userId],
+    );
+    if (!valid.rows[0]) throw new AppError('CONSENT_REQUIRED', '媒体关联的同意记录无效或已撤销');
+  } else if (consentScope) {
+    const active = await findActiveConsent(input.tenantId, input.userId, consentScope);
+    if (active) consentRef = String(active.id);
+    else if ((input.sourceChannel ?? 'web') === 'web') {
+      throw new AppError('CONSENT_REQUIRED', `上传${sniffed.kind === 'image' ? '图片' : '音频'}前需要授予「${consentScope}」同意`);
+    }
+  }
   const sha256 = createHash('sha256').update(input.buffer).digest('hex');
   const storagePath = `${input.tenantId}/${id}.${sniffed.ext}`;
   const fullPath = resolveStoragePath(storagePath);
@@ -226,7 +244,7 @@ export async function storeMedia(input: UploadMediaInput) {
           sha256,
           storagePath,
           retentionClass,
-          input.consentRef ?? null,
+          consentRef,
           input.sourceChannel ?? 'web',
           durationMs,
           JSON.stringify(input.metadata ?? {}),

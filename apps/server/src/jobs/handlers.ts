@@ -256,6 +256,12 @@ registerJobHandler('media.cleanup', async (job) => {
   await cleanupExpiredMedia(200);
 });
 
+registerJobHandler('ops.retention.dry_run', async (job) => {
+  const { runRetention } = await import('../ops/retention-service.js');
+  // 调度器只做 dry-run 统计（合法 SQL/规则回归检查）；真实删除仅 owner 通过 /ops/retention/run 显式触发。
+  await runRetention(job.tenant_id, { dryRun: true, actorId: 'scheduler' });
+});
+
 registerJobHandler('privacy.export_cleanup', async (job) => {
   const tenantId = String(job.payload.tenantId ?? job.tenant_id);
   const count = await cleanupExpiredExports(tenantId);
@@ -432,10 +438,19 @@ registerJobHandler('knowledge.extract', async (job) => {
     actorUserId?: string | null;
     correlationId?: string | null;
   };
-  if (!payload.sourceId || !payload.observationId) {
-    throw new NonRetryableError('knowledge.extract 缺少 sourceId/observationId');
+  let observationId = payload.observationId;
+  if (!payload.sourceId) throw new NonRetryableError('knowledge.extract 缺少 sourceId');
+  if (!observationId) {
+    const found = await query<{ id: string }>(
+      `SELECT id FROM observations
+       WHERE tenant_id=$1 AND source_ref=$2 AND deleted_at IS NULL
+       ORDER BY created_at DESC LIMIT 1`,
+      [job.tenant_id, `external_source:${payload.sourceId}`],
+    );
+    observationId = found.rows[0]?.id;
   }
-  const result = await extractKnowledgeForJob(job.tenant_id, payload);
+  if (!observationId) throw new NonRetryableError('knowledge.extract 缺少 observationId');
+  const result = await extractKnowledgeForJob(job.tenant_id, { ...payload, observationId });
   if (result.invalid) {
     throw new NonRetryableError('知识抽取模型输出不是合法 JSON，已放弃该来源抽取');
   }
@@ -623,6 +638,8 @@ registerEventConsumer(
       'action.succeeded',
     ].includes(type),
   async (client, event: EventRow) => {
+    // K-07：用户主动请求的阅读（source-service）不进入兴趣证据/注意力提案链；仅自主探索触发。
+    if (event.event_type === 'external_source.collected' && event.payload?.via !== 'web.fetch_readonly') return;
     const payload = attentionJobPayloadFromEvent({
       ...event,
       id: event.event_id,

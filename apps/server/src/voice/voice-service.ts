@@ -84,6 +84,7 @@ export async function voiceSpeak(input: {
           ...(input.messageId ? { messageId: input.messageId } : {}),
         },
         deadlineMs: plugin.manifest.permissions.maxExecutionMs ?? 60_000,
+        context: { userId: input.userId, agentId: input.agentId },
       });
       if (res.status === 'succeeded' && typeof res.outputSummary.mediaId === 'string') {
         return loadStoredVoice(input.tenantId, res.outputSummary.mediaId);

@@ -1003,6 +1003,7 @@ export async function streamChatCapability(
         const provider = toResolvedProvider(conn, 'llm.chat', model);
         const llm = getLlm(provider);
         let emittedDelta = false;
+        let streamedText = '';
         const startedAt = Date.now();
         try {
           for await (const chunk of llm.streamChat({
@@ -1023,6 +1024,7 @@ export async function streamChatCapability(
             }
             if (chunk.type === 'delta') {
               emittedDelta = true;
+              streamedText += chunk.text ?? '';
               yield chunk;
             } else if (chunk.type === 'done') {
               const finalMeta = { ...meta, model: model || chunk.model };
@@ -1059,6 +1061,25 @@ export async function streamChatCapability(
                 });
           lastErr = appErr;
           await auditAttemptFailure(tenantId, ctx, 'llm.chat', route, conn, candidate, appErr, i);
+          // 已输出部分 token 后断流/取消：按已输出文本记录“估算”用量，避免流式中断完全逃逸预算统计。
+          if (emittedDelta) {
+            try {
+              const inTok = estimateTokensFromText(JSON.stringify(args.messages));
+              const outTok = estimateTokensFromText(streamedText);
+              await recordCapabilityUsage({
+                tenantId,
+                ctx,
+                capabilityKey: 'llm.chat',
+                meta,
+                conn,
+                usage: { inputTokens: inTok, outputTokens: outTok, totalTokens: inTok + outTok, estimated: true },
+                latencyMs: Date.now() - startedAt,
+                inputData: { messages: args.messages },
+              });
+            } catch {
+              /* 估算用量落库失败不覆盖原始流错误 */
+            }
+          }
           if (!emittedDelta && i < candidates.length - 1 && appErr.retryable) {
             continue;
           }

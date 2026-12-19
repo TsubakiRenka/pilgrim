@@ -20,6 +20,7 @@
     "type": "object",
     "properties": {
       "accountKey": { "type": "string", "default": "main", "title": "账号标识（channel_key 为 qq:<accountKey>）" },
+      "listenHost": { "type": "string", "default": "127.0.0.1", "title": "OneBot 反向 WebSocket 监听地址（默认仅本机；需外部连接时显式改为 0.0.0.0 并配置访问令牌）" },
       "listenPort": { "type": "number", "default": 8090, "title": "OneBot 反向 WebSocket 监听端口" },
       "wsPath": { "type": "string", "default": "/onebot/v11/ws", "title": "反向 WebSocket 路径" },
       "selfId": { "type": "string", "default": "", "title": "机器人 QQ 号（可选，用于忽略自身消息）" }

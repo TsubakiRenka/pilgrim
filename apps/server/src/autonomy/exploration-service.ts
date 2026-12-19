@@ -12,6 +12,7 @@ import { canInitiateProactiveContact } from './relationship-guards.js';
 import { proposeAction, executeAction } from '../actions/gateway.js';
 import { writeAudit } from '../lib/audit.js';
 import { getPool } from '../db/pool.js';
+import { isQuietHours } from '../lib/time.js';
 
 /** 从目标文本中提取第一个 http(s) URL（用于自主只读探索，不跟内网，交给 safeFetchText 再校验）。 */
 export function extractExplorationUrl(text: string | null | undefined): string | null {
@@ -73,7 +74,23 @@ export async function runScheduledReadonlyExploration(
     `SELECT status FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`,
     [tenantId, agentId, userId],
   );
-  const status = relRes.rows[0]?.status ?? 'active';
+  const relRow = relRes.rows[0];
+  if (!relRow) {
+    await writeAudit(getPool(), {
+      tenantId,
+      actorType: 'system',
+      actorId: 'exploration.readonly',
+      action: 'exploration.readonly_skipped',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'denied',
+      reasonCode: 'RELATIONSHIP_NOT_FOUND',
+      correlationId: isUuid(correlationId) ? correlationId : null,
+      metadata: { goalId, reason: 'RELATIONSHIP_NOT_FOUND' },
+    }).catch(() => undefined);
+    return { skipped: true, reason: 'RELATIONSHIP_NOT_FOUND' };
+  }
+  const status = relRow.status;
   const consentOk = await hasActiveScope(tenantId, userId, 'web.fetch');
   const limit = explorationDailyLimit();
   const usedRes = await query<{ n: number }>(
@@ -88,6 +105,7 @@ export async function runScheduledReadonlyExploration(
     proactiveEnabled: settings.enabled,
     consentOk,
     dailyBudgetOk,
+    quietHours: isQuietHours(new Date(), settings.quietHours),
   });
   if (!gate.allowed) {
     await writeAudit(getPool(), {

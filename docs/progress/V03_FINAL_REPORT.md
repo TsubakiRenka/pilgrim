@@ -138,3 +138,25 @@
 ## 10. 结论
 
 本轮已完成 Phase 1–6 的代码实现、本地构建（通过）、16 文件 178 单测（通过）、5 个 FakeClock 逻辑回放（通过）及 Phase 7 交接文档与 0028 仅注释草稿。**但未完成真实 PostgreSQL 迁移/集成测试、备份恢复演练、30 天完整回放与浏览器 E2E，K-01~K-12 多项仍为“未验证/部分验证”。因此不声明 v0.3 全系统完成或发布门通过，现停止并等待 lead 复核。**
+## 11. v0.3 复核门禁修复轮次（本轮，未提交前记录）
+
+复核指出 Critical（真实库 42703/参数类型冲突/UUID 文本比较）、隐私与安全高危、保留期/备份/日志/操作/TTS/迁移脚本等问题后，已逐项修复，**不标记 v0.3 完成、不批准也不执行 0028**。
+
+### 11.1 已修复
+- **Critical 真实库**：新增 `apps/server/migrations/0029_review_fixes.sql`：`observations`/`memory_records` 补 `owner_user_id` 并回填；补 `messages_source_plugin_instance_id_fkey`；历史重复 `external_message_id` 追加 `:dup:<id>` 后建唯一索引；`external_sources.consent_ref` 类型修复。`attention-service` 拆分 `$3::uuid` / `$4::text`；`data-migrate.mjs` 改 UUID 比较并守卫 `sourceId` 非空；聊天/渠道/记忆写入与查询补 owner/visibility；`message-feedback` 取消吞错、与提案同事务。
+- **隐私与安全高危**：私聊默认仅 private+owner；`safeFetch` 逐跳校验 `allowedHosts`、跨 origin 丢弃 Authorization、local_only 仅显式放行 RFC1918/环回/ULA 并拦截元数据/链路本地/CGNAT；知识去重 advisory lock + 可见域 ACL、证据源 ACL、跨项冲突检测与 validated 可降级、内容哈希独立组优先；`world-entries`/`attention` 路由加 owner；自主世界抽取校验私聊归属，K-07 用户请求阅读不再写 `interest.evidence_added`，提案失败不静默丢失；删除/导出覆盖 world_entries/attention_evaluations/message_feedback/渠道映射与回执；插件 host RPC 传递可信 context、actor 校验归属、first-party 媒体 ACL、并发队列超时移出；OneBot 默认 127.0.0.1 + 强制 accessToken + 常量时间比较 + 媒体 SSRF/流式上限；zip 拒绝 Windows 特殊路径段；媒体上传记录/校验同意。
+- **其他必修**：Retention 修正状态/字段/外键软删及媒体文件清理，增加每日 dry-run 调度（不自动 apply 删除），messages 默认 3650 天；备份/恢复/演练脚本严格校验与原子恢复，CI 实跑 `verify.sh`；Logger 输出前调用脱敏；操作能力契约允许合法 partial 更新、route 校验 capability；TTS 确认读取正确 `argsHash/version`；预算对未知成本 fail-closed 并记录流式中断估算用量；提案原子性；迁移/接口/文档同步。
+- **本轮变更文档**：`README.md` 日志脱敏说明已按实际实现修正（logger emit 统一脱敏）。
+
+### 11.2 本轮实际执行的验证
+- `npm run build`：通过（contracts/server/web）。
+- `npm test`：17 文件 / 184 项单测通过（新增 `m77.test.ts` 6 项回归；旧断言按新安全语义更新）。
+- `npm run replay`：5/5 场景通过（FakeClock，无 DB）。
+- `git bash -n scripts/{verify,backup,restore,restore-drill}.sh`：通过。
+- `bash scripts/verify.sh`（本机 Git Bash，无 DATABASE_URL）：build/test/replay/插件语法通过；**集成/恢复演练按脚本提示跳过并标记未验证**。
+- 本机与云主机均无 Docker、psql/pg_ctl/pg_dump/pg_restore，未执行真实 PostgreSQL 16+pgvector 迁移、0024–0029 集成、数据迁移 smoke、备份恢复演练、Docker 构建、CI 实际运行与浏览器 E2E。`run-integration.mjs` 已补 0024–0029 schema/台账/迁移幂等断言供隔离库执行。
+
+### 11.3 待 lead 复核的门禁（仍未通过）
+1. 在隔离库 `companion_test`（PG16+pgvector）执行 0016–0029 两次幂等与真实聊天/多模态/数据迁移 smoke，并运行补强后的 `run-integration.mjs`。
+2. 执行备份/恢复演练、Docker 构建、真实 CI、浏览器 E2E、Fake Provider/Clock K-01~K-12（重点 K-09/K-10/K-03/07/08）。
+3. 以上未通过前不批准 0028、不部署、不标记 v0.3 完成。

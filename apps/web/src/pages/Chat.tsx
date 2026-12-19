@@ -505,7 +505,10 @@ function MessageBubble({
     setTtsBusy(true);
     setTtsError(null);
     try {
-      const proposed = await api.post<{ request: { id: string; state: string }; policy: { decision: string } }>(
+      const proposed = await api.post<{
+        request: { id: string; state: string; argsHash?: string; version?: number };
+        policy: { decision: string };
+      }>(
         '/actions/proposals',
         {
           toolName: 'voice.speak',
@@ -521,7 +524,7 @@ function MessageBubble({
       if (proposed.request.state === 'proposed') {
         const confirmed = await api.post<{ request: { id: string; state: string }; argsHash: string; expectedVersion: number }>(
           `/actions/${actionId}/confirm`,
-          { argsHash: (proposed as unknown as { argsHash?: string }).argsHash ?? '', expectedVersion: 1 },
+          { argsHash: proposed.request.argsHash ?? '', expectedVersion: proposed.request.version ?? 1 },
         );
         if (confirmed?.request?.id) actionId = confirmed.request.id;
       }

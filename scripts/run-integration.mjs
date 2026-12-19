@@ -1699,6 +1699,49 @@ async function main() {
     );
   }
 
+  // ---------- 5.9) v0.3 复核修复迁移与 schema 断言（0024–0029） ----------
+  {
+    const pgMod = await import('pg');
+    const PgClient = pgMod.default?.Client ? pgMod.default : pgMod;
+    const migClient = new PgClient({ connectionString: process.env.DATABASE_URL });
+    await migClient.connect();
+    try {
+      const versions = (await migClient.query('SELECT version FROM schema_migrations')).rows.map((r) => r.version);
+      for (const f of ['0024_operation_capabilities.sql', '0025_channels.sql', '0026_attention_feedback.sql', '0027_ops_vision.sql', '0029_review_fixes.sql']) {
+        assert(versions.includes(f), `迁移台账缺少 ${f}`);
+      }
+      assert(!versions.some((v) => v.includes('0028')), '草稿迁移 0028 绝不能进入台账');
+      const tables = ['operation_capabilities', 'external_conversation_refs', 'channel_identity_bindings', 'channel_delivery_receipts', 'attention_evaluations', 'message_feedback', 'world_entries', 'retention_runs'];
+      for (const t of tables) {
+        const r = await migClient.query('SELECT to_regclass($1) AS reg', [`public.${t}`]);
+        assert(r.rows[0]?.reg, `缺少表 ${t}`);
+      }
+      for (const [t, c] of [['observations', 'owner_user_id'], ['memory_records', 'owner_user_id'], ['observations', 'visibility_scope'], ['memory_records', 'visibility_scope']]) {
+        const r = await migClient.query(
+          `SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 AND column_name=$2`,
+          [t, c],
+        );
+        assert(r.rowCount === 1, `缺少列 ${t}.${c}`);
+      }
+      const fk = await migClient.query(`SELECT 1 FROM pg_constraint WHERE conname='messages_source_plugin_instance_id_fkey'`);
+      assert(fk.rowCount === 1, '缺少 messages.source_plugin_instance_id 外键');
+      const uq = await migClient.query(`SELECT 1 FROM pg_indexes WHERE tablename='messages' AND indexname='messages_channel_external_uq'`);
+      assert(uq.rowCount === 1, '缺少 messages_channel_external_uq 唯一索引');
+    } finally {
+      await migClient.end();
+    }
+    // 迁移幂等：再执行两次独立入口，必须 0 个新应用
+    for (let i = 0; i < 2; i += 1) {
+      const again = spawnSync(process.execPath, [join(root, 'apps/server/dist/db/migrate.js')], {
+        cwd: root,
+        env: sharedEnv,
+        encoding: 'utf8',
+      });
+      assert(again.status === 0, `迁移幂等重跑失败：${again.stderr || again.stdout}`);
+      assert(/新应用 0 个迁移/.test(again.stdout), `迁移幂等重跑不应有新迁移：${again.stdout}`);
+    }
+  }
+
   // ---------- 6) 导出（按类型、可下载）FIX-19/22 ----------
   const expCreate = await apiCall('POST', '/privacy/exports', { types: ['memories', 'conversations'] });
   assert(expCreate.status === 202 && expCreate.data.id, `导出请求应返回 202：${expCreate.status} ${JSON.stringify(expCreate.data)}`);

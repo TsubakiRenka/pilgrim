@@ -38,28 +38,31 @@ export default async function autonomyRoutes(app: FastifyInstance): Promise<void
 
   // 世界模型候选条目（待审批提案在 /proposals 中处理；此处只读展示）。
   app.get('/autonomy/world-entries', async (req) => {
+    requireOwner(req);
     const a = req.auth!;
     if (!a.agentId) return { items: [] };
     const { rows } = await query(
       `SELECT id, statement, confidence, status, source_refs, created_at
        FROM world_entries
-       WHERE tenant_id=$1 AND agent_id=$2
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
        ORDER BY created_at DESC LIMIT 100`,
-      [a.tenantId, a.agentId],
+      [a.tenantId, a.agentId, a.userId],
     );
     return { items: rows };
   });
 
   // 观察注意力最近评估（只读）。
   app.get('/autonomy/attention', async (req) => {
+    requireOwner(req);
     const a = req.auth!;
     if (!a.agentId) return { items: [] };
     const { rows } = await query(
       `SELECT id, modality, attention_score, attention_reason, attention_evaluated_at, created_at
        FROM observations
        WHERE tenant_id=$1 AND agent_id=$2 AND attention_evaluated_at IS NOT NULL
+         AND visibility_scope='private' AND (owner_user_id=$3 OR user_id=$3)
        ORDER BY attention_evaluated_at DESC LIMIT 50`,
-      [a.tenantId, a.agentId],
+      [a.tenantId, a.agentId, a.userId],
     );
     return { items: rows };
   });

@@ -9,6 +9,7 @@ import { getPool, query, withTransaction } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { writeAudit } from '../lib/audit.js';
 import { AppError } from '../lib/errors.js';
+import { purgeMediaObject } from '../media/media-service.js';
 
 export type RetentionRuleId =
   | 'usage_records'
@@ -40,7 +41,7 @@ export const DEFAULT_RETENTION_RULES: RetentionRule[] = [
   { id: 'jobs_finished', label: '已结束任务', defaultDays: 30, timeColumn: 'created_at' },
   { id: 'outbox_delivered', label: '已投递事件', defaultDays: 30, timeColumn: 'created_at' },
   { id: 'context_packages', label: '上下文包（派生）', defaultDays: 14, timeColumn: 'created_at' },
-  { id: 'messages', label: '历史消息', defaultDays: 365, timeColumn: 'created_at' },
+  { id: 'messages', label: '历史消息', defaultDays: 3650, timeColumn: 'created_at' }, // lead 决策：长期对话是核心资产，默认 10 年而非 365 天
   { id: 'observations', label: '感知观察（非用户管理）', defaultDays: 180, timeColumn: 'created_at' },
   { id: 'external_sources_expired', label: '临时/会话来源', defaultDays: 90, timeColumn: 'fetched_at' },
   { id: 'knowledge_archived', label: '已归档知识', defaultDays: 180, timeColumn: 'updated_at' },
@@ -73,13 +74,13 @@ const SQL_SPECS: Record<RetentionRuleId, SqlSpec> = {
   jobs_finished: {
     table: 'jobs',
     timeColumn: 'created_at',
-    predicate: `AND status IN ('succeeded','dead','failed')`,
+    predicate: `AND status IN ('succeeded','dead','failed','cancelled')`,
     idColumn: 'id',
   },
   outbox_delivered: {
     table: 'outbox',
     timeColumn: 'created_at',
-    predicate: `AND status IN ('delivered','failed')`,
+    predicate: `AND status IN ('published','dead')`,
     idColumn: 'id',
   },
   context_packages: {
@@ -97,13 +98,13 @@ const SQL_SPECS: Record<RetentionRuleId, SqlSpec> = {
   observations: {
     table: 'observations',
     timeColumn: 'created_at',
-    predicate: `AND privacy_scope <> 'user_managed'`,
+    predicate: `AND retention_class <> 'user_managed'`,
     idColumn: 'id',
   },
   external_sources_expired: {
     table: 'external_sources',
     timeColumn: 'fetched_at',
-    predicate: `AND retention_class IN ('ephemeral','session')`,
+    predicate: `AND retention_class IN ('ephemeral','session') AND deleted_at IS NULL AND source_status <> 'deleted'`,
     idColumn: 'id',
   },
   knowledge_archived: {
@@ -180,6 +181,7 @@ export async function runRetention(
   const results: RetentionDbResult[] = [];
   let runId: string | null = null;
   let totalDeleted = 0;
+  const mediaIdsToUnlink: string[] = [];
 
   await withTransaction(async (client) => {
     await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`retention:${tenantId}`]);
@@ -195,11 +197,33 @@ export async function runRetention(
       const matched = countRes.rows[0]?.n ?? 0;
       let deleted = 0;
       if (!dryRun && matched > 0) {
-        const del = await client.query(
-          `DELETE FROM ${spec.table} WHERE tenant_id=$1 AND ${spec.timeColumn} < $2 ${spec.predicate}`,
-          [tenantId, cutoff],
-        );
-        deleted = del.rowCount ?? 0;
+        if (rule.id === 'external_sources_expired') {
+          // external_sources 被 knowledge_evidence 外键引用：不物理 DELETE，改为软删+清空正文/摘要/excerpt。
+          const upd = await client.query(
+            `UPDATE external_sources
+             SET title='[已清理]', canonical_url=NULL, summary=NULL, permitted_excerpt=NULL,
+                 raw_object_ref=NULL, content_hash=NULL, last_error=NULL,
+                 source_status='deleted', deleted_at=now(), updated_at=now()
+             WHERE tenant_id=$1 AND ${spec.timeColumn} < $2 ${spec.predicate}`,
+            [tenantId, cutoff],
+          );
+          deleted = upd.rowCount ?? 0;
+        } else if (rule.id === 'media_unmanaged') {
+          const picked = await client.query<{ id: string }>(
+            `UPDATE media_objects SET deleted_at=now()
+             WHERE tenant_id=$1 AND ${spec.timeColumn} < $2 ${spec.predicate}
+             RETURNING id`,
+            [tenantId, cutoff],
+          );
+          deleted = picked.rowCount ?? 0;
+          for (const r of picked.rows) mediaIdsToUnlink.push(r.id);
+        } else {
+          const del = await client.query(
+            `DELETE FROM ${spec.table} WHERE tenant_id=$1 AND ${spec.timeColumn} < $2 ${spec.predicate}`,
+            [tenantId, cutoff],
+          );
+          deleted = del.rowCount ?? 0;
+        }
         totalDeleted += deleted;
       }
       results.push({ ruleId: rule.id, days, cutoff: cutoff.toISOString(), matched, deleted, dryRun });
@@ -224,6 +248,10 @@ export async function runRetention(
       });
     }
   });
+  // 事务提交后 best-effort 删除媒体文件（数据库行已软删并保留回执；文件删除失败可由 media.cleanup 兜底）。
+  for (const id of mediaIdsToUnlink) {
+    await purgeMediaObject(tenantId, id).catch(() => undefined);
+  }
 
   return {
     tenantId,

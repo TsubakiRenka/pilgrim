@@ -228,6 +228,7 @@ export async function processChatMedia(
             mediaRef,
             modality: 'image',
             hints: {},
+            actor: { userId, agentId },
           });
           out = {
             observationType: processed.observationType,
@@ -244,6 +245,7 @@ export async function processChatMedia(
             mediaRef,
             modality: 'audio',
             hints: {},
+            actor: { userId, agentId },
           });
           out = {
             observationType: processed.observationType,
@@ -329,6 +331,7 @@ export async function transcribeOwnedMedia(
       mediaRef: { mediaId, mimeType, sizeBytes: buffer.length, kind: 'audio', sha256: String(row.sha256) },
       modality: 'audio',
       hints: {},
+      actor: { userId, agentId },
     });
     out = { observationType: p.observationType, content: p.content, model: p.model ?? null };
   } else {

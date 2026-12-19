@@ -147,6 +147,7 @@ export async function listMessages(
      JOIN conversations c ON c.id = m.conversation_id
      WHERE m.conversation_id=$1 AND m.tenant_id=$2 AND c.user_id=$3
        AND m.deleted_at IS NULL
+       AND m.visibility_scope='private' AND (m.owner_user_id=$3 OR m.owner_user_id IS NULL)
      ORDER BY m.created_at ASC, m.id ASC
      LIMIT ${page.limit + 1} OFFSET ${page.offset}`,
     [conversationId, tenantId, userId],
@@ -169,6 +170,9 @@ export async function getRecentMessages(
   if (visibility?.scope === 'group') {
     visibilitySql = ` AND (m.visibility_scope='public' OR (m.visibility_scope='group' AND m.group_id=$6))`;
     params.push(visibility.groupId);
+  } else {
+    // 私聊上下文默认只含本人的私聊消息，绝不带入群聊消息（D-03）。
+    visibilitySql = ` AND m.visibility_scope='private' AND (m.owner_user_id=$3 OR m.owner_user_id IS NULL)`;
   }
   const { rows } = await query(
     `SELECT m.id, m.role, m.content, m.meta, m.created_at

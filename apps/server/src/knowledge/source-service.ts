@@ -478,8 +478,8 @@ export async function collectSourceForJob(
            id, tenant_id, agent_id, user_id, modality, observation_type, content, provenance_type,
            source_ref, confidence, observed_at, privacy_scope, retention_class, consent_ref,
            raw_object_ref, created_at, provenance_source, provenance_processing, epistemic_status,
-           visibility_scope
-         ) VALUES ($1,$2,$3,$4,$5,'source_content',$6,'external_source',$7,0.7,now(),'local_only',$8,$9,$10,now(),$11,'["parsed"]'::jsonb,'extracted',$12)`,
+           visibility_scope, owner_user_id
+         ) VALUES ($1,$2,$3,$4,$5,'source_content',$6,'external_source',$7,0.7,now(),'local_only',$8,$9,$10,now(),$11,'["parsed"]'::jsonb,'extracted',$12,$4)`,
         [
           observationId,
           tenantId,
@@ -509,8 +509,8 @@ export async function collectSourceForJob(
            id, tenant_id, agent_id, user_id, memory_type, status, content, normalized_claims,
            provenance_type, source_refs, evidence_refs, derived_from, relation_refs, confidence,
            importance, retention_class, privacy_scope, created_at, updated_at,
-           provenance_source, provenance_processing, epistemic_status, visibility_scope
-         ) VALUES ($1,$2,$3,$4,'episodic','active',$5,'[]'::jsonb,'external_source',$6,$7,'[]'::jsonb,'[]'::jsonb,0.6,0.4,$8,$9,now(),now(),$10,'["parsed","summarized"]'::jsonb,'extracted',$11)`,
+           provenance_source, provenance_processing, epistemic_status, visibility_scope, owner_user_id
+         ) VALUES ($1,$2,$3,$4,'episodic','active',$5,'[]'::jsonb,'external_source',$6,$7,'[]'::jsonb,'[]'::jsonb,0.6,0.4,$8,$9,now(),now(),$10,'["parsed","summarized"]'::jsonb,'extracted',$11,$4)`,
         [
           memoryId,
           tenantId,
@@ -558,18 +558,8 @@ export async function collectSourceForJob(
         idempotencyKey: `exploration-completed:${sourceId}`,
         payload: { sourceId, observationId, memoryId, contentHash, mode: 'user_requested_readonly' },
       });
-      await appendEvent(client, {
-        tenantId,
-        agentId,
-        userId: ownerUserId,
-        correlationId,
-        eventType: 'interest.evidence_added',
-        aggregateType: 'external_source',
-        aggregateId: sourceId,
-        aggregateVersion: 1,
-        idempotencyKey: `interest-evidence:${sourceId}`,
-        payload: { sourceId, evidenceRef: `external_source:${sourceId}`, memoryId },
-      });
+      // K-07：用户主动请求的阅读只写来源/经历/知识候选，绝不写入 interest.evidence_added 兴趣证据链。
+      // 兴趣证据仅由自主探索或用户明确兴趣表达产生。
       await writeAudit(client, {
         tenantId,
         actorType: 'system',

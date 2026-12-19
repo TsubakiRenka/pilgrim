@@ -59,6 +59,14 @@ export function readZipEntries(buf: Buffer): ZipEntry[] {
     if (!name || name.startsWith('/') || /^[a-zA-Z]:/.test(name) || name.split('/').includes('..')) {
       throw new AppError('PLUGIN_INSTALL_INVALID', `插件包含非法路径：${name.slice(0, 120)}`);
     }
+    // Windows 尾随空格/点、控制字符与保留设备名可能导致路径归一化逃逸或写错文件，一律拒绝。
+    const segs = name.split('/');
+    for (const seg of segs) {
+      if (!seg) continue;
+      if (/[ .]$/.test(seg) || /[\x00-\x1f<>:"|?*]/.test(seg) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(seg)) {
+        throw new AppError('PLUGIN_INSTALL_INVALID', `插件包含非法路径段：${seg.slice(0, 80)}`);
+      }
+    }
     // 拒绝符号链接（unix mode S_IFLNK 0120000）
     if (((extAttr >>> 16) & 0o170000) === 0o120000) {
       throw new AppError('PLUGIN_INSTALL_INVALID', '插件包不允许包含符号链接');

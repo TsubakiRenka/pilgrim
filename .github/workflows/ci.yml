@@ -7,7 +7,7 @@ on:
 jobs:
   build-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -15,19 +15,9 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci --no-audit --no-fund
-      - name: Build (contracts/server/web)
-        run: npm run build
-      - name: Unit tests
-        run: npm test
-      - name: Replay fixtures (FakeClock, no DB/网络)
-        run: npm run replay
-      - name: Plugin syntax checks
-        run: |
-          node --check plugins/sdk/index.js
-          node --check plugins/first-party/qq-onebot/dist/index.js
-          node --check plugins/first-party/qq-onebot/lib.js
-          node --check plugins/first-party/web-expression/dist/index.js
-          node --check plugins/first-party/fake-device/dist/index.js
+      # verify.sh 实际执行 build + 全量单测 + replay + 插件语法；无 DATABASE_URL 时明确打印“集成/恢复演练未验证”。
+      - name: Verify (build + test + replay + plugin syntax)
+        run: bash scripts/verify.sh
       - name: Shell script syntax
         run: |
           bash -n scripts/verify.sh
@@ -37,7 +27,7 @@ jobs:
 
   integration:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     needs: build-test
     services:
       postgres:
@@ -55,6 +45,7 @@ jobs:
           --health-retries 20
     env:
       DATABASE_URL: postgresql://companion:companion_test@localhost:5432/companion_test
+      ADMIN_DATABASE_URL: postgresql://companion:companion_test@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -62,6 +53,6 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci --no-audit --no-fund
-      - run: npm run build
-      - name: Run migrations + isolated integration (Fake Provider，不访问外网)
-        run: npm run test:integration
+      # 在真实 pgvector:pg16 服务上跑：build/test/replay → 迁移 + 0024–0029 集成断言 → 备份/恢复隔离库演练。
+      - name: Full verify on PostgreSQL 16 + pgvector
+        run: VERIFY_SKIP_BUILD_TEST=0 bash scripts/verify.sh

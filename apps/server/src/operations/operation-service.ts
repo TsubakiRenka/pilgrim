@@ -555,12 +555,16 @@ export async function callOperationCapability(
   const route = routeRows.rows[0] as
     | {
         enabled: boolean;
+        capability_key: string;
         primary_connection_id: string;
         fallback_chain?: Array<{ connectionId?: string }>;
         constraints?: Record<string, unknown>;
       }
     | undefined;
   if (!route || !route.enabled) throw new AppError('ROUTE_NOT_CONFIGURED', '操作能力路由未配置或已停用');
+  if (opts.routeId && route.capability_key && route.capability_key !== capabilityKey) {
+    throw AppError.validation('routeId 对应的路由能力与请求的 capabilityKey 不一致');
+  }
   const candidates = [
     { connectionId: route.primary_connection_id },
     ...(((route.fallback_chain ?? []) as Array<{ connectionId?: string }>).map((c) => ({ connectionId: c.connectionId }))),
@@ -596,6 +600,7 @@ export async function callOperationCapability(
         allowPrivateNetwork: localOnly,
         allowHttp: localOnly,
         allowAuthorization: true,
+        allowedHosts: op.allowedHosts,
       });
       const text = await res.text();
       if (!res.ok) {

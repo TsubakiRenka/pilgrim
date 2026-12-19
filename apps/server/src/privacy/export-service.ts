@@ -45,16 +45,23 @@ export function selectExportSections(
   if (want.has('profile')) {
     out.user = sections.user ?? null;
     out.agents = sections.agents ?? [];
+    out.channelIdentityBindings = sections.channelIdentityBindings ?? [];
+    out.externalConversationRefs = sections.externalConversationRefs ?? [];
   }
   if (want.has('identity')) out.identity = sections.identity ?? [];
   if (want.has('memories')) out.memories = sections.memories ?? [];
   if (want.has('conversations')) {
     out.conversations = sections.conversations ?? [];
     out.messages = sections.messages ?? [];
+    out.messageFeedback = sections.messageFeedback ?? [];
   }
   if (want.has('consents')) out.consents = sections.consents ?? [];
   if (want.has('goals')) out.goals = sections.goals ?? [];
-  if (want.has('observations')) out.observations = sections.observations ?? [];
+  if (want.has('observations')) {
+    out.observations = sections.observations ?? [];
+    out.worldEntries = sections.worldEntries ?? [];
+    out.attentionEvaluations = sections.attentionEvaluations ?? [];
+  }
   if (want.has('knowledge')) {
     out.knowledge = sections.knowledge ?? [];
     out.knowledgeEvidence = sections.knowledgeEvidence ?? [];
@@ -160,6 +167,23 @@ async function collectData(tenantId: string, userId: string, types: ExportType[]
         sections.agents = agents.rows;
       }),
     );
+    tasks.push(
+      Promise.all([
+        query(
+          `SELECT plugin_instance_id, external_user_id, created_at FROM channel_identity_bindings
+           WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at`,
+          [tenantId, userId],
+        ),
+        query(
+          `SELECT plugin_instance_id, external_conversation_id, conversation_id, last_seen_at, created_at
+           FROM external_conversation_refs WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at`,
+          [tenantId, userId],
+        ),
+      ]).then(([bindings, refs]) => {
+        sections.channelIdentityBindings = bindings.rows;
+        sections.externalConversationRefs = refs.rows;
+      }),
+    );
   }
   if (want.has('identity')) {
     tasks.push(
@@ -199,12 +223,19 @@ async function collectData(tenantId: string, userId: string, types: ExportType[]
            FROM messages m JOIN conversations c ON c.id=m.conversation_id
            WHERE m.tenant_id=$1 AND c.user_id=$2
              AND m.deleted_at IS NULL AND c.deleted_at IS NULL
+             AND m.visibility_scope='private' AND (m.owner_user_id=$2 OR m.owner_user_id IS NULL)
            ORDER BY m.created_at`,
           [tenantId, userId],
         ),
-      ]).then(([convs, msgs]) => {
+        query(
+          `SELECT conversation_id, message_id, signal, note_redacted, confidence, status, applied_refs, created_at, applied_at
+           FROM message_feedback WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at`,
+          [tenantId, userId],
+        ),
+      ]).then(([convs, msgs, fb]) => {
         sections.conversations = convs.rows;
         sections.messages = msgs.rows;
+        sections.messageFeedback = fb.rows;
       }),
     );
   }
@@ -233,12 +264,26 @@ async function collectData(tenantId: string, userId: string, types: ExportType[]
   }
   if (want.has('observations')) {
     tasks.push(
-      query(
-        `SELECT modality, observation_type, content, provenance_type, observed_at
-         FROM observations WHERE tenant_id=$1 AND user_id=$2 AND deleted_at IS NULL`,
-        [tenantId, userId],
-      ).then((r) => {
-        sections.observations = r.rows;
+      Promise.all([
+        query(
+          `SELECT modality, observation_type, content, provenance_type, observed_at
+           FROM observations WHERE tenant_id=$1 AND user_id=$2 AND deleted_at IS NULL`,
+          [tenantId, userId],
+        ),
+        query(
+          `SELECT id, agent_id, statement, confidence, source_refs, status, created_at
+           FROM world_entries WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at`,
+          [tenantId, userId],
+        ),
+        query(
+          `SELECT id, agent_id, event_type, decision, reason, proposal_ids, payload_summary, created_at
+           FROM attention_evaluations WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at`,
+          [tenantId, userId],
+        ),
+      ]).then(([obs, world, attention]) => {
+        sections.observations = obs.rows;
+        sections.worldEntries = world.rows;
+        sections.attentionEvaluations = attention.rows;
       }),
     );
   }

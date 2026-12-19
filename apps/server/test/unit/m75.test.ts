@@ -251,7 +251,10 @@ describe('M7.5 Phase 5 Operations / Channels / Autonomy', () => {
     expect(plugin).toContain('unknown_external_outcome');
     expect(plugin).toContain('/send_private_msg');
     expect(plugin).toContain('/send_group_msg');
-    expect(plugin).toContain('queryToken !== token && headerToken !== token');
+    expect(plugin).toContain('safeTokenEqual(headerToken, token)');
+    expect(plugin).toContain('safeTokenEqual(queryToken, token)');
+    expect(plugin).toContain("listenHost || '127.0.0.1'");
+    expect(plugin).toContain('ACCESS_TOKEN_REQUIRED');
     expect(plugin).toContain('plugin.mediaPut');
   });
 

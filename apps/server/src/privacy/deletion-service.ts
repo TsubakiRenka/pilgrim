@@ -201,6 +201,9 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         settingsKeys: number;
         knowledge: number;
         externalSources: number;
+        worldEntries: number;
+        attentionEvaluations: number;
+        messageFeedback: number;
       } = {
         memories: 0,
         observations: 0,
@@ -216,6 +219,9 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         settingsKeys: 0,
         knowledge: 0,
         externalSources: 0,
+        worldEntries: 0,
+        attentionEvaluations: 0,
+        messageFeedback: 0,
       };
       const exportFiles: string[] = [];
       const nowIso = new Date().toISOString();
@@ -334,6 +340,28 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             [tenantId, aid],
           );
           counts.contextPackages += ctx.rowCount ?? 0;
+          // v0.3 复核：世界候选/注意力评估/消息反馈/渠道插件实例数据随伙伴删除。
+          const wEnt = await client.query(`DELETE FROM world_entries WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
+          counts.worldEntries += wEnt.rowCount ?? 0;
+          const att = await client.query(`DELETE FROM attention_evaluations WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
+          counts.attentionEvaluations += att.rowCount ?? 0;
+          const fbDelete = await client.query(`DELETE FROM message_feedback WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
+          counts.messageFeedback += fbDelete.rowCount ?? 0;
+          const prb = await client.query(
+            `DELETE FROM plugin_route_bindings WHERE route_id IN (
+               SELECT id FROM capability_routes WHERE tenant_id=$1 AND agent_id=$2
+             )`,
+            [tenantId, aid],
+          );
+          counts.channelBindings += prb.rowCount ?? 0;
+          await client.query(`DELETE FROM external_conversation_refs WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
+          await client.query(
+            `DELETE FROM channel_delivery_receipts WHERE tenant_id=$1 AND message_id IN (
+               SELECT m.id FROM messages m JOIN conversations c ON c.id=m.conversation_id
+               WHERE m.tenant_id=$1 AND c.agent_id=$2
+             )`,
+            [tenantId, aid],
+          );
 
           const memIds = await client.query<{ id: string }>(
             `SELECT id FROM memory_records WHERE tenant_id=$1 AND agent_id=$2`,
@@ -497,6 +525,43 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
              WHERE tenant_id=$1 AND user_id=$2 AND conversation_id = ANY($3::uuid[]) AND deleted_at IS NULL`,
             [tenantId, userId, convIds],
           );
+          // v0.3 复核：会话删除传播到消息反馈/世界候选/注意力评估，避免残留派生内容。
+          const fbDel = await client.query(
+            `DELETE FROM message_feedback WHERE tenant_id=$1 AND conversation_id = ANY($2::uuid[])`,
+            [tenantId, convIds],
+          );
+          counts.messageFeedback += fbDel.rowCount ?? 0;
+          const wDel = await client.query(
+            `DELETE FROM world_entries
+             WHERE tenant_id=$1 AND (conversation_id = ANY($2::uuid[]) OR message_id IN (
+               SELECT id FROM messages WHERE tenant_id=$1 AND conversation_id = ANY($2::uuid[])
+             ))`,
+            [tenantId, convIds],
+          );
+          counts.worldEntries += wDel.rowCount ?? 0;
+          const aDel = await client.query(
+            `DELETE FROM attention_evaluations
+             WHERE tenant_id=$1 AND user_id=$2 AND agent_id IN (
+               SELECT agent_id FROM conversations WHERE tenant_id=$1 AND id = ANY($3::uuid[])
+             )`,
+            [tenantId, userId, convIds],
+          );
+          counts.attentionEvaluations += aDel.rowCount ?? 0;
+          await client.query(
+            `DELETE FROM channel_delivery_receipts WHERE tenant_id=$1 AND message_id IN (
+               SELECT id FROM messages WHERE tenant_id=$1 AND conversation_id = ANY($2::uuid[])
+             )`,
+            [tenantId, convIds],
+          );
+          await client.query(
+            `DELETE FROM external_conversation_refs WHERE tenant_id=$1 AND conversation_id = ANY($2::uuid[])`,
+            [tenantId, convIds],
+          );
+          // 整库/全量类型删除（all）时清理该用户的渠道身份映射与外部会话映射。
+          if (bulk && types.includes('external_source')) {
+            await client.query(`DELETE FROM channel_identity_bindings WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+            await client.query(`DELETE FROM external_conversation_refs WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+          }
         }
       }
 
@@ -614,6 +679,35 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             );
         const sourceIds = srcRes.rows.map((r) => r.id);
         if (sourceIds.length > 0) {
+          // 删除来源时同步清空由该来源产生的观察正文（此前仅清 knowledge_evidence，observations 含全文残留）。
+          const srcRefs = sourceIds.map((id) => `external_source:${id}`);
+          const obsCleared = await client.query<{ id: string }>(
+            `UPDATE observations SET content='{}'::jsonb, deleted_at=now()
+             WHERE tenant_id=$1 AND source_ref = ANY($2::text[]) AND deleted_at IS NULL
+             RETURNING id`,
+            [tenantId, srcRefs],
+          );
+          counts.observations += obsCleared.rowCount ?? 0;
+          if (obsCleared.rows.length > 0) {
+            const wObs = await client.query(
+              `DELETE FROM world_entries WHERE tenant_id=$1 AND observation_id = ANY($2::uuid[])`,
+              [tenantId, obsCleared.rows.map((r) => r.id)],
+            );
+            counts.worldEntries += wObs.rowCount ?? 0;
+          }
+          const wSrc = await client.query(
+            `DELETE FROM world_entries WHERE tenant_id=$1 AND source_refs ?| $2::text[]`,
+            [tenantId, sourceIds],
+          );
+          counts.worldEntries += wSrc.rowCount ?? 0;
+          for (const sid of sourceIds) {
+            const att = await client.query(
+              `DELETE FROM attention_evaluations
+               WHERE tenant_id=$1 AND (payload_summary::text LIKE '%' || $2 || '%' OR dedupe_key LIKE '%' || $2 || '%')`,
+              [tenantId, sid],
+            );
+            counts.attentionEvaluations += att.rowCount ?? 0;
+          }
           const affectedRes = await client.query<{ knowledge_item_id: string }>(
             `SELECT DISTINCT knowledge_item_id FROM knowledge_evidence
              WHERE tenant_id=$1 AND external_source_id = ANY($2::uuid[])`,
@@ -742,9 +836,14 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         }
       }
 
-      // ---- 4.5) 删除观察时保守撤回仅以这些观察为来源的记忆（A6 补充）----
+      // v0.3 复核：删除观察时同步删除由该观察派生的世界候选。
       if (deletedObservationIds.size > 0) {
         const obsIds = [...deletedObservationIds];
+        const wDel = await client.query(
+          `DELETE FROM world_entries WHERE tenant_id=$1 AND observation_id = ANY($2::uuid[])`,
+          [tenantId, obsIds],
+        );
+        counts.worldEntries += wDel.rowCount ?? 0;
         const candidates = await client.query<{ id: string; version: number; source_refs: unknown }>(
           `SELECT id, version, source_refs FROM memory_records
            WHERE tenant_id=$1 AND user_id=$2 AND deleted_at IS NULL

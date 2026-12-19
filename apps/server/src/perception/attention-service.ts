@@ -120,9 +120,9 @@ export async function evaluateObservationAttention(
     `SELECT id, tenant_id, agent_id, user_id, modality, observation_type, content, created_at,
             attention_score, attention_reason, attention_evaluated_at, source_ref
      FROM observations
-     WHERE tenant_id=$1 AND agent_id=$2 AND (id=$3 OR source_ref=$3)
+     WHERE tenant_id=$1 AND agent_id=$2 AND (id=$3::uuid OR source_ref=$4::text)
      ORDER BY created_at DESC LIMIT 1`,
-    [tenantId, agentId, messageOrObservationId],
+    [tenantId, agentId, messageOrObservationId, messageOrObservationId],
   );
   const obs = found.rows[0];
   if (!obs) return { evaluated: false, score: null, reason: null, proactiveQueued: false, observationId: null };

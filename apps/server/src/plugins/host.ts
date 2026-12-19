@@ -7,9 +7,14 @@ import { AppError } from '../lib/errors.js';
 export interface HostRpcRequest {
   method: string;
   params: Record<string, unknown>;
+  /** 宿主侧可信调用上下文（从 host_call_id 关联到 pending 请求，插件不能伪造）。 */
+  context: Record<string, unknown>;
 }
 
 export type HostRpcHandler = (req: HostRpcRequest) => Promise<unknown>;
+
+/** 串行等待位；支持超时移除，避免超时后仍被执行导致并发槽泄漏。 */
+type Waiter = { grant: () => void; cancelled: boolean };
 
 export interface PluginProcessOptions {
   command: string;
@@ -26,6 +31,7 @@ interface PendingCall {
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
   timer: NodeJS.Timeout;
+  context: Record<string, unknown>;
 }
 
 /**
@@ -36,7 +42,7 @@ export class PluginProcess {
   private child: ChildProcessWithoutNullStreams | null = null;
   private pending = new Map<string, PendingCall>();
   private inFlight = 0;
-  private queue: Array<() => void> = [];
+  private queue: Waiter[] = [];
   private stopping = false;
   readonly token: string;
   readonly maxConcurrentCalls: number;
@@ -129,7 +135,10 @@ export class PluginProcess {
     if (id === undefined) return;
     try {
       if (!this.opts.onHostRequest) throw new AppError('POLICY_DENIED', '插件无权调用宿主能力');
-      const result = await this.opts.onHostRequest({ method, params });
+      // 仅使用宿主侧保存的 pending 上下文：host_call_id 必须命中正在进行的宿主→插件调用，忽略插件自报 context。
+      const hostCallId = msg.host_call_id !== undefined ? String(msg.host_call_id) : '';
+      const callCtx = hostCallId ? this.pending.get(hostCallId)?.context ?? {} : {};
+      const result = await this.opts.onHostRequest({ method, params, context: callCtx });
       this.write({ jsonrpc: '2.0', id, result: result ?? {} });
     } catch (err) {
       const e = err as AppError;
@@ -156,22 +165,45 @@ export class PluginProcess {
       return;
     }
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new AppError('PROVIDER_TIMEOUT', '插件并发已满', { retryable: true })), 30_000);
-      this.queue.push(() => {
+      const waiter: Waiter = {
+        cancelled: false,
+        grant: () => {
+          this.inFlight++;
+          resolve();
+        },
+      };
+      const timer = setTimeout(() => {
+        // 超时必须把等待者移出队列并标记 cancelled，否则后续 release 会唤醒一个已 reject 的 Promise 并永久占用槽位。
+        waiter.cancelled = true;
+        const idx = this.queue.indexOf(waiter);
+        if (idx >= 0) this.queue.splice(idx, 1);
+        reject(new AppError('PROVIDER_TIMEOUT', '插件并发已满', { retryable: true }));
+      }, 30_000);
+      waiter.grant = () => {
         clearTimeout(timer);
         this.inFlight++;
         resolve();
-      });
+      };
+      this.queue.push(waiter);
     });
   }
 
   private release(): void {
     this.inFlight = Math.max(0, this.inFlight - 1);
-    const next = this.queue.shift();
-    if (next) next();
+    while (this.queue.length > 0) {
+      const next = this.queue.shift()!;
+      if (next.cancelled) continue;
+      next.grant();
+      return;
+    }
   }
 
-  async request(method: string, params: Record<string, unknown> = {}, timeoutMs = 60_000): Promise<unknown> {
+  async request(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 60_000,
+    context: Record<string, unknown> = {},
+  ): Promise<unknown> {
     if (!this.running) throw new AppError('PROVIDER_UNAVAILABLE', '插件实例未运行', { retryable: true });
     await this.acquire();
     try {
@@ -183,7 +215,7 @@ export class PluginProcess {
           reject(new AppError('PROVIDER_TIMEOUT', `插件调用超时：${method}`, { retryable: true }));
         }, Math.max(50, timeoutMs));
         timer.unref?.();
-        this.pending.set(id, { resolve, reject, timer });
+        this.pending.set(id, { resolve, reject, timer, context: { ...context } });
         this.write({ jsonrpc: '2.0', id, method, params });
       });
     } finally {

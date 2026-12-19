@@ -239,7 +239,7 @@ async function semanticReclassify(client, tenantId, dryRun, migrationId) {
        AND NOT EXISTS (
          SELECT 1 FROM data_migration_items dmi
          WHERE dmi.migration_id=$2 AND dmi.tenant_id=$1 AND dmi.item_type='memory_records'
-           AND dmi.item_id=m.id::text AND dmi.status='completed'
+           AND dmi.item_id=m.id AND dmi.status='completed'
        )
      ORDER BY m.id`,
     [tenantId, migrationId],
@@ -300,6 +300,7 @@ async function semanticReclassify(client, tenantId, dryRun, migrationId) {
             );
           }
         }
+        if (!sourceId) throw new Error('数据迁移失败：无法解析或创建 external_sources 记录');
         const itemId = randomUUID();
         const evId = randomUUID();
         const dedupeKey = `k:${sha256(content.toLowerCase()).slice(0, 48)}`;
