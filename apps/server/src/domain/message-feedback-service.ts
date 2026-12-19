@@ -70,6 +70,29 @@ export async function submitMessageFeedback(
 }
 
 /** feedback.apply 消息级反馈分支：映射到 memory 候选（confidence=0.35）与兴趣提案，不写入知识/不直接改身份。 */
+/**
+ * A4：按原始 signal 生成反馈记忆摘要；备注只作为“补充”，绝不覆盖或反转信号语义。
+ * 导出为纯函数便于单测覆盖 positive/negative/correction/preference 有/无备注。
+ */
+export function buildFeedbackMemory(
+  signal: string,
+  messageId: string,
+  noteRaw?: string | null,
+): { content: string; memoryType: string } {
+  const shortId = messageId.slice(-8);
+  const note = (noteRaw ?? '').trim();
+  const signalSummary: Record<string, string> = {
+    positive: `认可助手消息 ${shortId} 的回复`,
+    negative: `对助手消息 ${shortId} 的回复表达不满`,
+    correction: `纠正助手消息 ${shortId} 中的说法`,
+    preference: `针对助手消息 ${shortId} 说明了自己的偏好`,
+  };
+  const summary = signalSummary[signal] ?? `对助手消息 ${shortId} 提供了反馈（${signal}）`;
+  const memoryType = signal === 'negative' || signal === 'correction' ? 'procedural' : 'preference';
+  const content = sanitizeFeedbackText(`用户${summary}${note ? `；补充：${note}` : '。'}`, 600);
+  return { content, memoryType };
+}
+
 export async function applyMessageFeedback(
   tenantId: string,
   feedbackId: string,
@@ -109,21 +132,8 @@ export async function applyMessageFeedback(
     );
     if (cur.rows[0]?.status === 'applied') return { applied: false, duplicate: true };
 
-    const shortId = fb.message_id.slice(-8);
     const note = (fb.note_redacted ?? '').trim();
-    // A4：摘要必须忠实反映原始 signal，备注只作为补充；不得把点踩/纠正误写成“认可”。
-    const signalSummary: Record<string, string> = {
-      positive: `认可助手消息 ${shortId} 的回复`,
-      negative: `对助手消息 ${shortId} 的回复表达不满`,
-      correction: `纠正助手消息 ${shortId} 中的说法`,
-      preference: `针对助手消息 ${shortId} 说明了自己的偏好`,
-    };
-    const summary = signalSummary[fb.signal] ?? `对助手消息 ${shortId} 提供了反馈（${fb.signal}）`;
-    const memoryType = fb.signal === 'negative' || fb.signal === 'correction' ? 'procedural' : 'preference';
-    const content = sanitizeFeedbackText(
-      `用户${summary}${note ? `；补充：${note}` : '。'}`,
-      600,
-    );
+    const { content, memoryType } = buildFeedbackMemory(fb.signal, fb.message_id, fb.note_redacted);
     const mem = await createMemoryCandidate(client, {
       tenantId,
       agentId,
