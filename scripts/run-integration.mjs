@@ -2257,6 +2257,245 @@ async function main() {
     }
   }
 
+  // ---------- 5.12) M8.2 统一认知上下文（隔离租户，真实 PostgreSQL） ----------
+  {
+    const pgMod = await import('pg');
+    const PgClient = pgMod.Client ?? pgMod.default?.Client;
+    const db = new PgClient({ connectionString: process.env.DATABASE_URL });
+    await db.connect();
+    const load = (rel) => import(pathToFileURL(join(root, 'apps/server/dist', `${rel}.js`)).href);
+    const cfgMod = await load('config');
+    cfgMod.resetConfigCacheForTests();
+    const liveCfg = cfgMod.getConfig();
+    assert(liveCfg.CONTEXT_ENGINE === 'unified', `M8.2：集成测试应默认启用 unified，实际=${liveCfg.CONTEXT_ENGINE}`);
+    const poolMod = await load('db/pool');
+    const chatMod = await load('domain/chat-service');
+    const builderMod = await load('context/builder');
+    const cogMod = await load('context/cognitive-context');
+    const proactiveMod = await load('domain/proactive-service');
+
+    const t = randomUUID();
+    const u1 = randomUUID();
+    const u2 = randomUUID();
+    const a = randomUUID();
+    const args1 = [t, a, u1];
+    const groupId = `group-${randomUUID().slice(0, 8)}`;
+    try {
+      await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M8.2 统一认知上下文集成')`, [t]);
+      await db.query(
+        `INSERT INTO users(id, tenant_id, username, password_hash, role)
+         VALUES ($1,$2,$3,'!m82-owner','owner'), ($4,$2,$5,'!m82-other','member')`,
+        [u1, t, `m82_u1_${u1.slice(0, 8)}`, u2, `m82_u2_${u2.slice(0, 8)}`],
+      );
+      await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'青禾')`, [a, t]);
+      const relId = randomUUID();
+      await db.query(`INSERT INTO relationship_states(id, tenant_id, agent_id, user_id) VALUES ($1,$2,$3,$4)`, [relId, ...args1]);
+      await db.query(`INSERT INTO relationship_states(id, tenant_id, agent_id, user_id) VALUES ($1,$2,$3,$4)`, [randomUUID(), t, a, u2]);
+      await builderMod.ensureIdentity(t, a);
+      const conv = await chatMod.ensureCanonicalConversation(...args1);
+      const identRow = (await db.query(
+        `SELECT id, version FROM identity_snapshots WHERE tenant_id=$1 AND agent_id=$2 ORDER BY version DESC LIMIT 1`,
+        [t, a],
+      )).rows[0];
+      const relRow = (await db.query(
+        `SELECT id, version, status FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`,
+        args1,
+      )).rows[0];
+
+      const insertMemory = async ({ id = randomUUID(), userId, ownerUserId, scope, group, content, clarity = 'vivid', status = 'active', pinned = true }) => {
+        await db.query(
+          `INSERT INTO memory_records(id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
+             provenance_type, source_refs, evidence_refs, confidence, importance, dedupe_key, visibility_scope, group_id, clarity, pinned)
+           VALUES ($1,$2,$3,$4,$5,'episodic',$6,$7,'user_assertion','[]'::jsonb,'[]'::jsonb,1,0.8,$8,$9,$10,$11,$12)`,
+          [id, t, a, userId, ownerUserId, status, content, `m82-${id}`, scope, group, clarity, pinned],
+        );
+        return id;
+      };
+      const insertKnowledge = async ({ scope, owner, statement }) => {
+        const id = randomUUID();
+        await db.query(
+          `INSERT INTO knowledge_items(id, tenant_id, agent_id, owner_user_id, knowledge_type, statement, epistemic_status, visibility_scope)
+           VALUES ($1,$2,$3,$4,'concept',$5,'supported',$6)`,
+          [id, t, a, owner, statement, scope],
+        );
+        return id;
+      };
+
+      const privMemId = await insertMemory({ userId: u1, ownerUserId: u1, scope: 'private', group: null, content: 'PRIVATE_MEMORY_BODY_MARKER 私密记忆' });
+      await insertMemory({ userId: u1, ownerUserId: u1, scope: 'private', group: null, content: 'FORGOTTEN_MEMORY_BODY 已遗忘', clarity: 'forgotten' });
+      const otherMemId = await insertMemory({ userId: u2, ownerUserId: u2, scope: 'private', group: null, content: 'OTHER_USER_MEMORY_BODY 他人记忆' });
+      const groupMemId = await insertMemory({ userId: u1, ownerUserId: u1, scope: 'group', group: groupId, content: 'GROUP_MEMORY_BODY_MARKER 群聊记忆' });
+      const kUserSelf = await insertKnowledge({ scope: 'user', owner: u1, statement: 'contextmarker 用户私有知识 USER_KNOWLEDGE_BODY' });
+      const kUserOther = await insertKnowledge({ scope: 'user', owner: u2, statement: 'contextmarker 他人私有知识 OTHER_KNOWLEDGE_BODY' });
+      const kAgent = await insertKnowledge({ scope: 'agent', owner: null, statement: 'contextmarker 伙伴知识 AGENT_KNOWLEDGE_BODY' });
+      const kTenant = await insertKnowledge({ scope: 'tenant', owner: null, statement: 'contextmarker 租户知识 TENANT_KNOWLEDGE_BODY' });
+      const goalId = randomUUID();
+      await db.query(
+        `INSERT INTO goals(id, tenant_id, agent_id, user_id, origin, state, title, description, priority)
+         VALUES ($1,$2,$3,$4,'user_request','active','M8.2 主动目标', '目标描述', 80)`,
+        [goalId, ...args1],
+      );
+      // 私聊：仅本人 private 消息/记忆/知识可见。
+      const privHistoryId = (await chatMod.addUserMessage(...args1, conv.id, { content: 'PRIVATE_HISTORY_SECRET 私聊历史' })).message.id;
+      const privTriggerId = (await chatMod.addUserMessage(...args1, conv.id, { content: 'contextmarker 当前私聊输入 CURRENT_PRIVATE_INPUT_SECRET' })).message.id;
+      const builtPrivate = await builderMod.buildConversationContext({ tenantId: t, agentId: a, userId: u1, conversationId: conv.id, triggerMessageId: privTriggerId });
+      const privateMsgText = JSON.stringify(builtPrivate.messages);
+      assert(privateMsgText.includes('PRIVATE_HISTORY_SECRET') && privateMsgText.includes('CURRENT_PRIVATE_INPUT_SECRET'), 'M8.2：私聊应读取本人私聊消息');
+      assert(!privateMsgText.includes('GROUP_MEMORY_BODY_MARKER') && !privateMsgText.includes('FORGOTTEN_MEMORY_BODY') && !privateMsgText.includes('OTHER_USER_MEMORY_BODY'), 'M8.2：私聊上下文泄露群聊/遗忘/他人记忆');
+      assert(builtPrivate.selectedMemoryRefs.includes(privMemId) && !builtPrivate.selectedMemoryRefs.includes(groupMemId) && !builtPrivate.selectedMemoryRefs.includes(otherMemId), `M8.2：私聊记忆选择越界：${JSON.stringify(builtPrivate.selectedMemoryRefs)}`);
+      const privateSnapshot = builtPrivate.snapshot;
+      assert(privateSnapshot.selectedRefs.knowledge.includes(kUserSelf) && privateSnapshot.selectedRefs.knowledge.includes(kAgent) && privateSnapshot.selectedRefs.knowledge.includes(kTenant), `M8.2：私聊应可见本人/伙伴/租户知识：${JSON.stringify(privateSnapshot.selectedRefs.knowledge)}`);
+      assert(!privateSnapshot.selectedRefs.knowledge.includes(kUserOther), 'M8.2：私聊上下文泄露他人 user 知识');
+
+      // 群聊：只读 public/同群消息、群/公开记忆与 agent/tenant/public 知识，排除 private 与 user 私有知识。
+      const groupHistoryId = randomUUID();
+      await db.query(
+        `INSERT INTO messages(id, tenant_id, conversation_id, role, content, visibility_scope, group_id, owner_user_id)
+         VALUES ($1,$2,$3,'user','GROUP_HISTORY_SECRET 群聊历史',$4,$5,$6)`,
+        [groupHistoryId, t, conv.id, 'group', groupId, u1],
+      );
+      const groupTriggerId = randomUUID();
+      await db.query(
+        `INSERT INTO messages(id, tenant_id, conversation_id, role, content, visibility_scope, group_id, owner_user_id)
+         VALUES ($1,$2,$3,'user','contextmarker 当前群聊输入 CURRENT_GROUP_INPUT_SECRET',$4,$5,$6)`,
+        [groupTriggerId, t, conv.id, 'group', groupId, u1],
+      );
+      const builtGroup = await builderMod.buildConversationContext({
+        tenantId: t,
+        agentId: a,
+        userId: u1,
+        conversationId: conv.id,
+        triggerMessageId: groupTriggerId,
+        visibility: { scope: 'group', groupId },
+      });
+      const groupMsgText = JSON.stringify(builtGroup.messages);
+      assert(groupMsgText.includes('GROUP_HISTORY_SECRET') && groupMsgText.includes('CURRENT_GROUP_INPUT_SECRET'), 'M8.2：群聊应读取同群消息');
+      assert(!groupMsgText.includes('PRIVATE_HISTORY_SECRET') && !groupMsgText.includes('CURRENT_PRIVATE_INPUT_SECRET'), 'M8.2：群聊上下文越过可见域读入私聊消息');
+      assert(!groupMsgText.includes('PRIVATE_MEMORY_BODY_MARKER') && !groupMsgText.includes('OTHER_USER_MEMORY_BODY'), 'M8.2：群聊上下文读入 private/他人记忆');
+      assert(groupMsgText.includes('GROUP_MEMORY_BODY_MARKER'), 'M8.2：群聊应可见同群记忆');
+      assert(builtGroup.selectedMemoryRefs.includes(groupMemId) && !builtGroup.selectedMemoryRefs.includes(privMemId), `M8.2：群聊记忆选择越界：${JSON.stringify(builtGroup.selectedMemoryRefs)}`);
+      const groupSnapshot = builtGroup.snapshot;
+      assert(groupSnapshot.selectedRefs.knowledge.includes(kAgent) && groupSnapshot.selectedRefs.knowledge.includes(kTenant), 'M8.2：群聊应可见 agent/tenant 知识');
+      assert(!groupSnapshot.selectedRefs.knowledge.includes(kUserSelf) && !groupSnapshot.selectedRefs.knowledge.includes(kUserOther), `M8.2：群聊知识未排除 user 私有域：${JSON.stringify(groupSnapshot.selectedRefs.knowledge)}`);
+
+      // 主动消息：有效触发记录 triggerRefs；无有效触发不调模型并写 skip 审计。
+      const builtProactive = await cogMod.buildUnifiedProactiveContext({
+        tenantId: t,
+        agentId: a,
+        userId: u1,
+        userName: 'm82_u1',
+        conversationId: conv.id,
+        trigger: { kind: 'goal', goalId },
+      });
+      assert(builtProactive.snapshot.audience.scope === 'private', 'M8.2：主动消息必须 private 受众');
+      const noTrigger = await cogMod.resolveProactiveTrigger({ tenantId: t, agentId: a, userId: u2 });
+      assert(noTrigger.ok === false && noTrigger.reasonCode === 'NO_TRIGGER', `M8.2：无目标/兴趣用户应 NO_TRIGGER：${JSON.stringify(noTrigger)}`);
+      const curUtcHour = new Date().getUTCHours();
+      const qStart = `${String((curUtcHour + 6) % 24).padStart(2, '0')}:00`;
+      const qEnd = `${String((curUtcHour + 7) % 24).padStart(2, '0')}:00`;
+      await db.query(
+        `INSERT INTO app_settings(tenant_id, key, value, updated_at)
+         VALUES ($1,'proactive',$2::jsonb,now())
+         ON CONFLICT (tenant_id,key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`,
+        [t, JSON.stringify({ enabled: true, quietHours: { start: qStart, end: qEnd, timezone: 'UTC' }, dailyLimit: 10, minIntervalMinutes: 0 })],
+      );
+      const skipped = await proactiveMod.runProactiveMessage(t, {
+        agentId: a,
+        userId: u2,
+        jobId: randomUUID(),
+        now: new Date(),
+      });
+      assert(skipped.status === 'skipped' && skipped.reasonCode === 'NO_TRIGGER', `M8.2：主动消息无有效触发应 skip NO_TRIGGER：${JSON.stringify(skipped)}`);
+      const skipAudit = (await db.query(
+        `SELECT reason_code FROM audit_records
+         WHERE tenant_id=$1 AND action='proactive.message.skipped' AND target_id=$2
+         ORDER BY created_at DESC LIMIT 1`,
+        [t, u2],
+      )).rows[0];
+      assert(skipAudit?.reason_code === 'NO_TRIGGER', `M8.2：主动消息 skip 缺少审计：${JSON.stringify(skipAudit)}`);
+      const noTriggerCreated = (await db.query(
+        `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND event_type='proactive.message.created'`,
+        [t, a, u2],
+      )).rows[0].n;
+      assert(noTriggerCreated === 0, 'M8.2：无有效触发的主动消息不应调用模型/写入 proactive 事件');
+
+      // 兴趣数据在无触发断言之后插入，避免 agent 级兴趣让 u2 意外获得触发。
+      const interestId = randomUUID();
+      await db.query(
+        `INSERT INTO interest_profiles(id, tenant_id, agent_id, topic_key, display_name, state, affinity, curiosity)
+         VALUES ($1,$2,$3,'contextmarker','摄影','exploring',0.8,0.7)`,
+        [interestId, t, a],
+      );
+
+      // 规划 / 兴趣复审 / 反思：internal 受众，只读本人 private，不读 group/public 消息或群记忆；证据只来自选中记录。
+      const goalRow = (await db.query(`SELECT * FROM goals WHERE id=$1 AND tenant_id=$2`, [goalId, t])).rows[0];
+      const interestRow = (await db.query(`SELECT * FROM interest_profiles WHERE id=$1 AND tenant_id=$2`, [interestId, t])).rows[0];
+      const builtInterest = await cogMod.buildUnifiedInterestReviewContext({ tenantId: t, agentId: a, userId: u1, jobId: randomUUID(), interest: interestRow });
+      const builtPlan = await cogMod.buildUnifiedGoalPlanContext({ tenantId: t, agentId: a, userId: u1, jobId: randomUUID(), goal: goalRow });
+      const reflectionJobId = randomUUID();
+      const builtReflection = await cogMod.buildUnifiedReflectionContext({ tenantId: t, agentId: a, userId: u1, trigger: 'manual', conversationId: conv.id, jobId: reflectionJobId });
+      for (const [label, snapshot, evidence] of [
+        ['interest_review', builtInterest.snapshot, builtInterest.evidenceIds],
+        ['planning', builtPlan.snapshot, builtPlan.evidenceIds],
+        ['reflection', builtReflection.snapshot, builtReflection.evidenceIds],
+      ]) {
+        assert(snapshot && snapshot.audience.scope === 'internal', `M8.2：${label} 受众应为 internal`);
+        assert(!snapshot.selectedRefs.messages.includes(groupHistoryId) && !snapshot.selectedRefs.messages.includes(groupTriggerId), `M8.2：${label} internal 上下文读入群聊消息`);
+        assert(!snapshot.selectedRefs.memory.includes(groupMemId), `M8.2：${label} internal 上下文读入群记忆`);
+        assert(!evidence.includes(groupHistoryId) && !evidence.includes(groupTriggerId) && !evidence.includes(groupMemId), `M8.2：${label} 证据白名单包含不可见记录`);
+      }
+
+      // 审计核对：5 类任务 task_type 齐全、同 identityVersion/关系版本、triggerRefs 正确、包内绝不含正文。
+      const pkgRows = (await db.query(
+        `SELECT task_type, session_id, package FROM context_packages WHERE tenant_id=$1 ORDER BY created_at`,
+        [t],
+      )).rows;
+      const taskTypes = new Set(pkgRows.map((r) => r.task_type));
+      for (const tt of ['conversation', 'proactive', 'planning', 'interest_review', 'reflection']) {
+        assert(taskTypes.has(tt), `M8.2：context_packages 缺少 task_type=${tt}，实际=${[...taskTypes].join(',')}`);
+      }
+      for (const row of pkgRows) {
+        const meta = row.package?.meta ?? {};
+        assert(meta.identitySnapshotRef === identRow.id && meta.identityVersion === identRow.version, `M8.2：${row.task_type} identity 版本不一致：${JSON.stringify(meta)}`);
+        assert(meta.relationshipRef === relRow.id && meta.relationshipVersion === relRow.version && meta.relationshipStatus === relRow.status, `M8.2：${row.task_type} 关系版本不一致：${JSON.stringify(meta)}`);
+        assert(meta.engine === 'unified' && Array.isArray(meta.triggerRefs) && meta.triggerRefs.length > 0, `M8.2：${row.task_type} 审计缺失 engine/triggerRefs`);
+        for (const section of row.package?.sections ?? []) {
+          assert(
+            Object.keys(section).every((k) => ['name', 'tokenEstimate', 'budget', 'provenanceRefs', 'trimmed', 'trimReason'].includes(k)),
+            `M8.2：sections 含非元数据字段：${JSON.stringify(Object.keys(section))}`,
+          );
+        }
+        const raw = JSON.stringify(row.package);
+        for (const forbidden of [
+          'PRIVATE_MEMORY_BODY_MARKER',
+          'GROUP_MEMORY_BODY_MARKER',
+          'USER_KNOWLEDGE_BODY',
+          'PRIVATE_HISTORY_SECRET',
+          'CURRENT_PRIVATE_INPUT_SECRET',
+          'GROUP_HISTORY_SECRET',
+          'CURRENT_GROUP_INPUT_SECRET',
+          'FORGOTTEN_MEMORY_BODY',
+          'OTHER_USER_MEMORY_BODY',
+        ]) {
+          assert(!raw.includes(forbidden), `M8.2：context_packages 泄露原始正文 ${forbidden} (task=${row.task_type})`);
+        }
+      }
+      const convPkg = pkgRows.find((r) => r.task_type === 'conversation' && r.session_id === conv.id);
+      assert(convPkg && convPkg.package.meta.triggerRefs.some((r) => r === `message:${privTriggerId}` || r === `message:${groupTriggerId}`), 'M8.2：conversation 审计 triggerRefs 缺失');
+      const proactivePkg = pkgRows.find((r) => r.task_type === 'proactive');
+      assert(proactivePkg?.package.meta.triggerRefs.includes(`goal:${goalId}`), `M8.2：proactive triggerRefs 缺失：${JSON.stringify(proactivePkg?.package?.meta?.triggerRefs)}`);
+      const interestPkg = pkgRows.find((r) => r.task_type === 'interest_review');
+      assert(interestPkg?.package.meta.triggerRefs.includes(`interest:${interestId}`), 'M8.2：interest_review triggerRefs 缺失');
+      const planningPkg = pkgRows.find((r) => r.task_type === 'planning');
+      assert(planningPkg?.package.meta.triggerRefs.includes(`goal:${goalId}`), 'M8.2：planning triggerRefs 缺失');
+      const reflectionPkg = pkgRows.find((r) => r.task_type === 'reflection');
+      assert(reflectionPkg?.package.meta.triggerRefs.includes(`job:${reflectionJobId}`) && reflectionPkg?.package.meta.triggerRefs.includes('trigger:manual'), 'M8.2：reflection triggerRefs 缺失');
+    } finally {
+      await poolMod.closePool().catch(() => undefined);
+      await db.end();
+    }
+  }
+
   // ---------- 6) 导出（按类型、可下载）FIX-19/22 ----------
   const expCreate = await apiCall('POST', '/privacy/exports', { types: ['memories', 'conversations'] });
   assert(expCreate.status === 202 && expCreate.data.id, `导出请求应返回 202：${expCreate.status} ${JSON.stringify(expCreate.data)}`);

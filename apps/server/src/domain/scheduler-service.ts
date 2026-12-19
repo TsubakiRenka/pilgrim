@@ -146,7 +146,15 @@ export async function scanSchedulesForTenant(
   const settings: ProactiveSettings = await getProactiveSettings(tenantId, db as never);
   if (settings.enabled && !isQuietHours(now, settings.quietHours)) {
     const range = localDayRangeUtc(now, settings.quietHours.timezone);
-    const pairs = await db.query<{ agent_id: string; user_id: string; status: string; day_count: number; last_created_at: Date | null }>(
+    const pairs = await db.query<{
+      agent_id: string;
+      user_id: string;
+      status: string;
+      day_count: number;
+      last_created_at: Date | null;
+      trigger_goal_id: string | null;
+      trigger_interest_id: string | null;
+    }>(
       `SELECT r.agent_id, r.user_id, r.status,
               (SELECT count(*)::int FROM events e
                 WHERE e.tenant_id=r.tenant_id AND e.agent_id=r.agent_id AND e.user_id=r.user_id
@@ -154,7 +162,15 @@ export async function scanSchedulesForTenant(
                   AND e.occurred_at >= $2 AND e.occurred_at < $3) AS day_count,
               (SELECT max(e.occurred_at) FROM events e
                 WHERE e.tenant_id=r.tenant_id AND e.agent_id=r.agent_id AND e.user_id=r.user_id
-                  AND e.event_type='proactive.message.created') AS last_created_at
+                  AND e.event_type='proactive.message.created') AS last_created_at,
+              (SELECT g.id FROM goals g
+                WHERE g.tenant_id=r.tenant_id AND g.agent_id=r.agent_id AND g.user_id=r.user_id
+                  AND g.state='active' AND g.deleted_at IS NULL
+                ORDER BY g.priority DESC, g.updated_at DESC, g.id ASC LIMIT 1) AS trigger_goal_id,
+              (SELECT i.id FROM interest_profiles i
+                WHERE i.tenant_id=r.tenant_id AND i.agent_id=r.agent_id AND i.user_id=r.user_id
+                  AND i.state NOT IN ('dormant','archived')
+                ORDER BY i.updated_at DESC, i.id ASC LIMIT 1) AS trigger_interest_id
        FROM relationship_states r
        JOIN agents a ON a.id=r.agent_id AND a.tenant_id=r.tenant_id AND a.archived_at IS NULL
        JOIN users u ON u.id=r.user_id AND u.tenant_id=r.tenant_id AND u.disabled_at IS NULL
@@ -177,7 +193,15 @@ export async function scanSchedulesForTenant(
         tenantId,
         jobType: 'proactive.message',
         idempotencyKey: `proactive.message:${p.agent_id}:${p.user_id}:${decision.dateKey}:${decision.window}`,
-        payload: { agentId: p.agent_id, userId: p.user_id },
+        payload: {
+          agentId: p.agent_id,
+          userId: p.user_id,
+          ...(p.trigger_goal_id
+            ? { goalId: p.trigger_goal_id }
+            : p.trigger_interest_id
+              ? { interestId: p.trigger_interest_id }
+              : {}),
+        },
         aggregateId: p.user_id,
         partitionKey: `proactive:${p.user_id}`,
         availableAt: now,

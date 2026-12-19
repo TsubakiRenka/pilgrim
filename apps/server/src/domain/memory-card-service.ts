@@ -16,6 +16,8 @@ import { appendEvent } from '../events/outbox.js';
 import { writeAudit } from '../lib/audit.js';
 import { dedupeKeyOf, normalizeMemoryContent } from './memory-service.js';
 import { recoverClarityOnRecall } from './memory-decay-service.js';
+import type { ContextAudience } from '../context/types.js';
+import { buildRecordVisibilitySql, validateAudience } from '../context/visibility.js';
 
 /** 参与“内容已存在”判定的活跃类状态；superseded/retracted/tombstoned 不参与。 */
 export const ACTIVE_DEDUPE_STATUSES = ['candidate', 'validated', 'active', 'conflicted'] as const;
@@ -663,8 +665,11 @@ export async function loadMemoryCardForContext(params: {
   limit?: number;
   queryText?: string;
   tokenBudget?: number;
+  /** M8.2：受众可见域；缺省 private（兼容旧调用）。group 仅读取 public/同群记忆，绝不回退私聊。 */
+  audience?: ContextAudience;
 }): Promise<ContextMemoryItem[]> {
   const limit = Math.min(30, Math.max(1, params.limit ?? 12));
+  const audience = validateAudience(params.audience ?? { scope: 'private' });
   type Row = {
     id: string;
     content: string;
@@ -678,16 +683,26 @@ export async function loadMemoryCardForContext(params: {
     card_section: MemoryCardSection;
     updated_at: Date;
   };
-  const baseWhere = `tenant_id=$1 AND agent_id=$2 AND user_id=$3
-       AND deleted_at IS NULL AND status IN ('active','validated','conflicted')
-       AND clarity <> 'forgotten'
-       AND visibility_scope='private'
-       AND (owner_user_id=$3 OR owner_user_id IS NULL OR owner_user_id=user_id)`;
+  // 统一可见域（由 context/visibility.ts 生成参数化 SQL）：private 口径即 visibility_scope='private'
+  // 且 (owner_user_id=$userId OR owner_user_id IS NULL)；group 口径禁止读取 private。
+  const extraFilter = `deleted_at IS NULL AND status IN ('active','validated','conflicted')
+       AND clarity <> 'forgotten'`;
+  const baseParams: unknown[] = [params.tenantId, params.agentId];
+  let baseWhere: string;
+  if (audience.scope === 'group') {
+    baseParams.push(audience.groupId);
+    baseWhere = `tenant_id=$1 AND agent_id=$2 AND ${extraFilter}
+       AND ${buildRecordVisibilitySql('memory_records', audience, { userIdPlaceholder: '$2', groupIdPlaceholder: '$3' })}`;
+  } else {
+    baseParams.push(params.userId);
+    baseWhere = `tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND ${extraFilter}
+       AND ${buildRecordVisibilitySql('memory_records', audience, { userIdPlaceholder: '$3' })}`;
+  }
   const cols = `id, content, memory_type, status, provenance_type, confidence, importance,
             pinned, clarity, card_section, updated_at`;
   const tokens = contextQueryTokens(params.queryText);
   const topicSqlParts: string[] = [];
-  const topicParams: unknown[] = [params.tenantId, params.agentId, params.userId];
+  const topicParams: unknown[] = [...baseParams];
   for (const t of tokens) {
     topicParams.push(`%${escapeIlike(t)}%`);
     topicSqlParts.push(`content ILIKE $${topicParams.length} ESCAPE '\\'`);
@@ -698,14 +713,14 @@ export async function loadMemoryCardForContext(params: {
        WHERE ${baseWhere} AND pinned = true
        ORDER BY importance DESC, updated_at DESC, id
        LIMIT ${limit}`,
-      [params.tenantId, params.agentId, params.userId],
+      baseParams,
     ),
     query<Row>(
       `SELECT ${cols} FROM memory_records
        WHERE ${baseWhere}
        ORDER BY pinned DESC, importance DESC, last_seen_at DESC NULLS LAST, updated_at DESC, id
        LIMIT 200`,
-      [params.tenantId, params.agentId, params.userId],
+      baseParams,
     ),
     topicSqlParts.length > 0
       ? query<Row>(

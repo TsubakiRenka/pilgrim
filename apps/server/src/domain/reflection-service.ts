@@ -12,6 +12,11 @@ import { writeAudit } from '../lib/audit.js';
 import { appendEvent } from '../events/outbox.js';
 import { preflightCapability, completeChat } from '../capabilities/gateway.js';
 import { buildReflectionMessages, type ReflectionContext } from '../llm/prompts/reflection.js';
+import { getConfig } from '../config.js';
+import {
+  buildUnifiedReflectionContext,
+  type CognitiveContextSnapshot,
+} from '../context/cognitive-context.js';
 import { createProposal } from './proposal-service.js';
 import { enqueueJob } from '../jobs/queue.js';
 
@@ -197,7 +202,19 @@ export async function loadReflectionContext(
   agentId: string,
   userId: string,
   conversationId?: string | null,
-): Promise<ReflectionContext> {
+  meta?: { trigger?: 'manual' | 'session'; jobId?: string | null; correlationId?: string | null },
+): Promise<ReflectionContext & { contextPackageId?: string; snapshot?: CognitiveContextSnapshot; unified?: boolean }> {
+  if (getConfig().CONTEXT_ENGINE === 'unified') {
+    return buildUnifiedReflectionContext({
+      tenantId,
+      agentId,
+      userId,
+      trigger: meta?.trigger ?? 'manual',
+      conversationId: conversationId ?? null,
+      jobId: meta?.jobId ?? null,
+      correlationId: meta?.correlationId ?? null,
+    });
+  }
   const [identity, relationship, goals, memories, actions, messages] = await Promise.all([
     query<Record<string, unknown>>(
       `SELECT version, display_name, background, core_values, personality_traits, self_concept, invariants
@@ -340,7 +357,12 @@ export async function generateReflection(
   }
   let providerConnectionKey = preflight.connectionKey;
 
-  const ctx = await loadReflectionContext(tenantId, agentId, userId, conversationId);
+  const ctx = await loadReflectionContext(tenantId, agentId, userId, conversationId, {
+    trigger,
+    jobId: jobId ?? null,
+    correlationId: correlationId ?? null,
+  });
+  const contextPackageId = ctx.contextPackageId ?? null;
   const messages = buildReflectionMessages(ctx);
   let result: { text: string };
   try {
@@ -363,6 +385,7 @@ export async function generateReflection(
       trigger,
       errorCode: 'LLM_CALL_FAILED',
       message: err instanceof Error ? err.message.slice(0, 300) : '模型调用失败',
+      ...(contextPackageId ? { contextPackageId } : {}),
     });
     throw err;
   }
@@ -373,6 +396,7 @@ export async function generateReflection(
       errorCode,
       error: error.slice(0, 500),
       providerId: providerConnectionKey,
+      ...(contextPackageId ? { contextPackageId } : {}),
     });
     return { status: 'invalid', error };
   };
@@ -386,9 +410,12 @@ export async function generateReflection(
   }
 
   const refs = [...new Set(parsed.items.flatMap((it) => it.evidenceRefs))];
+  const unifiedWhitelist = ctx.unified ? new Set(ctx.evidenceIds) : null;
   for (const ref of refs) {
     const exists = await evidenceExists(tenantId, agentId, userId, ref);
-    if (!exists) return fail(`证据引用不存在或已删除：${ref.slice(0, 64)}`, 'EVIDENCE_NOT_FOUND');
+    if (!exists || (unifiedWhitelist && !unifiedWhitelist.has(ref))) {
+      return fail(`证据引用不存在或已删除：${ref.slice(0, 64)}`, 'EVIDENCE_NOT_FOUND');
+    }
   }
 
   const created: Record<string, unknown>[] = [];
@@ -451,6 +478,7 @@ export async function generateReflection(
         duplicate: parsed.items.length - created.length,
         providerId: providerConnectionKey,
         jobId: jobId ?? null,
+        ...(contextPackageId ? { contextPackageId } : {}),
       },
     });
     await appendEvent(client, {

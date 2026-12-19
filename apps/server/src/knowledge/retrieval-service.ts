@@ -128,29 +128,38 @@ export async function retrieveKnowledge(input: RetrieveKnowledgeInput): Promise<
     ? ['candidate', 'supported', 'validated', 'conflicted']
     : ['supported', 'validated', 'conflicted'];
 
+  const allowedScopes =
+    input.visibilityContext?.allowedScopes && input.visibilityContext.allowedScopes.length > 0
+      ? input.visibilityContext.allowedScopes
+      : null;
   const params: unknown[] = [input.tenantId, input.agentId, input.userId, statuses];
+  let scopeParam = '';
+  if (allowedScopes) {
+    params.push(allowedScopes);
+    scopeParam = ` AND {prefix}visibility_scope = ANY($${params.length}::text[])`;
+  }
+  const sourceScopeCond = scopeParam.replace('{prefix}', 's.');
   let sql = `SELECT k.*,
       (SELECT COUNT(*)::int FROM knowledge_evidence e
          JOIN external_sources s ON s.id=e.external_source_id AND s.tenant_id=e.tenant_id
        WHERE e.knowledge_item_id=k.id AND e.tenant_id=k.tenant_id AND s.deleted_at IS NULL
          AND (s.visibility_scope IN ('public','tenant')
               OR (s.visibility_scope='agent' AND s.agent_id=$2)
-              OR (s.visibility_scope='user' AND s.owner_user_id=$3))) AS evidence_count,
+              OR (s.visibility_scope='user' AND s.owner_user_id=$3))${sourceScopeCond}) AS evidence_count,
       (SELECT COUNT(DISTINCT COALESCE(e.independence_group, e.id::text))::int
          FROM knowledge_evidence e
          JOIN external_sources s ON s.id=e.external_source_id AND s.tenant_id=e.tenant_id
        WHERE e.knowledge_item_id=k.id AND e.tenant_id=k.tenant_id AND e.evidence_role='supports' AND s.deleted_at IS NULL
          AND (s.visibility_scope IN ('public','tenant')
               OR (s.visibility_scope='agent' AND s.agent_id=$2)
-              OR (s.visibility_scope='user' AND s.owner_user_id=$3))) AS independent_support_count
+              OR (s.visibility_scope='user' AND s.owner_user_id=$3))${sourceScopeCond}) AS independent_support_count
     FROM knowledge_items k
     WHERE k.tenant_id=$1 AND k.agent_id=$2 AND k.deleted_at IS NULL
       AND k.epistemic_status = ANY($4::text[])
       AND (k.visibility_scope='public' OR k.visibility_scope='tenant'
            OR (k.visibility_scope='agent' AND k.agent_id=$2)
            OR (k.visibility_scope='user' AND k.owner_user_id=$3))`;
-  if (input.visibilityContext?.allowedScopes?.length) {
-    params.push(input.visibilityContext.allowedScopes);
+  if (allowedScopes) {
     sql += ` AND k.visibility_scope = ANY($${params.length}::text[])`;
   }
   sql += ` ORDER BY k.updated_at DESC LIMIT 400`;
@@ -288,7 +297,7 @@ export async function retrieveKnowledge(input: RetrieveKnowledgeInput): Promise<
   let used = 0;
   for (const s of filtered) {
     if (picked.length >= limit) break;
-    const sources = await resolveSources(input.tenantId, s.c.id);
+    const sources = await resolveSources(input.tenantId, s.c.id, visCtx);
     const item: RetrievedKnowledgeItem = {
       id: s.c.id,
       knowledgeType: s.c.knowledgeType,
@@ -320,13 +329,26 @@ export async function retrieveKnowledge(input: RetrieveKnowledgeInput): Promise<
   };
 }
 
-async function resolveSources(tenantId: string, knowledgeItemId: string): Promise<{ ids: string[]; labels: string[] }> {
+async function resolveSources(
+  tenantId: string,
+  knowledgeItemId: string,
+  visCtx: KnowledgeVisibilityContext,
+): Promise<{ ids: string[]; labels: string[] }> {
+  const params: unknown[] = [tenantId, knowledgeItemId, visCtx.agentId, visCtx.userId];
+  let allowedCond = '';
+  if (visCtx.allowedScopes && visCtx.allowedScopes.length > 0) {
+    params.push(visCtx.allowedScopes);
+    allowedCond = ` AND s.visibility_scope = ANY($${params.length}::text[])`;
+  }
   const { rows } = await query<{ external_source_id: string; title: string | null; canonical_url: string | null; source_type: string }>(
     `SELECT DISTINCT s.id AS external_source_id, s.title, s.canonical_url, s.source_type
      FROM knowledge_evidence e JOIN external_sources s ON s.id=e.external_source_id
      WHERE e.tenant_id=$1 AND e.knowledge_item_id=$2 AND s.deleted_at IS NULL AND s.source_status <> 'deleted'
+       AND (s.visibility_scope IN ('public','tenant')
+            OR (s.visibility_scope='agent' AND s.agent_id=$3)
+            OR (s.visibility_scope='user' AND s.owner_user_id=$4))${allowedCond}
      LIMIT 4`,
-    [tenantId, knowledgeItemId],
+    params,
   );
   return {
     ids: rows.map((r) => r.external_source_id),

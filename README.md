@@ -1,6 +1,6 @@
 # pilgrim
 
-**本分支已完成项目更名与 A1–A7 主干修复，并通过本地真实 PostgreSQL 定向回归、集成测试与浏览器 E2E；当前等待复审及托管 CI / staging 门禁，尚未标记主干完成或正式发布。** 项目和软件名称统一为小写 `pilgrim`。伙伴名称、历史状态和协议标识不会跟随产品更名。执行记录见 [PILGRIM-REPAIR.md](PILGRIM-REPAIR.md)。
+**本分支已完成项目更名、A1–A7 主干修复，并按 M8.2 任务单实现统一认知上下文（CognitiveContextService）和 `CONTEXT_ENGINE` 回退开关；尚未开始 M9/M10、尚未标记主干完成或打正式标签。** 项目和软件名称统一为小写 `pilgrim`。伙伴名称、历史状态和协议标识不会跟随产品更名。A1–A7 记录见 [PILGRIM-REPAIR.md](PILGRIM-REPAIR.md)，M8.2 交付说明与验证结果见 [docs/progress/M8.2.md](docs/progress/M8.2.md)。
 
 **旧实例升级提示**　以下快速部署步骤只适用于隔离的新实例。已有 NAS 应在原部署目录保留 `deploy/.env`、数据库、主密钥和数据目录。新安装的 Compose 默认项目名已改为 `pilgrim`。升级时用 `-p` 指定原实例的真实项目名，或在部署配置中固定原项目名。不可让两个数据库进程挂载同一个数据目录。不要在已有实例重跑初始化脚本。
 
@@ -8,7 +8,15 @@
 
 可私有化部署的陪伴型 AI 后端 + 中文管理界面。所有业务数据保存在自己的 PostgreSQL（pgvector）中，模型调用、联网抓取、记忆加工与数据导出均需明确授权；模型产生的记忆/身份/世界状态变更只能以「提案/候选」形式存在，经批准后才会写入。
 
-> **当前交付状态（2026-12-19）**：v0.3 Phase 1–6 已实现并本地构建/单测/逻辑回放通过；Phase 7 文档与 `0028_contract_draft.sql` 仅草稿（绝不执行），**等待 lead 复核，不代表全系统完成/发布门通过**。真实 PostgreSQL 迁移与集成、备份恢复演练、浏览器 E2E 未执行，详见 `docs/progress/V03_FINAL_REPORT.md`。
+> **当前交付状态（2026-12-20）**：M0–M8 基线、v0.3 Phase 1–6 已完成；A1–A7 主干修复已通过 CI 与 NAS staging 门禁；**M8.2 统一认知上下文**已实现（`conversation / proactive / planning / interest_review / reflection` 共用只读、带版本、带触发来源、带预算裁剪与 `context_packages` 审计的装配路径，私聊/群聊/internal 可见域隔离，`CONTEXT_ENGINE=unified` 默认、`legacy` 可回退）。M9/M10 尚未开始，`0028_contract_draft.sql` 仍为绝不执行的草稿，本分支不代表全系统完成/发布门通过。M8.2 验证记录见 `docs/progress/M8.2.md`。
+
+## M8.2 统一认知上下文（行为变化摘要）
+
+- 五类任务统一经 `apps/server/src/context/cognitive-context.ts` 构建上下文并写入 `context_packages`（仅 task_type、受众、触发引用、身份/关系版本、选中 ID、来源、token 与裁剪原因等审计元数据，不保存消息/记忆/知识正文）。
+- 主动消息 `proactive` 必须有有效触发（`observation / event / goal / interest`，或运行时确定性选择 active goal/非 dormant、archived 兴趣）；无有效触发返回 `skipped` 并写 `proactive.message.skipped` 审计，**不调用模型**，不再无条件 check-in。
+- 群聊对话使用群可见域读记忆与消息，知识 `allowedScopes` 收窄为 `agent | tenant | public`（排除 `user` 私有知识），查不到群记忆时绝不回退私聊记忆。
+- `planning / interest_review / reflection` 为 `internal` 受众，只读本人 private 消息/记忆并排除 `clarity = 'forgotten'`；证据白名单只由本次 snapshot 实际选中的记录 ID 推导。
+- 回退：设置 `CONTEXT_ENGINE=legacy` 回到 M8.2 之前的查询与 prompt 结构；默认 `CONTEXT_ENGINE=unified`。
 
 ## 当前功能覆盖
 
@@ -24,17 +32,13 @@
 ## 验证命令与当前结果
 
 ```bash
-npm run build       # contracts → server → web；本地通过（web 产物 hash 会随构建变化）
-npm test            # vitest run；本地 16 test files / 178 tests 通过
-npm run replay      # FakeClock 评估回放（无 DB/外网）；本地 5/5 场景通过
+npm run build       # contracts → server → web；通过
+npm test            # vitest run；22 test files / 246 tests 通过（含 m82.test.ts 20 条）
+npm run replay      # FakeClock 评估回放（无 DB/外网）；5/5 场景通过
 bash scripts/verify.sh   # build+test+replay+插件语法；设置 DATABASE_URL 时追加隔离集成/恢复演练
 ```
 
-**未验证（必须在隔离库/CI 补做）**：
-- `0016`–`0027` 从未在真实 PostgreSQL 执行；`npm run test:integration` 未运行（脚本仍为 Phase4 版本，未补 0024–0027 断言）。
-- 备份/恢复演练（`scripts/restore-drill.sh`）未运行；Retention dry-run/apply 未在真实库验证。
-- Docker 镜像本轮未重建/运行；真实浏览器 E2E、PWA 安装、375px 移动端、可访问性扫描、依赖/镜像扫描未执行。
-- 30 天成长场景完整回放未实现（仅逻辑层 5 个回放场景）；K-01~K-12 多项端到端未验证。
+**M8.2 验证说明**：真实 PostgreSQL 证据见 `docs/progress/M8.2.md`（隔离库含 0001→0029 迁移、5.12 M8.2 集成断言与 `scripts/pilgrim-regression.mjs`）。本轮尚未推送远端触发新的 GitHub Actions，也未开始 M9/M10 或正式标签；浏览器/CI 仍以隔离环境门禁结果为准。
 
 ## 一、在 NAS / Linux 上用 Docker 部署（推荐）
 

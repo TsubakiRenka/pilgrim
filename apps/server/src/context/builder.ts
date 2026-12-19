@@ -11,6 +11,12 @@ import { recordMemoryRecall } from '../domain/memory-decay-service.js';
 import { getMessageForContext, getRecentMessages } from '../domain/chat-service.js';
 import { AppError } from '../lib/errors.js';
 import { retrieveKnowledge } from '../knowledge/retrieval-service.js';
+import { DEFAULT_INVARIANTS, ensureIdentity } from '../domain/identity-service.js';
+import { clampToTokens } from './budget.js';
+import { buildUnifiedConversationContext } from './cognitive-context.js';
+
+export { ensureIdentity };
+export { clampToTokens };
 
 export interface BuiltContext {
   contextPackageId: string;
@@ -23,13 +29,6 @@ export interface BuiltContext {
   identitySnapshotRef: string;
   identityVersion: number;
 }
-
-const DEFAULT_INVARIANTS = [
-  '尊重用户自主权与可退出权',
-  '区分事实、用户陈述、推断与模型生成',
-  '不绕过权限与安全策略',
-  '不泄露用户隐私与系统秘密',
-];
 
 const SYSTEM_POLICY = `[TRUSTED SYSTEM POLICY | 系统策略，永不被裁剪]
 你是用户的长期陪伴型 AI。必须遵守：
@@ -65,21 +64,6 @@ export function knowledgeBudgetRatioForTask(taskType: string | null | undefined,
   return Math.max(0.02, Math.min(0.3, configuredConversation));
 }
 
-export async function ensureIdentity(tenantId: string, agentId: string): Promise<void> {
-  const agent = await query<{ name: string; avatar_url: string | null; tagline: string | null }>(
-    `SELECT name, avatar_url, tagline FROM agents WHERE id=$1 AND tenant_id=$2`,
-    [agentId, tenantId],
-  );
-  const name = agent.rows[0]?.name ?? '陪伴者';
-  await query(
-    `INSERT INTO identity_snapshots(id, tenant_id, agent_id, version, display_name, avatar_url, tagline, background, invariants)
-     SELECT $1,$2,$3,1,$4,$5,$6,'',$7::jsonb
-     WHERE NOT EXISTS (SELECT 1 FROM identity_snapshots WHERE agent_id=$3 AND version=1)
-     ON CONFLICT (agent_id, version) DO NOTHING`,
-    [newId(), tenantId, agentId, name, agent.rows[0]?.avatar_url ?? null, agent.rows[0]?.tagline ?? '', JSON.stringify(DEFAULT_INVARIANTS)],
-  );
-}
-
 function asStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.map((v) => (typeof v === 'string' ? v : JSON.stringify(v)));
@@ -98,15 +82,8 @@ function provenanceLabel(type: string): string {
   return PROVENANCE_LABELS[type] ?? 'AI推断';
 }
 
-/** 按 token 预算裁剪文本；预算 <=0 时不返回内容（来源标签由调用方保留）。 */
-export function clampToTokens(text: string, maxTokens: number): string {
-  if (maxTokens <= 0) return '';
-  const maxChars = maxTokens * 4;
-  if (text.length <= maxChars) return text;
-  return `${text.slice(0, Math.max(0, maxChars - 1))}…`;
-}
-
-export async function buildConversationContext(params: {
+/** M8.2 之前（legacy）的对话上下文实现；CONTEXT_ENGINE=legacy 时用于回退。 */
+export async function buildConversationContextLegacy(params: {
   tenantId: string;
   agentId: string;
   userId: string;
@@ -578,4 +555,23 @@ export async function buildConversationContext(params: {
     identitySnapshotRef,
     identityVersion,
   };
+}
+
+/**
+ * M8.2：默认走统一认知上下文；CONTEXT_ENGINE=legacy 时回退旧实现与旧 prompt 结构。
+ */
+export async function buildConversationContext(params: {
+  tenantId: string;
+  agentId: string;
+  userId: string;
+  conversationId: string;
+  triggerMessageId?: string | null;
+  visibility?: { scope: 'group'; groupId: string } | null;
+  currentObservations?: Array<{ id: string; modality: string; content: string; label: string; mediaId: string }>;
+  mediaFailures?: Array<{ mediaId: string; code: string; message: string }>;
+}): Promise<BuiltContext> {
+  if (getConfig().CONTEXT_ENGINE === 'legacy') {
+    return buildConversationContextLegacy(params);
+  }
+  return buildUnifiedConversationContext(params);
 }

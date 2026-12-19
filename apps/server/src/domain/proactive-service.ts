@@ -23,6 +23,11 @@ import { AppError } from '../lib/errors.js';
 import { ensureCanonicalConversation } from './chat-service.js';
 import { buildProactiveMessages } from '../llm/prompts/proactive.js';
 import type { ProactiveSettings } from '@pilgrim/contracts';
+import { getConfig } from '../config.js';
+import {
+  buildUnifiedProactiveContext,
+  resolveProactiveTrigger,
+} from '../context/cognitive-context.js';
 
 export interface ProactiveOutcome {
   status: 'created' | 'skipped' | 'failed' | 'duplicate';
@@ -164,7 +169,17 @@ async function checkGates(
 
 export async function runProactiveMessage(
   tenantId: string,
-  input: { agentId: string; userId: string; jobId: string; correlationId?: string | null; now?: Date },
+  input: {
+    agentId: string;
+    userId: string;
+    jobId: string;
+    correlationId?: string | null;
+    now?: Date;
+    observationId?: string | null;
+    eventId?: string | null;
+    goalId?: string | null;
+    interestId?: string | null;
+  },
 ): Promise<ProactiveOutcome> {
   const now = input.now ?? clockNow();
   const { agentId, userId, jobId } = input;
@@ -219,6 +234,26 @@ export async function runProactiveMessage(
     return { status: 'duplicate', messageId: String(existed.rows[0].aggregate_id) };
   }
 
+  const unified = getConfig().CONTEXT_ENGINE === 'unified';
+  let resolvedTrigger: Awaited<ReturnType<typeof resolveProactiveTrigger>> | null = null;
+  if (unified) {
+    resolvedTrigger = await resolveProactiveTrigger({
+      tenantId,
+      agentId,
+      userId,
+      observationId: input.observationId ?? null,
+      eventId: input.eventId ?? null,
+      goalId: input.goalId ?? null,
+      interestId: input.interestId ?? null,
+    });
+    if (!resolvedTrigger.ok || !resolvedTrigger.trigger) {
+      return skip(resolvedTrigger.reasonCode ?? 'NO_TRIGGER', {
+        triggerResolution: resolvedTrigger.reasonCode ?? 'NO_TRIGGER',
+        detail: resolvedTrigger.detail ?? null,
+      });
+    }
+  }
+
   try {
     await preflightCapability(
       tenantId,
@@ -241,39 +276,67 @@ export async function runProactiveMessage(
   // 选取或按需创建唯一规范会话（统一走 ensureCanonicalConversation，排除已合并旧会话）。
   const canonical = await ensureCanonicalConversation(tenantId, agentId, userId, '主动关心');
   const conversationId = String(canonical.id);
+  let goalId: string | null = null;
+  let reason: string;
+  let messages: ReturnType<typeof buildProactiveMessages>;
 
-  const [goalsRes, interestsRes, recentRes] = await Promise.all([
-    query(
-      `SELECT id, title FROM goals
-       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND state='active' AND deleted_at IS NULL
-       ORDER BY priority DESC, updated_at DESC LIMIT 3`,
-      [tenantId, agentId, userId],
-    ),
-    query(
-      `SELECT id, display_name FROM interest_profiles
-       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND state NOT IN ('archived','dormant')
-       ORDER BY updated_at DESC LIMIT 3`,
-      [tenantId, agentId, userId],
-    ),
-    query(
-      `SELECT role, content FROM messages
-       WHERE tenant_id=$1 AND conversation_id=$2 AND deleted_at IS NULL AND role IN ('user','assistant')
-       ORDER BY created_at DESC LIMIT 8`,
-      [tenantId, conversationId],
-    ),
-  ]);
-  const goals = (goalsRes.rows as { id: string; title: string }[]).map((g) => ({ id: g.id, title: g.title }));
-  const interests = (interestsRes.rows as { id: string; display_name: string }[]).map((i) => ({
-    id: i.id,
-    displayName: i.display_name,
-  }));
-  const recentMessages = (recentRes.rows as { role: string; content: string }[])
-    .reverse()
-    .map((m) => ({ role: m.role, content: m.content.slice(0, 300) }));
-  const goalId = goals[0]?.id ?? null;
-  const reason = goalId ? 'goal_followup' : interests[0] ? 'interest_review' : 'check_in';
-
-  const messages = buildProactiveMessages({ userName, goals, interests, recentMessages, reason });
+  if (unified && resolvedTrigger?.trigger) {
+    const ctx = await buildUnifiedProactiveContext({
+      tenantId,
+      agentId,
+      userId,
+      userName,
+      conversationId,
+      trigger: resolvedTrigger.trigger,
+      detail: resolvedTrigger.detail,
+    });
+    goalId =
+      resolvedTrigger.trigger.kind === 'goal'
+        ? resolvedTrigger.trigger.goalId
+        : ctx.goals[0]?.id ?? null;
+    reason = ctx.reason;
+    messages = buildProactiveMessages({
+      userName: ctx.userName,
+      goals: ctx.goals,
+      interests: ctx.interests,
+      recentMessages: ctx.recentMessages,
+      reason: ctx.reason,
+      anchorText: ctx.anchorText,
+    });
+  } else {
+    // legacy：保留 M8.2 之前的查询与 prompt 结构。
+    const [goalsRes, interestsRes, recentRes] = await Promise.all([
+      query(
+        `SELECT id, title FROM goals
+         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND state='active' AND deleted_at IS NULL
+         ORDER BY priority DESC, updated_at DESC LIMIT 3`,
+        [tenantId, agentId, userId],
+      ),
+      query(
+        `SELECT id, display_name FROM interest_profiles
+         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND state NOT IN ('archived','dormant')
+         ORDER BY updated_at DESC LIMIT 3`,
+        [tenantId, agentId, userId],
+      ),
+      query(
+        `SELECT role, content FROM messages
+         WHERE tenant_id=$1 AND conversation_id=$2 AND deleted_at IS NULL AND role IN ('user','assistant')
+         ORDER BY created_at DESC LIMIT 8`,
+        [tenantId, conversationId],
+      ),
+    ]);
+    const goals = (goalsRes.rows as { id: string; title: string }[]).map((g) => ({ id: g.id, title: g.title }));
+    const interests = (interestsRes.rows as { id: string; display_name: string }[]).map((i) => ({
+      id: i.id,
+      displayName: i.display_name,
+    }));
+    const recentMessages = (recentRes.rows as { role: string; content: string }[])
+      .reverse()
+      .map((m) => ({ role: m.role, content: m.content.slice(0, 300) }));
+    goalId = goals[0]?.id ?? null;
+    reason = goalId ? 'goal_followup' : interests[0] ? 'interest_review' : 'check_in';
+    messages = buildProactiveMessages({ userName, goals, interests, recentMessages, reason });
+  }
   const started = Date.now();
   let res;
   try {

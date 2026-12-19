@@ -400,7 +400,15 @@ registerJobHandler('goal.plan', async (job) => {
 
 /** M6-5：主动消息（执行时复检开关/静默/频控/关系/同意）。 */
 registerJobHandler('proactive.message', async (job) => {
-  const p = job.payload as unknown as { agentId?: string; userId?: string; correlationId?: string | null };
+  const p = job.payload as unknown as {
+    agentId?: string;
+    userId?: string;
+    correlationId?: string | null;
+    observationId?: string | null;
+    eventId?: string | null;
+    goalId?: string | null;
+    interestId?: string | null;
+  };
   if (!p.agentId || !p.userId) throw new NonRetryableError('proactive.message 缺少 agentId/userId');
   const correlationId = typeof p.correlationId === 'string' && isUuid(p.correlationId) ? p.correlationId : null;
   const res = await runProactiveMessage(job.tenant_id, {
@@ -408,6 +416,10 @@ registerJobHandler('proactive.message', async (job) => {
     userId: p.userId,
     jobId: job.id,
     correlationId,
+    observationId: p.observationId ?? null,
+    eventId: p.eventId ?? null,
+    goalId: p.goalId ?? null,
+    interestId: p.interestId ?? null,
   });
   logger.info('主动消息任务完成', {
     jobId: job.id,

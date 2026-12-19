@@ -16,6 +16,8 @@ const configSchema = z.object({
   DEFAULT_PROVIDER_ID: z.string().default('fake'),
   EMBEDDING_DIM: z.coerce.number().int().positive().default(1536),
   CONTEXT_TOKEN_BUDGET: z.coerce.number().int().positive().default(12000),
+  /** M8.2：统一认知上下文开关；legacy 回退到 M8.2 之前各入口的旧构造逻辑。 */
+  CONTEXT_ENGINE: z.enum(['legacy', 'unified']).default('unified'),
   /** D-14：会话知识区默认预算比例（conversation 12%；research 固定不低于 25%）。 */
   KNOWLEDGE_CONTEXT_BUDGET_RATIO: z.coerce.number().min(0.02).max(0.3).default(0.12),
   WEB_FETCH_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
@@ -72,4 +74,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 export function getConfig(): AppConfig {
   if (!cached) return loadConfig();
   return cached;
+}
+
+/** 仅测试使用：清空缓存以切换 CONTEXT_ENGINE 等环境变量。 */
+export function resetConfigCacheForTests(): void {
+  cached = null;
 }

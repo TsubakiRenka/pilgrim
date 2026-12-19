@@ -31,6 +31,12 @@ import {
 } from './budget-service.js';
 import { getBudgetDefaults } from '../settings/proactive-service.js';
 import { proposeAction } from '../actions/gateway.js';
+import { getConfig } from '../config.js';
+import {
+  buildUnifiedGoalPlanContext,
+  buildUnifiedInterestReviewContext,
+  type CognitiveContextSnapshot,
+} from '../context/cognitive-context.js';
 
 type Queryable = { query: (...args: never[]) => Promise<{ rows: Record<string, unknown>[] }> } | {
   query: (text: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }>;
@@ -204,7 +210,17 @@ async function loadInterestReviewContext(
   agentId: string,
   userId: string,
   interest: Record<string, unknown>,
-): Promise<InterestReviewContext> {
+  jobId: string,
+): Promise<InterestReviewContext & { snapshot?: CognitiveContextSnapshot }> {
+  if (getConfig().CONTEXT_ENGINE === 'unified') {
+    return buildUnifiedInterestReviewContext({
+      tenantId,
+      agentId,
+      userId,
+      jobId,
+      interest,
+    });
+  }
   const interestId = String(interest.id);
   const [goalsRes, memoriesRes, messagesRes] = await Promise.all([
     query(
@@ -262,8 +278,20 @@ async function loadGoalPlanContext(
   agentId: string,
   userId: string,
   goal: Record<string, unknown>,
-): Promise<GoalPlanContext> {
+  jobId: string,
+): Promise<GoalPlanContext & { snapshot?: CognitiveContextSnapshot }> {
   const goalId = String(goal.id);
+  if (getConfig().CONTEXT_ENGINE === 'unified') {
+    const built = await buildUnifiedGoalPlanContext({ tenantId, agentId, userId, jobId, goal });
+    return {
+      ...built,
+      tools: Object.values(TOOL_REGISTRY).map((t) => ({
+        name: t.name,
+        description: t.description,
+        impactLevel: t.impactLevel,
+      })),
+    };
+  }
   const [actionsRes, relStatus] = await Promise.all([
     query(
       `SELECT id, tool_name, state FROM action_requests
@@ -489,7 +517,7 @@ export async function runInterestReview(
     };
   }
 
-  const ctx = await loadInterestReviewContext(tenantId, agentId, userId, interest);
+  const ctx = await loadInterestReviewContext(tenantId, agentId, userId, interest, jobId);
   const messages = buildInterestReviewMessages(ctx);
   const started = Date.now();
   let res;
@@ -574,8 +602,9 @@ export async function runInterestReview(
         nextAt: settled.nextAt.toISOString(),
       };
     }
+    const whitelist = ctx.snapshot ? new Set(ctx.evidenceIds) : null;
     for (const ref of g.evidenceRefs) {
-      const ok = await evidenceExists(tenantId, agentId, userId, ref);
+      const ok = (await evidenceExists(tenantId, agentId, userId, ref)) && (!whitelist || whitelist.has(ref));
       if (!ok) {
         const settled = await settleInterestReview(tenantId, interestId, now, jobId, {
           produced: false,
@@ -866,7 +895,7 @@ export async function runGoalPlan(
     return { status: 'skipped', reasonCode: 'CONSENT_REQUIRED', nextAt: nextAt.toISOString() };
   }
 
-  const ctx = await loadGoalPlanContext(tenantId, agentId, userId, goal);
+  const ctx = await loadGoalPlanContext(tenantId, agentId, userId, goal, jobId);
   const messages = buildGoalPlanMessages(ctx);
   const started = Date.now();
   let res;

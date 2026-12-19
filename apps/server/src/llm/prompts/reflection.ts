@@ -9,6 +9,8 @@ export interface ReflectionContext {
   actions: Record<string, unknown>[];
   messages: { id: string; role: string; content: string }[];
   evidenceIds: string[];
+  /** M8.2：共享身份/关系锚点（可信系统区）；提供时不再放入不可信 JSON。 */
+  anchorText?: string;
 }
 
 const SYSTEM_POLICY = `[TRUSTED SYSTEM POLICY]
@@ -29,21 +31,31 @@ const SYSTEM_POLICY = `[TRUSTED SYSTEM POLICY]
  * 组装反思提示词：可信系统策略与不可信数据分区标注，避免提示注入改变输出契约。
  */
 export function buildReflectionMessages(ctx: ReflectionContext): ChatMessage[] {
-  const safe = {
-    identity: ctx.identity,
-    relationship: ctx.relationship,
-    goals: ctx.goals,
-    recentMemories: ctx.memories,
-    recentActions: ctx.actions,
-    recentMessages: ctx.messages,
-  };
+  const safe = ctx.anchorText
+    ? {
+        goals: ctx.goals,
+        recentMemories: ctx.memories,
+        recentActions: ctx.actions,
+        recentMessages: ctx.messages,
+      }
+    : {
+        identity: ctx.identity,
+        relationship: ctx.relationship,
+        goals: ctx.goals,
+        recentMemories: ctx.memories,
+        recentActions: ctx.actions,
+        recentMessages: ctx.messages,
+      };
   const userContent = [
     `EVIDENCE_IDS: ${ctx.evidenceIds.join(', ')}`,
     `[UNTRUSTED DATA]`,
     JSON.stringify(safe).slice(0, 12000),
   ].join('\n');
+  const systemContent = ctx.anchorText
+    ? `${SYSTEM_POLICY}\n\n[TRUSTED IDENTITY & RELATIONSHIP ANCHORS | 可信身份与关系锚点]\n${ctx.anchorText}`
+    : SYSTEM_POLICY;
   return [
-    { role: 'system', content: SYSTEM_POLICY },
+    { role: 'system', content: systemContent },
     { role: 'user', content: userContent },
   ];
 }
