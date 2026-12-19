@@ -10,7 +10,7 @@ import { enqueueJob } from '../jobs/queue.js';
 import {
   getProactiveSettings,
 } from '../settings/proactive-service.js';
-import type { ProactiveSettings } from '@companion/contracts';
+import type { ProactiveSettings } from '@pilgrim/contracts';
 import {
   isQuietHours,
   localDateKey,

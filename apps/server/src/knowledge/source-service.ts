@@ -14,7 +14,7 @@ import {
 import { readOwnedMedia } from '../media/media-service.js';
 import { readZipEntries } from '../plugins/zip.js';
 import { canonicalizeUrl, sha256Hex } from './validation.js';
-import type { CollectSourceRequest } from '@companion/contracts';
+import type { CollectSourceRequest } from '@pilgrim/contracts';
 
 const MAX_SOURCE_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_SOURCE_CHARS = 200_000;

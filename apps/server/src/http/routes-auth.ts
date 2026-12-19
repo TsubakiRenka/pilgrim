@@ -3,7 +3,7 @@ import {
   setupRequestSchema,
   loginRequestSchema,
   changePasswordRequestSchema,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { parse } from './validate.js';
 import {
   setup,

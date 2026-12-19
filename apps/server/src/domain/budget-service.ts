@@ -12,7 +12,7 @@ import { appendEvent } from '../events/outbox.js';
 import { camelRows } from '../lib/mapper.js';
 import { getBudgetDefaults } from '../settings/proactive-service.js';
 import { transitionGoalInTx, GOAL_TRANSITIONS } from './goal-relationship-service.js';
-import type { GoalUsageView } from '@companion/contracts';
+import type { GoalUsageView } from '@pilgrim/contracts';
 
 type Queryable = Pick<pg.Pool, 'query'> | Pick<pg.PoolClient, 'query'>;
 

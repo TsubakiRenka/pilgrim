@@ -12,7 +12,7 @@ import {
   memoryClarities,
   setupRequestSchema,
   deleteAgentBodySchema,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import {
   MEMORY_DECAY,
   computeNextClarity,

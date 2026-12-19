@@ -1,0 +1,108 @@
+// 从已构建的项目根目录运行。仅使用本机全新测试库，保留合成数据供核对。
+// 示例：DATABASE_URL=postgresql://localhost/pilgrim_review_01 node pilgrim-regression.mjs
+import {randomUUID as id} from 'node:crypto';
+import {pathToFileURL} from 'node:url';
+import {resolve} from 'node:path';
+import assert from 'node:assert/strict';
+const url = new URL(process.env.DATABASE_URL || 'about:blank');
+if(!['localhost','127.0.0.1','[::1]'].includes(url.hostname) || !/^\/pilgrim_review_[a-z0-9_]+$/.test(url.pathname) || url.search)
+  throw Error('需要本机空库 pilgrim_review_加后缀，连接串不能带附加参数');
+process.env.NODE_ENV='test';
+process.env.APP_MASTER_KEY=Buffer.alloc(32,1).toString('base64');
+const load = path => import(pathToFileURL(resolve('apps/server/dist',path+'.js')).href);
+const {query:q,closePool}=await load('db/pool');
+const {runMigrations}=await load('db/migrate');
+const {createProposal,approveProposal}=await load('domain/proposal-service');
+const {runWorldExtractJob}=await load('autonomy/autonomy-service');
+const {ensureCanonicalConversation,addUserMessage}=await load('domain/chat-service');
+const {buildConversationContext:build,ensureIdentity}=await load('context/builder');
+const {createUserMemory}=await load('domain/memory-service');
+const {submitMessageFeedback,applyMessageFeedback}=await load('domain/message-feedback-service');
+const t=id(),a=id(),u=id(),g=id(),args=[t,a,u];
+const errors=[];
+async function check(name,fn){
+  try {await fn();console.log('PASS',name)}
+  catch(e){errors.push(name);console.log('FAIL',name,e.message)}
+}
+try {
+  const r=await q("select current_database() db, (select count(*) from pg_tables where schemaname='public') n");
+  assert.equal(r.rows[0].db,url.pathname.slice(1));
+  assert.equal(+r.rows[0].n,0,'需要全新的空测试库');
+  await runMigrations();
+  await q("insert into tenants(id,name) values($1,'demo')",[t]);
+  await q("insert into users(id,tenant_id,username,password_hash) values($1,$2,'fixture','unused')",[u,t]);
+  await q("insert into agents(id,tenant_id,name) values($1,$2,'青禾')",[a,t]);
+  await q("insert into relationship_states(id,tenant_id,agent_id,user_id) values($1,$2,$3,$4)",[id(),...args]);
+  await q("insert into goals(id,tenant_id,agent_id,user_id,origin,title) values($1,$2,$3,$4,'user_request','看展')",[g,...args]);
+  await ensureIdentity(t,a);
+  const c=(await ensureCanonicalConversation(...args)).id;
+  const ctx={tenantId:t,agentId:a,userId:u,conversationId:c};
+  const first=(await addUserMessage(...args,c,{content:'我最近在练习拍夜景'})).message.id;
+  const second=(await addUserMessage(...args,c,{content:'明天再谈镜头'})).message.id;
+  await check('主对话复用',async()=>assert.equal((await ensureCanonicalConversation(...args)).id,c));
+  await check('按触发 ID 回答第一条消息',async()=>{
+    const last=(await build({...ctx,triggerMessageId:first})).messages.at(-1).content;
+    assert.ok(last.includes(first)&&!last.includes(second),'最后一条取到了 '+(last.includes(second)?'第二条消息':'非预期内容'));
+  });
+  await check('低权重但直接相关的记忆',async()=>{
+    for(let i=0;i<16;i++) await createUserMemory(...args,{content:'色卡样本 '+i,memoryType:'episodic',confidence:1,importance:0.9});
+    const key='蓝色背带的相机';
+    const m=await createUserMemory(...args,{content:key,memoryType:'episodic',confidence:1,importance:0.1});
+    const trigger=(await addUserMessage(...args,c,{content:key})).message.id;
+    const result=await build({...ctx,triggerMessageId:trigger});
+    assert.ok(result.selectedMemoryRefs.includes(m.id),'17 张卡片中精确同名的第 17 张未入选');
+  });
+  const response=id();
+  await q("insert into messages(id,tenant_id,conversation_id,role,content) values($1,$2,$3,'assistant','合成回复')",[response,t,c]);
+  await check('无备注负反馈保留原意',async()=>{
+    const fb=await submitMessageFeedback(t,{userId:u,agentId:a},response,{signal:'negative'});
+    await applyMessageFeedback(t,fb.id,a,u);
+    const row=(await q("select content,status from memory_records where source_refs @> $1::jsonb",[JSON.stringify(['message_feedback:'+fb.id])])).rows[0];
+    assert.ok(row);
+    assert.ok(!row.content.includes('表示认可'),row.status+' '+row.content);
+  });
+  const cases=[
+    ['identity','modify',{background:'摄影笔记'}],
+    ['memory','add',{content:'喜欢晨光',memoryType:'preference'}],
+    ['interest','add',{topicKey:'photo',displayName:'摄影'}],
+    ['goal_strategy','modify',{goalId:g,toState:'evaluating'}],
+    ['world_state','add',{facts:['展览周六开幕']}],
+    ['relationship','modify',{toState:'repair_pending'}],
+  ];
+  for(const [targetType,operation,proposedPatch] of cases){
+    await check('审批 '+targetType,async()=>{
+      const proposal=await createProposal(...args,{targetType,operation,proposedPatch,evidenceRefs:[first]});
+      const applied=await approveProposal(...args,proposal.id);
+      assert.equal(applied.state,'applied');
+      assert.ok(applied.resultRef);
+    });
+  }
+  await check('自动抽取 → 审批',async()=>{
+    const stats=await runWorldExtractJob({...ctx,messageId:first});
+    assert.equal(stats.inserted,1);
+    const p=(await q("select id,proposed_patch from reflection_proposals where target_type='world_state' and evidence_refs @> $1::jsonb",[JSON.stringify(['message:'+first])])).rows[0];
+    assert.ok(p);
+    console.log('自动提案字段',Object.keys(p.proposed_patch));
+    assert.equal((await approveProposal(...args,p.id)).state,'applied');
+  });
+  await check('直接暂停关系',async()=>{
+    const {transitionRelationship}=await load('domain/goal-relationship-service');
+    const v=(await q('select version from relationship_states where user_id=$1',[u])).rows[0].version;
+    await transitionRelationship(...args,'paused_by_user',v);
+    assert.equal((await q('select status from relationship_states where user_id=$1',[u])).rows[0].status,'paused_by_user');
+  });
+  const {retrieveKnowledge}=await load('knowledge/retrieval-service');
+  const k=id(),src=id();
+  await q("insert into external_sources(id,tenant_id,agent_id,owner_user_id,initiated_by,source_type,title) values ($1,$2,$3,$4,'user','document','示例手册')",[src,...args]);
+  await q("insert into knowledge_items(id,tenant_id,agent_id,owner_user_id,knowledge_type,statement,epistemic_status) values ($1,$2,$3,$4,'concept','aperture influences exposure','supported')",[k,...args]);
+  await q("insert into knowledge_evidence(id,tenant_id,knowledge_item_id,external_source_id,evidence_role,excerpt_hash) values($1,$2,$3,$4,'supports','fixture')",[id(),t,k,src]);
+  const search=async text=>(await retrieveKnowledge({...ctx,taskType:'conversation',query:text})).items;
+  await check('相关知识命中',async()=>assert.equal((await search('aperture'))[0]?.id,k));
+  await check('无关查询允许零命中',async()=>{
+    const hit=await search('volcanology');
+    assert.equal(hit.length,0,'完全无关知识仍返回，分数 '+hit[0]?.score);
+  });
+  console.log('审批汇总',(await q('select state,count(*)::int n from reflection_proposals group by state order by state')).rows);
+  console.log('失败项目数',errors.length);
+  if(errors.length)process.exitCode=1;
+} finally {await closePool()}

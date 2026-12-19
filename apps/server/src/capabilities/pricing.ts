@@ -1,4 +1,4 @@
-import type { ConnectionPricing } from '@companion/contracts';
+import type { ConnectionPricing } from '@pilgrim/contracts';
 
 export interface UsageCostBasis {
   capabilityKey: string;

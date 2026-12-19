@@ -8,7 +8,7 @@ import type {
   MemoryCardResponseDTO,
   MemoryCardSection,
   PersonaCardDTO,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { api, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { activatePartnerAndRefresh } from '../partners/partner-actions';

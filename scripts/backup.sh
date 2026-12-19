@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 陪伴型 AI 备份脚本：pg_dump 自定义格式 + 可选加密（BACKUP_ENCRYPTION_KEY 存在时用 openssl aes-256-cbc）。
+# pilgrim 备份脚本：pg_dump 自定义格式 + 可选加密（BACKUP_ENCRYPTION_KEY 存在时用 openssl aes-256-cbc）。
 # 用法：DATABASE_URL=postgresql://... BACKUP_DIR=/data/backups ./scripts/backup.sh
 # 注意：备份文件包含用户数据/设置（不含插件密钥明文以外的解密能力，但连接密钥已加密存库），请限制目录权限 700。
 set -euo pipefail

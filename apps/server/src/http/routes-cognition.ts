@@ -9,7 +9,7 @@ import {
   createReflectionSchema,
   generateReflectionSchema,
   deletionScopeSchema,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { parse } from './validate.js';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
 import {

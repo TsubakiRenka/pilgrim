@@ -8,7 +8,7 @@ import { writeAudit } from '../lib/audit.js';
 import { logger } from '../lib/logger.js';
 import { findActiveConsent } from '../privacy/consent-service.js';
 import { enqueueJob } from '../jobs/queue.js';
-import type { MediaRef } from '@companion/contracts';
+import type { MediaRef } from '@pilgrim/contracts';
 
 export const MEDIA_LIMITS = {
   image: 10 * 1024 * 1024,

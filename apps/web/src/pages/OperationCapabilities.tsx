@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { OperationCapabilityDTO } from '@companion/contracts';
+import type { OperationCapabilityDTO } from '@pilgrim/contracts';
 import { api } from '../api/client';
 import { Button, Card, Field, Input, Select, Badge, ErrorText } from '../components/ui';
 

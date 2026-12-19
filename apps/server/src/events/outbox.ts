@@ -2,7 +2,7 @@ import type pg from 'pg';
 import { newId, isUuid } from '../lib/ids.js';
 import { nowIso } from '../lib/time.js';
 import { now as clockNow } from '../lib/clock.js';
-import { eventEnvelopeSchema, type EventEnvelope } from '@companion/contracts';
+import { eventEnvelopeSchema, type EventEnvelope } from '@pilgrim/contracts';
 
 export interface AppendEventArgs {
   tenantId: string;

@@ -1,4 +1,4 @@
-# 陪伴型 AI 反向代理：API 与健康检查优先匹配，其余走 SPA。
+# pilgrim 反向代理：API 与健康检查优先匹配，其余走 SPA。
 # 文档 5.3：/api/* 与 /healthz 必须先于 SPA fallback；index.html 不缓存。
 
 {

@@ -1,4 +1,4 @@
-import type { ErrorCode } from '@companion/contracts';
+import type { ErrorCode } from '@pilgrim/contracts';
 import { AppError } from './errors.js';
 
 /** 轻量 JSON Schema 校验器（操作能力输入/输出契约用；不引入额外运行依赖）。 */

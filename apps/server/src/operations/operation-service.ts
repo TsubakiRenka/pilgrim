@@ -2,7 +2,7 @@ import type {
   CapabilityDescriptorDTO,
   OperationCapabilityDTO,
   OperationRiskLevel,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { getPool, query, withTransaction } from '../db/pool.js';
 import { newId, isUuid } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';

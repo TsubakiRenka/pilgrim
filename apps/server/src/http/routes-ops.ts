@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import type { FastifyInstance } from 'fastify';
-import { createExportSchema } from '@companion/contracts';
+import { createExportSchema } from '@pilgrim/contracts';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
 import {
   getStats,

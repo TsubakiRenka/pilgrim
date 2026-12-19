@@ -1,9 +1,9 @@
 {
-  "name": "companion-ai",
+  "name": "pilgrim",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "陪伴型 AI 系统 - M0 可部署骨架（认证 + 首个可运行 UI）",
+  "description": "pilgrim · 私有化部署的陪伴型 AI",
   "engines": {
     "node": ">=22"
   },
@@ -13,15 +13,15 @@
   ],
   "scripts": {
     "build": "npm run build:contracts && npm run build:server && npm run build:web",
-    "build:contracts": "npm run build -w @companion/contracts",
-    "build:server": "npm run build -w @companion/server",
-    "build:web": "npm run build -w @companion/web",
+    "build:contracts": "npm run build -w @pilgrim/contracts",
+    "build:server": "npm run build -w @pilgrim/server",
+    "build:web": "npm run build -w @pilgrim/web",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:integration": "node scripts/run-integration.mjs",
     "test:e2e": "node scripts/e2e-browser.mjs",
     "replay": "node scripts/replay.mjs",
-    "db:migrate": "npm run db:migrate -w @companion/server"
+    "db:migrate": "npm run db:migrate -w @pilgrim/server"
   },
   "devDependencies": {
     "axe-core": "^4.14.1",

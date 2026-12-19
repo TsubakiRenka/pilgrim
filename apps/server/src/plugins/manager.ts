@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   pluginManifestSchema,
   type PluginManifest,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { getConfig } from '../config.js';
 import { getPool, query, withTransaction } from '../db/pool.js';
 import { AppError } from '../lib/errors.js';

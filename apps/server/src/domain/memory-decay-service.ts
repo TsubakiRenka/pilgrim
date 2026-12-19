@@ -1,5 +1,5 @@
 import type pg from 'pg';
-import type { MemoryClarity } from '@companion/contracts';
+import type { MemoryClarity } from '@pilgrim/contracts';
 import { query, withTransaction } from '../db/pool.js';
 import { appendEvent } from '../events/outbox.js';
 import { writeAudit } from '../lib/audit.js';

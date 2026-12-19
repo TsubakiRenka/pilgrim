@@ -2,7 +2,7 @@ import type pg from 'pg';
 import { query, withTransaction } from '../db/pool.js';
 import { newId, isUuid } from '../lib/ids.js';
 import { getConfig } from '../config.js';
-import type { CapabilityKey } from '@companion/contracts';
+import type { CapabilityKey } from '@pilgrim/contracts';
 
 export interface LegacyProviderRow {
   id: string;

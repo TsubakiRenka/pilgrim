@@ -3,7 +3,7 @@ import {
   proposalTargetTypes,
   proposalOperations,
   type GenerateReflectionRequest,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { getPool, query, withTransaction } from '../db/pool.js';
 import { AppError } from '../lib/errors.js';
 import { isUuid, newId } from '../lib/ids.js';

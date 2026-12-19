@@ -1,7 +1,7 @@
 {
-  "name": "陪伴型 AI",
-  "short_name": "陪伴AI",
-  "description": "本地优先的陪伴型 AI 工作台：对话、记忆、成长、知识与隐私控制。",
+  "name": "pilgrim",
+  "short_name": "pilgrim",
+  "description": "pilgrim 是本地优先的陪伴型 AI，支持对话、记忆、成长、知识与隐私控制。",
   "start_url": "/chat",
   "scope": "/",
   "display": "standalone",

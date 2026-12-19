@@ -1,4 +1,4 @@
-import { provenanceTypes, type ProvenanceType } from '@companion/contracts';
+import { provenanceTypes, type ProvenanceType } from '@pilgrim/contracts';
 
 export const provenanceSources = [
   'user_input',

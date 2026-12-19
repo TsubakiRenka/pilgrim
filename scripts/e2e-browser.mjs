@@ -300,11 +300,14 @@ async function run() {
   // ---------- 1) UI 登录 ----------
   await page.goto(`${webBase}/login`, { waitUntil: 'domcontentloaded' });
   await page.getByLabel('用户名').fill(USERNAME);
+  check('登录页显示 pilgrim', await page.getByText('pilgrim', { exact: true }).isVisible(), '登录页名称不匹配');
   await page.getByLabel('密码').fill(PASSWORD);
   await page.getByRole('button', { name: '登录', exact: true }).click();
   await page.waitForURL((u) => !u.pathname.startsWith('/login') && !u.pathname.startsWith('/setup'), { timeout: 20_000 });
   await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => undefined);
   check('UI 登录进入应用', !page.url().includes('/login') && !page.url().includes('/setup'), `当前 URL：${page.url()}`);
+
+  check('网页标题和导航显示 pilgrim', (await page.title()) === 'pilgrim' && await page.locator('aside').getByText('pilgrim', { exact: true }).isVisible(), '网页名称不匹配');
 
   // ---------- 2) PWA：manifest / icon / Service Worker / 缓存边界 ----------
   await page.evaluate(() =>
@@ -361,6 +364,7 @@ async function run() {
   check(
     'PWA manifest 与图标可用',
     pwa.manifestStatus === 200 &&
+      pwa.manifest?.name === 'pilgrim' && pwa.manifest?.short_name === 'pilgrim' &&
       pwa.manifest?.display === 'standalone' &&
       !!pwa.manifest?.start_url &&
       (pwa.manifest?.icons ?? 0) > 0 &&
@@ -461,6 +465,7 @@ async function run() {
   await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => undefined);
   await composer.waitFor({ timeout: 15_000 });
   await page.waitForTimeout(300);
+  check('移动端显示 pilgrim', await page.locator('aside').getByText('pilgrim', { exact: true }).isVisible(), '移动端名称不匹配');
   const mobile = await page.evaluate(() => {
     const t = document.querySelector('textarea[aria-label="输入消息"]');
     const rect = t ? t.getBoundingClientRect() : null;
@@ -523,7 +528,7 @@ async function run() {
   }
   check(
     '离线导航返回已缓存应用壳',
-    !offlineState.error && offlineState.status === 200 && offlineState.rootChildren > 0 && offlineState.textLen > 0,
+    !offlineState.error && offlineState.title === 'pilgrim' && offlineState.status === 200 && offlineState.rootChildren > 0 && offlineState.textLen > 0,
     JSON.stringify(offlineState),
   );
 

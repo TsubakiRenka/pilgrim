@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import type { AgentSummaryDTO } from '@companion/contracts';
+import type { AgentSummaryDTO } from '@pilgrim/contracts';
 import { useAuth } from '../auth/auth';
 import { api } from '../api/client';
 import { activatePartnerAndRefresh } from '../partners/partner-actions';
@@ -134,7 +134,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                   {me?.agent?.name ?? '尚未创建伙伴'}
                 </div>
                 <div className="truncate text-xs text-slate-600">
-                  {me?.agent?.tagline || '陪伴型 AI'}
+                  <span className="font-semibold text-indigo-700">pilgrim</span> · {me?.agent?.tagline || '当前伙伴'}
                 </div>
               </div>
               <span className="text-xs text-slate-600">{switchingId ? '…' : menuOpen ? '▴' : '▾'}</span>
@@ -158,7 +158,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                   {me?.agent?.name ?? (agents.data && activeAgents.length === 0 ? '创建你的第一位伙伴' : '尚未创建伙伴')}
                 </div>
                 <div className="truncate text-xs text-slate-600">
-                  {me?.agent?.tagline || (activeAgents.length === 0 ? '点击前往创建引导' : '陪伴型 AI')}
+                  <span className="font-semibold text-indigo-700">pilgrim</span> · {me?.agent?.tagline || (activeAgents.length === 0 ? '点击前往创建引导' : '当前伙伴')}
                 </div>
               </div>
             </NavLink>

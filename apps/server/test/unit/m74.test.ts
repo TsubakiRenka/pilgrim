@@ -7,7 +7,7 @@ import {
   knowledgeActionSchema,
   knowledgeQuerySchema,
   createExportSchema,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import {
   KNOWLEDGE_RULE_VERSION,
   assertAllowedManualAction,

@@ -7,7 +7,7 @@ import type {
   CreateExportRequest,
   ProactiveSettings,
   BudgetDefaults,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { api, getCsrfToken } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { ModelCapabilitiesPanel } from './ModelCapabilities';

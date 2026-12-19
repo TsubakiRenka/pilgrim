@@ -7,7 +7,7 @@ import type {
   PolicyDecision,
   CreateConsentRequest,
   ActionProposalRequest,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { api } from '../api/client';
 import {
   PageHeader,

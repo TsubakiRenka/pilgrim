@@ -9,7 +9,7 @@ import {
   type CapabilityRouteDTO,
   type ConnectionDTO,
   type ConnectionTestResultDTO,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { api } from '../api/client';
 import { Button, Card, Field, Input, Select, Badge, Spinner, ErrorText } from '../components/ui';
 import OperationCapabilitiesPanel from './OperationCapabilities';

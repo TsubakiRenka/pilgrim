@@ -6,8 +6,8 @@ import {
   adapterSupportsCapabilityContract,
   type CapabilityKey,
   type CapabilityTrustLevel,
-} from '@companion/contracts';
-import type { consentScopes } from '@companion/contracts';
+} from '@pilgrim/contracts';
+import type { consentScopes } from '@pilgrim/contracts';
 
 const chatMessageSchema = z.object({
   role: z.enum(['system', 'user', 'assistant', 'tool']),

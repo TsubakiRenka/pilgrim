@@ -1,7 +1,7 @@
-/* 陪伴型 AI PWA：仅缓存应用壳与静态资源（/assets/*、/icon.svg、manifest）。
+/* pilgrim PWA：仅缓存应用壳与静态资源（/assets/*、/icon.svg、manifest）。
  * 绝不缓存 /api/*、/healthz、对话、媒体或任何用户数据；离线时仅显示已缓存的应用壳。
  */
-const SHELL_CACHE = 'companion-shell-v1';
+const SHELL_CACHE = 'pilgrim-shell-v2';
 const SHELL_URLS = ['/', '/index.html', '/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -14,7 +14,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== SHELL_CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k === 'companion-shell-v1' || (k.startsWith('pilgrim-shell-') && k !== SHELL_CACHE)).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
 });

@@ -1,5 +1,5 @@
 import type pg from 'pg';
-import type { PersonaCardDTO, UpdatePersonaCardRequest } from '@companion/contracts';
+import type { PersonaCardDTO, UpdatePersonaCardRequest } from '@pilgrim/contracts';
 import { getPool, query, withTransaction } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 陪伴型 AI 恢复脚本（仅允许恢复到隔离/测试库；绝不默认连生产库）。
+# pilgrim 恢复脚本（仅允许恢复到隔离/测试库；绝不默认连生产库）。
 # 用法：
 #   TARGET_DATABASE_URL=postgresql://.../companion_test RESTORE_CONFIRM=companion_test ./scripts/restore.sh backups/xxx.dump
 #   BACKUP_ENCRYPTION_KEY=... 支持 .dump.enc

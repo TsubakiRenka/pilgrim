@@ -16,8 +16,8 @@ import { appendEvent } from '../events/outbox.js';
 import { preflightCapability, completeChat } from '../capabilities/gateway.js';
 import { AppError } from '../lib/errors.js';
 import { TOOL_REGISTRY, getTool } from '../policy/engine.js';
-import { actionProposalSchema, goalProposalSchema } from '@companion/contracts';
-import type { GoalProposal } from '@companion/contracts';
+import { actionProposalSchema, goalProposalSchema } from '@pilgrim/contracts';
+import type { GoalProposal } from '@pilgrim/contracts';
 import { evidenceExists } from './reflection-service.js';
 import {
   buildGoalPlanMessages,

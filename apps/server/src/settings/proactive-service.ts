@@ -12,7 +12,7 @@ import type {
   ProactiveSettings,
   UpdateBudgetDefaultsRequest,
   UpdateProactiveSettingsRequest,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 
 export const DEFAULT_PROACTIVE_SETTINGS: ProactiveSettings = {
   enabled: false,

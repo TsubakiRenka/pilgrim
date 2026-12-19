@@ -1,4 +1,4 @@
-import type { PluginManifest } from '@companion/contracts';
+import type { PluginManifest } from '@pilgrim/contracts';
 
 export interface SandboxStatus {
   thirdPartyRunnable: boolean;

@@ -11,7 +11,7 @@ RUN npm ci --no-audit --no-fund --registry=https://registry.npmmirror.com
 COPY tsconfig.base.json ./
 COPY packages ./packages
 COPY apps ./apps
-# 先构建契约包（dist 类型声明），web 的 tsc 依赖 @companion/contracts 的编译产物。
+# 先构建契约包（dist 类型声明），web 的 tsc 依赖 @pilgrim/contracts 的编译产物。
 RUN npm run build:contracts
 # build:web 包含 tsc --noEmit（FIX-19），类型错误会阻断镜像构建。
 RUN npm run build:web

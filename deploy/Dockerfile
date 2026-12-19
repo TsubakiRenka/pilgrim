@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# 陪伴型 AI —— API / Worker 共用镜像（linux/amd64）
+# pilgrim —— API / Worker 共用镜像（linux/amd64）
 # 多阶段：依赖清单 -> 全量构建 -> 仅生产依赖 -> 最小运行时。
 
 FROM node:22-bookworm-slim AS manifests
@@ -34,7 +34,7 @@ RUN groupadd -g 10001 app \
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY package.json ./
 
-# @companion/contracts：package.json + 编译产物（符号链接目标）。
+# @pilgrim/contracts：package.json + 编译产物（符号链接目标）。
 COPY --from=build /app/packages/contracts/package.json ./packages/contracts/package.json
 COPY --from=build /app/packages/contracts/dist ./packages/contracts/dist
 

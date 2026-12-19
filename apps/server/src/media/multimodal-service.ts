@@ -1,4 +1,4 @@
-import type { MediaRef } from '@companion/contracts';
+import type { MediaRef } from '@pilgrim/contracts';
 import { query, withTransaction } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';

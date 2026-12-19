@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../api/client';
-import { setupRequestSchema, type SetupRequest, type AuthPayload } from '@companion/contracts';
+import { setupRequestSchema, type SetupRequest, type AuthPayload } from '@pilgrim/contracts';
 import { useAuth } from '../auth/auth';
 import { Button, Field, Input, ErrorText } from '../components/ui';
 
@@ -26,7 +26,7 @@ function AuthShell({
     <div className="flex min-h-full items-center justify-center bg-gradient-to-br from-indigo-50 via-white to-sky-50 p-4">
       <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-8 shadow-lg">
         <div className="mb-6 text-center">
-          <div className="mb-2 text-4xl">🌱</div>
+          <div className="mb-3 text-3xl font-semibold tracking-tight text-indigo-700">pilgrim</div>
           <h1 className="text-xl font-semibold text-slate-800">{title}</h1>
           <p className="mt-1 text-sm text-slate-600">{subtitle}</p>
         </div>

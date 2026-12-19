@@ -3,7 +3,7 @@ import {
   createOperationCapabilitySchema,
   updateOperationCapabilitySchema,
   invokeOperationCapabilitySchema,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { parse } from './validate.js';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
 import { AppError } from '../lib/errors.js';

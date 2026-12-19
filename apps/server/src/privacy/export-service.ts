@@ -413,7 +413,7 @@ export async function getExportFile(
   } catch {
     throw new AppError('EXPIRED', '导出文件已不存在，请重新申请导出');
   }
-  return { filePath, fileName: `companion-export-${exportId}.json` };
+  return { filePath, fileName: `pilgrim-export-${exportId}.json` };
 }
 
 /** FIX-22：清理过期导出：标记 expired、删除物理文件、写审计与事件。返回清理数量。 */

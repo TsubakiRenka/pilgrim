@@ -8,7 +8,7 @@ import {
   createCapabilityRouteSchema,
   createConnectionSchema,
   pluginManifestSchema,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { computeUsageCost } from '../../src/capabilities/pricing.js';
 import { safeFetch } from '../../src/lib/safe-http.js';
 

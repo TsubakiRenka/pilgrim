@@ -14,7 +14,7 @@ import {
   policyDecisions,
   paginationQuerySchema,
   interestTransitionSchema,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 
 describe('setup 请求体契约（M8：仅账号密码）', () => {
   it('不再要求 agentName；8 位密码被拒；10 位通过', () => {

@@ -12,7 +12,7 @@ import {
   inputEnvelopeSchema,
   observationCandidateSchema,
   outputInvocationSchema,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import {
   ADAPTER_CAPABILITIES,
   adapterSupportsCapability,

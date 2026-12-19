@@ -19,7 +19,7 @@ import {
   type ConnectionTestResultDTO,
   type CreateConnectionRequest,
   type UpdateConnectionRequest,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 
 export type CapabilityAdapterId = 'fake' | 'openai_compatible' | 'http_operation' | 'platform_credential';
 

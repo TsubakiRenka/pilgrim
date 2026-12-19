@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { createConversationSchema, sendMessageSchema } from '@companion/contracts';
+import { createConversationSchema, sendMessageSchema } from '@pilgrim/contracts';
 import { parse } from './validate.js';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
 import {

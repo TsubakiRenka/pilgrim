@@ -11,7 +11,7 @@ import {
   type CapabilityRouteFallbackDTO,
   type CreateCapabilityRouteRequest,
   type UpdateCapabilityRouteRequest,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import {
   adapterSupportsCapability,
   type ConnectionRecord,

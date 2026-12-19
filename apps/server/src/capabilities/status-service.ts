@@ -1,5 +1,5 @@
 import { query } from '../db/pool.js';
-import type { CapabilityDescriptorDTO, CapabilityKey } from '@companion/contracts';
+import type { CapabilityDescriptorDTO, CapabilityKey } from '@pilgrim/contracts';
 import { listCapabilityDescriptors } from './registry.js';
 import { adapterSupportsCapability } from '../connections/connection-service.js';
 import { listOperationDescriptors } from '../operations/operation-service.js';

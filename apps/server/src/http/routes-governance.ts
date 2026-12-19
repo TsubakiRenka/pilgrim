@@ -7,7 +7,7 @@ import {
   actionConfirmSchema,
   updateProactiveSettingsSchema,
   updateBudgetDefaultsSchema,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import {
   getProactiveSettings,
   updateProactiveSettings,

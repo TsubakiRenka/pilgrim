@@ -3,7 +3,7 @@ import { readFileSync, mkdtempSync, writeFileSync, rmSync, existsSync } from 'no
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { pluginManifestSchema, sendMessageSchema, mediaRefSchema } from '@companion/contracts';
+import { pluginManifestSchema, sendMessageSchema, mediaRefSchema } from '@pilgrim/contracts';
 import { sniffMedia, estimateWavDurationMs, MEDIA_LIMITS } from '../../src/media/media-service.js';
 import { parseMultipartSingle } from '../../src/http/multipart.js';
 import { readZipEntries, extractZipSafely } from '../../src/plugins/zip.js';

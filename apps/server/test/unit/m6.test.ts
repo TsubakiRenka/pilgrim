@@ -5,7 +5,7 @@ import {
   budgetDefaultsSchema,
   updateBudgetDefaultsSchema,
   createGoalSchema,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { setClock, resetClock, now as clockNow } from '../../src/lib/clock.js';
 import {
   isQuietHours,

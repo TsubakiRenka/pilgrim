@@ -6,7 +6,7 @@
 	email admin@example.com
 }
 
-companion.example.com {
+pilgrim.example.com {
 	encode zstd gzip
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
@@ -34,7 +34,7 @@ companion.example.com {
 }
 
 # 本地/隔离 HTTPS 测试示例（Caddy 自签内部 CA；仅测试环境）：
-# companion.localhost {
+# pilgrim.localhost {
 # 	tls internal
 # 	reverse_proxy api:3000
 # }

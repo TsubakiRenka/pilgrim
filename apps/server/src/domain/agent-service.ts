@@ -3,7 +3,7 @@ import {
   type AgentSummaryDTO,
   type CreateAgentRequest,
   type UpdateAgentRequest,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { query, withTransaction } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';

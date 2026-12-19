@@ -22,7 +22,7 @@ import { preflightCapability, completeChat } from '../capabilities/gateway.js';
 import { AppError } from '../lib/errors.js';
 import { ensureCanonicalConversation } from './chat-service.js';
 import { buildProactiveMessages } from '../llm/prompts/proactive.js';
-import type { ProactiveSettings } from '@companion/contracts';
+import type { ProactiveSettings } from '@pilgrim/contracts';
 
 export interface ProactiveOutcome {
   status: 'created' | 'skipped' | 'failed' | 'duplicate';

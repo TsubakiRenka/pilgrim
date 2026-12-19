@@ -1,4 +1,4 @@
-import type { ErrorCode } from '@companion/contracts';
+import type { ErrorCode } from '@pilgrim/contracts';
 
 const STATUS_BY_CODE: Record<ErrorCode, number> = {
   VALIDATION_ERROR: 400,

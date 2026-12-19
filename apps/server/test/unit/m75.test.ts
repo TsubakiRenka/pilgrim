@@ -10,7 +10,7 @@ import {
   createConnectionSchema,
   createOperationCapabilitySchema,
   pluginManifestSchema,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { attentionJobPayloadFromEvent } from '../../src/autonomy/autonomy-service.js';
 import {
   assertRelationshipTransition,

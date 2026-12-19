@@ -7,7 +7,7 @@ import {
   type MemoryClarity,
   type CreateMemoryCardEntryRequest,
   type UpdateMemoryCardEntryRequest,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { getPool, query, withTransaction } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { camelRow } from '../lib/mapper.js';

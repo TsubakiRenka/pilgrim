@@ -8,7 +8,7 @@ import { writeAudit } from '../lib/audit.js';
 import { evaluatePolicy, getTool, type PolicyResult } from '../policy/engine.js';
 import { assertScopeConsent } from '../privacy/consent-service.js';
 import { enqueueJob } from '../jobs/queue.js';
-import { actionProposalSchema } from '@companion/contracts';
+import { actionProposalSchema } from '@pilgrim/contracts';
 
 const ACTION_COLUMNS = `id, tenant_id, agent_id, user_id, goal_id, tool_name, arguments, args_hash,
   impact_level, rationale, evidence_refs, policy_decision_id, idempotency_key,

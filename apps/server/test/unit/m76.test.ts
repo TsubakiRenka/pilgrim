@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { pluginManifestSchema } from '@companion/contracts';
+import { pluginManifestSchema } from '@pilgrim/contracts';
 import { evaluatePolicy } from '../../src/policy/engine.js';
 import {
   redactForLog,

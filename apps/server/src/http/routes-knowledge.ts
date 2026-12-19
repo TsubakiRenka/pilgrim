@@ -4,7 +4,7 @@ import {
   knowledgeActionSchema,
   knowledgeQuerySchema,
   sourceQuerySchema,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
 import { AppError } from '../lib/errors.js';
 import { parse } from './validate.js';

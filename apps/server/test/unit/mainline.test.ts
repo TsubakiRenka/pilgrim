@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   createOperationCapabilitySchema,
   updateOperationCapabilitySchema,
-} from '@companion/contracts';
+} from '@pilgrim/contracts';
 import { isKnowledgeVisible } from '../../src/knowledge/retrieval-service.js';
 import { isExplicitLocalPrivateIp } from '../../src/lib/safe-http.js';
 import {

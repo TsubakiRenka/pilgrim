@@ -1,4 +1,10 @@
-# 陪伴型 AI 系统（companion-ai）
+# pilgrim
+
+**本包用于改名合并与开发验收，尚未完成 A1–A7 修复。** 项目和软件名称统一为小写 `pilgrim`。伙伴名称、历史状态和协议标识不会跟随产品更名。执行任务见 [Agent 指引](PILGRIM-REPAIR.md)。
+
+**旧实例升级提示**　以下快速部署步骤只适用于隔离的新实例。已有 NAS 应在原部署目录保留 `deploy/.env`、数据库、主密钥和数据目录。新安装的 Compose 默认项目名已改为 `pilgrim`。升级时用 `-p` 指定原实例的真实项目名，或在部署配置中固定原项目名。不可让两个数据库进程挂载同一个数据目录。不要在已有实例重跑初始化脚本。
+
+本次交付以指引中的验证记录为准。下方为改名前仓库中的阶段记录。
 
 可私有化部署的陪伴型 AI 后端 + 中文管理界面。所有业务数据保存在自己的 PostgreSQL（pgvector）中，模型调用、联网抓取、记忆加工与数据导出均需明确授权；模型产生的记忆/身份/世界状态变更只能以「提案/候选」形式存在，经批准后才会写入。
 
@@ -36,7 +42,7 @@ bash scripts/verify.sh   # build+test+replay+插件语法；设置 DATABASE_URL 
 
 ```bash
 # 1) 把整个项目目录放到 NAS，进入仓库根目录（能看到 deploy/ 和 scripts/）
-cd /path/to/框架开发
+cd /path/to/pilgrim
 
 # 2) 生成数据库密码与 APP_MASTER_KEY（写入 deploy/.env，权限 600）
 bash scripts/gen-secrets.sh
@@ -106,9 +112,9 @@ SOURCE_DATABASE_URL="$TEST_DB_URL" ADMIN_DATABASE_URL="$ADMIN_URL" bash scripts/
 本仓库未附带预构建镜像 tar（构建需要 Linux + Docker 环境）。在一台同架构（x86_64）且能联网构建的机器上：
 
 ```bash
-docker build -f deploy/Dockerfile -t companion-api:latest .
-docker build -f deploy/Dockerfile.caddy -t companion-caddy:latest .
-docker save companion-api:latest companion-caddy:latest | gzip > companion-images.tar.gz
+docker build -f deploy/Dockerfile -t pilgrim-api:latest .
+docker build -f deploy/Dockerfile.caddy -t pilgrim-caddy:latest .
+docker save pilgrim-api:latest pilgrim-caddy:latest | gzip > pilgrim-images.tar.gz
 ```
 
 ## 文档索引

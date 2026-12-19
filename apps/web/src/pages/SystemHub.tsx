@@ -23,7 +23,7 @@ export default function SystemHub() {
       <Card>
         <div className="text-sm font-semibold text-slate-800">关于与版本</div>
         <p className="mt-1 text-xs text-slate-600">
-          陪伴型 AI v0.3 本地实现（Phase 6 产品壳）。单用户 owner 模式；非 owner 前端隐藏写操作，后端仍强制授权与 CSRF 校验。
+          pilgrim · 本地优先的陪伴型 AI。当前功能基线为 v0.3。
         </p>
       </Card>
     </div>

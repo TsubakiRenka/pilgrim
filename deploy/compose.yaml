@@ -1,4 +1,6 @@
-name: companion-ai
+# New installs use pilgrim. Existing installs must keep their original Compose project
+# (-p ORIGINAL_NAME), deploy directory, .env and data mounts. See README before upgrading.
+name: pilgrim
 
 services:
   db:

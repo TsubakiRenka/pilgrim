@@ -1,4 +1,4 @@
-import { knowledgeTypes, evidenceRoles } from '@companion/contracts';
+import { knowledgeTypes, evidenceRoles } from '@pilgrim/contracts';
 import { hashExcerpt, parseJsonLoose } from './validation.js';
 
 export interface ExtractedCandidate {
