@@ -28,7 +28,8 @@ jobs:
           node --check scripts/run-integration.mjs
 
   integration:
-    runs-on: ubuntu-latest
+    # 固定 24.04：默认仓库提供 postgresql-client-16，保证与 pgvector/pgvector:pg16 服务端匹配。
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     needs: build-test
     services:
@@ -55,6 +56,20 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci --no-audit --no-fund
+      - name: Use PostgreSQL 16 client tools
+        run: |
+          if [ ! -x /usr/lib/postgresql/16/bin/pg_dump ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client-16
+          fi
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+      - name: Verify PostgreSQL 16 client tools
+        run: |
+          pg_dump --version
+          pg_restore --version
+          psql --version
+          pg_dump --version | grep -Eq ' 16\.'
+          pg_restore --version | grep -Eq ' 16\.'
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
       # 在真实 pgvector:pg16 服务上跑：build/test/replay → 迁移 + 0024–0029 集成断言 → 备份/恢复隔离库演练
