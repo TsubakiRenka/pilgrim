@@ -307,6 +307,19 @@ async function main() {
   const exec2 = await apiCall('POST', `/actions/${actionId}/execute`, {}, { 'Idempotency-Key': idemKey });
   assert(exec2.ok && exec2.data?.idempotentReplay === true, `幂等重放未返回 idempotentReplay=true：${JSON.stringify(exec2.data)}`);
   assert(exec2.data?.result?.id === result1.id, '幂等重放返回了不同的结果 id');
+  {
+    const { default: pg } = await import('pg');
+    const c = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await c.connect();
+    try {
+      const resultCount = (await c.query(`SELECT count(*)::int AS n FROM action_results WHERE action_request_id=$1`, [actionId])).rows[0].n;
+      const doneCount = (await c.query(`SELECT count(*)::int AS n FROM events WHERE aggregate_id=$1 AND event_type IN ('action.succeeded','action.failed')`, [actionId])).rows[0].n;
+      assert(resultCount === 1, `A7：同键重放导致工具重复执行，action_results=${resultCount}`);
+      assert(doneCount === 1, `A7：同键重放重复写终态事件，doneEvents=${doneCount}`);
+    } finally {
+      await c.end();
+    }
+  }
 
   // 同键不同动作：409 IDEMPOTENCY_CONFLICT
   const prop2Res = await apiCall('POST', '/actions/proposals', {
@@ -1999,6 +2012,213 @@ async function main() {
       await migClient.query(`DELETE FROM media_objects WHERE id=$1`, [mediaFixtureId]).catch(() => undefined);
       await poolMod.closePool().catch(() => undefined);
       await migClient.end();
+    }
+  }
+
+  // ---------- 5.11) A1–A7 定向集成断言（隔离租户，真实 PostgreSQL） ----------
+  {
+    const pgMod = await import('pg');
+    const PgClient = pgMod.Client ?? pgMod.default?.Client;
+    const db = new PgClient({ connectionString: process.env.DATABASE_URL });
+    await db.connect();
+    process.env.APP_MASTER_KEY = process.env.APP_MASTER_KEY || sharedEnv.APP_MASTER_KEY;
+    process.env.NODE_ENV = process.env.NODE_ENV || 'test';
+    const load = (rel) => import(pathToFileURL(join(root, 'apps/server/dist', `${rel}.js`)).href);
+    const poolMod = await load('db/pool');
+    const propMod = await load('domain/proposal-service');
+    const chatMod = await load('domain/chat-service');
+    const builderMod = await load('context/builder');
+    const fbMod = await load('domain/message-feedback-service');
+    const autoMod = await load('autonomy/autonomy-service');
+    const retrMod = await load('knowledge/retrieval-service');
+    const relMod = await load('domain/goal-relationship-service');
+    const memMod = await load('domain/memory-service');
+    const t = randomUUID();
+    const u = randomUUID();
+    const a = randomUUID();
+    const g = randomUUID();
+    const args = [t, a, u];
+    try {
+      await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'A1-A7 定向集成')`, [t]);
+      await db.query(`INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!repair-test','owner')`, [u, t, `repair_${u.slice(0, 8)}`]);
+      await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'青禾')`, [a, t]);
+      await db.query(`INSERT INTO relationship_states(id, tenant_id, agent_id, user_id) VALUES ($1,$2,$3,$4)`, [randomUUID(), ...args]);
+      await db.query(`INSERT INTO goals(id, tenant_id, agent_id, user_id, origin, title) VALUES ($1,$2,$3,$4,'user_request','A1-A7 目标')`, [g, ...args]);
+      await builderMod.ensureIdentity(t, a);
+      const conv = await chatMod.ensureCanonicalConversation(...args);
+      const ctx = { tenantId: t, agentId: a, userId: u, conversationId: conv.id };
+
+      // A1：批准六类提案之一 identity，验证 target/version/result_ref/事件/审计；重复点击冲突；拒绝/回滚边界。
+      const identP = await propMod.createProposal(...args, {
+        targetType: 'identity',
+        operation: 'modify',
+        proposedPatch: { background: 'A1 集成摄影笔记' },
+        evidenceRefs: ['integration:a1'],
+      });
+      const identApplied = await propMod.approveProposal(...args, identP.id);
+      assert(identApplied.state === 'applied' && identApplied.resultRef, `A1：identity 提案未生效：${JSON.stringify(identApplied)}`);
+      const identRow = (await db.query(`SELECT state, result_ref FROM reflection_proposals WHERE id=$1`, [identP.id])).rows[0];
+      assert(identRow?.state === 'applied' && identRow?.result_ref === identApplied.resultRef, `A1：审批结果未在同一事务落库：${JSON.stringify(identRow)}`);
+      const identSnap = (await db.query(
+        `SELECT version FROM identity_snapshots WHERE tenant_id=$1 AND agent_id=$2 AND background=$3`,
+        [t, a, 'A1 集成摄影笔记'],
+      )).rows[0];
+      assert(identSnap?.version === 2, `A1：identity 版本未递增：${JSON.stringify(identSnap)}`);
+      const identEv = (await db.query(
+        `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='reflection.approved'`,
+        [t, identP.id],
+      )).rows[0].n;
+      const identAudit = (await db.query(
+        `SELECT count(*)::int AS n FROM audit_records WHERE tenant_id=$1 AND target_id=$2 AND action='proposal.approve'`,
+        [t, identP.id],
+      )).rows[0].n;
+      assert(identEv === 1 && identAudit === 1, `A1：审批事件/审计次数异常 events=${identEv} audit=${identAudit}`);
+      let dupConflict = false;
+      try {
+        await propMod.approveProposal(...args, identP.id);
+      } catch (err) {
+        dupConflict = err?.code === 'VERSION_CONFLICT';
+      }
+      assert(dupConflict, 'A1：重复点击批准必须返回 VERSION_CONFLICT');
+
+      // A1 拒绝只改提案状态，不写目标；A1 应用失败完整回滚（提案保持 proposed，无部分 world_state）。
+      const rejectP = await propMod.createProposal(...args, {
+        targetType: 'memory',
+        operation: 'add',
+        proposedPatch: { content: '不应被拒绝写入的记忆', memoryType: 'preference' },
+        evidenceRefs: ['integration:a1-reject'],
+      });
+      const rejected = await propMod.rejectProposal(...args, rejectP.id, '集成拒绝');
+      assert(rejected.state === 'rejected', `A1：拒绝后状态应为 rejected：${JSON.stringify(rejected)}`);
+      const rejectedMem = (await db.query(`SELECT count(*)::int AS n FROM memory_records WHERE tenant_id=$1 AND content=$2`, [t, '不应被拒绝写入的记忆'])).rows[0].n;
+      assert(rejectedMem === 0, 'A1：被拒绝提案不应写入目标记录');
+      const staleP = await propMod.createProposal(...args, {
+        targetType: 'world_state',
+        operation: 'add',
+        proposedPatch: { facts: ['版本冲突不应写入'] },
+        expectedTargetVersion: 99,
+        evidenceRefs: ['integration:a1-stale'],
+      });
+      let staleConflict = false;
+      try {
+        await propMod.approveProposal(...args, staleP.id);
+      } catch (err) {
+        staleConflict = err?.code === 'VERSION_CONFLICT';
+      }
+      assert(staleConflict, 'A1：适用版本冲突必须失败');
+      const staleAfter = (await db.query(`SELECT state FROM reflection_proposals WHERE id=$1`, [staleP.id])).rows[0];
+      const badWorld = (await db.query(`SELECT count(*)::int AS n FROM world_states WHERE tenant_id=$1 AND agent_id=$2 AND facts @> '["版本冲突不应写入"]'::jsonb`, [t, a])).rows[0].n;
+      assert(staleAfter?.state === 'proposed' && badWorld === 0, `A1：应用失败未完整回滚 proposal=${staleAfter?.state} world=${badWorld}`);
+
+      // A2：直接暂停关系写入 status 列；旧版本冲突；恢复后关系版本递增且非集中补发（基础迁移状态机）。
+      const relV1 = (await db.query(`SELECT version FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, args)).rows[0].version;
+      await relMod.transitionRelationship(...args, 'paused_by_user', relV1);
+      const paused = (await db.query(`SELECT status, version FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, args)).rows[0];
+      assert(paused.status === 'paused_by_user' && paused.version === relV1 + 1, `A2：暂停关系应为 paused_by_user：${JSON.stringify(paused)}`);
+      let relStale = false;
+      try {
+        await relMod.transitionRelationship(...args, 'active', relV1);
+      } catch (err) {
+        relStale = err?.code === 'VERSION_CONFLICT';
+      }
+      assert(relStale, 'A2：旧版本关系迁移必须失败');
+      await relMod.transitionRelationship(...args, 'active', paused.version);
+      assert((await db.query(`SELECT status FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, args)).rows[0].status === 'active', 'A2：恢复关系失败');
+
+      // A4：无备注点踩生成候选且不得含“表示认可”；重复消费只生成一条候选。
+      const replyId = randomUUID();
+      await db.query(`INSERT INTO messages(id, tenant_id, conversation_id, role, content, reply_to_message_id)
+                      VALUES ($1,$2,$3,'assistant','合成回复',$4)`, [replyId, t, conv.id, randomUUID()]).catch(async () => {
+        await db.query(`INSERT INTO messages(id, tenant_id, conversation_id, role, content) VALUES ($1,$2,$3,'assistant','合成回复')`, [replyId, t, conv.id]);
+      });
+      const fb = await fbMod.submitMessageFeedback(t, { userId: u, agentId: a }, replyId, { signal: 'negative' });
+      const appliedFb = await fbMod.applyMessageFeedback(t, fb.id, a, u);
+      const dupFb = await fbMod.applyMessageFeedback(t, fb.id, a, u);
+      assert(appliedFb.applied === true && dupFb.duplicate === true, `A4：重复消费应幂等：${JSON.stringify({ appliedFb, dupFb })}`);
+      const fbRows = (await db.query(`SELECT id, content, status FROM memory_records WHERE tenant_id=$1 AND source_refs @> $2::jsonb`, [t, JSON.stringify([`message_feedback:${fb.id}`])])).rows;
+      assert(fbRows.length === 1 && !fbRows[0].content.includes('表示认可'), `A4：负反馈候选内容/数量异常：${JSON.stringify(fbRows)}`);
+
+      // A5：A 先入库、B 后入库，按 A 的触发 ID 构建时必须回答 A、历史不含 B；附件从触发消息 meta 重建；重投复用回复。
+      const msgA = (await chatMod.addUserMessage(...args, conv.id, { content: 'A 先入库：我最近在练习拍夜景' })).message.id;
+      const msgB = (await chatMod.addUserMessage(...args, conv.id, { content: 'B 后入库：明天再谈镜头' })).message.id;
+      const obsId = randomUUID();
+      const mediaId = randomUUID();
+      await db.query(`UPDATE messages SET meta = $3::jsonb WHERE id=$1 AND tenant_id=$2`, [msgA, t, JSON.stringify({ mediaIds: [mediaId], observationRefs: [{ id: obsId, mediaId }] })]);
+      await db.query(
+        `INSERT INTO observations(id, tenant_id, agent_id, user_id, session_id, modality, observation_type, content,
+           provenance_type, observed_at, source_ref, visibility_scope, owner_user_id)
+         VALUES ($1,$2,$3,$4,$5,'image','caption',$6::jsonb,'inference',now(),'fixture-obs','private',$4)`,
+        [obsId, t, a, u, conv.id, JSON.stringify({ text: '图片里是一台蓝色背带的相机', mediaId })],
+      );
+      const builtA = await builderMod.buildConversationContext({ ...ctx, triggerMessageId: msgA });
+      const lastA = builtA.messages.at(-1)?.content ?? '';
+      assert(lastA.includes(msgA) && lastA.includes('A 先入库') && !lastA.includes('B 后入库'), `A5：按触发 ID 构建取错当前输入：${lastA.slice(0, 200)}`);
+      assert(!builtA.messages.some((m) => m.content.includes('B 后入库')), 'A5：历史窗口越过触发轮，带入了 B');
+      const builtAText = JSON.stringify(builtA.messages);
+      assert(builtAText.includes(`observation:${obsId}`) && builtAText.includes(`media:${mediaId}`) && builtAText.includes('蓝色背带的相机'), `A5：触发消息附件未进入模型输入：${builtAText.slice(-300)}`);
+      assert((await chatMod.getMessageForContext(t, a, u, conv.id, msgA, { scope: 'group', groupId: 'other' })) === null, 'A5：群聊上下文不应读取私聊触发消息');
+      const rec1 = await chatMod.recordAssistantMessage({
+        tenantId: t, agentId: a, userId: u, conversationId: conv.id, replyToMessageId: msgA,
+        content: '对 A 的回复', contextPackageId: null, provider: 'fake', model: 'fake',
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, estimated: false }, finishReason: 'stop',
+      });
+      const rec2 = await chatMod.recordAssistantMessage({
+        tenantId: t, agentId: a, userId: u, conversationId: conv.id, replyToMessageId: msgA,
+        content: '重投不应覆盖', contextPackageId: null, provider: 'fake', model: 'fake',
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, estimated: false }, finishReason: 'stop',
+      });
+      assert(rec1.duplicate === false && rec2.duplicate === true && rec2.id === rec1.id, `A5：重投应复用同一回复：${JSON.stringify({ rec1, rec2 })}`);
+      const replyRow = (await db.query(`SELECT reply_to_message_id, content, visibility_scope FROM messages WHERE id=$1`, [rec1.id])).rows[0];
+      assert(replyRow?.reply_to_message_id === msgA && replyRow?.content === '对 A 的回复' && replyRow?.visibility_scope === 'private', `A5：回复对象/可见域错误：${JSON.stringify(replyRow)}`);
+
+      // A3：两条自动世界提案在审批前生成，依次批准后两条事实都在；重复提交不重复生成；拒绝只改候选状态。
+      await db.query(`UPDATE messages SET content=$3 WHERE id=$1 AND tenant_id=$2`, [msgA, t, '我喜欢胶片相机']);
+      const extract1 = await autoMod.runWorldExtractJob({ ...ctx, messageId: msgA });
+      const msgC = (await chatMod.addUserMessage(...args, conv.id, { content: '我最近在练习拍夜景' })).message.id;
+      const extract2 = await autoMod.runWorldExtractJob({ ...ctx, messageId: msgC });
+      const repeat = await autoMod.runWorldExtractJob({ ...ctx, messageId: msgA });
+      assert(extract1.inserted === 1 && extract2.inserted === 1 && repeat.inserted === 0, `A3：抽取/去重结果异常：${JSON.stringify({ extract1, extract2, repeat })}`);
+      const autoProps = (await db.query(
+        `SELECT id, proposed_patch FROM reflection_proposals
+         WHERE tenant_id=$1 AND target_type='world_state' AND state='proposed'
+           AND proposed_patch->>'mode'='single_entry'
+         ORDER BY created_at`,
+        [t],
+      )).rows;
+      assert(autoProps.length === 2, `A3：应生成两条待审世界提案，实际 ${autoProps.length}`);
+      assert(autoProps.every((p) => p.proposed_patch?.entryId && p.proposed_patch?.statement && Array.isArray(p.proposed_patch?.sourceRefs) && 'expectedVersion' in p.proposed_patch), `A3：提案缺少 entryId/statement/sourceRefs/expectedVersion：${JSON.stringify(autoProps.map((p) => Object.keys(p.proposed_patch)))}`);
+      for (const prop of autoProps) await propMod.approveProposal(...args, prop.id);
+      const wState = (await db.query(`SELECT facts FROM world_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, args)).rows[0];
+      assert(Array.isArray(wState?.facts) && wState.facts.includes('我喜欢胶片相机') && wState.facts.includes('我最近在练习拍夜景'), `A3：两条事实未同时保留：${JSON.stringify(wState?.facts)}`);
+      const msgD = (await chatMod.addUserMessage(...args, conv.id, { content: '我讨厌下雨天' })).message.id;
+      const extract3 = await autoMod.runWorldExtractJob({ ...ctx, messageId: msgD });
+      assert(extract3.inserted === 1, `A3：拒绝场景抽取失败：${JSON.stringify(extract3)}`);
+      const pD = (await db.query(`SELECT id, proposed_patch FROM reflection_proposals WHERE tenant_id=$1 AND evidence_refs @> $2::jsonb`, [t, JSON.stringify([`message:${msgD}`])])).rows[0];
+      await propMod.rejectProposal(...args, pD.id, 'A3 集成拒绝');
+      const entryD = (await db.query(`SELECT status FROM world_entries WHERE id=$1`, [pD.proposed_patch.entryId])).rows[0];
+      const factsAfterReject = (await db.query(`SELECT facts FROM world_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, args)).rows[0].facts;
+      assert(entryD?.status === 'dismissed' && !factsAfterReject.includes('我讨厌下雨天'), `A3：拒绝应只更新候选状态：${JSON.stringify({ entryD, factsAfterReject })}`);
+
+      // A6：低权重同名记忆不被前 16 条高权重挤出；知识检索先过相关性门槛再做可信度重排。
+      for (let i = 0; i < 16; i += 1) {
+        await memMod.createUserMemory(...args, { content: `色卡样本 ${i}`, memoryType: 'episodic', confidence: 1, importance: 0.9 });
+      }
+      const targetMem = await memMod.createUserMemory(...args, { content: '蓝色背带的相机', memoryType: 'episodic', confidence: 1, importance: 0.1 });
+      const triggerMem = (await chatMod.addUserMessage(...args, conv.id, { content: '蓝色背带的相机' })).message.id;
+      const builtMem = await builderMod.buildConversationContext({ ...ctx, triggerMessageId: triggerMem });
+      assert(builtMem.selectedMemoryRefs.includes(targetMem.id), 'A6：第 17 条低权重主题记忆未入选');
+      const kId = randomUUID();
+      const srcId = randomUUID();
+      await db.query(`INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, title) VALUES ($1,$2,$3,$4,'user','document','示例手册')`, [srcId, ...args]);
+      await db.query(`INSERT INTO knowledge_items(id, tenant_id, agent_id, owner_user_id, knowledge_type, statement, epistemic_status) VALUES ($1,$2,$3,$4,'concept','aperture influences exposure','supported')`, [kId, ...args]);
+      await db.query(`INSERT INTO knowledge_evidence(id, tenant_id, knowledge_item_id, external_source_id, evidence_role, excerpt_hash) VALUES ($1,$2,$3,$4,'supports','integration-aperture')`, [randomUUID(), t, kId, srcId]);
+      const hitsAperture = await retrMod.retrieveKnowledge({ ...ctx, taskType: 'conversation', query: 'aperture' });
+      const hitsNothing = await retrMod.retrieveKnowledge({ ...ctx, taskType: 'conversation', query: 'volcanology' });
+      assert(hitsAperture.items[0]?.id === kId, `A6：aperture 应命中光圈资料：${JSON.stringify(hitsAperture.items)}`);
+      assert(hitsNothing.items.length === 0, `A6：volcanology 不应命中光圈资料：${JSON.stringify(hitsNothing.items)}`);
+    } finally {
+      await poolMod.closePool().catch(() => undefined);
+      await db.end();
     }
   }
 

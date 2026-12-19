@@ -63,3 +63,45 @@ jobs:
         env:
           RUN_BROWSER_E2E: '1'
         run: VERIFY_SKIP_BUILD_TEST=0 bash scripts/verify.sh
+
+  pilgrim-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: build-test
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: pilgrim
+          POSTGRES_PASSWORD: pilgrim_test
+          POSTGRES_DB: pilgrim_review_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pilgrim -d pilgrim_review_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://pilgrim:pilgrim_test@localhost:5432/pilgrim_review_ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build before regression (no skipped compile)
+        run: npm run build
+      - name: Targeted PostgreSQL regression (A1-A7)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/pilgrim-regression.mjs 2>&1 | tee pilgrim-regression.log
+      - name: Upload regression log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pilgrim-regression-log
+          path: pilgrim-regression.log
+          if-no-files-found: error
