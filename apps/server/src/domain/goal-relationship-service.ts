@@ -440,8 +440,8 @@ export async function transitionRelationshipInTx(
   client: pg.PoolClient,
   p: RelationshipTransitionParams,
 ): Promise<Record<string, unknown>> {
-  const cur = await client.query<{ state: string; version: number }>(
-    `SELECT state, version FROM relationship_states
+  const cur = await client.query<{ status: string; version: number }>(
+    `SELECT status, version FROM relationship_states
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 FOR UPDATE`,
     [p.tenantId, p.agentId, p.userId],
   );
@@ -451,8 +451,9 @@ export async function transitionRelationshipInTx(
       currentVersion: cur.rows[0].version,
     });
   }
-  if (!(REL_TRANSITIONS[cur.rows[0].state] ?? []).includes(p.toState)) {
-    throw AppError.validation(`关系不能从 ${cur.rows[0].state} 迁移到 ${p.toState}`);
+  const fromStatus = cur.rows[0].status;
+  if (!(REL_TRANSITIONS[fromStatus] ?? []).includes(p.toState)) {
+    throw AppError.validation(`关系不能从 ${fromStatus} 迁移到 ${p.toState}`);
   }
   const res = await client.query(
     `UPDATE relationship_states SET status=$4, version=version+1,
@@ -473,7 +474,7 @@ export async function transitionRelationshipInTx(
     aggregateType: 'relationship',
     aggregateId: res.rows[0]!.id as string,
     aggregateVersion: p.expectedVersion + 1,
-    payload: { fromState: cur.rows[0].state, toState: p.toState },
+    payload: { fromStatus, toStatus: p.toState },
   });
   await writeAudit(client, {
     tenantId: p.tenantId,
@@ -483,7 +484,7 @@ export async function transitionRelationshipInTx(
     targetType: 'relationship',
     targetId: res.rows[0]!.id as string,
     outcome: 'success',
-    metadata: { fromState: cur.rows[0].state, toState: p.toState },
+    metadata: { fromStatus, toStatus: p.toState },
     correlationId: p.correlationId ?? null,
   });
   return camelRow(res.rows[0] as Record<string, unknown>);
