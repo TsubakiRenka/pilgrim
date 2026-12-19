@@ -771,13 +771,15 @@ export async function executeAction(
     if (!action) throw AppError.notFound('动作不存在');
     if (action.agent_id !== agentId) throw new AppError('FORBIDDEN', '动作不属于当前 Agent');
 
-    if (action.state === 'succeeded') {
+    // A7：成功、失败与只读超时都是已落库的终态；同一主体/动作/请求哈希（同键）重放时
+    // 优先返回已保存的结果，绝不再次调用工具。结果未知仍走下方人工对账分支。
+    if (['succeeded', 'failed', 'timed_out'].includes(action.state)) {
       const prior = await client.query<Record<string, unknown>>(
         `SELECT ${RESULT_COLUMNS} FROM action_results
          WHERE action_request_id=$1 AND tenant_id=$2 ORDER BY created_at DESC LIMIT 1`,
         [actionId, tenantId],
       );
-      const payload = {
+      const savedPayload = {
         idempotentReplay: true,
         result: prior.rows[0] ? camelRow(prior.rows[0]) : null,
         request: camelRow({ ...action }),
@@ -789,22 +791,29 @@ export async function executeAction(
           [tenantId, actor.userId, idemKey],
         );
         if (existing.rows[0]) {
-          if (existing.rows[0].request_hash !== requestHash) {
+          if (existing.rows[0].request_hash !== requestHash || existing.rows[0].action_request_id !== actionId) {
             throw AppError.conflict('IDEMPOTENCY_CONFLICT', '同一 Idempotency-Key 被用于不同的请求');
           }
-          return {
-            kind: 'replay' as const,
-            payload: { ...(existing.rows[0].response ?? payload), idempotentReplay: true },
-          };
+          const stored = existing.rows[0].response;
+          const payload = stored ? { ...stored, idempotentReplay: true } : savedPayload;
+          if (!stored) {
+            await client.query(
+              `UPDATE action_idempotency_keys SET response=$4
+               WHERE tenant_id=$1 AND user_id=$2 AND idempotency_key=$3`,
+              [tenantId, actor.userId, idemKey, JSON.stringify(savedPayload)],
+            );
+          }
+          return { kind: 'replay' as const, payload };
         }
+        // 该终态动作首次遇到此执行键：补记幂等行并保存同一终态响应（不重新执行工具）。
         await insertIdem(client);
         await client.query(
           `UPDATE action_idempotency_keys SET response=$4
            WHERE tenant_id=$1 AND user_id=$2 AND idempotency_key=$3`,
-          [tenantId, actor.userId, idemKey, JSON.stringify(payload)],
+          [tenantId, actor.userId, idemKey, JSON.stringify(savedPayload)],
         );
       }
-      return { kind: 'replay' as const, payload };
+      return { kind: 'replay' as const, payload: savedPayload };
     }
     if (action.state === 'unknown_external_outcome') {
       throw new AppError('EXPIRED', '该动作结果未知，需人工对账，不能自动重试');
