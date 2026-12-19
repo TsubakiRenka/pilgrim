@@ -21,6 +21,9 @@ node --check plugins/experimental/qq-onebot/dist/index.js
 node --check plugins/experimental/qq-onebot/lib.js
 node --check plugins/first-party/web-expression/dist/index.js
 node --check plugins/first-party/fake-device/dist/index.js
+node --check plugins/first-party/vision-analyze/dist/index.js
+node --check plugins/first-party/audio-transcribe/dist/index.js
+node --check plugins/first-party/voice-output/dist/index.js
 
 if [[ -n "${DATABASE_URL:-}" ]]; then
   echo "==> npm run test:integration（目标库：已设置 DATABASE_URL，请确保是隔离测试库）"

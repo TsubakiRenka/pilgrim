@@ -1,6 +1,8 @@
 # 依赖与构建产物
 node_modules/
 dist/
+!plugins/first-party/*/dist/
+!plugins/first-party/*/dist/index.js
 coverage/
 *.tsbuildinfo
 
