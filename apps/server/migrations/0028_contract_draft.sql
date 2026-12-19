@@ -1,0 +1,76 @@
+-- ============================================================================
+-- v0.3 Phase 7 契约迁移【仅草稿 · 绝不执行】
+-- 文件：0028_contract_draft.sql
+-- 状态：DRAFT / NOT FOR EXECUTION
+--
+-- 说明：
+--   1) 本轮只完成 Expand → Backfill → Dual-write → Verify 的前四步代码与
+--      (待隔离库执行的) 迁移工具；本文件仅记录未来可能执行的 Contract 步骤，
+--      供 lead 在确认生产数据已完成双写、验证与备份后再人工评审。
+--   2) 本文件全部内容均以 SQL 注释形式保存；即使被迁移执行器扫描到也不会执行
+--      任何 DDL/DML。禁止把本文件加入自动迁移执行列表；不得修改为可执行文件，
+--      除非 lead 明确批准新编号迁移并完成备份/演练。
+--   3) 执行前置门禁（建议在隔离库 companion_test 验证全部为 0/通过）：
+--      a. scripts/verify-data-migrations.sql 全部断言计数为 0 且数据迁移台账
+--         v03-provenance-backfill-v1 / v03-visibility-backfill-v1 /
+--         v03-goal-fields-backfill-v1 状态为 completed、data_migration_items 无 pending/failed；
+--      b. 新写入路径双写验证：observations/memory_records 的 provenance_source /
+--         provenance_processing / epistemic_status 均非空；messages.owner_user_id 与
+--         conversations.user_id 一致；visibility_scope 合法；goals 三个新字段非空；
+--      c. 所有旧代码读取路径（chat/cognition/context/deletion/export/knowledge）
+--         已切换为读取新列；旧列仅保留审计/兼容，无查询依赖；
+--      d. 已做完整备份（scripts/backup.sh）并在隔离库完成恢复演练（scripts/restore-drill.sh）；
+--      e. 若有外部同步/导出消费者仍读取 legacy 列，必须先完成消费者迁移。
+--
+-- 候选 Contract 变更（全部注释，未执行；按风险从低到高）：
+--
+-- 1) 移除仅用于兼容回填的触发器（确认 0018–0020 双写应用代码已覆盖所有写入路径）：
+--    DROP TRIGGER IF EXISTS v03_fill_provenance_axes_trg ON observations;
+--    DROP TRIGGER IF EXISTS v03_fill_provenance_axes_trg ON memory_records;
+--    DROP FUNCTION IF EXISTS v03_fill_provenance_axes();
+--    DROP TRIGGER IF EXISTS v03_fill_message_owner_trg ON messages;
+--    DROP FUNCTION IF EXISTS v03_fill_message_owner();
+--    DROP TRIGGER IF EXISTS v03_fill_goal_fields_trg ON goals;
+--    DROP FUNCTION IF EXISTS v03_fill_goal_fields();
+--
+-- 2) 收紧新列约束（仅在回填 + 双写验证通过后；NOT VALID 方案需 lead 确认）：
+--    ALTER TABLE observations
+--      ALTER COLUMN provenance_source SET NOT NULL,
+--      ALTER COLUMN provenance_processing SET NOT NULL,
+--      ALTER COLUMN epistemic_status SET NOT NULL;
+--    ALTER TABLE memory_records
+--      ALTER COLUMN provenance_source SET NOT NULL,
+--      ALTER COLUMN provenance_processing SET NOT NULL,
+--      ALTER COLUMN epistemic_status SET NOT NULL;
+--    ALTER TABLE messages
+--      ALTER COLUMN visibility_scope SET NOT NULL,
+--      ALTER COLUMN owner_user_id SET NOT NULL; -- 需先确认无系统/匿名消息
+--    ALTER TABLE goals
+--      ALTER COLUMN motivation SET NOT NULL,
+--      ALTER COLUMN initiated_by SET NOT NULL;
+--
+-- 3) 删除旧 provenance_type 兼容列（D-08：本轮保留；未来仅在确认无任何读取方后）：
+--    -- 注意：先确认 knowledge/source/chat/cognition/export/deletion 与新迁移脚本
+--    -- 均不再引用旧列；并保留至少一次完整备份窗口。
+--    ALTER TABLE observations DROP COLUMN IF EXISTS provenance_type;
+--    ALTER TABLE memory_records DROP COLUMN IF EXISTS provenance_type;
+--    -- 保留旧 privacy_scope（D-06：consent/privacy 路由仍使用，不得删除）。
+--
+-- 4) 删除 memory semantic 重分类的临时审计列（如 0018/0023 曾增加）——无则跳过：
+--    -- 当前仓库未新增此类临时列；如未来添加，先列出引用方再决定。
+--
+-- 5) 知识表 MVP 禁用 validated：保留枚举值，不建议删 CHECK 枚举（D-11）。
+--
+-- 6) 不在本草案范围：
+--    - 不删除 messages.visibility_scope/owner_user_id 等 D-03 新列；
+--    - 不删除 privacy_scope/consent/Policy 字段（D-06 更严格约束仍保留）；
+--    - 不更改 knowledge_items / external_sources 表结构；
+--    - 不做数据删除或引用重写。
+--
+-- 回滚思路（若未来 lead 批准执行 Contract 后发现异常）：
+--   - 用执行前备份做完整恢复（pg_restore）；或
+--   - 预置 Expand 反向脚本：重新 ADD COLUMN IF EXISTS provenance_type 并重建 0018 触发器，
+--     从 provenance_source/epistemic_status 反推旧值（仅在备份不可用时最后手段，需 lead 批准）。
+--   - 推荐回滚策略：镜像 tag 回退到上一个已验证版本 + 数据库从备份恢复（迁移向后不兼容，
+--     因此生产执行前必须先备份并做恢复演练）。
+-- ============================================================================

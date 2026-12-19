@@ -1,21 +1,34 @@
 # 陪伴型 AI 系统（companion-ai）
 
-可私有化部署的陪伴型 AI 后端 + 中文管理界面。所有业务数据保存在你自己的 PostgreSQL 中，模型调用、联网抓取、记忆加工与数据导出均需明确授权；模型产生的记忆/身份变更只能以「提案」形式存在，经你批准后才会写入。
+可私有化部署的陪伴型 AI 后端 + 中文管理界面。所有业务数据保存在自己的 PostgreSQL（pgvector）中，模型调用、联网抓取、记忆加工与数据导出均需明确授权；模型产生的记忆/身份/世界状态变更只能以「提案/候选」形式存在，经批准后才会写入。
 
-本仓库当前实现到开发文档定义的 **M0–M6**：
+> **当前交付状态（2026-12-19）**：v0.3 Phase 1–6 已实现并本地构建/单测/逻辑回放通过；Phase 7 文档与 `0028_contract_draft.sql` 仅草稿（绝不执行），**等待 lead 复核，不代表全系统完成/发布门通过**。真实 PostgreSQL 迁移与集成、备份恢复演练、浏览器 E2E 未执行，详见 `docs/progress/V03_FINAL_REPORT.md`。
 
-- **M0** 可部署骨架、所有者初始化/登录、会话与 CSRF、首个中文 UI。
-- **M1** 事件与 Outbox、幂等 Job 队列、Worker、租约/退避/死信、调度锁。
-- **M2** 对话切片、上下文构建、SSE 流式回复、用量记录、记忆抽取入队。
-- **M3** 身份/记忆/目标/兴趣/关系的状态机与版本乐观锁、反思提案审批。
-- **M4** 策略引擎、行动网关（提案→确认→执行→审计）、SSRF 防护的只读网页工具。
-- **M5** 同意管理、数据导出、删除传播、运维看板、任务/死信/审计/用量查询、完整管理 UI。
-- **M5.6** 动作结果反馈记忆与反思提案闭环。
-- **M6** 受控自主性：可注入时钟与租户调度扫描（`GET /api/ops/scheduler`）、主动行为/默认预算设置、Goal 资源预算与超限阻断、到期兴趣复审（生成 `proposed` 目标提案）、目标规划（生成 Action 提案，不自动确认/执行）、主动消息（门控/幂等/审计事件/前端红点与「主动关心」徽标）。
+## 当前功能覆盖
 
-> 未包含 M7–M8（备份恢复演练、RLS/加固等），也未包含可选的 M7 多端能力。
+- **M0–M8 基线**：可部署骨架、认证/会话/CSRF、事件/Outbox/Jobs/Worker、单伙伴单对话与 SSE、身份/记忆/目标/兴趣/关系状态机与提案审批、Policy Engine + Action Gateway、同意/导出/删除传播、受控自主性（M6）、连接中心/能力路由、M7.1 规则修订、插件宿主/媒体/第一方多模态、M8 伙伴系统与人格卡/记忆卡版本。
+- **v0.3 Phase 1**：能力矩阵单一来源、`policy/safe-http`（SSRF/DNS/重定向/大小/超时）、`0016_usage_cost` 成本与预算 fail-closed、插件 manifest v0 严格化。
+- **v0.3 Phase 2**：`0017`–`0020` 兼容迁移与触发器双写（两轴 provenance、消息/观察/记忆可见域、goal 扩展 `ended_by_system`）、`scripts/data-migrate.mjs` 台账工具与 `scripts/verify-data-migrations.sql`。
+- **v0.3 Phase 3**：`0021` 媒体对象库、`0022` 插件安装/实例/绑定与宿主沙箱/zip 安全解析、vision/ASR/TTS/语音输出第一方插件与插件管理页。
+- **v0.3 Phase 4（Knowledge Engine）**：`0023` 知识引擎五表、网页只读/文件采集（TXT/MD/PDF/DOCX）、证据验证/独立性/冲突规则（`validated` 保留但 MVP 禁用）、混合检索与降级、Context Builder 知识区预算与标注、删除/导出扩展、知识页面。见 `docs/architecture/v03-knowledge-engine.md`。
+- **v0.3 Phase 5**：`0024` 动态操作能力 `op.*` + `http_operation` + `platform_credential`（R0/R1 可经网关直调，R2+ 默认策略拒绝，尚未接动态 ActionGateway 确认执行）；`0025` 渠道与 QQ OneBot v11 第一方插件（反向 WS、canonical 单对话、可见域隔离、幂等投递回执、unknown 不盲重试）；`0026` 事件驱动注意力（event_depth≤4/冷却/小时上限/预算/关系门禁，仅生成待审批提案）、世界模型候选、消息级反馈（confidence 0.35、脱敏、不写知识）、关系不变量、`web.fetch_readonly` 只读来源闭环；运营能力/渠道/反馈 UI。见 `docs/progress/V03_AUTONOMY.md`。
+- **v0.3 Phase 6**：`0027_ops_vision.sql`（观察注意力字段/运维索引/`retention_runs` 回执/导出过期列）；Retention Worker 12 类规则（dry-run/apply/回执/审计）与删除对账只读接口；备份/恢复/恢复演练脚本（`scripts/backup.sh`、`restore.sh`、`restore-drill.sh`）；结构化日志脱敏；健康面板与保留期面板；`.github/workflows/ci.yml` + `scripts/verify.sh`；D-19 导航与 `/growth`、`/system`、`/capabilities` 页面；PWA manifest + shell-only service worker；感知注意力规则评估、`world_state` 提案、自主只读探索（目标 URL → 经 ActionGateway 的 R0 `web.fetch_readonly`，受开关/关系/consent/每日预算门禁）、`expression.play` 与 `device.control` 默认拒绝及参考插件 `web-expression`/`fake-device`（见 `docs/plugins/expression-device.md`）；`scripts/replay.mjs` 评估回放（FakeClock）。见 `docs/progress/P6-vision.md`。
+- **v0.3 Phase 7（仅交接草稿）**：`apps/server/migrations/0028_contract_draft.sql` 为**全注释草稿、不加入自动迁移、绝不执行**；`docs/architecture/V03_DECISIONS.md`（D-01~D-20）、`docs/architecture/v03-knowledge-engine.md`、`docs/progress/V03_MIGRATIONS.md`、`docs/progress/V03_FINAL_REPORT.md`（含 K-01~K-12 验收矩阵与需 lead 决策项）。
 
----
+## 验证命令与当前结果
+
+```bash
+npm run build       # contracts → server → web；本地通过（web 产物 hash 会随构建变化）
+npm test            # vitest run；本地 16 test files / 178 tests 通过
+npm run replay      # FakeClock 评估回放（无 DB/外网）；本地 5/5 场景通过
+bash scripts/verify.sh   # build+test+replay+插件语法；设置 DATABASE_URL 时追加隔离集成/恢复演练
+```
+
+**未验证（必须在隔离库/CI 补做）**：
+- `0016`–`0027` 从未在真实 PostgreSQL 执行；`npm run test:integration` 未运行（脚本仍为 Phase4 版本，未补 0024–0027 断言）。
+- 备份/恢复演练（`scripts/restore-drill.sh`）未运行；Retention dry-run/apply 未在真实库验证。
+- Docker 镜像本轮未重建/运行；真实浏览器 E2E、PWA 安装、375px 移动端、可访问性扫描、依赖/镜像扫描未执行。
+- 30 天成长场景完整回放未实现（仅逻辑层 5 个回放场景）；K-01~K-12 多项端到端未验证。
 
 ## 一、在 NAS / Linux 上用 Docker 部署（推荐）
 
@@ -39,36 +52,54 @@ docker compose -f deploy/compose.yaml ps
 docker compose -f deploy/compose.yaml logs -f api
 ```
 
-启动后浏览器打开：
-
-```
-http://<NAS 的局域网 IP>:8080
-```
-
-首次访问会跳转到 `/setup`，填写所有者用户名、伙伴名称与密码（至少 10 位）即可进入。
-
-> 2026-12-19 已按 `修复清单.md` 完成 FIX-01～FIX-33 代码修复，逐项状态与验证边界见 `docs/progress/FIX-2026-12-19.md`。
+启动后浏览器打开 `http://<NAS 的局域网 IP>:8080`（HTTPS/PWA 见下文）。首次访问跳转 `/setup`，创建所有者后进入伙伴空态引导创建第一位伙伴（不强制预建伙伴名）。
 
 ### 数据与端口
 
 - PostgreSQL 数据：`deploy/data/pg`
-- 导出文件等应用数据：`deploy/data/app`（容器内 `/data`）
-- 备份目录：`deploy/data/backups`
+- 应用数据/导出：`deploy/data/app`（容器内 `/data`）
+- 备份目录：`deploy/data/backups`（建议）
 - 仅暴露 Caddy 的 `8080` 端口；数据库与 API 不对外发布。
 - 如端口冲突，修改 `deploy/.env` 的 `HTTP_PORT` 后重新 `up -d`。
+- API 启动时用 `pg_advisory_lock` 串行执行 `apps/server/migrations/` 迁移；迁移器已显式排除 `*_draft.sql`/`*.draft.sql`，`0028_contract_draft.sql` 不会进入自动迁移或 `schema_migrations` 台账（文件本身全为注释，绝不执行）。
 
-### 升级
+### 升级与回滚
 
 ```bash
-# 升级前建议先备份 deploy/data/pg（M8 会提供自动备份脚本）
+# 升级前必须备份：
+DATABASE_URL="postgresql://..." BACKUP_DIR=deploy/data/backups bash scripts/backup.sh
+# 重新构建启动：
 docker compose --env-file deploy/.env -f deploy/compose.yaml up -d --build
 ```
 
-API 启动时会用 `pg_advisory_lock` 串行执行 `apps/server/migrations/` 下的迁移。
+- 升级/回滚详见 `docs/progress/V03_FINAL_REPORT.md` 第 7 节；本轮 0016–0027 均为 Expand（只加列/表/索引/兼容触发器），0028 未执行；回滚建议镜像 tag 回退 + 备份恢复（迁移前备份并在隔离库演练）。
 
-### HTTPS
+### 备份 / 恢复 / 保留期
 
-默认以 HTTP + `COOKIE_SECURE=false` 运行在局域网。若在前面加了 HTTPS 反代或启用 TLS，请把 `deploy/.env` 的 `COOKIE_SECURE` 改为 `true`，并使用 TLS 版 Caddyfile。
+```bash
+# 备份（可设置 BACKUP_ENCRYPTION_KEY 使用 openssl aes-256-cbc 加密）
+DATABASE_URL="$DATABASE_URL" BACKUP_DIR=/data/backups bash scripts/backup.sh
+# 恢复只允许隔离库名（含 test/restore/drill）或显式 RESTORE_ALLOW_NON_TEST=1
+TARGET_DATABASE_URL="postgresql://.../companion_test" RESTORE_CONFIRM=companion_test bash scripts/restore.sh /data/backups/xxx.dump
+# 隔离库恢复演练（需 pg_dump/pg_restore/psql；未在本地执行）
+SOURCE_DATABASE_URL="$TEST_DB_URL" ADMIN_DATABASE_URL="$ADMIN_URL" bash scripts/restore-drill.sh
+```
+
+- 保留期 API（owner+CSRF）：`GET /api/ops/retention`（规则/回执）、`POST /api/ops/retention/run`（默认 `dryRun=true`，显式 `dryRun:false` 才删除）、`GET /api/ops/deletion-reconcile`（只读残留对账）、`GET /api/ops/health`（健康摘要）；运维页提供 dry-run/执行按钮（执行前 confirm）。
+- 保留天数可用环境变量 `RETENTION_DAYS_<RULE_ID>` 覆盖（默认见 `P6-vision.md`）；生产执行前务必隔离库演练。
+
+### HTTPS / PWA
+
+- PWA Service Worker、麦克风录音要求 HTTPS 或 localhost；`apps/web/public/sw.js` 仅缓存应用壳与静态资源，明确不缓存 `/api/*`、`/healthz` 和任何对话/媒体/用户数据。
+- 参考 `deploy/Caddyfile.https.example`（真实证书域名或 `tls internal` 测试；屏蔽 `/internal/*`；HSTS 等安全头）。使用 HTTPS 时请把 `deploy/.env` 的 `COOKIE_SECURE=true`。
+- 默认 `deploy/Caddyfile` 仍为局域网 HTTP 8080（CSP 已含 `worker-src`/`manifest-src`）。
+
+### 安全与运维注意
+
+- 非 owner 前端隐藏管理写入口，后端仍强制 owner 校验 + CSRF + 会话；所有新 API 走统一错误体。
+- 日志脱敏：`apps/server/src/lib/log-redaction.ts` + Fastify logger `redact` 路径（Authorization/Cookie/密码/令牌/反馈原文等不落日志）；仍应避免主动记录正文/密钥。
+- 插件：仅第一方/Core 插件可被宿主信任；第三方插件 manifest v0 仅能力权限、无网络权限；详细接口见 `docs/plugins/expression-device.md`、`docs/architecture/V03_DECISIONS.md`（D-18）。
+- 当前环境未执行依赖/镜像漏洞扫描（人工/CI 待补）；未接入真实高风险设备控制（`device.control` 始终 R4 拒绝，仅 fake-device 模拟器契约）。
 
 ### 离线镜像（如需 docker save）
 
@@ -78,86 +109,19 @@ API 启动时会用 `pg_advisory_lock` 串行执行 `apps/server/migrations/` �
 docker build -f deploy/Dockerfile -t companion-api:latest .
 docker build -f deploy/Dockerfile.caddy -t companion-caddy:latest .
 docker save companion-api:latest companion-caddy:latest | gzip > companion-images.tar.gz
-# 拷到 NAS 后：docker load -i companion-images.tar.gz
 ```
+
+## 文档索引
+
+- `docs/progress/V03_FINAL_REPORT.md` — 最终交付报告（命令/结果/Phase 验收/K-01~K-12/未验证/需 lead 决策）
+- `docs/progress/V03_MIGRATIONS.md` — 迁移台账（0016–0028 状态/执行建议）
+- `docs/architecture/V03_DECISIONS.md` — D-01~D-20 决策落点与偏差
+- `docs/architecture/v03-knowledge-engine.md` — 知识引擎实现说明/权限/检索/删除
+- `docs/progress/V03_KNOWLEDGE.md` / `V03_COMPAT.md` / `V03_AUTONOMY.md` / `P6-vision.md` — 各阶段细节
+- `docs/plugins/expression-device.md` — expression/设备插件接口与安全边界
+- `docs/progress/BACKLOG.md` — 遗留清单（含本轮未验证/后续项）
+- `docs/progress/FIX-2026-12-19.md`、`M0.md`–`M8.md` — 历史阶段记录/修复清单
 
 ---
 
-## 二、本地开发
-
-要求 Node.js 22+、npm 10+，以及一个带 **pgvector** 扩展的 PostgreSQL 16。
-
-```bash
-npm install
-
-# 配置环境变量（PowerShell 用 $env:，bash 用 export）
-export DATABASE_URL="postgres://user:pass@localhost:5432/companion"
-export APP_MASTER_KEY="$(openssl rand -base64 32)"   # 必须为 32 字节随机数的 base64（生产启动强校验）
-
-# 迁移（也会在 API 启动时自动执行）
-npm run db:migrate
-
-# 构建 contracts / server / web
-npm run build
-
-# 启动 API（自动迁移）
-node apps/server/dist/main.js
-# 另开终端启动 Worker
-node apps/server/dist/worker.js
-# 前端开发服务器（/api 代理到 http://localhost:3000）
-npm run dev -w @companion/web
-```
-
-### 测试
-
-```bash
-npm test                 # 单元测试（8 个文件 87 个用例：SSRF/契约/状态机/去重/导出删除范围/密钥/限流/A4·A5·A6/M5.6 反馈与反思/M6 时钟·调度·预算·规划·主动消息）
-npm run test:integration # 需提供 DATABASE_URL；会自动先执行 npm run build；设置 DATABASE_URL 后任何失败均以非 0 退出
-# 一键验证（scripts/verify.sh）：build + test，有 DATABASE_URL 时再跑集成测试
-```
-
----
-
-## 三、目录结构
-
-```
-apps/
-  server/           Fastify + pg 后端
-    migrations/     0001–0012 SQL 迁移（0001–0006 未改；0007/0008 为修复清单与真机验证增补；0009 聊天回复关联；0010 用户隔离与唯一索引；0011 M5.6 action_requests.goal_id；0012 M6 goal_usage/scheduler_state/goals.next_plan_at）
-    src/
-      auth/         scrypt 密码、会话、CSRF、登录限流
-      jobs/         Outbox 分发、Job Worker、调度锁、任务处理器
-      llm/          Fake / OpenAI 兼容 Provider、SSE 流式解析
-      context/      对话上下文与预算裁剪
-      domain/       对话、身份、记忆、目标/兴趣/关系、提案、反馈（feedback-service）、反思（reflection-service）、调度（scheduler-service）、预算（budget-service）、规划（planning-service）、主动消息（proactive-service）
-      settings/     模型 Provider 与 M6 主动行为/默认预算设置（proactive-service）
-      policy/       SSRF 防护、R0–R4 策略引擎
-      actions/      行动网关（确认/幂等/未知外部结果）
-      privacy/      同意、删除传播、数据导出
-      ops/          统计、任务、死信、审计、用量
-      http/         路由与应用装配
-  web/              React 18 + Vite + Tailwind 中文管理 UI
-packages/contracts/ 共享 zod schema 与类型
-deploy/             Dockerfile、Caddyfile、compose.yaml、.env.example
-scripts/            密钥生成、预检、集成测试
-docs/progress/      M0–M5、M5.6、M6 里程碑报告与 BACKLOG（遗留清单）
-```
-
----
-
-## 四、安全与数据说明
-
-- 密码使用 Node 内置 `scrypt` 哈希（长度 10–128）；会话 token 仅以 SHA-256 形式入库，Cookie 为 HttpOnly + SameSite=Lax；写请求需 `X-CSRF-Token`；登录/setup 可配置限流。
-- Provider API Key 使用 `APP_MASTER_KEY` 经 AES-256-GCM 加密存储，AAD 绑定租户/Provider/BaseURL；接口与列表只返回掩码/hint。改 BaseURL 必须重填 Key。**主密钥丢失或被更换会导致已保存的 Key 无法解密。**
-- 所有业务表带 `tenant_id`，查询手动隔离并按 `user_id` 归属过滤；SQL 全部参数化。
-- 网页抓取工具拒绝环回/私网/链路本地/云元数据及 IPv6 映射/NAT64/6to4/Teredo 等全部保留段，全部 A/AAAA 校验、重定向逐跳校验并绑定 IP，拒绝点写审计。
-- 行动网关：`deny` 决策直接进入 `denied` 终态；确认绑定参数哈希/版本/有效期；执行支持 `Idempotency-Key` 回放与 `executing` 超时对账。
-- 删除采用「立即墓碑/软删 + 异步传播」，按范围清理记忆/向量/会话消息/观察/上下文包/相关导出，残留校验为 0 才完成。
-- 响应安全头：CSP、X-Frame-Options、Referrer-Policy、Permissions-Policy，HTTPS 下附加 HSTS；Caddy 与 API/Worker 容器均非 root，compose 使用只读根、能力裁剪与健康检查。
-
-## 五、当前验证边界（如实说明）
-
-- 已在 Windows + Node 22 环境通过：`npm install`、`npm run build`（contracts/server/web，Web 含 `tsc --noEmit`）、`npm test`（8 个文件 87 个用例）、`node --check scripts/run-integration.mjs`；M6 里程碑提交/tag 见 `docs/progress/M6.md`。
-- **NAS 真机已验证（2026-12-19，Synology DS918+ / DSM 7 / Docker 24.0.2 / Compose v2.20.1）**：部署于 `/volume1/docker/companion-ai`，访问 `http://192.168.51.189:8080`；四容器运行正常（api/db/caddy healthy、worker 运行），迁移 `0001–0012` 全部应用；`/healthz`、`/api/auth/status`、`/login`、`/settings` 与安全响应头经 curl 实测正确；隔离测试库 `companion_test` 上 `scripts/run-integration.mjs`（API + Worker + PG16/pgvector）全部通过（M0–M5.6 原有断言 + M6：主动/预算设置、调度状态、主动消息门控与幂等、goal.plan 提案与预算阻断、interest.review 提案与非法输出审计）。当前线上 JS 资源 `index-CMAbpFgz.js` 包含「主动行为设置」「目标默认预算」「主动关心」。M6 部署前备份 `deploy/data/backups/pre-0012-20261219-035057.sql`；真机部署中 `docker compose build` 挂起问题沿用经典 builder `DOCKER_BUILDKIT=0 docker build -t companion-ai-worker:latest -t companion-ai-api:latest -f deploy/Dockerfile .` 与 `-f deploy/Dockerfile.caddy` 解决，详见 `docs/progress/M6.md`。
-- **仍未验证**：真实浏览器点击级 UI 全流程、真实 OpenAI 兼容 Provider 调用、实际网页抓取与重定向、多用户隔离（GS-015）/并发 execute/Worker kill 恢复/提示注入端到端/Golden Scenarios 自动化、`docker save` 离线镜像与备份恢复。逐项状态见 `docs/progress/FIX-2026-12-19.md` 与 `docs/progress/M6.md`。
-- 默认内置 `fake` 模型 Provider，可在无外部密钥时走通对话与记忆抽取链路；生产请在「模型设置」中配置 OpenAI 兼容服务并在「授权同意」中授予 `cloud.llm`。
+> 历史说明：早期 README 标注“实现到 M0–M6”已过时；本仓库实际已含 M0–M8 与 v0.3 Phase 1–6 代码及 Phase 7 交接草稿，但未验证项以上文与最终报告为准。

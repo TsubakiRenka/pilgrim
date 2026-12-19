@@ -25,7 +25,8 @@ export async function runMigrations(): Promise<string[]> {
     `);
 
     const files = (await readdir(MIGRATIONS_DIR))
-      .filter((f) => f.endsWith('.sql'))
+      // 草稿文件（如 0028_contract_draft.sql）绝不进入自动迁移/台账
+      .filter((f) => f.endsWith('.sql') && !f.endsWith('_draft.sql') && !f.endsWith('.draft.sql'))
       .sort();
 
     const { rows } = await client.query<{ version: string }>(

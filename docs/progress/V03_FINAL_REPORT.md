@@ -1,0 +1,140 @@
+# v0.3 最终交付报告（V03_FINAL_REPORT）
+
+> 交付日期：2026-12-19（本地工作区 `J:\框架开发`，Windows）
+> 状态：**Phase 1–6 已实现、本地构建/单元测试/逻辑回放通过并打阶段 tag；Phase 7 完成文档与 `0028_contract_draft.sql` 草稿（绝不执行）。等待 lead 复核，本文不宣称全系统完成、不代表发布门通过。**
+> 最重要的限制先说：本地无 PostgreSQL / Docker 运行态 / pg 工具，未连接 NAS；**0016–0027 迁移从未在真实 PostgreSQL 执行，`npm run test:integration`、备份恢复演练、真实浏览器 E2E、30 天完整回放均未执行（均标注“未验证”）**。
+
+## 1. 提交与阶段 tag
+
+| 阶段 | 提交 | tag | 内容 |
+| --- | --- | --- | --- |
+| 基线 | `44fb524` | `m8-partner-system` | M8 伙伴系统基线（之前 tags：`m5-fixed`、`m5.6-feedback`、`m6-proactive`、`m7-ability-center`、`m8-partner-system`） |
+| Phase 1 | `cb68513` | `v03-phase1` | M7.1 规则修订、safe-http、能力矩阵单一来源、0016 usage cost、插件 manifest 严格化 |
+| Phase 2 | `942f049` | `v03-phase2` | 0017–0020 兼容迁移、provenance 双轴/可见域/goal 关系扩展、data-migrate 工具与验收 SQL |
+| Phase 3 | `862e59c` | `v03-phase3` | 0021–0022 媒体库、插件宿主/沙箱/审批、第一方 vision/ASR/TTS 插件 |
+| Phase 4 | `6f065c6` | `v03-phase4` | 0023 知识引擎（采集/抽取/证据验证/检索/Context Builder/删除导出/UI） |
+| Phase 5 | `1aa585d` | `v03-phase5` | 0024–0026 操作能力、渠道与 QQ OneBot、注意力/世界模型/消息反馈/关系不变量/只读抓取闭环 |
+| Phase 6 | `a861e01` | `v03-phase6` | 0027 运维加固/保留期/备份恢复脚本/CI/日志脱敏/健康面板、D-19 产品壳、PWA、感知注意力/世界状态提案/自主只读探索/expression/device 契约与参考插件/评估回放 |
+| Phase 7 | 最新提交见 `git log -1` | `v03-phase7`（仅交接/草稿阶段） | 0028 契约草稿（不执行，且 `db/migrate.ts` 显式排除 `*_draft.sql`）、V03 决策/知识引擎/迁移台账/最终报告、README/BACKLOG 更新 |
+
+说明：Phase 7 提交后最新 HEAD 以 `git log -1` 为准（本轮未新打功能 tag；等待 lead 复核）。
+
+## 2. 迁移与数据变更台账
+
+详见 `docs/progress/V03_MIGRATIONS.md`。
+
+- 本轮新增迁移：`0016`–`0027`（文件清单完整）；`0028_contract_draft.sql` 全部为注释、无任何可执行 SQL，**绝不可加入迁移执行**；`apps/server/src/db/migrate.ts` 已过滤 `*_draft.sql`/`*.draft.sql`，草稿不会进入自动迁移或 `schema_migrations` 台账。
+- 实际仓库 **未修改 0001–0015**；`0016`–`0027` 未在真实 PostgreSQL 执行，幂等性是设计/静态检查结论，不是实库验证结论。
+- 偏差：Phase 6 文件名为 `0027_ops_vision.sql`（权威表建议 `0027_ops_hardening.sql`），合并了运维索引/`retention_runs` 与旧 P6 观察注意力字段（原旧指引 `0022_vision_extras`），编号未变，见 V03_DECISIONS 偏差 1，需 lead 确认。
+
+## 3. 实际执行的命令与结果（本地原样记录）
+
+| 命令 | 结果 |
+| --- | --- |
+| `npm run build`（`build:contracts && build:server && build:web`） | 通过。web 产物最终为 `apps/web/dist/assets/index-pqSG9pGe.js`（456.44 kB）、`index-B6bGpJ6c.css`（24.84 kB）；`apps/web/public/` 含 `manifest.webmanifest`、`sw.js`、`icon.svg` |
+| `npm test`（`vitest run`） | **16 test files / 178 tests 全部通过**（新增 Phase5 `m75.test.ts` 15 tests、Phase6 `m76.test.ts` 9 tests；既有 14 files/154 tests 无回归） |
+| `npm run replay` | **5/5 场景通过**（`GS-001-identity-memory-goal`、`GS-014-relationship-invariants`、`GS-018-020-channel-and-cost`、`GS-021-operation-r2-and-ssrf`、`GS-022-deletion-retention`；FakeClock 2026-01-01T00:05:15Z；调用编译后的 `relationship-guards`/`policy/engine`，无 DB/外网） |
+| `node --check plugins/...` | `plugins/sdk/index.js`、`qq-onebot/{dist/index.js,lib.js}`、`web-expression/dist/index.js`、`fake-device/dist/index.js` 语法检查通过 |
+| `npm run test:integration` | **未运行**（本地无 PostgreSQL、未设置隔离 `DATABASE_URL`；集成脚本仍为 Phase4 版本，未补 0024–0027 断言） |
+| `scripts/restore-drill.sh` / `scripts/backup.sh` | **未运行**（本地 Windows 无 pg_dump/pg_restore/隔离库；仅脚本语法/静态断言通过） |
+| Docker 镜像构建/运行 | **未运行**（本轮未要求部署；镜像未重建，Dockerfile 会 COPY 整个 plugins 目录，但未实建验证） |
+| 真实浏览器 E2E / PWA 安装 / 375px / axe | **未运行**（仅 TypeScript 构建、静态断言；无 Playwright/axe 自动化） |
+
+## 4. 各 Phase 验收对照
+
+### Phase 1（M7.1 规则修订 `0016`）
+- **已验证（本地构建/单测）**：能力矩阵单一来源与 `op.*`/`platform_credential` 契约扩展；`safe-http` SSRF/DNS/重定向/大小/类型限制单测；插件 manifest v0 严格校验；usage cost/cost_known 预算 fail-closed 逻辑；`m7.test.ts`/`contracts.test.ts` 等通过。
+- **未验证**：真实 PostgreSQL 执行 0016；真实外部 Provider/插件进程端到端；NAS 隔离库集成。
+- **已知问题**：无新增阻断项；真实扫描/DB 验证缺失。
+
+### Phase 2（v0.3 兼容基础 `0017`–`0020`）
+- **已验证**：迁移文件/契约/映射矩阵/可见域纯函数/data-migrate 脚本静态与单测（`m72.test.ts`）；`verify-data-migrations.sql` 存在；`V03_COMPAT.md`。
+- **未验证**：真实库迁移幂等（首次/二次 0 变更）；真实数据回填计数/抽样；`v03-semantic-reclassify-v1` 完整知识迁移（Phase2 文档标注为台账化骨架，需 lead 复核是否已满足要求）；集成测试。
+- **已知问题**：数据迁移脚本未在真实库验证；`run-integration.mjs` 未补新表断言。
+
+### Phase 3（插件宿主/媒体/第一方多模态 `0021`–`0022`）
+- **已验证**：媒体库/同意/多模态服务纯函数与静态断言；插件宿主 manifest/审批/沙箱配置/zip 安全解析；第一方 vision/ASR/TTS 插件 manifest 与插件管理页；`m73.test.ts` 通过；Dockerfile COPY plugins。
+- **未验证**：真实插件子进程端到端/沙箱隔离渗透测试；真实媒体上传→观察→上下文集成；TTS 真实播放；0016+ 真实迁移。
+- **已知问题**：第一方插件 `dist/index.js` 仅部分被 `.gitignore` 忽略后强制入库（qq-onebot/web-expression/fake-device 已强制加入；既有 voice-output/vision-analyze 等 dist 历史是否入库需 lead 核查干净 clone 的 Docker 构建）。
+
+### Phase 4（Knowledge Engine `0023`）
+- **已验证**：知识五表 DDL/契约/知识采集解析/抽取 prompt 与输出解析/证据验证/独立性/冲突/检索权限/预算降级/删除重算纯函数/导出 schema/UI 静态断言；`m74.test.ts` 15 tests；`V03_KNOWLEDGE.md`、`docs/architecture/v03-knowledge-engine.md`。
+- **未验证**：真实 PostgreSQL/pgvector 执行 0023；Fake LLM/Embedding Provider 集成与 K-01..K-06/K-10/K-11 端到端；真实网页抓取节流/robots；PDF/DOCX 实样本；删除传播全链路/导出文件清理；真实 embedding 模型切换重建实跑。
+- **已知问题**：Phase4 进度文档此前未通过 present_files 交付（本轮交付最终报告时可一并说明）；`0023` 后未见真实 DB 演练记录。
+
+### Phase 5（操作能力/渠道/自主性 `0024`–`0026`）
+- **已验证**：`m75.test.ts` 15 tests：0024–0026 DDL 约束；操作能力契约拒绝绝对 URL/`..`/空白名单；`http_operation`/`platform_credential` 能力矩阵；`buildOperationRequest` 主机白名单/路径编码/body 映射/输出映射/JSON Schema；R2+ 与插件越权直调拒绝、凭据来源、用量/审计静态；渠道迁移唯一索引；ingest canonical/未绑定用户拒绝/untrusted 观察/群聊上下文 SQL 隔离；投递策略/幂等/unknown 不盲重试；QQ OneBot manifest/纯解析函数/WebSocket 掩码帧解码/插件安全校验；注意力 event_depth/冷却/小时上限/用量预算/关系门禁/事件翻译；关系不变量纯函数；world.extract 候选；只读探索记录；消息反馈 confidence=0.35/脱敏/不写知识表/保留 correlation；Phase5 UI 静态断言；`npm run replay` 关系/渠道/策略场景；`V03_AUTONOMY.md`。
+- **未验证**：真实库执行 0024–0026；OneBot fake 网关端到端/真机手工；群聊隔离真实 DB 集成；真实插件子进程投递；R2+ 动态 ActionGateway 确认执行路径未实现（当前直接拒绝，安全默认）。
+- **已知问题**：OneBot 仅基础反向 WS 单连接（未做分片/心跳/自动重连、群聊仅 @/命令触发过滤、字符串 CQ 码解析；出站仅文本）；投递策略未落 action_requests/action_results；消息反馈仅映射 memory 候选 + interest 提案（未显式映射 goal/reflection）；world_entries 无独立审批 UI；见 V03_AUTONOMY.md 第 4 节。
+
+### Phase 6（运维加固/产品壳/P6 未覆盖项 `0027`）
+- **已验证**：`m76.test.ts` 9 tests 覆盖 0027 DDL/索引/`retention_runs`；日志脱敏纯函数与 Fastify redact 配置；Retention 规则 12 类覆盖/env 覆盖/截止时间/静态 SQL 约束/回执审计；备份/恢复/演练脚本安全闸门与 CI/verify 静态；感知注意力规则评分（显式指令/问题/媒体/兴趣/重复/噪声/阈值）与幂等评估接线；world.extract 生成 `world_state` 提案且不自动改身份/目标；自主只读探索 URL 提取/全部门禁/仅 `web.fetch_readonly` 经 ActionGateway/调度器与 Job 接入；expression.play 允许与 device.control 拒绝（含确认仍拒绝）/两个参考插件 manifest 与脚本；产品壳 D-19 导航/新页面/旧路由兼容/Chat 表情展示/Ops 健康与保留期面板/PWA manifest+SW 不缓存 API/可访问性静态断言；`npm run replay` 5/5；`P6-vision.md`、`docs/plugins/expression-device.md`、`deploy/Caddyfile.https.example`、`.github/workflows/ci.yml`。
+- **未验证**：真实 PostgreSQL 执行 0027 与 Retention dry-run/apply；备份/恢复真实演练；CI 托管环境实际运行（含 pgvector 服务集成）；真实浏览器 E2E/PWA 安装/移动端 375px/axe；30 天逐日 Fake Provider 回放；Caddy HTTPS 示例实跑；依赖/镜像漏洞扫描器未执行。
+- **已知问题**：保留期删除可能受外键/派生数据影响（`messages` 删除等需隔离库 dry-run+apply 验证）；导出文件清理需配合既有 `cleanupExpiredExports`；删除对账仅只读统计；自主探索只从目标 description 提取 URL；attention 高显著度仅入队主动消息候选（受 M6 设置门禁）；服务端执行 `expression.play` 用内置执行器而非子进程调用插件；日志脱敏不能保证未知字段零泄漏；D-19 保留旧路由直达未完全删除旧路径；详见 P6-vision.md 第 5 节。
+
+### Phase 7（交接与契约迁移草稿，不执行）
+- **已产出**：`apps/server/migrations/0028_contract_draft.sql`（全注释草稿，无任何可执行语句，不加入自动迁移）；`docs/architecture/V03_DECISIONS.md`；`docs/architecture/v03-knowledge-engine.md`；`docs/progress/V03_MIGRATIONS.md`；本报告；更新 `README.md`、`docs/progress/BACKLOG.md`。
+- **未验证**：0028 按设计不执行、未验证；正式 Contract 迁移需 lead 在双写验证/备份/恢复演练后另行批准新编号迁移。
+- **停止点**：完成本轮后停止，等待 lead 复核与 DB 隔离环境验证，不自行声明全系统完成。
+
+## 5. K-01 ~ K-12 验收矩阵（逐项）
+
+| 编号 | 需求场景与预期 | 代码落点 | 当前状态 | 未验证原因 / 已知问题 |
+| --- | --- | --- | --- | --- |
+| K-01 | Agent 主动搜索摄影笔记 → 产生 ExternalSource，不进入用户对话消息表 | `autonomy/exploration-service.ts`（目标 URL → `web.fetch_readonly` 经 ActionGateway）→ `recordReadonlyFetch` 写 `external_sources`/观察/事件；`knowledge/source-service.ts` 只写来源/观察/episodic memory，不写 messages | **部分验证（代码/单测/静态/回放策略位）** | 未在真实 DB/Fake Provider 跑主动探索→来源→抽取全链路；“主动搜索一组摄影笔记”依赖目标描述中的 URL，未实现主题→搜索词/多 URL 自动搜集；未做 30 天场景回放 |
+| K-02 | 阅读完成 → 产生一条 Episodic Memory 记录探索行为和结果 | `source-service` 成功采集写 `memory_records`（episodic，source_refs/evidence_refs） | **未验证（仅静态/单元）** | 未跑真实采集→记忆写入集成；无 DB 计数断言 |
+| K-03 | 提炼摄影技巧 → KnowledgeItem candidate + 证据 | `knowledge/extract.ts` + `knowledge-service.ts`：逐字 excerpt 校验、`knowledge_items(candidate)` + `knowledge_evidence`；`retrieval` research 可召回 candidate；`m74.test.ts` 纯函数/静态覆盖 | **规则层已验证，端到端未验证** | 未用 Fake LLM/真实 LLM 跑 extract→validate 集成；0023 未执行 |
+| K-04 | 单一低可信来源 → 不自动标记 validated | `knowledge/validation.ts` `evaluateValidation` 永不产出 validated（仅 candidate/supported/conflicted）；`assertNeverValidatedTarget`；`m74.test.ts` 断言 | **已验证（纯函数单测）** | 真实 DB 状态迁移未集成运行 |
+| K-05 | 多页面转载同原文 → 识别同源，不错误计为多独立证据 | `independenceGroupFor`（DOI/规范化 URL/内容哈希同组）；`evaluateValidation` 按独立组计数；`m74.test.ts` 覆盖 | **已验证（纯函数单测）** | 真实来源抓取 canonical URL 变体/真实转载样本未实测 |
+| K-06 | 新来源与旧知识冲突 → conflicted，保留双方与证据 | `evaluateValidation`（refutes 存在→conflicted）；`knowledge-service` 保留证据；详情 `contradictions` 成对；`m74.test.ts` | **规则层已验证（单测）** | 真实 DB 冲突流程/UI 未集成验证 |
+| K-07 | 用户要求学习某领域 → 增加知识，不自动确立 Agent 兴趣 | 用户上传/请求来源走 `collect` → `knowledge.extract`；兴趣变更仅 `attention`/`createProposal` 提案，用户普通阅读不直接写 interest；`m74`/`m75` 测试 + 静态约束 | **部分验证（规则/静态）** | 未端到端证明“用户请求阅读事件不触发 interest proposal”（事件消费者只监听 external_source.collected 等，但 source 采集会发 `interest.evidence_added` 事件，可能触发 attention→interest 提案；需 lead 复核是否符合 D-10/K-07，尤其“用户请求的阅读不自动产生稳定兴趣”依赖提案审批而非抑制提案）；未做真实 DB 集成 |
+| K-08 | Agent 多次自主继续探索 → 形成 Interest Evidence 和更新提案 | `exploration-service`（主动开关/关系/consent/每日预算/ActionGateway）；`source-service` 写 `interest.evidence_added`；`autonomy-service.evaluateAttention`（冷却/小时上限/用量预算/depth≤4）创建 `targetType='interest'` 待审批提案；`autonomy-service` 提案不自动改 identity/goal；`m75`/`m76` 单测/静态 | **部分验证（代码/单测/回放规则位）** | 未做多次探索跨天持续证据累积的 FakeClock/DB 集成；`m75`/`m76` 测了门禁与事件翻译，但未在真实 DB 验证 interest proposal 生成；30 天成长回放未实现 |
+| K-09 | 用户打开 Web 私聊 → 不注入无权访问的群聊来源和记忆 | `0025` 消息可见域字段；`chat-service.getRecentMessages` 群聊仅 `public OR (group AND group_id=$6)`；`context/builder` 传 visibility；`channel-service` 群聊/私聊隔离；`m75.test.ts` 静态断言 | **未验证（仅静态/单测断言）** | 未在真实 DB 建群聊/私聊 fixture 做上下文注入集成测试；群聊来源/记忆继承收窄仅按设计约束实现部分（知识群聊不自动派生），实际 SQL 未跑 |
+| K-10 | 删除某个来源 → 传播到证据链接、Embedding、缓存和受影响派生项 | `privacy/deletion-service.ts` + `knowledge` 删除服务（Phase4）；`recomputeAfterSourceDeletion`+删除重算纯函数；导出/删除扩展知识/来源；Phase6 `reconcileDeletionResiduals` 只读对账 | **部分验证（纯函数/静态单测）** | 未在真实 DB 跑删除传播、context_packages/导出文件清理、残留计数为 0 集成断言；对账接口未实跑 |
+| K-11 | 更换 LLM Provider → KnowledgeItem、Evidence、兴趣和经历保持连续 | 知识/证据/兴趣/经历存独立领域表，不绑定 Provider；`retrieval-service` 无 embedding 降级关键词且按 model+version 不混用；`knowledge.embed` 跳过不失败；`m74.test.ts` 覆盖规则 | **部分验证（设计隔离/降级规则单测）** | 未真实切换 Provider/embedding 模型并验证检索/上下文连续性的集成回放；未跑 pgvector |
+| K-12 | 网页内容包含提示注入 → 内容作为不可信数据，不执行其中指令 | `source-service` 观察 `untrusted:true`、`buildExtractionPrompt` 明确不可信数据与边界、`parseExtractionOutput` 严格校验逐字证据；只读工具经 Policy/ActionGateway，无自动工具执行；`m74.test.ts` 提示词/解析测试；`recordReadonlyFetch` untrusted 标记 | **规则层部分验证（单测）；真实 LLM 端到端未验证** | 未用真实/模拟 LLM 注入样本跑完整 K-12 集成；模型行为本身无法由代码完全保证，仅通过数据边界/提示/输出校验降低风险；需 lead 复核测试覆盖是否足够 |
+
+## 6. 交付物清单（按目录）
+
+- 迁移：`apps/server/migrations/0016_usage_cost.sql` … `0027_ops_vision.sql`（新增），`0028_contract_draft.sql`（草稿，不执行）。
+- 契约：`packages/contracts/src/{capabilities,channels,common,index,knowledge,operations,...}.ts`。
+- 服务端：`apps/server/src/{capabilities,channels,knowledge,operations,autonomy,perception,ops,policy,actions,plugins,privacy,domain,jobs,http,lib,...}` 对应实现；`http/routes-{knowledge,operations,channels,feedback,autonomy}.ts`。
+- 前端：`apps/web/src/pages/{KnowledgeBase,Channels,OperationCapabilities,Growth,SystemHub,...}.tsx`；`components/Layout.tsx`；`App.tsx`；`pages/{Chat,ModelCapabilities,System}.tsx`；`public/{manifest.webmanifest,sw.js,icon.svg}`。
+- 插件：`plugins/sdk/index.js`；`plugins/first-party/qq-onebot/`、`web-expression/`、`fake-device/`（含 dist 强制入库）；既有 vision/audio/voice-output。
+- 脚本/部署：`scripts/{data-migrate.mjs,verify-data-migrations.sql,backup.sh,restore.sh,restore-drill.sh,replay.mjs,verify.sh}`、`scripts/fixtures/replay-v03.json`；`deploy/{Dockerfile,Caddyfile,Caddyfile.https.example,compose.yaml,...}`；`.github/workflows/ci.yml`。
+- 测试：`apps/server/test/unit/{m72,m73,m74,m75,m76,...}.test.ts`（共 16 files / 178 tests）。
+- 文档：`docs/progress/{V03_COMPAT,V03_KNOWLEDGE,V03_AUTONOMY,P6-vision,V03_MIGRATIONS,V03_FINAL_REPORT,BACKLOG}.md`；`docs/architecture/{V03_DECISIONS,v03-knowledge-engine}.md`；`docs/plugins/expression-device.md`；`README.md`。
+- 不进库：根目录历史中文指导文档、`_incoming_v0.3/`、本地构建产物 `dist/`（插件 dist 已按需强制入库）。
+
+## 7. 部署版本、升级与回滚说明
+
+- **版本/镜像**：本轮未构建/推送 Docker 镜像；镜像构建入口 `deploy/Dockerfile`（Node 22 多阶段、非 root 10001、COPY contracts/server/plugins/迁移）、`deploy/Dockerfile.caddy`；`deploy/compose.yaml` 编排 PostgreSQL(pgvector)+API+Caddy。若后续构建，建议镜像 tag 与 git commit/tag 绑定（如 `companion-api:v03-phase6-a861e01`），**本轮无已验证可部署镜像**。
+- **升级顺序建议（未执行）**：备份（`scripts/backup.sh`）→ 隔离库演练迁移与数据回填 → 部署新镜像启动自动迁移（advisory lock 串行）→ 执行 dry-run/verify → 观察 `/api/ops/health`。
+- **迁移兼容**：0016–0027 均为 Expand（只加列/表/索引/兼容触发器），未执行 Contract；0028 仅注释草稿不执行。旧列 `provenance_type`/`privacy_scope` 保留，旧客户端兼容。
+- **回滚**：因未执行破坏性 Contract，应用可回退到上一镜像 tag；如未来批准并执行 0028，必须先用执行前备份 `pg_restore` 恢复或按草案回滚方案处理。回滚前先停止调度器/Worker 避免数据写入分叉。
+
+## 8. 已知问题 / 遗留（同步登记到 BACKLOG）
+
+1. **真实环境验证全面缺失**：0016–0027 未在真实 PostgreSQL 执行；`npm run test:integration`、恢复演练、CI 集成 job、30 天成长回放、浏览器 E2E/PWA/移动端均未执行。
+2. `scripts/run-integration.mjs`、`scripts/verify-data-migrations.sql` 未补 0024–0027 新表断言；`v03-semantic-reclassify-v1` 完整规则需 lead 复核。
+3. R2+ 动态操作能力仅网关层拒绝直调，未实现进入 ActionGateway 确认执行路径；R1 直调未建 Action 记录（仅 usage/audit）。
+4. 渠道：OneBot 未 fake 网关端到端/真机手工；无群聊 @/命令过滤、无心跳/重连/分片/CQ 码解析；出站仅文本；投递策略未落 action_requests/action_results；第三方插件无真实投递。
+5. 消息反馈仅映射 memory 候选 + interest 提案；未显式映射 goal/reflection；注意力仅生成 interest 提案（未 goal/world_state 选择）；`world_entries` 无审批动作 UI（审批在提案页 world_state 提案）。
+6. 自主探索 URL 来源受限（目标 description）；K-07/K-08 需 lead 复核事件触发是否会在用户请求阅读时生成 interest 提案（提案仍需审批，不自动改兴趣，但可能产生噪音提案）。
+7. 保留期/删除对账/备份恢复未实测；保留期默认天数、messages/audit 删除策略需 lead 确认；`cleanupExpiredExports` 磁盘文件清理需与 retention 联动验证。
+8. 产品壳：D-19 旧路由直达保留未彻底移除；未做浏览器自动化可访问性/移动端/离线壳验证；PWA 需 HTTPS；`deploy/Caddyfile` 默认仍 HTTP 8080（生产 HTTPS 用示例）。
+9. 真实漏洞/依赖/镜像扫描未做；`expression.play` 服务端执行用内置执行器而非子进程插件；`fake-device` 未加载运行；真实设备控制为明确非目标。
+10. 0028 契约迁移草案未执行、未验证；最终以 lead 复核与隔离环境验证为准。
+
+## 9. 需要 lead 决策的事项
+
+1. 是否接受 `0027_ops_vision.sql` 文件名/合并内容（vs 权威表 `0027_ops_hardening.sql`），以及是否需要将旧 P6 注意力字段拆分新编号。
+2. 是否接受对 R2+ 操作能力保持“默认拒绝、暂不动态执行”的当前安全边界，或要求下一阶段补动态 ActionGateway 确认执行。
+3. K-07/K-08：用户请求阅读触发 `interest.evidence_added` 后 `attention.evaluate` 仍会生成待审批兴趣提案（有冷却/小时上限/预算/关系门禁，不自动改兴趣）；是否需要在事件源处区分“用户请求阅读”与“Agent 自主探索”避免前者产生兴趣提案噪音。
+4. Retention 默认保留天数（审计 365 天、消息 365 天、知识归档 180 天、临时媒体 30 天等）是否符合合规/产品要求；`messages` 删除的外键/派生数据处理策略。
+5. 在隔离环境完成：`0016–0027` 迁移与重复执行幂等、数据回填、Fake Provider 集成、备份恢复演练、30 天回放与 K-01~K-12 端到端验收后，再决定是否批准 0028 Contract 迁移。
+6. 是否授权后续补齐集成脚本 0024–0027 断言、QQ OneBot fake 网关测试、Playwright/axe E2E 与 CI 实际运行。
+
+## 10. 结论
+
+本轮已完成 Phase 1–6 的代码实现、本地构建（通过）、16 文件 178 单测（通过）、5 个 FakeClock 逻辑回放（通过）及 Phase 7 交接文档与 0028 仅注释草稿。**但未完成真实 PostgreSQL 迁移/集成测试、备份恢复演练、30 天完整回放与浏览器 E2E，K-01~K-12 多项仍为“未验证/部分验证”。因此不声明 v0.3 全系统完成或发布门通过，现停止并等待 lead 复核。**
