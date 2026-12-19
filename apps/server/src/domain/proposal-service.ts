@@ -1,6 +1,6 @@
 import type pg from 'pg';
 import { query, withTransaction } from '../db/pool.js';
-import { newId } from '../lib/ids.js';
+import { isUuid, newId } from '../lib/ids.js';
 import { camelRows, camelRow } from '../lib/mapper.js';
 import { AppError } from '../lib/errors.js';
 import { appendEvent } from '../events/outbox.js';
@@ -632,6 +632,26 @@ async function applyRelationship(
   return cur.rows[0].id;
 }
 
+function normalizeFactText(v: unknown): string | null {
+  if (typeof v === 'string') {
+    const t = v.trim();
+    return t.length ? t : null;
+  }
+  if (v && typeof v === 'object' && typeof (v as { statement?: unknown }).statement === 'string') {
+    const t = (v as { statement: string }).statement.trim();
+    return t.length ? t : null;
+  }
+  return null;
+}
+
+/**
+ * A3：区分两类世界状态提案：
+ * - 整组替换：patch.facts 数组（手工维护/旧调用方），严格校验预期版本后整体覆盖；
+ * - 单条合并：patch.entryId + statement + sourceRefs + expectedVersion（自动抽取），
+ *   在事务内完成条目归属校验、去重、追加合并、版本递增与候选状态回写。
+ * 旧格式（只有 statement 没有 entryId）仅在能唯一映射到 world_entries 候选时兼容应用；
+ * 无法可靠映射则保持待审，提示重新生成，绝不猜测写入。
+ */
 async function applyWorldState(
   client: TxClient,
   tenantId: string,
@@ -642,18 +662,87 @@ async function applyWorldState(
 ): Promise<string> {
   const patch = (proposal.proposed_patch ?? {}) as Record<string, unknown>;
   const scopeKey = str(patch.scopeKey) ?? 'default';
-  const facts = Array.isArray(patch.facts) ? patch.facts : undefined;
-  if (!facts) throw AppError.validation('world_state 提案需要 facts 数组');
-  const cur = await client.query<{ id: string; version: number }>(
-    `SELECT id, version FROM world_states
+  const hadEntryId = str(patch.entryId);
+  let entryId = hadEntryId;
+  let statement = str(patch.statement)?.trim();
+  let sourceRefs = strArray(patch.sourceRefs) ?? [];
+  const replacingFacts = Array.isArray(patch.facts);
+  if (!entryId && !replacingFacts && statement) {
+    // 旧格式提取提案：先查找可唯一映射的候选条目，再转为单条合并。
+    const legacy = await client.query<{ id: string; statement: string; source_refs: unknown }>(
+      `SELECT id, statement, source_refs FROM world_entries
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND statement=$4
+       ORDER BY created_at DESC LIMIT 2`,
+      [tenantId, agentId, userId, statement],
+    );
+    if (legacy.rows.length === 1) {
+      entryId = legacy.rows[0]!.id;
+      statement = legacy.rows[0]!.statement.trim();
+      sourceRefs = Array.isArray(legacy.rows[0]!.source_refs)
+        ? (legacy.rows[0]!.source_refs as unknown[]).filter((x): x is string => typeof x === 'string')
+        : sourceRefs;
+    } else if (legacy.rows.length > 1) {
+      throw AppError.validation('旧格式世界状态提案匹配到多个候选条目，无法可靠映射，请重新生成并待审');
+    } else {
+      throw AppError.validation('旧格式世界状态提案缺少可可靠映射的候选条目，请重新生成并待审');
+    }
+  }
+  const singleEntry = !!entryId;
+  if (!singleEntry && !replacingFacts) {
+    throw AppError.validation('world_state 提案需要 facts 数组或单条 entryId/statement');
+  }
+
+  const cur = await client.query<{ id: string; version: number; facts: unknown }>(
+    `SELECT id, version, facts FROM world_states
      WHERE tenant_id=$1 AND agent_id=$2 AND scope_key=$3 AND (user_id=$4 OR user_id IS NULL)
      ORDER BY (user_id IS NULL) ASC
      LIMIT 1 FOR UPDATE`,
     [tenantId, agentId, scopeKey, userId],
   );
-  const expected = proposal.expected_target_version;
+  const expected = proposal.expected_target_version ?? (singleEntry ? patch.expectedVersion : null);
+  const hasExpected = expected !== null && expected !== undefined;
+  const expectedVersion = hasExpected ? Number(expected) : null;
+  let entryRow: { id: string; user_id: string | null; statement: string; status: string; source_refs: unknown } | null = null;
+
+  if (singleEntry) {
+    if (!isUuid(entryId)) throw AppError.validation('world_state 单条提案的 entryId 非法');
+    if (!statement) {
+      const fallback = await client.query<{ id: string; user_id: string | null; statement: string; status: string; source_refs: unknown }>(
+        `SELECT id, user_id, statement, status, source_refs FROM world_entries
+         WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 FOR UPDATE`,
+        [entryId, tenantId, agentId],
+      );
+      entryRow = fallback.rows[0] ?? null;
+      statement = entryRow?.statement.trim();
+    } else {
+      const found = await client.query<{ id: string; user_id: string | null; statement: string; status: string; source_refs: unknown }>(
+        `SELECT id, user_id, statement, status, source_refs FROM world_entries
+         WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 FOR UPDATE`,
+        [entryId, tenantId, agentId],
+      );
+      entryRow = found.rows[0] ?? null;
+    }
+    if (!entryRow) throw AppError.notFound('世界状态候选条目不存在');
+    if (entryRow.user_id && entryRow.user_id !== userId) {
+      throw AppError.notFound('世界状态候选条目不存在或不属于当前用户');
+    }
+    if (!statement) statement = entryRow.statement.trim();
+    if (!statement) throw AppError.validation('world_state 单条提案缺少 statement');
+    if (sourceRefs.length === 0) {
+      sourceRefs = Array.isArray(entryRow.source_refs)
+        ? (entryRow.source_refs as unknown[]).filter((x): x is string => typeof x === 'string')
+        : [];
+    }
+  }
+
+  const statementText = statement ?? '';
+  if (singleEntry && !statementText) throw AppError.validation('world_state 单条提案缺少 statement');
+  const facts = replacingFacts
+    ? (patch.facts as unknown[])
+    : [statementText];
+
   if (!cur.rows[0]) {
-    if (expected !== null && expected !== undefined && Number(expected) !== 0) {
+    if (!singleEntry && hasExpected && expectedVersion !== 0) {
       throw AppError.conflict('VERSION_CONFLICT', '世界状态版本已变化，提案已失效');
     }
     const id = newId();
@@ -671,21 +760,55 @@ async function applyWorldState(
       aggregateType: 'world_state',
       aggregateId: id,
       aggregateVersion: 1,
-      payload: { scopeKey, proposalId: proposal.id },
+      payload: {
+        scopeKey,
+        proposalId: proposal.id,
+        ...(singleEntry ? { mode: 'single_entry', entryId, statement, sourceRefs } : { mode: 'replace_facts' }),
+      },
     });
+    if (singleEntry) {
+      await client.query(
+        `UPDATE world_entries SET status='confirmed'
+         WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND status='candidate'`,
+        [entryId, tenantId, agentId],
+      );
+    }
     return id;
   }
+
   const current = cur.rows[0];
-  if (expected !== null && expected !== undefined && Number(expected) !== current.version) {
+  if (!singleEntry && hasExpected && expectedVersion !== current.version) {
     throw AppError.conflict('VERSION_CONFLICT', '世界状态版本已变化，提案已失效', {
       currentVersion: current.version,
     });
   }
+
+  let nextFacts: unknown[];
+  let merged = false;
+  if (singleEntry) {
+    const existing = Array.isArray(current.facts) ? current.facts : [];
+    const normalized = new Set(
+      existing.map(normalizeFactText).filter((x): x is string => !!x).map((x) => x.toLowerCase()),
+    );
+    const key = statementText.toLowerCase();
+    // 单条合并是追加式操作：即使其他条目已把版本推进，也不覆盖旧事实；仅在不存在时追加。
+    if (normalized.has(key)) {
+      nextFacts = existing;
+      merged = false;
+    } else {
+      nextFacts = [...existing, statementText];
+      merged = true;
+    }
+  } else {
+    nextFacts = facts;
+    merged = true;
+  }
+
   const upd = await client.query(
     `UPDATE world_states SET facts=$4, version=version+1, updated_at=now()
      WHERE id=$1 AND tenant_id=$2 AND version=$3
      RETURNING id`,
-    [current.id, tenantId, current.version, JSON.stringify(facts)],
+    [current.id, tenantId, current.version, JSON.stringify(nextFacts)],
   );
   if ((upd.rowCount ?? 0) === 0) throw AppError.conflict('VERSION_CONFLICT', '世界状态版本冲突');
   await appendEvent(client, {
@@ -697,8 +820,21 @@ async function applyWorldState(
     aggregateType: 'world_state',
     aggregateId: current.id,
     aggregateVersion: current.version + 1,
-    payload: { scopeKey, proposalId: proposal.id },
+    payload: {
+      scopeKey,
+      proposalId: proposal.id,
+      ...(singleEntry
+        ? { mode: 'single_entry', entryId, statement, sourceRefs, merged, expectedVersion }
+        : { mode: 'replace_facts' }),
+    },
   });
+  if (singleEntry) {
+    await client.query(
+      `UPDATE world_entries SET status='confirmed'
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND status='candidate'`,
+      [entryId, tenantId, agentId],
+    );
+  }
   return current.id;
 }
 
@@ -918,6 +1054,24 @@ export async function rejectProposal(
     );
     if ((upd.rowCount ?? 0) === 0) throw AppError.conflict('VERSION_CONFLICT', '提案状态已变化');
     const safeReason = (reason ?? '').slice(0, 500);
+    // A3：拒绝世界状态提案只回写候选条目状态，不修改已生效的 world_states。
+    if (proposal.target_type === 'world_state') {
+      const patch = (proposal.proposed_patch ?? {}) as Record<string, unknown>;
+      const entryId = typeof patch.entryId === 'string' && isUuid(patch.entryId) ? patch.entryId : null;
+      if (entryId) {
+        await client.query(
+          `UPDATE world_entries SET status='dismissed'
+           WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND status='candidate'`,
+          [entryId, tenantId, agentId],
+        );
+      } else if (typeof patch.statement === 'string' && patch.statement.trim()) {
+        await client.query(
+          `UPDATE world_entries SET status='dismissed'
+           WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND statement=$4 AND status='candidate'`,
+          [tenantId, agentId, proposal.user_id, patch.statement.trim()],
+        );
+      }
+    }
     await appendEvent(client, {
       tenantId,
       agentId,

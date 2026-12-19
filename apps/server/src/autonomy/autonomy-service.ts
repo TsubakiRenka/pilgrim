@@ -393,6 +393,17 @@ export async function runWorldExtractJob(payload: Record<string, unknown>): Prom
         ],
       );
       if (!res.rowCount || res.rowCount === 0) return false;
+      // A3：单条提案携带 entryId/statement/sourceRefs 与预期版本，审批时按条目合并而非整组覆盖。
+      const state = await client.query<{ version: number }>(
+        `SELECT version FROM world_states
+         WHERE tenant_id=$1 AND agent_id=$2 AND scope_key='default'
+           AND (user_id=$3 OR user_id IS NULL)
+         ORDER BY (user_id IS NULL) ASC
+         LIMIT 1`,
+        [tenantId, agentId, userId],
+      );
+      const expectedVersion = state.rows[0]?.version ?? 0;
+      const sourceRefs = [`message:${messageId}`];
       await createProposalInTx(
         client,
         tenantId,
@@ -402,14 +413,19 @@ export async function runWorldExtractJob(payload: Record<string, unknown>): Prom
           targetType: 'world_state',
           operation: 'add',
           proposedPatch: {
+            mode: 'single_entry',
+            scopeKey: 'default',
+            entryId,
             statement,
+            sourceRefs,
+            expectedVersion,
             confidence: 0.4,
-            sourceRefs: [`message:${messageId}`],
             status: 'candidate',
           },
-          evidenceRefs: [`message:${messageId}`],
+          evidenceRefs: sourceRefs,
           confidence: 0.4,
-          rationale: '从用户消息抽取的世界状态候选（需审批，不自动覆盖）',
+          expectedTargetVersion: expectedVersion,
+          rationale: '从用户消息抽取的世界状态候选（需审批，按条目合并，不自动覆盖）',
           idempotencyKey: `world-proposal:${entryId}`,
           actorType: 'agent_runtime',
           actorId: 'world.extract',
