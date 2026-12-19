@@ -18,14 +18,17 @@ import {
 } from '../lib/time.js';
 import { computeProactiveWindow } from './proactive-service.js';
 import { query as poolQuery } from '../db/pool.js';
+import { logger } from '../lib/logger.js';
 import { memoryDecaySchedule } from './memory-decay-service.js';
 import { extractExplorationUrl } from '../autonomy/exploration-service.js';
+import { INTERNAL_STATE_REVIEW_JOB } from './internal-state-service.js';
 
 export type DbExecutor = pg.Pool | pg.PoolClient;
 
 export interface SchedulerScanResult {
   dueInterests: number;
   dueGoals: number;
+  dueInternalStates: number;
   proactiveCandidates: number;
   explorationCandidates: number;
   memoryDecayCandidates: number;
@@ -73,6 +76,7 @@ export async function scanSchedulesForTenant(
   const result: SchedulerScanResult = {
     dueInterests: 0,
     dueGoals: 0,
+    dueInternalStates: 0,
     proactiveCandidates: 0,
     explorationCandidates: 0,
     memoryDecayCandidates: 0,
@@ -140,6 +144,49 @@ export async function scanSchedulesForTenant(
       availableAt: now,
     });
     if (ok) result.enqueued += 1;
+  }
+
+  // 2.5) M9：到期内部状态复审（未归档伙伴/未停用用户；key 带 next_review_at 时间戳，该周期幂等）。
+  try {
+    const internalStates = await db.query<{ id: string; next_review_at: Date }>(
+      `SELECT s.id, s.next_review_at
+       FROM internal_states s
+       WHERE s.tenant_id=$1
+         AND s.next_review_at IS NOT NULL
+         AND s.next_review_at <= $2
+         AND EXISTS (
+           SELECT 1 FROM agents a
+           WHERE a.id=s.agent_id AND a.tenant_id=s.tenant_id
+             AND a.archived_at IS NULL AND a.deleted_at IS NULL
+         )
+         AND EXISTS (
+           SELECT 1 FROM users u
+           WHERE u.id=s.user_id AND u.tenant_id=s.tenant_id AND u.disabled_at IS NULL
+         )
+       ORDER BY s.next_review_at ASC
+       LIMIT 100`,
+      [tenantId, now],
+    );
+    result.dueInternalStates = internalStates.rows.length;
+    for (const row of internalStates.rows) {
+      const triggerMs = new Date(row.next_review_at).getTime();
+      const ok = await enqueueJob(db, {
+        tenantId,
+        jobType: INTERNAL_STATE_REVIEW_JOB,
+        idempotencyKey: `internal_state.review:${row.id}:${triggerMs}`,
+        payload: { stateId: row.id },
+        aggregateId: row.id,
+        partitionKey: `internal-state:${row.id}`,
+        availableAt: now,
+      });
+      if (ok) result.enqueued += 1;
+    }
+  } catch (err) {
+    // 单个扫描节失败不使整租户扫描崩溃；记录结构化错误供 scheduler 错误观测。
+    logger.warn('internal_state.review 扫描失败', {
+      tenantId,
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 
   // 3) 主动消息：设置 enabled=true，按活跃关系逐用户扫描（执行时复检）。
@@ -325,6 +372,7 @@ export interface SchedulerStatus {
   counts: {
     dueInterests: number;
     dueGoals: number;
+    dueInternalStates: number;
     proactiveEnabled: boolean;
     pendingJobs: number;
   };
@@ -355,7 +403,18 @@ export async function getSchedulerStatus(
          (SELECT count(*)::int FROM goals g
            WHERE g.tenant_id=$1 AND g.state='active' AND g.deleted_at IS NULL
              AND COALESCE(g.next_plan_at, g.due_at) IS NOT NULL
-             AND COALESCE(g.next_plan_at, g.due_at) <= $2) AS due_goals`,
+             AND COALESCE(g.next_plan_at, g.due_at) <= $2) AS due_goals,
+         (SELECT count(*)::int FROM internal_states s
+           WHERE s.tenant_id=$1 AND s.next_review_at IS NOT NULL AND s.next_review_at <= $2
+             AND EXISTS (
+               SELECT 1 FROM agents a
+               WHERE a.id=s.agent_id AND a.tenant_id=s.tenant_id
+                 AND a.archived_at IS NULL AND a.deleted_at IS NULL
+             )
+             AND EXISTS (
+               SELECT 1 FROM users u
+               WHERE u.id=s.user_id AND u.tenant_id=s.tenant_id AND u.disabled_at IS NULL
+             )) AS due_internal_states`,
       [tenantId, now],
     ),
     exec.query(
@@ -366,6 +425,9 @@ export async function getSchedulerStatus(
          SELECT COALESCE(next_plan_at, due_at) AS t FROM goals
           WHERE tenant_id=$1 AND state='active' AND deleted_at IS NULL
             AND COALESCE(next_plan_at, due_at) IS NOT NULL
+         UNION ALL
+         SELECT next_review_at AS t FROM internal_states
+          WHERE tenant_id=$1 AND next_review_at IS NOT NULL
        ) x`,
       [tenantId],
     ),
@@ -376,7 +438,7 @@ export async function getSchedulerStatus(
     [tenantId],
   );
   const state = stateRes.rows[0] as { last_tick_at?: Date | string | null; last_error?: string | null } | undefined;
-  const counts = countsRes.rows[0] as { due_interests?: number; due_goals?: number } | undefined;
+  const counts = countsRes.rows[0] as { due_interests?: number; due_goals?: number; due_internal_states?: number } | undefined;
   const nextRow = nextRes.rows[0] as { next_due?: Date | string | null } | undefined;
   const pending = pendingRes.rows[0] as { cnt?: number } | undefined;
   const toIso = (v: unknown): string | null => {
@@ -391,6 +453,7 @@ export async function getSchedulerStatus(
     counts: {
       dueInterests: Number(counts?.due_interests ?? 0),
       dueGoals: Number(counts?.due_goals ?? 0),
+      dueInternalStates: Number(counts?.due_internal_states ?? 0),
       proactiveEnabled: settings.enabled,
       pendingJobs: Number(pending?.cnt ?? 0),
     },

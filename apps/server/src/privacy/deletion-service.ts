@@ -204,6 +204,7 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         worldEntries: number;
         attentionEvaluations: number;
         messageFeedback: number;
+        internalStates: number;
       } = {
         memories: 0,
         observations: 0,
@@ -222,6 +223,7 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         worldEntries: 0,
         attentionEvaluations: 0,
         messageFeedback: 0,
+        internalStates: 0,
       };
       const exportFiles: string[] = [];
       const nowIso = new Date().toISOString();
@@ -906,6 +908,14 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         for (const r of ex.rows) if (r.file_ref) exportFiles.push(r.file_ref);
       }
 
+      // ---- 5.5) M9：持续内部状态随用户删除清空（含所有可见域与 group 行）----
+      // 不依赖删除类型：internal_states 仅承载用户私有/群组/内部关注与问题引用，删除账户时不得残留。
+      const internalStateDelete = await client.query(
+        `DELETE FROM internal_states WHERE tenant_id=$1 AND user_id=$2`,
+        [tenantId, userId],
+      );
+      counts.internalStates += internalStateDelete.rowCount ?? 0;
+
       // ---- 6) 完成前校验：范围内无遗漏（FIX-06）----
       const remaining = await verifyNoRemaining(client, tenantId, userId, types, ids, bulk);
       if (remaining > 0) {
@@ -989,6 +999,11 @@ async function verifyNoRemaining(
     const r = await client.query<{ n: number }>(sql, params);
     remaining += Number(r.rows[0]?.n ?? 0);
   };
+  // M9：无论删除类型，内部状态都必须清空并校验零残留。
+  await count(
+    `SELECT count(*)::int AS n FROM internal_states WHERE tenant_id=$1 AND user_id=$2`,
+    [tenantId, userId],
+  );
   if (types.includes('agent')) {
     // 明确目标伙伴 id（bulk all 时取该租户全部伙伴，包含已被立即软删的行），逐表核对残留。
     let targetAgentIds: string[] = ids;

@@ -23,7 +23,14 @@ import { enqueueJob } from './queue.js';
 import { writeAudit } from '../lib/audit.js';
 import { AppError } from '../lib/errors.js';
 import { newId, isUuid } from '../lib/ids.js';
+import { now as clockNow } from '../lib/clock.js';
 import { logger } from '../lib/logger.js';
+import {
+  applyInternalStateEvent,
+  INTERNAL_STATE_EVENT_TYPE_SET,
+  INTERNAL_STATE_REVIEW_JOB,
+  reviewInternalStateById,
+} from '../domain/internal-state-service.js';
 import { collectSourceForJob } from '../knowledge/source-service.js';
 import {
   embedKnowledgeForJob,
@@ -725,3 +732,22 @@ registerEventConsumer(
     });
   },
 );
+
+// M9：持续内部状态事件消费者（只作为触发信号，从权威行重算；inbox 已按 event_id 去重）。
+registerEventConsumer(
+  'internal-state',
+  (type) => INTERNAL_STATE_EVENT_TYPE_SET.has(type),
+  async (client, event: EventRow) => {
+    await applyInternalStateEvent(client, event, { now: clockNow() });
+  },
+);
+
+// M9：到期复审 Job（只复审已到期行；无变化不涨版本/不发事件）。
+registerJobHandler(INTERNAL_STATE_REVIEW_JOB, async (job) => {
+  const payload = job.payload as { stateId?: unknown };
+  const stateId = typeof payload.stateId === 'string' ? payload.stateId : '';
+  if (!isUuid(stateId)) {
+    throw new NonRetryableError('internal_state.review 缺少有效的 stateId');
+  }
+  await reviewInternalStateById(job.tenant_id, stateId, clockNow());
+});
