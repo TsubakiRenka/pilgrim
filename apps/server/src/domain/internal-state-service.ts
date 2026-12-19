@@ -147,8 +147,13 @@ export const INTERNAL_STATE_EVENT_TYPES = [
   'action.succeeded',
   'action.failed',
   'knowledge.candidate_created',
+  'knowledge.candidate_updated',
   'knowledge.conflicted',
   'knowledge.supported',
+  'knowledge.validated',
+  'knowledge.revalidated',
+  'knowledge.archived',
+  'knowledge.retracted',
   'privacy.deletion_requested',
   'privacy.deletion_completed',
   'memory.retracted',
@@ -1678,9 +1683,11 @@ export async function applyInternalStateEvent(
     return { handled: false, changed: false, state: null, reason: 'unsupported_event' };
   }
 
-  // 清理类事件：仅清理已存在的受影响用户状态，绝不创建新行。
+  // 清理类事件：仅对账已存在的受影响用户状态，绝不创建新行。
+  // 删除范围（账户级全量 / 单个伙伴限定）由 deletion-service 在删除任务事务内权威执行；
+  // 事件消费者不得再按 user 全量删除，否则会误清同一用户其他伙伴的状态。
   if (event.type === 'privacy.deletion_requested' || event.type === 'privacy.deletion_completed') {
-    const res = await cleanupExistingStatesForUser(client, event, now, { deleteRows: true });
+    const res = await cleanupExistingStatesForUser(client, event, now, { deleteRows: false });
     return { ...res, handled: true, reason: event.type };
   }
   if (event.type === 'memory.retracted' || event.type === 'knowledge.deletion_completed') {

@@ -4,6 +4,7 @@ import { newId } from '../lib/ids.js';
 import { camelRows, camelRow } from '../lib/mapper.js';
 import { AppError } from '../lib/errors.js';
 import { appendEvent } from '../events/outbox.js';
+import { appendObservationCreatedEvent } from '../events/observation-events.js';
 import { pageParams, slicePage } from '../lib/pagination.js';
 
 const CONV_COLUMNS = 'id, tenant_id, agent_id, user_id, title, created_at, updated_at';
@@ -348,6 +349,7 @@ export async function addUserMessage(
       return { message: camelRow(row), duplicate: true, eventId: null };
     }
 
+    const observationId = newId();
     await client.query(
       `INSERT INTO observations(
          id, tenant_id, agent_id, user_id, session_id, modality, observation_type,
@@ -356,7 +358,7 @@ export async function addUserMessage(
        ) VALUES ($1,$2,$3,$4,$5,'text','chat.user_message',$6,'user_assertion',$7,now(),$8,'agent_local',
                  'user_input','["normalized"]'::jsonb,'asserted','private',$4)`,
       [
-        newId(),
+        observationId,
         tenantId,
         agentId,
         userId,
@@ -366,6 +368,15 @@ export async function addUserMessage(
         eventId,
       ],
     );
+    await appendObservationCreatedEvent(client, {
+      tenantId,
+      agentId,
+      userId,
+      sessionId: conversationId,
+      correlationId: correlationId ?? null,
+      observationId,
+      source: 'chat.user_message',
+    });
     await client.query(`UPDATE conversations SET updated_at=now() WHERE id=$1`, [conversationId]);
     return { message: camelRow(inserted.rows[0]), duplicate: false, eventId };
   });

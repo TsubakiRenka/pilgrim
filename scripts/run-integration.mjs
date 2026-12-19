@@ -2591,6 +2591,8 @@ async function main() {
     const schedulerMod = await load('domain/scheduler-service');
     const deletionMod = await load('privacy/deletion-service');
     const exportMod = await load('privacy/export-service');
+    const chatMod = await load('domain/chat-service');
+    const agentMod = await load('domain/agent-service');
     const { readFile } = await import('node:fs/promises');
     const { withTransaction } = poolMod;
 
@@ -2883,9 +2885,26 @@ async function main() {
       assert(dueState.nextReviewAt === iso(2 * 3600 * 1000), `M9：重算后 nextReviewAt 应为 mood 到期：${dueState.nextReviewAt}`);
 
       // 9) 到期扫描/入队/幂等/复审：mood 2h 到期后，review 将过期 mood 清除并顺延到下一个开放问题 dueAt。
+      // 先写入“已归档伙伴/已停用用户”的更早到期行，验证 scan/counts/nextDue 使用同一过滤口径。
+      const archivedAgent = randomUUID();
+      await db.query(
+        `INSERT INTO agents(id, tenant_id, name, archived_at) VALUES ($1,$2,'M9 已归档伙伴', now())`,
+        [archivedAgent, t],
+      );
+      const disabledUser = randomUUID();
+      await db.query(
+        `INSERT INTO users(id, tenant_id, username, password_hash, role, disabled_at)
+         VALUES ($1,$2,$3,'!m9_disabled','member', now())`,
+        [disabledUser, t, `m9_disabled_${disabledUser.slice(0, 8)}`],
+      );
+      await db.query(
+        `INSERT INTO internal_states(id, tenant_id, agent_id, user_id, visibility_scope, next_review_at)
+         VALUES ($1,$2,$3,$4,'private',$5),($6,$2,$7,$8,'private',$5)`,
+        [randomUUID(), t, archivedAgent, u1, iso(-10 * 24 * 3600 * 1000), randomUUID(), a, disabledUser],
+      );
       const scanNow = new Date(fixedNow.getTime() + 3 * 3600 * 1000);
       const scan1 = await schedulerMod.scanSchedulesForTenant(db, t, scanNow);
-      assert(scan1.dueInternalStates >= 1, `M9：到期内部状态未被扫描到：${JSON.stringify(scan1)}`);
+      assert(scan1.dueInternalStates === 1, `M9：到期内部状态扫描应过滤停用/归档且仅命中 1 条，实际 ${JSON.stringify(scan1)}`);
       const reviewJobs = (await db.query(
         `SELECT id, job_type, idempotency_key, payload, aggregate_id, partition_key, status FROM jobs
          WHERE tenant_id=$1 AND job_type='internal_state.review' ORDER BY created_at`,
@@ -2906,7 +2925,13 @@ async function main() {
       )).rows[0].n);
       assert(reviewJobsAgain === 1, `M9：同到期周期重复扫描不应重复入队，实际 ${reviewJobsAgain}`);
       const status1 = await schedulerMod.getSchedulerStatus(t, scanNow, db);
-      assert(status1.counts.dueInternalStates >= 1 && status1.nextDue !== null, `M9：调度状态计数/nextDue 未纳入 internal_states：${JSON.stringify(status1)}`);
+      assert(status1.counts.dueInternalStates === 1, `M9：调度状态计数应过滤停用/归档且仅 1 条：${JSON.stringify(status1.counts)}`);
+      assert(status1.nextDue === iso(2 * 3600 * 1000), `M9：nextDue 不应命中已归档/停用用户的更早到期行：${status1.nextDue}`);
+      // 清理隔离验证行，避免影响后续 u1 profile 导出条数断言。
+      await db.query(
+        `DELETE FROM internal_states WHERE tenant_id=$1 AND (agent_id=$2 OR user_id=$3)`,
+        [t, archivedAgent, disabledUser],
+      );
       // 直接复审（确定性 now）；若 worker 已抢先消费（真实时钟未到期而跳过）也不影响本调用结果。
       const review1 = await svc.reviewInternalStateById(t, dueState.id, scanNow);
       assert(review1.changed && review1.state, `M9：到期复审应变化（清除过期 mood）：${JSON.stringify({ changed: review1.changed, skipped: review1.skipped })}`);
@@ -2932,12 +2957,108 @@ async function main() {
       const rCleanMissing = await apply(cleanMissing);
       assert(rCleanMissing.handled && !rCleanMissing.changed, `M9：清理事件不应为无状态用户创建行：${JSON.stringify(rCleanMissing)}`);
       assert(Number((await db.query(`SELECT count(*)::int AS n FROM internal_states WHERE tenant_id=$1 AND user_id=$2`, [t, u2])).rows[0].n) === 0, 'M9：清理事件创建了行');
-      await db.query(`UPDATE knowledge_items SET deleted_at=now() WHERE id=$1 AND tenant_id=$2`, [kUser, t]);
+      await db.query(
+        `UPDATE knowledge_items
+         SET statement='[已删除]', epistemic_status='retracted', evidence_refs='[]'::jsonb, deleted_at=now()
+         WHERE id=$1 AND tenant_id=$2`,
+        [kUser, t],
+      );
       const cleanExisting = await insertEvents(randomUUID(), 'knowledge.deletion_completed', kUser, { knowledgeId: kUser }, { userId: u1, occurredAt: fixedNow });
       const rCleanExisting = await apply(cleanExisting);
       assert(rCleanExisting.handled, 'M9：knowledge.deletion_completed 应被处理');
       const viewAfterClean = await getState(privateScope);
       assert(!viewAfterClean.openQuestionRefs.some((q) => q.ref === `knowledge:${kUser}`), `M9：知识删除后开放问题仍含被删知识：${JSON.stringify(viewAfterClean.openQuestionRefs)}`);
+
+      // 10.1) 知识状态事件消费：candidate_updated 纳入、archived/retracted 即时剔除开放问题并涨版本。
+      const kArchive = randomUUID();
+      await db.query(
+        `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, knowledge_type, statement,
+           epistemic_status, visibility_scope, valid_until, updated_at)
+         VALUES ($1,$2,$3,$4,$4,'fact','M9_SECRET_KNOWLEDGE_ARCHIVE_BODY','candidate','user',NULL,$5)`,
+        [kArchive, t, a, u1, iso(-4 * 3600 * 1000)],
+      );
+      const versionBeforeKCandidate = Number((await rawRow(privateScope)).version);
+      const eKCandidate = await insertEvents(randomUUID(), 'knowledge.candidate_updated', kArchive, { itemId: kArchive }, { occurredAt: fixedNow });
+      const rKCandidate = await apply(eKCandidate);
+      assert(rKCandidate.handled && rKCandidate.changed, `M9：knowledge.candidate_updated 应更新状态：${JSON.stringify(rKCandidate)}`);
+      const viewKCandidate = await getState(privateScope);
+      assert(viewKCandidate.openQuestionRefs.some((q) => q.ref === `knowledge:${kArchive}`), `M9：candidate_updated 后开放问题应含该知识：${JSON.stringify(viewKCandidate.openQuestionRefs)}`);
+      assert(Number((await rawRow(privateScope)).version) > versionBeforeKCandidate, 'M9：candidate_updated 消费未涨版本');
+      await db.query(`UPDATE knowledge_items SET epistemic_status='archived', updated_at=now() WHERE id=$1 AND tenant_id=$2`, [kArchive, t]);
+      const versionBeforeKArchived = Number((await rawRow(privateScope)).version);
+      const eKArchived = await insertEvents(randomUUID(), 'knowledge.archived', kArchive, { itemId: kArchive }, { occurredAt: fixedNow });
+      const rKArchived = await apply(eKArchived);
+      assert(rKArchived.handled && rKArchived.changed, `M9：knowledge.archived 应更新状态：${JSON.stringify(rKArchived)}`);
+      const viewKArchived = await getState(privateScope);
+      assert(!viewKArchived.openQuestionRefs.some((q) => q.ref === `knowledge:${kArchive}`), `M9：archived 知识未即时从开放问题剔除：${JSON.stringify(viewKArchived.openQuestionRefs)}`);
+      assert(Number((await rawRow(privateScope)).version) > versionBeforeKArchived, 'M9：archived 消费未涨版本');
+      await db.query(`UPDATE knowledge_items SET epistemic_status='retracted', updated_at=now() WHERE id=$1 AND tenant_id=$2`, [kConflicted, t]);
+      const eKRetracted = await insertEvents(randomUUID(), 'knowledge.retracted', kConflicted, { itemId: kConflicted }, { occurredAt: fixedNow });
+      const rKRetracted = await apply(eKRetracted);
+      assert(rKRetracted.handled && rKRetracted.changed, `M9：knowledge.retracted 应更新状态：${JSON.stringify(rKRetracted)}`);
+      const viewKRetracted = await getState(privateScope);
+      assert(!viewKRetracted.openQuestionRefs.some((q) => q.ref === `knowledge:${kConflicted}`), `M9：retracted 知识未即时从开放问题剔除：${JSON.stringify(viewKRetracted.openQuestionRefs)}`);
+      assert(viewKRetracted.nextReviewAt !== null, 'M9：知识撤回后应重算 nextReviewAt');
+
+      // 10.2) 真实 observation 写入 → outbox → Worker 消费 → internal_state 含 observation:<id>。
+      const uObs = randomUUID();
+      const aObs = randomUUID();
+      const convObs = randomUUID();
+      await db.query(
+        `INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!m9_obs','member')`,
+        [uObs, t, `m9_obs_${uObs.slice(0, 8)}`],
+      );
+      await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M9 真实观察伙伴')`, [aObs, t]);
+      await db.query(
+        `INSERT INTO conversations(id, tenant_id, agent_id, user_id, title) VALUES ($1,$2,$3,$4,'M9 真实观察')`,
+        [convObs, t, aObs, uObs],
+      );
+      const sentReal = await chatMod.addUserMessage(t, aObs, uObs, convObs, { content: 'M9_REAL_OBS_PATH 真实观察写入' });
+      const realObs = (await db.query(
+        `SELECT id FROM observations
+         WHERE tenant_id=$1 AND user_id=$2 AND session_id=$3 AND source_ref=$4 AND deleted_at IS NULL
+         ORDER BY created_at DESC LIMIT 1`,
+        [t, uObs, convObs, sentReal.message.id],
+      )).rows[0];
+      assert(!!realObs?.id, 'M9：真实 chat addUserMessage 未写入 observation');
+      const realObsEvent = (await db.query(
+        `SELECT event_id FROM events
+         WHERE tenant_id=$1 AND event_type='observation.created' AND aggregate_id=$2
+         ORDER BY recorded_at DESC LIMIT 1`,
+        [t, realObs.id],
+      )).rows[0];
+      assert(!!realObsEvent?.event_id, 'M9：真实 observation 写入未发出 observation.created 事件');
+      const realObsOutbox = (await db.query(
+        `SELECT status FROM outbox WHERE tenant_id=$1 AND event_id=$2 LIMIT 1`,
+        [t, realObsEvent.event_id],
+      )).rows[0];
+      assert(!!realObsOutbox, 'M9：observation.created 事件未进入 outbox');
+      let realObsStateRow = null;
+      for (let i = 0; i < 160; i += 1) {
+        const row = (await db.query(
+          `SELECT recent_experience_refs, version FROM internal_states
+           WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND visibility_scope='private' AND group_id IS NULL`,
+          [t, aObs, uObs],
+        )).rows[0];
+        if (
+          row &&
+          Array.isArray(row.recent_experience_refs) &&
+          row.recent_experience_refs.some((r) => r.ref === `observation:${realObs.id}`)
+        ) {
+          realObsStateRow = row;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      assert(
+        !!realObsStateRow,
+        `M9：Worker 未消费真实 observation.created 并写入 internal_state（obs=${realObs.id}）`,
+      );
+      const realObsInbox = (await db.query(
+        `SELECT 1 FROM inbox WHERE consumer_name=$1 AND event_id=$2 AND tenant_id=$3`,
+        ['default:internal-state', realObsEvent.event_id, t],
+      )).rows[0];
+      assert(!!realObsInbox, 'M9：真实 observation.created 未经 Worker inbox 消费');
 
       // u2 私聊状态（用于验证删除隔离）。
       const eU2 = await insertEvents(randomUUID(), 'chat.user_message', msgU2, { messageId: msgU2 }, { userId: u2, occurredAt: iso(-20 * 60 * 1000) });
@@ -2962,6 +3083,12 @@ async function main() {
         `M9：profile 导出缺少 private/group 行：${JSON.stringify(expJson.internalStates.map((s) => [s.visibility_scope, s.group_id]))}`,
       );
       assert(!expJson.internalStates.some((s) => s.last_event_id === eU2.event_id), 'M9：导出混入他人状态');
+      for (const key of ['id', 'tenant_id', 'agent_id', 'user_id', 'created_at', 'updated_at']) {
+        assert(
+          expJson.internalStates.every((s) => typeof s[key] === 'string' && s[key].length > 0),
+          `M9：profile 导出 internalStates 缺少字段 ${key}：${JSON.stringify(Object.keys(expJson.internalStates[0] ?? {}))}`,
+        );
+      }
       const expU2 = await exportMod.requestExport(t, u2, ['profile']);
       for (let i = 0; i < 100; i += 1) {
         expRow = (await db.query(`SELECT status FROM privacy_exports WHERE id=$1 AND tenant_id=$2`, [expU2.id, t])).rows[0];
@@ -2986,19 +3113,60 @@ async function main() {
       const eventPayloadObj = (await db.query(`SELECT payload FROM events WHERE tenant_id=$1 AND event_type='internal_state.updated' ORDER BY recorded_at DESC LIMIT 1`, [t])).rows[0]?.payload;
       assert(eventPayloadObj && !('content' in eventPayloadObj) && !('statement' in eventPayloadObj) && !('text' in eventPayloadObj), `M9：事件 payload 含禁止字段：${JSON.stringify(Object.keys(eventPayloadObj ?? {}))}`);
 
-      // 13) 隐私删除覆盖：删除 u1 清空其全部可见域（含 group）内部状态并回执计数；u2 不受影响。
-      const delReq = await deletionMod.requestDeletion(t, u1, { types: ['memory'], all: true });
+      // 13a) 单伙伴删除范围：两个伙伴中删除一个，仅清理目标 agent_id 的内部状态，另一个伙伴的状态必须保留。
+      const a2 = randomUUID();
+      const convA2 = randomUUID();
+      const msgA2 = randomUUID();
+      await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M9 第二伙伴')`, [a2, t]);
+      await db.query(
+        `INSERT INTO conversations(id, tenant_id, agent_id, user_id, title) VALUES ($1,$2,$3,$4,'M9 第二伙伴会话')`,
+        [convA2, t, a2, u1],
+      );
+      await db.query(
+        `INSERT INTO messages(id, tenant_id, conversation_id, role, content, visibility_scope, owner_user_id)
+         VALUES ($1,$2,$3,'user','M9_SECRET_A2_BODY 第二伙伴消息','private',$4)`,
+        [msgA2, t, convA2, u1],
+      );
+      const eA2 = await insertEvents(randomUUID(), 'chat.user_message', msgA2, { messageId: msgA2 }, { occurredAt: iso(-5 * 60 * 1000) });
+      const rA2 = await apply(eA2);
+      assert(rA2.handled && rA2.changed, `M9：第二伙伴状态创建失败：${JSON.stringify(rA2)}`);
+      const countStates = async (aid, uid) =>
+        Number((await db.query(
+          `SELECT count(*)::int AS n FROM internal_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`,
+          [t, aid, uid],
+        )).rows[0].n);
+      const a2Before = await countStates(a2, u1);
+      const aBefore = await countStates(a, u1);
+      assert(a2Before === 1 && aBefore >= 2, `M9：删除前状态计数异常：a2=${a2Before}, a=${aBefore}`);
+      const delAgentReq = await agentMod.deleteAgent(t, u1, a2, { confirmName: 'M9 第二伙伴' });
+      let delAgentRow = null;
+      for (let i = 0; i < 150; i += 1) {
+        delAgentRow = (await db.query(`SELECT status, receipt FROM deletion_jobs WHERE id=$1 AND tenant_id=$2`, [delAgentReq.id, t])).rows[0];
+        if (delAgentRow && ['completed', 'failed'].includes(delAgentRow.status)) break;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      assert(delAgentRow?.status === 'completed', `M9：单伙伴删除传播未完成：${JSON.stringify(delAgentRow)}`);
+      assert(Number(delAgentRow.receipt?.counts?.internalStates ?? 0) === a2Before, `M9：单伙伴删除内部状态回执应仅计目标伙伴：${JSON.stringify(delAgentRow.receipt?.counts)}`);
+      const a2After = await countStates(a2, u1);
+      const aAfterAgentDel = await countStates(a, u1);
+      const u2AfterAgentDel = await countStates(a, u2);
+      assert(a2After === 0, `M9：删除伙伴后目标伙伴内部状态残留 ${a2After} 行`);
+      assert(aAfterAgentDel === aBefore, `M9：删除一个伙伴误清同一用户其他伙伴内部状态：删除前 ${aBefore}，删除后 ${aAfterAgentDel}`);
+      assert(u2AfterAgentDel === 1, `M9：单伙伴删除影响其他用户状态，剩余 ${u2AfterAgentDel} 行`);
+
+      // 13b) 账户级全量删除：清空 u1 全部可见域（含 group）内部状态并回执计数；u2 不受影响。
+      const delReq = await deletionMod.requestDeletion(t, u1, { types: ['all'], all: true });
       let delRow = null;
       for (let i = 0; i < 150; i += 1) {
         delRow = (await db.query(`SELECT status, receipt FROM deletion_jobs WHERE id=$1 AND tenant_id=$2`, [delReq.id, t])).rows[0];
         if (delRow && ['completed', 'failed'].includes(delRow.status)) break;
         await new Promise((r) => setTimeout(r, 200));
       }
-      assert(delRow?.status === 'completed', `M9：删除传播未完成：${JSON.stringify(delRow)}`);
-      assert(Number(delRow.receipt?.counts?.internalStates ?? 0) >= 2, `M9：删除回执 internalStates 计数异常：${JSON.stringify(delRow.receipt?.counts)}`);
+      assert(delRow?.status === 'completed', `M9：账户级删除传播未完成：${JSON.stringify(delRow)}`);
+      assert(Number(delRow.receipt?.counts?.internalStates ?? 0) >= 2, `M9：账户级删除回执 internalStates 计数异常：${JSON.stringify(delRow.receipt?.counts)}`);
       const u1AfterDel = Number((await db.query(`SELECT count(*)::int AS n FROM internal_states WHERE tenant_id=$1 AND user_id=$2`, [t, u1])).rows[0].n);
       const u2AfterDel = Number((await db.query(`SELECT count(*)::int AS n FROM internal_states WHERE tenant_id=$1 AND user_id=$2`, [t, u2])).rows[0].n);
-      assert(u1AfterDel === 0, `M9：删除后 u1 内部状态残留 ${u1AfterDel} 行`);
+      assert(u1AfterDel === 0, `M9：账户级删除后 u1 内部状态残留 ${u1AfterDel} 行`);
       assert(u2AfterDel === 1, `M9：删除 u1 误删 u2 内部状态，剩余 ${u2AfterDel} 行`);
       // 删除后新到的事件不得为已删除用户重建状态（清理类事件只删已有；普通事件若无新权威行也无法重建）。
       const afterDelGet = await getState(privateScope);

@@ -31,6 +31,14 @@ interface NormalizedScope {
   bulk: boolean;
 }
 
+function isAccountLevelDeletion(types: Category[], bulk: boolean): boolean {
+  return (
+    bulk &&
+    !types.includes('agent') &&
+    CATEGORIES.every((category) => types.includes(category))
+  );
+}
+
 export function normalizeDeletionScope(scope: DeletionScopeInput): NormalizedScope {
   const rawTypes = Array.isArray(scope.types) ? scope.types : [];
   const hasAll = rawTypes.includes('all');
@@ -228,6 +236,8 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
       const exportFiles: string[] = [];
       const nowIso = new Date().toISOString();
       const deletedObservationIds = new Set<string>();
+      const accountLevelDeletion = isAccountLevelDeletion(types, bulk);
+      let deletionAgentIds: string[] = [];
 
       // ---- 0) 伙伴删除（显式 types:['agent']，不随 all 隐式触发，避免清空全部数据时误删伙伴）----
       // 注意：deleteAgent 已在同一事务中立即软删伙伴（deleted_at/archived_at），
@@ -247,6 +257,7 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
           );
           agentIds = owned.rows.map((r) => r.id);
         }
+        deletionAgentIds = agentIds;
         for (const aid of agentIds) {
           const prefs = await client.query<{ user_id: string }>(
             `SELECT user_id FROM user_agent_preferences
@@ -908,13 +919,26 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         for (const r of ex.rows) if (r.file_ref) exportFiles.push(r.file_ref);
       }
 
-      // ---- 5.5) M9：持续内部状态随用户删除清空（含所有可见域与 group 行）----
-      // 不依赖删除类型：internal_states 仅承载用户私有/群组/内部关注与问题引用，删除账户时不得残留。
-      const internalStateDelete = await client.query(
-        `DELETE FROM internal_states WHERE tenant_id=$1 AND user_id=$2`,
-        [tenantId, userId],
-      );
-      counts.internalStates += internalStateDelete.rowCount ?? 0;
+      // ---- 5.5) M9：持续内部状态按删除范围清理 ----
+      // - 删除单个/指定伙伴（types 含 agent）：仅清理目标 agent_id 的状态，保留同一用户其他伙伴的状态；
+      // - 账户/用户级删除（全类别 bulk）：清空该用户所有可见域与 group 行；
+      // - 其他按类删除：不在此处删除状态，由 privacy 事件消费者对账（read-filter）即时剔除失效引用。
+      if (types.includes('agent')) {
+        if (deletionAgentIds.length > 0) {
+          const internalStateDelete = await client.query(
+            `DELETE FROM internal_states
+             WHERE tenant_id=$1 AND user_id=$2 AND agent_id = ANY($3::uuid[])`,
+            [tenantId, userId, deletionAgentIds],
+          );
+          counts.internalStates += internalStateDelete.rowCount ?? 0;
+        }
+      } else if (accountLevelDeletion) {
+        const internalStateDelete = await client.query(
+          `DELETE FROM internal_states WHERE tenant_id=$1 AND user_id=$2`,
+          [tenantId, userId],
+        );
+        counts.internalStates += internalStateDelete.rowCount ?? 0;
+      }
 
       // ---- 6) 完成前校验：范围内无遗漏（FIX-06）----
       const remaining = await verifyNoRemaining(client, tenantId, userId, types, ids, bulk);
@@ -999,18 +1023,31 @@ async function verifyNoRemaining(
     const r = await client.query<{ n: number }>(sql, params);
     remaining += Number(r.rows[0]?.n ?? 0);
   };
-  // M9：无论删除类型，内部状态都必须清空并校验零残留。
-  await count(
-    `SELECT count(*)::int AS n FROM internal_states WHERE tenant_id=$1 AND user_id=$2`,
-    [tenantId, userId],
-  );
-  if (types.includes('agent')) {
+  // M9：内部状态按范围校验零残留（目标伙伴限定 / 账户级全量）；
+  // 按类删除不清理其他伙伴状态，不做全量计数，避免误报残留。
+  const isAgentDeletion = types.includes('agent');
+  let targetAgentIds: string[] = [];
+  if (isAgentDeletion) {
     // 明确目标伙伴 id（bulk all 时取该租户全部伙伴，包含已被立即软删的行），逐表核对残留。
-    let targetAgentIds: string[] = ids;
+    targetAgentIds = ids;
     if (bulk) {
       const all = await client.query<{ id: string }>(`SELECT id FROM agents WHERE tenant_id=$1`, [tenantId]);
       targetAgentIds = all.rows.map((r) => r.id);
     }
+    if (targetAgentIds.length > 0) {
+      await count(
+        `SELECT count(*)::int AS n FROM internal_states
+         WHERE tenant_id=$1 AND user_id=$2 AND agent_id = ANY($3::uuid[])`,
+        [tenantId, userId, targetAgentIds],
+      );
+    }
+  } else if (bulk && CATEGORIES.every((category) => types.includes(category))) {
+    await count(
+      `SELECT count(*)::int AS n FROM internal_states WHERE tenant_id=$1 AND user_id=$2`,
+      [tenantId, userId],
+    );
+  }
+  if (types.includes('agent')) {
     if (targetAgentIds.length > 0) {
       const p = [tenantId, targetAgentIds] as const;
       await count(

@@ -426,8 +426,17 @@ export async function getSchedulerStatus(
           WHERE tenant_id=$1 AND state='active' AND deleted_at IS NULL
             AND COALESCE(next_plan_at, due_at) IS NOT NULL
          UNION ALL
-         SELECT next_review_at AS t FROM internal_states
-          WHERE tenant_id=$1 AND next_review_at IS NOT NULL
+         SELECT next_review_at AS t FROM internal_states s
+          WHERE s.tenant_id=$1 AND s.next_review_at IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM agents a
+              WHERE a.id=s.agent_id AND a.tenant_id=s.tenant_id
+                AND a.archived_at IS NULL AND a.deleted_at IS NULL
+            )
+            AND EXISTS (
+              SELECT 1 FROM users u
+              WHERE u.id=s.user_id AND u.tenant_id=s.tenant_id AND u.disabled_at IS NULL
+            )
        ) x`,
       [tenantId],
     ),

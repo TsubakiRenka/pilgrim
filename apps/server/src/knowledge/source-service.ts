@@ -3,6 +3,7 @@ import { newId, isUuid } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';
 import { camelRow, camelRows } from '../lib/mapper.js';
 import { appendEvent } from '../events/outbox.js';
+import { appendObservationCreatedEvent } from '../events/observation-events.js';
 import { writeAudit } from '../lib/audit.js';
 import { enqueueJob } from '../jobs/queue.js';
 import { safeFetch } from '../lib/safe-http.js';
@@ -569,6 +570,14 @@ export async function collectSourceForJob(
         ],
       );
 
+      await appendObservationCreatedEvent(client, {
+        tenantId,
+        agentId,
+        userId: ownerUserId,
+        correlationId,
+        observationId,
+        source: 'source.collect_readonly',
+      });
       await appendEvent(client, {
         tenantId,
         agentId,

@@ -9,6 +9,7 @@ import { newId, isUuid } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';
 import { writeAudit } from '../lib/audit.js';
 import { appendEvent } from '../events/outbox.js';
+import { appendObservationCreatedEvent } from '../events/observation-events.js';
 import { enqueueJob } from '../jobs/queue.js';
 import { ensureCanonicalConversationInTx, recordAssistantMessage } from '../domain/chat-service.js';
 import { buildConversationContext } from '../context/builder.js';
@@ -194,6 +195,7 @@ export async function ingestChannelEnvelope(
       ],
     );
 
+    const textObservationId = newId();
     await client.query(
       `INSERT INTO observations(
          id, tenant_id, agent_id, user_id, session_id, modality, observation_type, content,
@@ -202,7 +204,7 @@ export async function ingestChannelEnvelope(
        ) VALUES ($1,$2,$3,$4,$5,'text','channel_message',$6::jsonb,'direct_observation',$7,
                  'user_input',$8::jsonb,'asserted',$9,$10,'agent_local','personal',$4)`,
       [
-        newId(),
+        textObservationId,
         tenantId,
         binding.agentId,
         userId,
@@ -214,7 +216,16 @@ export async function ingestChannelEnvelope(
         groupId,
       ],
     );
+    await appendObservationCreatedEvent(client, {
+      tenantId,
+      agentId: binding.agentId,
+      userId,
+      sessionId: conversationId,
+      observationId: textObservationId,
+      source: `channel:${channel}`,
+    });
     for (const m of mediaCheck) {
+      const mediaObservationId = newId();
       await client.query(
         `INSERT INTO observations(
            id, tenant_id, agent_id, user_id, session_id, modality, observation_type, content,
@@ -223,7 +234,7 @@ export async function ingestChannelEnvelope(
          ) VALUES ($1,$2,$3,$4,$5,$6,'channel_media',$7::jsonb,'direct_observation',$8,
                    'user_input',$9::jsonb,'asserted',$10,$11,'agent_local','personal',$4)`,
         [
-          newId(),
+          mediaObservationId,
           tenantId,
           binding.agentId,
           userId,
@@ -236,6 +247,14 @@ export async function ingestChannelEnvelope(
           groupId,
         ],
       );
+      await appendObservationCreatedEvent(client, {
+        tenantId,
+        agentId: binding.agentId,
+        userId,
+        sessionId: conversationId,
+        observationId: mediaObservationId,
+        source: `channel:${channel}:media`,
+      });
     }
 
     await client.query(`UPDATE conversations SET updated_at=now() WHERE id=$1`, [conversationId]);

@@ -5,6 +5,7 @@ import { newId, isUuid } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';
 import { writeAudit } from '../lib/audit.js';
 import { appendEvent } from '../events/outbox.js';
+import { appendObservationCreatedEvent } from '../events/observation-events.js';
 import { enqueueJob } from '../jobs/queue.js';
 import { createProposal, createProposalInTx } from '../domain/proposal-service.js';
 
@@ -539,6 +540,14 @@ export async function recordReadonlyFetch(
         JSON.stringify([sourceId]),
       ],
     );
+    await appendObservationCreatedEvent(client, {
+      tenantId: ctx.tenantId,
+      agentId: ctx.agentId,
+      userId: ctx.userId,
+      correlationId: isUuid(ctx.correlationId) ? ctx.correlationId : null,
+      observationId,
+      source: 'autonomy.readonly_web_fetch',
+    });
     await appendEvent(client, {
       tenantId: ctx.tenantId,
       agentId: ctx.agentId,

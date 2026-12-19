@@ -187,9 +187,9 @@ async function collectData(tenantId: string, userId: string, types: ExportType[]
     );
     tasks.push(
       query(
-        `SELECT visibility_scope, group_id, current_focus_ref, open_question_refs,
-                recent_experience_refs, activity_level, cognitive_load, expressive_mood,
-                next_review_at, version, last_event_id, updated_at
+        `SELECT id, tenant_id, agent_id, user_id, visibility_scope, group_id, current_focus_ref,
+                open_question_refs, recent_experience_refs, activity_level, cognitive_load,
+                expressive_mood, next_review_at, version, last_event_id, created_at, updated_at
          FROM internal_states
          WHERE tenant_id=$1 AND user_id=$2
          ORDER BY visibility_scope, group_id NULLS FIRST, id`,

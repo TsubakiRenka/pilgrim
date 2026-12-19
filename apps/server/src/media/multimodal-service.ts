@@ -3,6 +3,7 @@ import { query, withTransaction } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';
 import { writeAudit } from '../lib/audit.js';
+import { appendObservationCreatedEvent } from '../events/observation-events.js';
 import { callCapability } from '../capabilities/gateway.js';
 import { readOwnedMedia } from './media-service.js';
 import { findEnabledInstanceByProvider, processWithInstance } from '../plugins/manager.js';
@@ -111,6 +112,14 @@ async function persistObservation(input: {
         input.mediaId,
       ],
     );
+    await appendObservationCreatedEvent(client, {
+      tenantId: input.tenantId,
+      agentId: input.agentId,
+      userId: input.userId,
+      sessionId: input.conversationId,
+      observationId: id,
+      source: 'media.multimodal',
+    });
     await writeAudit(client, {
       tenantId: input.tenantId,
       actorType: 'system',

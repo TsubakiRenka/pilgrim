@@ -344,8 +344,13 @@ describe('M9 持续内部状态（纯函数 + 静态门禁）', () => {
       'action.succeeded',
       'action.failed',
       'knowledge.candidate_created',
+      'knowledge.candidate_updated',
       'knowledge.conflicted',
       'knowledge.supported',
+      'knowledge.validated',
+      'knowledge.revalidated',
+      'knowledge.archived',
+      'knowledge.retracted',
       'privacy.deletion_requested',
       'privacy.deletion_completed',
       'memory.retracted',
@@ -368,8 +373,10 @@ describe('M9 持续内部状态（纯函数 + 静态门禁）', () => {
     expect(svc).toContain('logger.warn(\'internal-state 跳过事件\'');
     expect(svc).toContain('now.getTime() < due.getTime()');
     expect(svc).toContain('cleanupExistingStatesForUser');
-    expect(svc).toContain('deleteRows: true');
+    expect(svc).toContain('deleteRows: false');
     expect(svc).toContain("reason: 'scheduled_review'");
+    // 隐私删除事件不再由消费者按 user 全量删除（范围由 deletion-service 权威执行）。
+    expect(svc).not.toMatch(/privacy\.deletion_requested[\s\S]{0,240}deleteRows: true/);
     // 所有权威行查询均显式带 tenant_id / agent_id / user_id 约束。
     expect(svc).toContain('WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id = ANY($4::uuid[])');
     expect(svc).toContain('AND c.agent_id=$2 AND c.user_id=$3');
@@ -393,15 +400,26 @@ describe('M9 持续内部状态（纯函数 + 静态门禁）', () => {
     expect(sched).toContain('payload: { stateId: row.id }');
     expect(sched).toContain('partitionKey: `internal-state:${row.id}`');
     expect(sched).toContain('due_internal_states');
-    expect(sched).toMatch(/FROM internal_states\s+WHERE tenant_id=\$1 AND next_review_at IS NOT NULL/);
+    // nextDue 子查询与扫描/计数使用同样的 agent/user 过滤。
+    const nextDueBlock = sched.slice(sched.indexOf('SELECT MIN(t) AS next_due'));
+    expect(nextDueBlock).toMatch(/FROM internal_states s\s+WHERE s\.tenant_id=\$1 AND s\.next_review_at IS NOT NULL/);
+    expect(nextDueBlock).toMatch(/EXISTS \(\s*SELECT 1 FROM agents a\s+WHERE a\.id=s\.agent_id/);
+    expect(nextDueBlock).toMatch(/EXISTS \(\s*SELECT 1 FROM users u\s+WHERE u\.id=s\.user_id/);
     const del = serverSrc('privacy/deletion-service.ts');
     expect(del).toContain('internalStates: number');
     expect(del).toContain('DELETE FROM internal_states WHERE tenant_id=$1 AND user_id=$2');
     expect(del).toContain('FROM internal_states WHERE tenant_id=$1 AND user_id=$2');
+    // 单伙伴删除按目标 agent_id 限定；仅账户级全类别删除才按 user 清空；按类删除不误删伙伴状态。
+    expect(del).toContain('WHERE tenant_id=$1 AND user_id=$2 AND agent_id = ANY($3::uuid[])');
+    expect(del).toContain('isAccountLevelDeletion');
+    expect(del).toContain('accountLevelDeletion');
     const exp = serverSrc('privacy/export-service.ts');
     expect(exp).toContain('out.internalStates = sections.internalStates ?? []');
     expect(exp).toMatch(/FROM internal_states\s+WHERE tenant_id=\$1 AND user_id=\$2/);
     expect(exp).toContain('sections.internalStates = r.rows');
+    const expQuery = exp.slice(exp.indexOf('SELECT id, tenant_id, agent_id, user_id, visibility_scope'));
+    expect(expQuery).toContain('created_at');
+    expect(expQuery).toContain('updated_at');
   });
 
   it('scope 校验更严格：非法 UUID / 空 groupId / 非法可见域一律拒绝', () => {
@@ -538,6 +556,34 @@ describe('M9 持续内部状态（纯函数 + 静态门禁）', () => {
     expect(merged[0].occurredAt).toBe(newer.occurredAt);
     expect(mergeRecentExperienceRefs([], null)).toEqual([]);
     expect(mergeRecentExperienceRefs([], undefined as any)).toEqual([]);
+  });
+
+  it('M9 observation.created 生产写入闭环静态门禁：五个真实写入路径均在同一事务内发出事件', () => {
+    const helper = serverSrc('events/observation-events.ts');
+    expect(helper).toContain("eventType: 'observation.created'");
+    expect(helper).toContain('idempotencyKey: `observation-created:${input.observationId}`');
+    // 事件 payload 仅携带引用/来源标记，不携带正文。
+    expect(helper).not.toContain('content:');
+    const producers: Array<[string, number]> = [
+      ['domain/chat-service.ts', 1],
+      ['channels/channel-service.ts', 2],
+      ['autonomy/autonomy-service.ts', 1],
+      ['knowledge/source-service.ts', 1],
+      ['media/multimodal-service.ts', 1],
+    ];
+    for (const [rel, minCalls] of producers) {
+      const src = serverSrc(rel);
+      expect(src).toContain('appendObservationCreatedEvent');
+      const calls = src.match(/appendObservationCreatedEvent\(/g)?.length ?? 0;
+      expect(calls).toBeGreaterThanOrEqual(minCalls);
+    }
+    // chat-service 的 observation id 必须与事件共用同一变量，而不是 inline newId()。
+    const chat = serverSrc('domain/chat-service.ts');
+    expect(chat).toMatch(/const observationId = newId\(\);[\s\S]{0,900}VALUES \(\$1,\$2,\$3/);
+    expect(chat).toMatch(/appendObservationCreatedEvent\(client, \{[\s\S]{0,220}observationId,/);
+    // 读取权威行，不信任 payload 中的可见域。
+    const svc = serverSrc('domain/internal-state-service.ts');
+    expect(svc).toContain('FROM observations WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL');
   });
 
   it('M9 服务边界静态门禁：不新增 HTTP 路由/前端页面；review handler 校验 UUID；迁移不启用 0028 草稿', () => {
