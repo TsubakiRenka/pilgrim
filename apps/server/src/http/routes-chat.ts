@@ -288,6 +288,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           agentId,
           userId: auth.userId,
           conversationId,
+          triggerMessageId: String(userMessage.id),
           currentObservations: processed?.observations ?? [],
           mediaFailures: processed?.failures ?? [],
         });

@@ -83,19 +83,36 @@ registerJobHandler('memory.extract', async (job) => {
   );
   if (existing.rowCount && existing.rowCount > 0) return;
 
-  const ctx = await query<{ agent_id: string; user_id: string }>(
-    `SELECT agent_id, user_id FROM conversations
-     WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`,
-    [payload.conversationId, job.tenant_id],
+  const ctx = await query<{
+    agent_id: string;
+    user_id: string;
+    visibility_scope: string;
+    group_id: string | null;
+    owner_user_id: string | null;
+    created_at: Date;
+  }>(
+    `SELECT c.agent_id, c.user_id, m.visibility_scope, m.group_id, m.owner_user_id, m.created_at
+     FROM messages m JOIN conversations c ON c.id=m.conversation_id AND c.tenant_id=m.tenant_id
+     WHERE m.id=$1 AND m.conversation_id=$2 AND m.tenant_id=$3
+       AND m.role='assistant' AND m.deleted_at IS NULL AND c.deleted_at IS NULL`,
+    [payload.assistantMessageId, payload.conversationId, job.tenant_id],
   );
   const conv = ctx.rows[0];
   if (!conv) throw new NonRetryableError('会话不存在或已删除');
+  const derivedVis = conv.visibility_scope === 'group' ? 'group' : 'private';
 
+  // A5：派生记忆的转写窗口只读取与触发回复同一可见域、且不晚于该轮的消息。
+  const visSql =
+    derivedVis === 'group'
+      ? ` AND m.visibility_scope='group' AND m.group_id=$3`
+      : ` AND m.visibility_scope='private' AND (m.owner_user_id=$3 OR m.owner_user_id IS NULL)`;
+  const visParam = derivedVis === 'group' ? (conv.group_id ?? '') : (conv.owner_user_id ?? conv.user_id);
   const messages = await query<{ role: string; content: string }>(
-    `SELECT role, content FROM messages
-     WHERE conversation_id=$1 AND tenant_id=$2 AND deleted_at IS NULL
-     ORDER BY created_at DESC LIMIT 12`,
-    [payload.conversationId, job.tenant_id],
+    `SELECT m.role, m.content FROM messages m
+     WHERE m.conversation_id=$1 AND m.tenant_id=$2 AND m.deleted_at IS NULL${visSql}
+       AND (m.created_at, m.id) <= ($4::timestamptz, $5::uuid)
+     ORDER BY m.created_at DESC, m.id DESC LIMIT 12`,
+    [payload.conversationId, job.tenant_id, visParam, conv.created_at, payload.assistantMessageId],
   );
   const transcript = messages.rows
     .reverse()
@@ -149,6 +166,8 @@ registerJobHandler('memory.extract', async (job) => {
         content: c.content,
         memoryType: c.memoryType,
         evidenceRefs: [payload.assistantMessageId!],
+        visibilityScope: derivedVis,
+        groupId: derivedVis === 'group' ? conv.group_id : null,
       });
       if (res?.conflicted) conflicted++;
     }

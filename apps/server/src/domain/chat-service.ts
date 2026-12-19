@@ -156,7 +156,56 @@ export async function listMessages(
   return { items: sliced.items, nextCursor: sliced.nextCursor };
 }
 
-/** 读取最近 N 条消息（上下文构建用，倒序取再正序返回），过滤软删。 */
+export interface ContextMessage {
+  id: string;
+  role: string;
+  content: string;
+  meta: Record<string, unknown>;
+  createdAt: string;
+}
+
+/**
+ * A5：按触发消息 ID 读取本轮“当前输入”（含附件/观察元数据），并严格校验会话归属与场合可见性。
+ * 不接受“从最近消息猜当前输入”，群聊/私聊切换时也只读取与本轮同一可见域的消息。
+ */
+export async function getMessageForContext(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  conversationId: string,
+  messageId: string,
+  visibility?: { scope: 'group'; groupId: string } | null,
+): Promise<(ContextMessage & { visibilityScope: string; groupId: string | null }) | null> {
+  const params: unknown[] = [messageId, conversationId, tenantId, userId, agentId];
+  let visSql: string;
+  if (visibility?.scope === 'group') {
+    params.push(visibility.groupId);
+    visSql = ` AND (m.visibility_scope='public' OR (m.visibility_scope='group' AND m.group_id=$6))`;
+  } else {
+    visSql = ` AND m.visibility_scope='private' AND (m.owner_user_id=$4 OR m.owner_user_id IS NULL)`;
+  }
+  const { rows } = await query(
+    `SELECT m.id, m.role, m.content, m.meta, m.created_at, m.visibility_scope, m.group_id
+     FROM messages m
+     JOIN conversations c ON c.id = m.conversation_id AND c.tenant_id = m.tenant_id
+     WHERE m.id=$1 AND m.conversation_id=$2 AND m.tenant_id=$3
+       AND c.user_id=$4 AND c.agent_id=$5 AND c.deleted_at IS NULL AND m.deleted_at IS NULL${visSql}
+     LIMIT 1`,
+    params,
+  );
+  const r = rows[0] as Record<string, unknown> | undefined;
+  if (!r) return null;
+  return {
+    ...(camelRow(r) as unknown as ContextMessage),
+    visibilityScope: String(r.visibility_scope ?? 'private'),
+    groupId: (r.group_id as string | null) ?? null,
+  };
+}
+
+/**
+ * 读取最近 N 条消息（上下文构建用，倒序取再按 created_at,id 正序返回），过滤软删。
+ * A5：可传 before 游标，历史窗口严格止于触发轮之前（同一 (created_at,id) 稳定排序）。
+ */
 export async function getRecentMessages(
   tenantId: string,
   agentId: string,
@@ -164,6 +213,7 @@ export async function getRecentMessages(
   conversationId: string,
   limit: number,
   visibility?: { scope: 'group'; groupId: string } | null,
+  before?: { createdAt: string | Date; id: string } | null,
 ) {
   const params: unknown[] = [conversationId, tenantId, userId, agentId, Math.min(200, Math.max(1, limit))];
   let visibilitySql = '';
@@ -171,26 +221,25 @@ export async function getRecentMessages(
     visibilitySql = ` AND (m.visibility_scope='public' OR (m.visibility_scope='group' AND m.group_id=$6))`;
     params.push(visibility.groupId);
   } else {
-    // 私聊上下文默认只含本人的私聊消息，绝不带入群聊消息（D-03）。
     visibilitySql = ` AND m.visibility_scope='private' AND (m.owner_user_id=$3 OR m.owner_user_id IS NULL)`;
+  }
+  let beforeSql = '';
+  if (before?.id) {
+    const n = params.length + 1;
+    params.push(before.createdAt, before.id);
+    beforeSql = ` AND (m.created_at, m.id) < ($${n}::timestamptz, $${n + 1}::uuid)`;
   }
   const { rows } = await query(
     `SELECT m.id, m.role, m.content, m.meta, m.created_at
      FROM messages m
      JOIN conversations c ON c.id = m.conversation_id
      WHERE m.conversation_id=$1 AND m.tenant_id=$2 AND c.user_id=$3
-       AND c.agent_id=$4 AND m.deleted_at IS NULL${visibilitySql}
+       AND c.agent_id=$4 AND m.deleted_at IS NULL${visibilitySql}${beforeSql}
      ORDER BY m.created_at DESC, m.id DESC
      LIMIT $5`,
     params,
   );
-  return camelRows(rows).reverse() as {
-    id: string;
-    role: string;
-    content: string;
-    meta: Record<string, unknown>;
-    createdAt: string;
-  }[];
+  return camelRows(rows).reverse() as unknown as ContextMessage[];
 }
 
 /** 按 clientMessageId 查询已存在的用户消息（多模态前处理前用于幂等跳过）。 */
@@ -404,9 +453,19 @@ export async function recordAssistantMessage(input: {
     );
     if (!conv.rows[0]) throw AppError.notFound('对话不存在');
     const id = newId();
+    // A5：派生回复/记忆继承触发消息的可见范围与群标识，避免群聊内容私有化或私聊内容进群。
+    const origin = await client.query<{ visibility_scope: string; owner_user_id: string | null; group_id: string | null }>(
+      `SELECT visibility_scope, owner_user_id, group_id FROM messages
+       WHERE id=$1 AND tenant_id=$2 AND conversation_id=$3 AND deleted_at IS NULL`,
+      [input.replyToMessageId, input.tenantId, input.conversationId],
+    );
+    const originVis = origin.rows[0]?.visibility_scope === 'group' ? 'group' : 'private';
+    const originOwner = origin.rows[0]?.owner_user_id ?? input.userId;
+    const originGroup = originVis === 'group' ? (origin.rows[0]?.group_id ?? null) : null;
     const inserted = await client.query<{ id: string }>(
-      `INSERT INTO messages(id, tenant_id, conversation_id, role, content, meta, reply_to_message_id)
-       VALUES ($1,$2,$3,'assistant',$4,$5,$6)
+      `INSERT INTO messages(id, tenant_id, conversation_id, role, content, meta, reply_to_message_id,
+         visibility_scope, owner_user_id, group_id)
+       VALUES ($1,$2,$3,'assistant',$4,$5,$6,$7,$8,$9)
        ON CONFLICT (reply_to_message_id) WHERE reply_to_message_id IS NOT NULL DO NOTHING
        RETURNING id`,
       [
@@ -422,6 +481,9 @@ export async function recordAssistantMessage(input: {
           usageEstimated: input.usage.estimated,
         }),
         input.replyToMessageId,
+        originVis,
+        originOwner,
+        originGroup,
       ],
     );
     if (!inserted.rows[0]) {

@@ -392,6 +392,7 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
         agentId,
         userId,
         conversationId,
+        triggerMessageId: messageId,
         visibility,
       });
       const result = await completeChat(

@@ -194,6 +194,9 @@ export async function createMemoryCandidate(
     sourceRefs?: string[];
     /** 候选置信度（0..1，默认 0.5）；反馈闭环传入 0.35。 */
     confidence?: number;
+    /** A5：派生记忆继承原始消息的可见范围（默认 private）。 */
+    visibilityScope?: 'private' | 'group' | 'public';
+    groupId?: string | null;
   },
 ): Promise<{ id: string; conflicted: boolean } | null> {
   const dedupeKey = dedupeKeyOf(input.content);
@@ -233,12 +236,13 @@ export async function createMemoryCandidate(
     typeof input.confidence === 'number' && Number.isFinite(input.confidence)
       ? Math.min(1, Math.max(0, input.confidence))
       : 0.5;
+  const visScope = input.visibilityScope ?? 'private';
   await client.query(
     `INSERT INTO memory_records(
        id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
        provenance_type, source_refs, evidence_refs, confidence, importance, dedupe_key,
-       visibility_scope
-     ) VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'private')`,
+       visibility_scope, group_id
+     ) VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
     [
       id,
       input.tenantId,
@@ -253,6 +257,8 @@ export async function createMemoryCandidate(
       confidence,
       0.5,
       dedupeKey,
+      visScope,
+      visScope === 'group' ? (input.groupId ?? null) : null,
     ],
   );
 
