@@ -2216,6 +2216,41 @@ async function main() {
       const hitsNothing = await retrMod.retrieveKnowledge({ ...ctx, taskType: 'conversation', query: 'volcanology' });
       assert(hitsAperture.items[0]?.id === kId, `A6：aperture 应命中光圈资料：${JSON.stringify(hitsAperture.items)}`);
       assert(hitsNothing.items.length === 0, `A6：volcanology 不应命中光圈资料：${JSON.stringify(hitsNothing.items)}`);
+
+      // A6 回退：记忆卡为空时 builder 使用 searchMemories；遗忘/群聊/非本人归属记录不得泄露，仅本人有效记忆可命中。
+      const ft = randomUUID();
+      const fu = randomUUID();
+      const fu2 = randomUUID();
+      const fa = randomUUID();
+      const fargs = [ft, fa, fu];
+      await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'A6 回退定向集成')`, [ft]);
+      await db.query(`INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!fallback-a','owner')`, [fu, ft, `fb_a_${fu.slice(0, 8)}`]);
+      await db.query(`INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!fallback-b','member')`, [fu2, ft, `fb_b_${fu2.slice(0, 8)}`]);
+      await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'青禾')`, [fa, ft]);
+      await db.query(`INSERT INTO relationship_states(id, tenant_id, agent_id, user_id) VALUES ($1,$2,$3,$4)`, [randomUUID(), ...fargs]);
+      await builderMod.ensureIdentity(ft, fa);
+      const fconv = await chatMod.ensureCanonicalConversation(...fargs);
+      const fmsg = (await chatMod.addUserMessage(...fargs, fconv.id, { content: '蓝色背带相机' })).message.id;
+      const insertFallbackMemory = async (tuple) => {
+        await db.query(
+          `INSERT INTO memory_records(id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
+             provenance_type, source_refs, evidence_refs, confidence, importance, dedupe_key, visibility_scope, group_id, clarity)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13,$14,$15,$16,$17)`,
+          tuple,
+        );
+      };
+      await insertFallbackMemory([randomUUID(), ft, fa, fu, fu, 'episodic', 'active', '蓝色背带相机 已遗忘', 'user_assertion', '[]', '[]', 1, 0.9, `fb-forgot-${randomUUID()}`, 'private', null, 'forgotten']);
+      await insertFallbackMemory([randomUUID(), ft, fa, fu, fu, 'episodic', 'active', '蓝色背带相机 群聊记忆', 'user_assertion', '[]', '[]', 1, 0.9, `fb-group-${randomUUID()}`, 'group', 'fallback-group', 'vivid']);
+      await insertFallbackMemory([randomUUID(), ft, fa, fu, fu2, 'episodic', 'active', '蓝色背带相机 非本人归属', 'user_assertion', '[]', '[]', 1, 0.9, `fb-owner-${randomUUID()}`, 'private', null, 'vivid']);
+      const fallbackSearch = await memMod.searchMemories({ tenantId: ft, agentId: fa, userId: fu, queryText: '蓝色背带相机' });
+      assert(fallbackSearch.length === 0, `A6 回退：searchMemories 泄露了遗忘/群聊/非本人归属记忆：${JSON.stringify(fallbackSearch.map((m) => m.content))}`);
+      const fallbackBuilt = await builderMod.buildConversationContext({ tenantId: ft, agentId: fa, userId: fu, conversationId: fconv.id, triggerMessageId: fmsg });
+      const fallbackText = JSON.stringify(fallbackBuilt.messages);
+      assert(!fallbackText.includes('已遗忘') && !fallbackText.includes('群聊记忆') && !fallbackText.includes('非本人归属'), `A6 回退：模型输入泄露不可见记忆：${fallbackText.slice(-300)}`);
+      assert((fallbackBuilt.selectedMemoryRefs ?? []).length === 0, `A6 回退：不应选择任何不可见记忆：${JSON.stringify(fallbackBuilt.selectedMemoryRefs)}`);
+      await insertFallbackMemory([randomUUID(), ft, fa, fu, fu, 'episodic', 'active', '蓝色背带相机 本人有效记忆', 'user_assertion', '[]', '[]', 1, 0.5, `fb-own-${randomUUID()}`, 'private', null, 'vivid']);
+      const fallbackSearchOk = await memMod.searchMemories({ tenantId: ft, agentId: fa, userId: fu, queryText: '蓝色背带相机' });
+      assert(fallbackSearchOk.length === 1 && fallbackSearchOk[0].content === '蓝色背带相机 本人有效记忆', `A6 回退：本人私密有效记忆应命中：${JSON.stringify(fallbackSearchOk)}`);
     } finally {
       await poolMod.closePool().catch(() => undefined);
       await db.end();

@@ -346,6 +346,10 @@ export async function searchMemories(params: {
     'user_id=$3',
     'deleted_at IS NULL',
     `status IN ('active','validated','conflicted')`,
+    // A6 回退：与记忆卡装载同一口径，排除已遗忘、非私有无权项与归属他人的记录。
+    `clarity <> 'forgotten'`,
+    `visibility_scope='private'`,
+    `(owner_user_id=$3 OR owner_user_id IS NULL OR owner_user_id=user_id)`,
   ];
   const args: unknown[] = [params.tenantId, params.agentId, params.userId];
   if (params.queryText && params.queryText.trim()) {
@@ -407,6 +411,8 @@ export async function searchMemoriesByVector(params: {
        JOIN memory_records m ON m.id = e.memory_id
        WHERE e.tenant_id=$1 AND m.tenant_id=$1 AND m.agent_id=$2 AND m.user_id=$3
          AND m.deleted_at IS NULL AND m.status IN ('active','validated','conflicted')
+         AND m.clarity <> 'forgotten' AND m.visibility_scope='private'
+         AND (m.owner_user_id=$3 OR m.owner_user_id IS NULL OR m.owner_user_id=m.user_id)
        ORDER BY e.embedding <=> $4::vector
        LIMIT ${limit}`,
       [params.tenantId, params.agentId, params.userId, vec],

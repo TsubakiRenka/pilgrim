@@ -174,4 +174,18 @@ describe('A1–A7 关键缺口回归断言（源码级）', () => {
     expect(retrieval).toContain('passesKnowledgeRelevance');
     expect(retrieval).toContain('credibilityBonus');
   });
+  it('A6 记忆卡为空时的 searchMemories 回退同样排除遗忘/非私有/非本人归属', () => {
+    const code = src('domain/memory-service.ts');
+    const keywordFn = code.slice(
+      code.indexOf('export async function searchMemories('),
+      code.indexOf('export async function searchMemoriesByVector('),
+    );
+    expect(keywordFn).toContain("clarity <> 'forgotten'");
+    expect(keywordFn).toContain("visibility_scope='private'");
+    expect(keywordFn).toContain('owner_user_id=$3 OR owner_user_id IS NULL OR owner_user_id=user_id');
+    const vectorFn = code.slice(code.indexOf('export async function searchMemoriesByVector('));
+    expect(vectorFn).toContain("m.clarity <> 'forgotten'");
+    expect(vectorFn).toContain("m.visibility_scope='private'");
+    expect(vectorFn).toContain('m.owner_user_id=$3 OR m.owner_user_id IS NULL OR m.owner_user_id=m.user_id');
+  });
 });
