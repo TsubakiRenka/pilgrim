@@ -5,6 +5,9 @@ import { cosineSimilarity, tokenizeQuery } from './validation.js';
 
 export type KnowledgeVisibilityScope = 'user' | 'agent' | 'tenant' | 'public';
 
+/** A6：向量相似度相关性门槛；低于该值的向量记录不能仅凭“存在”入选。 */
+export const MIN_VECTOR_SIMILARITY = 0.35;
+
 export interface KnowledgeVisibilityContext {
   tenantId: string;
   agentId: string;
@@ -78,6 +81,25 @@ export interface RetrieveKnowledgeResult {
   embeddingModel: string | null;
   warnings: string[];
   totalCandidates: number;
+}
+
+/** A6：关键词命中或向量相似度达标才算达到相关性要求；空查询沿用旧行为。 */
+export function passesKnowledgeRelevance(
+  kw: number,
+  vec: number,
+  hasKeywordTokens: boolean,
+  hasQuery: boolean,
+): boolean {
+  if (!hasQuery) return true;
+  return (hasKeywordTokens && kw > 0) || vec >= MIN_VECTOR_SIMILARITY;
+}
+
+/** A6：可信度状态只在达到相关性门槛后参与微调排序。 */
+export function credibilityBonus(epistemicStatus: string): number {
+  return epistemicStatus === 'supported' || epistemicStatus === 'validated' ? 0.02 : 0;
+}
+export function credibilityMultiplier(epistemicStatus: string): number {
+  return epistemicStatus === 'candidate' ? 0.9 : 1;
 }
 
 function estimateTokens(text: string): number {
@@ -233,30 +255,31 @@ export async function retrieveKnowledge(input: RetrieveKnowledgeInput): Promise<
     }
   }
 
+  // A6：先判断相关性门槛（关键词命中或向量相似度达标），再按 supported 等可信度状态重排。
+  // 固定加分/仅存在向量行不能让无关知识入选。
   const scored = candidates.map((c) => {
     const kw = keywordScores.get(c.id) ?? 0;
     const vec = vectorScores.get(c.id) ?? 0;
-    let score = 0;
+    let relevance = 0;
     let matchMode: RetrievedKnowledgeItem['matchMode'] = 'keyword';
     if (vec > 0 && kw > 0) {
-      score = kw * 0.55 + vec * 0.45;
+      relevance = kw * 0.55 + vec * 0.45;
       matchMode = 'hybrid';
-    } else if (vec > 0) {
-      score = vec;
+    } else if (vec >= MIN_VECTOR_SIMILARITY) {
+      relevance = vec;
       matchMode = 'vector';
     } else {
-      score = kw;
+      relevance = kw;
     }
-    // supported 略加权；conflicted 不加权，候选轻微降权（只作为参考，不当作已验证事实）。
-    if (c.epistemicStatus === 'supported' || c.epistemicStatus === 'validated') score += 0.02;
-    if (c.epistemicStatus === 'candidate') score *= 0.9;
-    return { c, score, matchMode };
+    const hasQuery = tokens.length > 0 || !!queryVec;
+    const relevant = passesKnowledgeRelevance(kw, vec, tokens.length > 0, hasQuery);
+    let score = relevance;
+    // 仅在达到相关性要求后，supported/validated 才略微靠前；conflicted 不加权，候选轻微降权。
+    score = (score + credibilityBonus(c.epistemicStatus)) * credibilityMultiplier(c.epistemicStatus);
+    return { c, relevance, score, matchMode, relevant };
   });
 
-  const hasQuery = tokens.length > 0 || !!queryVec;
-  const filtered = hasQuery
-    ? scored.filter((s) => s.score > 0 || vectorScores.has(s.c.id) || (keywordScores.get(s.c.id) ?? 0) > 0)
-    : scored;
+  const filtered = scored.filter((s) => s.relevant);
   filtered.sort((a, b) => b.score - a.score || (b.c.confidence ?? 0) - (a.c.confidence ?? 0));
 
   const limit = Math.min(20, Math.max(1, input.limit ?? 6));

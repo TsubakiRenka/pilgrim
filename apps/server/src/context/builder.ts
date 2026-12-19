@@ -330,6 +330,7 @@ export async function buildConversationContext(params: {
     agentId: params.agentId,
     userId: params.userId,
     limit: 16,
+    queryText: currentInputMsg?.content ?? '',
   });
   const memoryBudget = Math.min(
     MEMORY_CARD_BUDGET_TOKENS,
@@ -361,6 +362,7 @@ export async function buildConversationContext(params: {
       tenantId: params.tenantId,
       agentId: params.agentId,
       userId: params.userId,
+      queryText: currentInputMsg?.content ?? '',
       limit: 12,
     });
     for (const m of memories) {

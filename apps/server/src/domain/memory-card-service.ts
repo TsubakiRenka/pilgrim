@@ -586,14 +586,86 @@ export interface ContextMemoryItem {
 }
 
 /** 供 ContextBuilder 使用的记忆卡注入（不含 forgotten）。 */
+export function contextQueryTokens(queryText: string | undefined): string[] {
+  const q = (queryText ?? '').normalize('NFKC').toLowerCase().trim();
+  if (!q) return [];
+  const tokens = new Set<string>();
+  for (const part of q.split(/[\s,，。.;；:：!！?？/\\|()（）【】\[\]"'“”‘’]+/)) {
+    if (!part) continue;
+    tokens.add(part);
+    if (/[\u4e00-\u9fff]/.test(part) && part.length > 2) {
+      for (let i = 0; i < part.length - 1 && tokens.size < 16; i++) tokens.add(part.slice(i, i + 2));
+    }
+  }
+  return [...tokens].slice(0, 12);
+}
+
+export function memoryRelevance(content: string, queryText: string | undefined, tokens: string[]): number {
+  const q = (queryText ?? '').normalize('NFKC').toLowerCase().trim();
+  if (!q) return 0;
+  const c = content.normalize('NFKC').toLowerCase();
+  if (c.includes(q)) return 1;
+  if (tokens.length === 0) return 0;
+  let hit = 0;
+  for (const t of tokens) if (t && c.includes(t)) hit += 1;
+  return hit / tokens.length;
+}
+
+export interface ContextMemoryCandidateRow {
+  id: string;
+  content: string;
+  importance: string | number;
+  pinned: boolean;
+  updated_at: Date | string;
+}
+
+/**
+ * A6 纯选择逻辑：置顶项优先，其次本轮主题匹配（按相关度而非固定权重），最后用高权重兜底；按 id 去重。
+ */
+export function selectContextMemoryRows<T extends ContextMemoryCandidateRow>(
+  pinnedRows: T[],
+  poolRows: T[],
+  queryText: string | undefined,
+  limit: number,
+): T[] {
+  const tokens = contextQueryTokens(queryText);
+  const selected: T[] = [];
+  const used = new Set<string>();
+  const add = (r: T) => {
+    if (used.has(r.id) || selected.length >= limit) return;
+    used.add(r.id);
+    selected.push(r);
+  };
+  for (const r of pinnedRows) add(r);
+  const topicRanked = [...poolRows]
+    .map((r) => ({ r, rel: memoryRelevance(r.content, queryText, tokens) }))
+    .filter((x) => x.rel > 0)
+    .sort(
+      (a, b) =>
+        b.rel - a.rel ||
+        Number(b.r.importance) - Number(a.r.importance) ||
+        Number(b.r.pinned) - Number(a.r.pinned) ||
+        String(b.r.updated_at).localeCompare(String(a.r.updated_at)),
+    );
+  for (const x of topicRanked) add(x.r);
+  for (const r of poolRows) add(r);
+  return selected;
+}
+
+/**
+ * A6：上下文记忆卡装载把“置顶记忆”和“本轮主题匹配项”并行考虑，去重后按预算合并。
+ * 先排除已删除、已遗忘、非 active 类与不可见项；不再让固定前 N 条高权重记忆长期占满上下文。
+ */
 export async function loadMemoryCardForContext(params: {
   tenantId: string;
   agentId: string;
   userId: string;
   limit?: number;
+  queryText?: string;
+  tokenBudget?: number;
 }): Promise<ContextMemoryItem[]> {
   const limit = Math.min(30, Math.max(1, params.limit ?? 12));
-  const { rows } = await query<{
+  type Row = {
     id: string;
     content: string;
     memory_type: string;
@@ -605,18 +677,53 @@ export async function loadMemoryCardForContext(params: {
     clarity: MemoryClarity;
     card_section: MemoryCardSection;
     updated_at: Date;
-  }>(
-    `SELECT id, content, memory_type, status, provenance_type, confidence, importance,
-            pinned, clarity, card_section, updated_at
-     FROM memory_records
-     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
+  };
+  const baseWhere = `tenant_id=$1 AND agent_id=$2 AND user_id=$3
        AND deleted_at IS NULL AND status IN ('active','validated','conflicted')
        AND clarity <> 'forgotten'
-     ORDER BY pinned DESC, importance DESC, last_seen_at DESC, updated_at DESC, id
-     LIMIT ${limit}`,
-    [params.tenantId, params.agentId, params.userId],
-  );
-  return rows.map((r) => ({
+       AND visibility_scope='private'
+       AND (owner_user_id=$3 OR owner_user_id IS NULL OR owner_user_id=user_id)`;
+  const cols = `id, content, memory_type, status, provenance_type, confidence, importance,
+            pinned, clarity, card_section, updated_at`;
+  const tokens = contextQueryTokens(params.queryText);
+  const topicSqlParts: string[] = [];
+  const topicParams: unknown[] = [params.tenantId, params.agentId, params.userId];
+  for (const t of tokens) {
+    topicParams.push(`%${escapeIlike(t)}%`);
+    topicSqlParts.push(`content ILIKE $${topicParams.length} ESCAPE '\\'`);
+  }
+  const [pinnedRes, poolRes, topicRes] = await Promise.all([
+    query<Row>(
+      `SELECT ${cols} FROM memory_records
+       WHERE ${baseWhere} AND pinned = true
+       ORDER BY importance DESC, updated_at DESC, id
+       LIMIT ${limit}`,
+      [params.tenantId, params.agentId, params.userId],
+    ),
+    query<Row>(
+      `SELECT ${cols} FROM memory_records
+       WHERE ${baseWhere}
+       ORDER BY pinned DESC, importance DESC, last_seen_at DESC NULLS LAST, updated_at DESC, id
+       LIMIT 200`,
+      [params.tenantId, params.agentId, params.userId],
+    ),
+    topicSqlParts.length > 0
+      ? query<Row>(
+          `SELECT ${cols} FROM memory_records
+           WHERE ${baseWhere} AND (${topicSqlParts.join(' OR ')})
+           ORDER BY importance DESC, updated_at DESC, id
+           LIMIT 60`,
+          topicParams,
+        )
+      : Promise.resolve({ rows: [] as Row[] }),
+  ]);
+
+  const mergedById = new Map<string, Row>();
+  for (const r of poolRes.rows) mergedById.set(r.id, r);
+  for (const r of topicRes.rows) if (!mergedById.has(r.id)) mergedById.set(r.id, r);
+  const selected = selectContextMemoryRows(pinnedRes.rows, [...mergedById.values()], params.queryText, limit);
+
+  const items = selected.map((r) => ({
     id: r.id,
     content: r.content,
     section: r.card_section,
@@ -628,4 +735,14 @@ export async function loadMemoryCardForContext(params: {
     confidence: Number(r.confidence),
     updatedAt: new Date(r.updated_at).toISOString(),
   }));
+  if (!params.tokenBudget || params.tokenBudget <= 0) return items;
+  const out: typeof items = [];
+  let usedTokens = 0;
+  for (const item of items) {
+    const cost = Math.max(1, Math.ceil((item.content.length + 40) / 2.5));
+    if (usedTokens + cost > params.tokenBudget && out.length > 0) break;
+    out.push(item);
+    usedTokens += cost;
+  }
+  return out;
 }
