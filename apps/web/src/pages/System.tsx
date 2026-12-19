@@ -124,7 +124,7 @@ export function Privacy() {
       <div className="grid gap-4 md:grid-cols-2">
         <Card className="space-y-3">
           <div className="text-base font-semibold text-slate-800">导出我的数据</div>
-          <p className="text-sm text-slate-500">
+          <p className="text-sm text-slate-600">
             后台任务生成包含资料、记忆与对话的 JSON 文件，完成后可在此下载；导出文件到期会自动清理。
           </p>
           <Button onClick={createExport} loading={busy}>
@@ -141,7 +141,7 @@ export function Privacy() {
                 >
                   <div>
                     <StatusBadge status={x.status} />
-                    <span className="ml-2 text-xs text-slate-400">
+                    <span className="ml-2 text-xs text-slate-600">
                       {formatDate(x.requestedAt ?? x.createdAt)}
                       {x.expiresAt ? ` · 到期 ${formatDate(x.expiresAt)}` : ''}
                     </span>
@@ -161,7 +161,7 @@ export function Privacy() {
 
         <Card className="space-y-3 border-rose-100">
           <div className="text-base font-semibold text-rose-700">删除数据</div>
-          <p className="text-sm text-slate-500">
+          <p className="text-sm text-slate-600">
             删除请求会立即对应用不可见，并生成传播任务清理向量与派生数据；完成后才会标记 completed。
           </p>
           <Field label="删除范围">
@@ -238,7 +238,7 @@ export function Audit() {
           <Spinner />
         ) : list.data?.items?.length ? (
           <table className="w-full text-sm">
-            <thead className="border-b border-slate-100 text-left text-xs text-slate-400">
+            <thead className="border-b border-slate-100 text-left text-xs text-slate-600">
               <tr>
                 <th className="px-4 py-3">时间</th>
                 <th className="px-4 py-3">动作</th>
@@ -249,17 +249,17 @@ export function Audit() {
             <tbody>
               {list.data.items.map((r) => (
                 <tr key={r.id} className="border-b border-slate-50 align-top">
-                  <td className="whitespace-nowrap px-4 py-3 text-xs text-slate-400">
+                  <td className="whitespace-nowrap px-4 py-3 text-xs text-slate-600">
                     {formatDate(r.createdAt)}
                   </td>
                   <td className="px-4 py-3">
                     <Badge>{r.action}</Badge>
                   </td>
-                  <td className="px-4 py-3 text-xs text-slate-500">
+                  <td className="px-4 py-3 text-xs text-slate-600">
                     {r.actorId ? String(r.actorId).slice(0, 8) : r.actorType ?? '系统'}
                   </td>
                   <td className="max-w-md px-4 py-3">
-                    <pre className="whitespace-pre-wrap break-all text-xs text-slate-500">
+                    <pre className="whitespace-pre-wrap break-all text-xs text-slate-600">
                       {JSON.stringify(
                         {
                           target: r.targetType ? `${r.targetType}:${r.targetId ?? ''}` : undefined,
@@ -348,7 +348,7 @@ function OpsHardeningPanel() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <div className="text-base font-semibold text-slate-800">健康摘要与保留期</div>
-          <p className="mt-1 text-xs text-slate-400">DB 连通性、24h 失败任务/用量；保留期支持先 dry-run 演练再执行，执行会写回执与审计。</p>
+          <p className="mt-1 text-xs text-slate-600">DB 连通性、24h 失败任务/用量；保留期支持先 dry-run 演练再执行，执行会写回执与审计。</p>
         </div>
         {health.data && (
           <Badge tone={health.data.status === 'ok' ? 'green' : 'red'}>
@@ -376,7 +376,7 @@ function OpsHardeningPanel() {
         </Button>
       </div>
       {retention.data?.rules?.length ? (
-        <div className="flex flex-wrap gap-1.5 text-xs text-slate-500">
+        <div className="flex flex-wrap gap-1.5 text-xs text-slate-600">
           {retention.data.rules.map((r) => (
             <span key={r.id} className="rounded bg-slate-100 px-2 py-0.5">
               {r.label} {r.days} 天
@@ -389,7 +389,7 @@ function OpsHardeningPanel() {
           {JSON.stringify(runResult, null, 2)}
         </pre>
       )}
-      <div className="text-xs text-slate-500">
+      <div className="text-xs text-slate-600">
         删除对账残留：{reconcile.isLoading ? '检查中…' : String(reconcile.data?.residualCount ?? 0)}
         {reconcile.data?.findings?.filter((f) => f.count > 0).map((f) => (
           <span key={f.id} className="ml-2 text-rose-600">{f.id}={f.count}</span>
@@ -452,7 +452,7 @@ export function Ops() {
         ) : (
           flatStats.map(([k, v]) => (
             <Card key={k}>
-              <div className="text-xs text-slate-400">{k}</div>
+              <div className="text-xs text-slate-600">{k}</div>
               <div className="mt-1 text-2xl font-semibold text-slate-800">{v}</div>
             </Card>
           ))
@@ -474,7 +474,7 @@ export function Ops() {
         <div className="px-5 pt-5 text-base font-semibold text-slate-800">任务队列</div>
         {jobs.data?.items?.length ? (
           <table className="w-full text-sm">
-            <thead className="text-left text-xs text-slate-400">
+            <thead className="text-left text-xs text-slate-600">
               <tr>
                 <th className="px-5 py-2">类型</th>
                 <th className="px-5 py-2">状态</th>
@@ -497,7 +497,7 @@ export function Ops() {
                   <td className="max-w-xs truncate px-5 py-2 text-xs text-rose-500">
                     {j.lastErrorCode ?? '—'}
                   </td>
-                  <td className="whitespace-nowrap px-5 py-2 text-xs text-slate-400">
+                  <td className="whitespace-nowrap px-5 py-2 text-xs text-slate-600">
                     {formatDate(j.updatedAt)}
                   </td>
                 </tr>
@@ -513,7 +513,7 @@ export function Ops() {
         <div className="px-5 pt-5 text-base font-semibold text-rose-700">死信队列</div>
         {dead.data?.items?.length ? (
           <table className="w-full text-sm">
-            <thead className="text-left text-xs text-slate-400">
+            <thead className="text-left text-xs text-slate-600">
               <tr>
                 <th className="px-5 py-2">消费者 / 类型</th>
                 <th className="px-5 py-2">失败原因</th>
@@ -530,7 +530,7 @@ export function Ops() {
                   <td className="max-w-md truncate px-5 py-2 text-xs text-rose-500">
                     {[d.errorCode, d.errorDetail].filter(Boolean).join('：') || '—'}
                   </td>
-                  <td className="whitespace-nowrap px-5 py-2 text-xs text-slate-400">
+                  <td className="whitespace-nowrap px-5 py-2 text-xs text-slate-600">
                     {formatDate(d.createdAt)}
                   </td>
                   <td className="px-5 py-2">
@@ -599,7 +599,7 @@ export function ProactiveSettingsCard() {
     <Card className="space-y-3">
       <div>
         <div className="text-base font-semibold text-slate-800">主动行为设置</div>
-        <p className="mt-1 text-xs text-slate-400">
+        <p className="mt-1 text-xs text-slate-600">
           默认关闭。开启后调度器会按关系状态与频控生成主动消息（静默时段内不发送；关系暂停/结束时自动跳过）。
         </p>
       </div>
@@ -715,7 +715,7 @@ function BudgetDefaultsCard() {
     <Card className="space-y-3">
       <div>
         <div className="text-base font-semibold text-slate-800">目标默认预算</div>
-        <p className="mt-1 text-xs text-slate-400">
+        <p className="mt-1 text-xs text-slate-600">
           目标未指定 resourceBudget 的字段会套用这里的默认上限；超限自动将目标置为 blocked（需人工恢复）。
         </p>
       </div>
@@ -936,7 +936,7 @@ export function Settings() {
       {tab === 'plugins' && (
         <Card className="space-y-2">
           <div className="text-base font-semibold text-slate-800">插件与通道</div>
-          <p className="text-sm text-slate-500">
+          <p className="text-sm text-slate-600">
             插件宿主、沙箱、声明式工具接入与第三方 IM 通道将在后续阶段提供。当前版本已固化插件清单/输入信封/观察候选/输出调用契约，并预留连接类型与路由。
           </p>
         </Card>
@@ -954,7 +954,7 @@ export function Settings() {
 
         <div className="text-sm font-medium text-slate-700">
             Provider 配置
-            <span className="ml-2 text-xs font-normal text-slate-400">
+            <span className="ml-2 text-xs font-normal text-slate-600">
               {isEditingExisting ? '编辑已有 Provider（表单已回填已保存配置）' : '新增 Provider（保存后创建）'}
             </span>
           </div>
@@ -1022,7 +1022,7 @@ export function Settings() {
               >
                 <span>
                   {p.displayName}
-                  <span className="ml-2 font-mono text-xs text-slate-400">{p.providerId}</span>
+                  <span className="ml-2 font-mono text-xs text-slate-600">{p.providerId}</span>
                 </span>
                 <span className="flex items-center gap-2">
                   {p.keyHint && <Badge>{p.keyHint}</Badge>}
@@ -1032,7 +1032,7 @@ export function Settings() {
               </div>
             ))
           ) : (
-            <span className="text-xs text-slate-400">尚未配置</span>
+            <span className="text-xs text-slate-600">尚未配置</span>
           )}
         </div>
       </Card>
@@ -1073,7 +1073,7 @@ export function Settings() {
         <Button variant="secondary" onClick={changePassword} loading={pwBusy}>
           更新密码
         </Button>
-        <div className="text-xs text-slate-400">当前登录用户：{me?.user.username}</div>
+        <div className="text-xs text-slate-600">当前登录用户：{me?.user.username}</div>
       </Card>
         </>
       )}

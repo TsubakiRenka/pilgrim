@@ -248,7 +248,7 @@ export default function OperationCapabilitiesPanel() {
               <span className="font-mono font-medium">{op.capabilityKey}</span> · {op.title}{' '}
               <Badge>{op.riskLevel}</Badge> <Badge>{op.method}</Badge>{' '}
               {op.enabled ? <Badge tone="green">启用</Badge> : <Badge>停用</Badge>}
-              <div className="text-xs text-slate-500">
+              <div className="text-xs text-slate-600">
                 {op.pathTemplate} · 主机：{(op.allowedHosts ?? []).join(', ') || '未配置'} · 版本 {op.version}
               </div>
             </div>
@@ -258,20 +258,20 @@ export default function OperationCapabilitiesPanel() {
             </div>
           </div>
         ))}
-        {items.length === 0 && <div className="text-sm text-slate-500">尚未登记操作能力</div>}
+        {items.length === 0 && <div className="text-sm text-slate-600">尚未登记操作能力</div>}
       </div>
 
       <div className="rounded border p-3">
         <div className="mb-2 font-medium">调用测试（owner；与插件宿主共用能力网关）</div>
         <div className="mb-2 flex gap-2">
-          <Select value={selected} onChange={(e) => setSelected(e.target.value)}>
+          <Select aria-label="选择要测试的操作能力" value={selected} onChange={(e) => setSelected(e.target.value)}>
             {items.map((op) => (
               <option key={op.capabilityKey} value={op.capabilityKey}>{op.capabilityKey}</option>
             ))}
           </Select>
           <Button onClick={invoke} disabled={!selected}>调用</Button>
         </div>
-        <textarea className="mb-2 min-h-20 w-full rounded border p-2 font-mono text-xs" value={testInput} onChange={(e) => setTestInput(e.target.value)} />
+        <textarea aria-label="操作调用测试输入 JSON" className="mb-2 min-h-20 w-full rounded border p-2 font-mono text-xs" value={testInput} onChange={(e) => setTestInput(e.target.value)} />
         {testOutput && <pre className="max-h-60 overflow-auto rounded bg-slate-900 p-2 text-xs text-slate-100">{testOutput}</pre>}
       </div>
     </Card>

@@ -28,7 +28,7 @@ function AuthShell({
         <div className="mb-6 text-center">
           <div className="mb-2 text-4xl">🌱</div>
           <h1 className="text-xl font-semibold text-slate-800">{title}</h1>
-          <p className="mt-1 text-sm text-slate-500">{subtitle}</p>
+          <p className="mt-1 text-sm text-slate-600">{subtitle}</p>
         </div>
         {children}
       </div>

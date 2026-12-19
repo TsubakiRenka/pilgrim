@@ -16,13 +16,13 @@ export default function SystemHub() {
         {ENTRIES.map((e) => (
           <Link key={e.to} to={e.to} className="block rounded-xl border border-slate-200 bg-white p-4 hover:border-indigo-200 hover:bg-indigo-50/30">
             <div className="text-sm font-semibold text-slate-800">{e.title}</div>
-            <p className="mt-1 text-xs leading-relaxed text-slate-500">{e.desc}</p>
+            <p className="mt-1 text-xs leading-relaxed text-slate-600">{e.desc}</p>
           </Link>
         ))}
       </div>
       <Card>
         <div className="text-sm font-semibold text-slate-800">关于与版本</div>
-        <p className="mt-1 text-xs text-slate-500">
+        <p className="mt-1 text-xs text-slate-600">
           陪伴型 AI v0.3 本地实现（Phase 6 产品壳）。单用户 owner 模式；非 owner 前端隐藏写操作，后端仍强制授权与 CSRF 校验。
         </p>
       </Card>

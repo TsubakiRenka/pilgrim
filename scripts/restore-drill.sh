@@ -13,6 +13,7 @@ trap 'rm -rf "$WORK_DIR"; psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -c "DROP
 
 echo "==> 1. 备份源库（逻辑 dump）"
 pg_dump --format=custom --no-owner --no-privileges --dbname="$SOURCE_DATABASE_URL" -f "$WORK_DIR/drill.dump"
+(cd "$WORK_DIR" && sha256sum drill.dump > drill.dump.sha256)
 
 echo "==> 2. 创建隔离恢复库 $DRILL_DB"
 psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"$DRILL_DB\" WITH (FORCE)" >/dev/null

@@ -28,7 +28,7 @@ export function PageHeader({
     <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
       <div>
         <h1 className="text-xl font-semibold text-slate-800">{title}</h1>
-        {description && <p className="mt-1 text-sm text-slate-500">{description}</p>}
+        {description && <p className="mt-1 text-sm text-slate-600">{description}</p>}
       </div>
       {action}
     </div>
@@ -99,7 +99,7 @@ export function Field({
     <label className="block">
       <span className="mb-1 block text-sm font-medium text-slate-700">{label}</span>
       {children}
-      {hint && <span className="mt-1 block text-xs text-slate-400">{hint}</span>}
+      {hint && <span className="mt-1 block text-xs text-slate-600">{hint}</span>}
     </label>
   );
 }
@@ -149,7 +149,7 @@ export function Badge({
 
 export function Empty({ text = '暂无数据' }: { text?: string }) {
   return (
-    <div className="flex flex-col items-center justify-center py-12 text-sm text-slate-400">
+    <div className="flex flex-col items-center justify-center py-12 text-sm text-slate-600">
       <span className="mb-2 text-3xl">🗂️</span>
       {text}
     </div>
@@ -158,7 +158,7 @@ export function Empty({ text = '暂无数据' }: { text?: string }) {
 
 export function Spinner({ text }: { text?: string }) {
   return (
-    <div className="flex items-center justify-center gap-2 py-12 text-sm text-slate-400">
+    <div className="flex items-center justify-center gap-2 py-12 text-sm text-slate-600">
       <span className="h-4 w-4 animate-spin rounded-full border-2 border-indigo-400 border-t-transparent" />
       {text ?? '加载中…'}
     </div>
@@ -197,7 +197,7 @@ export function Modal({
           <h3 className="text-lg font-semibold text-slate-800">{title}</h3>
           <button
             onClick={onClose}
-            className="rounded-md p-1 text-slate-400 hover:bg-slate-100"
+            className="rounded-md p-1 text-slate-600 hover:bg-slate-100"
             aria-label="关闭"
           >
             ✕

@@ -105,7 +105,7 @@ export default function Plugins() {
     <div className="space-y-5">
       <div>
         <h1 className="text-xl font-semibold text-slate-800">插件管理</h1>
-        <p className="mt-1 text-sm text-slate-500">
+        <p className="mt-1 text-sm text-slate-600">
           第一方插件在 API 进程内以受控子进程运行；第三方插件仅允许容器沙箱（无网络、只读根、drop ALL），且必须由所有者批准权限后才能启用。
         </p>
       </div>
@@ -121,7 +121,7 @@ export default function Plugins() {
           ) : (
             <Badge tone="amber">未配置</Badge>
           )}
-          {data.sandbox.reason && <span className="text-xs text-slate-500">{data.sandbox.reason}</span>}
+          {data.sandbox.reason && <span className="text-xs text-slate-600">{data.sandbox.reason}</span>}
         </div>
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <label className="inline-flex cursor-pointer items-center rounded-lg border border-slate-300 px-3 py-1.5 text-sm hover:bg-slate-50">
@@ -133,7 +133,7 @@ export default function Plugins() {
             />
             {busy === 'upload' ? '上传中…' : '上传第三方 zip 插件（≤20MB）'}
           </label>
-          <span className="text-xs text-slate-400">未配置容器沙箱时仍可安装与审阅权限，但不能启用。</span>
+          <span className="text-xs text-slate-600">未配置容器沙箱时仍可安装与审阅权限，但不能启用。</span>
         </div>
       </section>
 
@@ -145,7 +145,7 @@ export default function Plugins() {
             return (
               <div key={pid} className="rounded-lg border border-slate-200 p-3">
                 <div className="font-mono text-sm text-slate-700">{pid}</div>
-                <div className="mt-2 text-xs text-slate-500">
+                <div className="mt-2 text-xs text-slate-600">
                   {inst ? `已安装 v${inst.version}` : '尚未安装'}
                 </div>
                 {!inst ? (
@@ -182,14 +182,14 @@ export default function Plugins() {
               <div key={ins.id} className="rounded-xl border border-slate-200 bg-white p-4">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium text-slate-800">{ins.manifest.name}</span>
-                  <span className="font-mono text-xs text-slate-400">{ins.pluginId}@{ins.version}</span>
+                  <span className="font-mono text-xs text-slate-600">{ins.pluginId}@{ins.version}</span>
                   <Badge tone={ins.trustLevel === 'first_party' ? 'blue' : 'amber'}>
                     {ins.trustLevel === 'first_party' ? '第一方' : '第三方'}
                   </Badge>
                   <Badge tone={ins.source === 'builtin' ? 'slate' : 'violet'}>{ins.source}</Badge>
                   {isApproved ? <Badge tone="green">权限已批准</Badge> : <Badge tone="amber">待批准权限</Badge>}
                 </div>
-                <div className="mt-2 text-xs text-slate-500">
+                <div className="mt-2 text-xs text-slate-600">
                   类型：{ins.manifest.kind} · 所需能力：{requiredCaps.length ? requiredCaps.join('、') : '无'}
                   {ins.manifest.provides?.actions?.length ? ` · 提供动作：${ins.manifest.provides.actions.join('、')}` : ''}
                 </div>
@@ -228,7 +228,7 @@ export default function Plugins() {
               <div key={inst.id} className="rounded-xl border border-slate-200 bg-white p-4">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium text-slate-800">{inst.displayName}</span>
-                  <span className="font-mono text-xs text-slate-400">{inst.instanceKey}</span>
+                  <span className="font-mono text-xs text-slate-600">{inst.instanceKey}</span>
                   <Badge tone={inst.enabled ? 'green' : 'slate'}>{inst.enabled ? '已启用' : '已停用'}</Badge>
                   <Badge tone={health === 'ok' ? 'green' : health === 'error' ? 'red' : health === 'degraded' ? 'amber' : 'slate'}>
                     健康：{health}
@@ -268,6 +268,7 @@ export default function Plugins() {
                         <div key={cap} className="flex flex-wrap items-center gap-2 text-xs">
                           <span className="w-40 font-mono text-slate-600">{cap}</span>
                           <select
+                            aria-label={`${cap} 能力路由绑定`}
                             className="rounded border border-slate-300 bg-white px-2 py-1"
                             value={draft[cap] ?? ''}
                             onChange={(e) =>
@@ -308,7 +309,7 @@ export default function Plugins() {
                       保存绑定
                     </Button>
                     {routeItems.filter((r) => caps.includes(r.capabilityKey)).length === 0 && (
-                      <div className="text-xs text-amber-600">对应能力尚未配置路由，请先到「模型与能力」创建路由。</div>
+                      <div className="text-xs text-amber-700">对应能力尚未配置路由，请先到「模型与能力」创建路由。</div>
                     )}
                   </div>
                 )}

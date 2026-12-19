@@ -347,13 +347,6 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
           counts.attentionEvaluations += att.rowCount ?? 0;
           const fbDelete = await client.query(`DELETE FROM message_feedback WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
           counts.messageFeedback += fbDelete.rowCount ?? 0;
-          const prb = await client.query(
-            `DELETE FROM plugin_route_bindings WHERE route_id IN (
-               SELECT id FROM capability_routes WHERE tenant_id=$1 AND agent_id=$2
-             )`,
-            [tenantId, aid],
-          );
-          counts.channelBindings += prb.rowCount ?? 0;
           await client.query(`DELETE FROM external_conversation_refs WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
           await client.query(
             `DELETE FROM channel_delivery_receipts WHERE tenant_id=$1 AND message_id IN (

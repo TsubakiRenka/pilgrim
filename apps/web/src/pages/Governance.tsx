@@ -125,7 +125,7 @@ export function Consents() {
               />
               <span>
                 <span className="block text-sm font-medium text-slate-800">{s.label}</span>
-                <span className="block text-xs text-slate-500">{s.hint}</span>
+                <span className="block text-xs text-slate-600">{s.hint}</span>
               </span>
             </label>
           ))}
@@ -175,7 +175,7 @@ export function Consents() {
                     <StatusBadge status={c.active ? 'active' : 'revoked'} />
                   </div>
                   <p className="text-sm text-slate-600">{c.purpose}</p>
-                  <div className="mt-1 text-xs text-slate-400">
+                  <div className="mt-1 text-xs text-slate-600">
                     {c.processingLocation}
                     {c.providerId ? ` · Provider：${c.providerId}` : ''} · 授权于{' '}
                     {formatDate(c.grantedAt)}
@@ -210,7 +210,7 @@ function ResultBlock({ result }: { result: ActionResultDTO }) {
         <StatusBadge status={result.status} />
         {result.errorCode && <Badge tone="red">{result.errorCode}</Badge>}
         {result.retryable && <Badge tone="amber">可重试</Badge>}
-        <span className="text-slate-400">{formatDate(result.completedAt ?? result.startedAt)}</span>
+        <span className="text-slate-600">{formatDate(result.completedAt ?? result.startedAt)}</span>
       </div>
       {result.errorCode && (
         <div className="text-rose-600">错误码：{result.errorCode}</div>
@@ -255,7 +255,7 @@ function ActionCard({
             {JSON.stringify(a.arguments ?? {}, null, 2)}
           </pre>
           {a.decision && (
-            <div className="mt-2 text-xs text-slate-500">
+            <div className="mt-2 text-xs text-slate-600">
               <div>
                 策略版本：{a.decision.policyVersion} · 参数哈希：
                 <span className="font-mono">{a.argsHash?.slice(0, 12)}…</span>
@@ -274,7 +274,7 @@ function ActionCard({
           )}
           {a.latestResult && <ResultBlock result={a.latestResult} />}
           {a.results && a.results.length > 1 && (
-            <details className="mt-2 text-xs text-slate-500">
+            <details className="mt-2 text-xs text-slate-600">
               <summary className="cursor-pointer">全部执行结果（{a.results.length}）</summary>
               <div className="mt-1 space-y-1">
                 {a.results.map((r) => (
@@ -283,7 +283,7 @@ function ActionCard({
               </div>
             </details>
           )}
-          <div className="mt-2 text-xs text-slate-400">
+          <div className="mt-2 text-xs text-slate-600">
             v{a.version} · {formatDate(a.createdAt)}
           </div>
         </div>

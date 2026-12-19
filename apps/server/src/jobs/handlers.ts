@@ -497,7 +497,7 @@ registerEventConsumer('identity-name-sync', 'identity.updated', async (client, e
       ? event.payload.displayName.trim().slice(0, 120)
       : '';
   if (!event.agent_id || !displayName) return;
-  await client.query(`UPDATE agents SET name=$3, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [
+  await client.query(`UPDATE agents SET name=$3 WHERE id=$1 AND tenant_id=$2`, [
     event.agent_id,
     event.tenant_id,
     displayName,

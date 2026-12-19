@@ -190,7 +190,7 @@ export default function Channels() {
         <p className="mb-3 text-sm text-slate-600">
           不建立每渠道独立主对话：外部线程只保存投递映射，最终落到 canonical（租户/伙伴/用户）会话。仅受信任第一方 input_channel 插件可收发；群聊默认只接受已绑定用户；平台地址与令牌保存在连接中心并由宿主注入，不在此页面显示。
         </p>
-        {!data && <div className="text-sm text-slate-500">加载中…</div>}
+        {!data && <div className="text-sm text-slate-600">加载中…</div>}
         {data && data.instances.length === 0 && (
           <div className="rounded border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
             尚未安装/启用渠道插件。渠道适配器（QQ OneBot 等）本轮延后，暂不提供安装与配置引导。
@@ -206,7 +206,7 @@ export default function Channels() {
                 <Badge>{String(provides.channel ?? 'channel')}</Badge>{' '}
                 <span className="font-mono text-xs">{inst.instance_key}</span>{' '}
                 {inst.enabled ? <Badge tone="green">启用</Badge> : <Badge>停用</Badge>}{' '}
-                <span className="text-xs text-slate-500">
+                <span className="text-xs text-slate-600">
                   信任级别 {inst.trust_level} · 平台凭据连接：{String(binding?.connectionId ?? '未绑定')}
                 </span>
               </div>
@@ -249,7 +249,7 @@ export default function Channels() {
                   <Button variant="danger" onClick={() => removeIdentity(idn.id)}>解除</Button>
                 </div>
               ))}
-              {(data?.identities ?? []).length === 0 && <div className="text-slate-500">暂无外部用户绑定</div>}
+              {(data?.identities ?? []).length === 0 && <div className="text-slate-600">暂无外部用户绑定</div>}
             </div>
           </div>
         </div>
@@ -302,10 +302,10 @@ export default function Channels() {
             {(data?.references ?? []).map((r) => (
               <div key={r.id} className="rounded border p-2">
                 <span className="font-mono">{r.external_conversation_id}</span> → 会话 <span className="font-mono">{r.conversation_id}</span>
-                <div className="text-slate-500">最近消息：{r.last_seen_at ?? '—'}</div>
+                <div className="text-slate-600">最近消息：{r.last_seen_at ?? '—'}</div>
               </div>
             ))}
-            {(data?.references ?? []).length === 0 && <div className="text-slate-500">暂无外部线程映射</div>}
+            {(data?.references ?? []).length === 0 && <div className="text-slate-600">暂无外部线程映射</div>}
           </div>
         </Card>
         <Card>
@@ -317,10 +317,10 @@ export default function Channels() {
                 <span className="font-mono">{r.external_conversation_id}</span>{' '}
                 {r.status === 'unknown' && <span className="text-red-600">未知外部结果，需人工对账，不自动重试</span>}
                 {r.error_code && <span className="text-red-600">（{r.error_code}）</span>}
-                <div className="text-slate-500">尝试 {r.attempts} 次 · 外部消息 ID {r.external_message_id ?? '—'} · {r.updated_at}</div>
+                <div className="text-slate-600">尝试 {r.attempts} 次 · 外部消息 ID {r.external_message_id ?? '—'} · {r.updated_at}</div>
               </div>
             ))}
-            {(data?.receipts ?? []).length === 0 && <div className="text-slate-500">暂无投递回执</div>}
+            {(data?.receipts ?? []).length === 0 && <div className="text-slate-600">暂无投递回执</div>}
           </div>
         </Card>
       </div>

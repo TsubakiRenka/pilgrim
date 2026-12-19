@@ -45,7 +45,7 @@ function useAction() {
 
 function VersionLine({ version, updatedAt }: { version?: number; updatedAt?: string }) {
   return (
-    <span className="text-xs text-slate-400">
+    <span className="text-xs text-slate-600">
       v{version ?? 0} · {formatDate(updatedAt)}
     </span>
   );
@@ -69,7 +69,7 @@ export function Companion() {
   const field = (label: string, key: string) =>
     cur?.[key] != null && renderValue(cur[key]) !== '' ? (
       <div>
-        <div className="mb-1 text-xs font-medium text-slate-400">{label}</div>
+        <div className="mb-1 text-xs font-medium text-slate-600">{label}</div>
         <div className="whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
           {renderValue(cur[key])}
         </div>
@@ -115,7 +115,7 @@ export function Companion() {
                       版本 {v.version}
                       {v.displayName ? ` · ${v.displayName}` : ''}
                     </span>
-                    <span className="text-xs text-slate-400">{formatDate(v.createdAt)}</span>
+                    <span className="text-xs text-slate-600">{formatDate(v.createdAt)}</span>
                   </div>
                 ))}
               </div>
@@ -231,7 +231,7 @@ export function Memories() {
                     <StatusBadge status={m.status} />
                     <VersionLine version={m.version} updatedAt={m.updatedAt} />
                     {typeof m.confidence === 'number' && (
-                      <span className="text-xs text-slate-400">
+                      <span className="text-xs text-slate-600">
                         置信度 {Math.round(m.confidence * 100)}%
                       </span>
                     )}
@@ -356,7 +356,7 @@ export function Goals() {
           />
         </Field>
         <div className="rounded-lg border border-slate-100 bg-slate-50/60 p-3">
-          <div className="mb-2 text-xs font-medium text-slate-500">
+          <div className="mb-2 text-xs font-medium text-slate-600">
             资源预算（可选，留空套用默认：20 次调用 / 20000 tokens / 1.0 成本 / 300 秒）
           </div>
           <div className="grid gap-3 md:grid-cols-4">
@@ -394,10 +394,10 @@ export function Goals() {
                     {g.budgetExceeded && <Badge tone="red">预算超限</Badge>}
                   </div>
                   {g.description && (
-                    <p className="mt-1 text-sm text-slate-500">{g.description}</p>
+                    <p className="mt-1 text-sm text-slate-600">{g.description}</p>
                   )}
                   {g.budget && g.usage && (
-                    <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500">
+                    <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600">
                       <span>
                         模型调用：已用 {g.usage.modelCalls} / 上限 {g.budget.maxModelCalls}
                       </span>
@@ -413,7 +413,7 @@ export function Goals() {
                     </div>
                   )}
                   {g.nextPlanAt && (
-                    <div className="mt-1 text-xs text-slate-400">下次规划：{formatDate(g.nextPlanAt)}</div>
+                    <div className="mt-1 text-xs text-slate-600">下次规划：{formatDate(g.nextPlanAt)}</div>
                   )}
                   <div className="mt-2">
                     <VersionLine version={g.version} updatedAt={g.updatedAt} />
@@ -523,10 +523,10 @@ export function Interests() {
                   <div className="font-medium text-slate-800">{it.displayName ?? it.topicKey ?? '未命名'}</div>
                   <div className="mt-1 flex items-center gap-2">
                     <StatusBadge status={it.state ?? it.status} />
-                    {it.topicKey && <span className="font-mono text-xs text-slate-400">{it.topicKey}</span>}
+                    {it.topicKey && <span className="font-mono text-xs text-slate-600">{it.topicKey}</span>}
                     <VersionLine version={it.version} />
                   </div>
-                  <div className="mt-1 text-xs text-slate-400">
+                  <div className="mt-1 text-xs text-slate-600">
                     下次复审：{formatDate(it.nextReviewAt)} · 上次探索：{formatDate(it.lastExploredAt)} · 已探索 {it.explorationCount ?? 0} 次
                   </div>
                 </div>
@@ -596,7 +596,7 @@ export function Relationship() {
         <Card className="max-w-lg space-y-4">
           <ErrorText error={error} />
           <div className="flex items-center gap-3">
-            <span className="text-sm text-slate-500">当前状态</span>
+            <span className="text-sm text-slate-600">当前状态</span>
             <StatusBadge status={curState} />
             <VersionLine version={r?.version} updatedAt={r?.updatedAt} />
           </div>

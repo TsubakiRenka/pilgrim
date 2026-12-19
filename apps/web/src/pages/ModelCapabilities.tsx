@@ -366,7 +366,7 @@ export function ModelCapabilitiesPanel() {
       <Card className="space-y-4">
         <div>
           <div className="text-base font-semibold text-slate-800">能力中心</div>
-          <p className="mt-1 text-xs text-slate-400">
+          <p className="mt-1 text-xs text-slate-600">
             首版内置 5 项能力。每项能力通过默认能力路由选择主连接与回退连接；云端能力调用需在「授权同意」中授予对应 scope。
           </p>
         </div>
@@ -380,14 +380,14 @@ export function ModelCapabilitiesPanel() {
                 <div key={cap.capabilityKey} className="space-y-2 rounded-xl border border-slate-200 p-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-slate-800">{cap.title}</span>
-                    <span className="font-mono text-xs text-slate-400">{cap.capabilityKey}</span>
+                    <span className="font-mono text-xs text-slate-600">{cap.capabilityKey}</span>
                     <Badge tone={cap.available ? 'green' : cap.configured ? 'amber' : 'gray'}>
                       {cap.available ? '可用' : cap.configured ? '已配置不可用' : '未配置'}
                     </Badge>
                     <Badge>scope: {cap.consentScope}</Badge>
                   </div>
-                  <p className="text-xs text-slate-500">{cap.description}</p>
-                  <div className="text-xs text-slate-500">
+                  <p className="text-xs text-slate-600">{cap.description}</p>
+                  <div className="text-xs text-slate-600">
                     {cap.defaultRoute ? (
                       <>
                         默认路由：{cap.defaultRoute.routeName} →{' '}
@@ -398,13 +398,14 @@ export function ModelCapabilitiesPanel() {
                       '尚未配置默认路由'
                     )}
                   </div>
-                  <div className="text-xs text-slate-400">
+                  <div className="text-xs text-slate-600">
                     允许适配器：{cap.allowedAdapters.join('、')} · 计费单位：{cap.costUnit}
                   </div>
                   <details className="text-xs">
-                    <summary className="cursor-pointer text-slate-500">测试调用（同步）</summary>
+                    <summary className="cursor-pointer text-slate-600">测试调用（同步）</summary>
                     <div className="mt-2 space-y-2">
                       <textarea
+                        aria-label={`${cap.capabilityKey} 测试调用输入 JSON`}
                         className="h-28 w-full rounded-lg border border-slate-200 p-2 font-mono text-xs"
                         value={invokeInputs[cap.capabilityKey] ?? ''}
                         onChange={(e) =>
@@ -442,7 +443,7 @@ export function ModelCapabilitiesPanel() {
       <Card className="space-y-4">
         <div>
           <div className="text-base font-semibold text-slate-800">连接管理</div>
-          <p className="mt-1 text-xs text-slate-400">
+          <p className="mt-1 text-xs text-slate-600">
             连接保存外部服务地址、认证方式、密钥密文与数据策略。密钥仅显示掩码，不会回传明文。
           </p>
         </div>
@@ -558,7 +559,7 @@ export function ModelCapabilitiesPanel() {
           </div>
 
           <div className="space-y-1">
-            <div className="text-xs font-medium text-slate-500">声明能力</div>
+            <div className="text-xs font-medium text-slate-600">声明能力</div>
             <div className="flex flex-wrap gap-3">
               {capabilityKeys
                 .filter((key) => allowedCapabilitiesForAdapter(connForm.adapter).includes(key))
@@ -577,7 +578,7 @@ export function ModelCapabilitiesPanel() {
                     }
                   />
                   {CAPABILITY_LABELS[key]}
-                  <span className="font-mono text-xs text-slate-400">{key}</span>
+                  <span className="font-mono text-xs text-slate-600">{key}</span>
                 </label>
               ))}
             </div>
@@ -627,7 +628,7 @@ export function ModelCapabilitiesPanel() {
         {connections.isLoading ? (
           <Spinner text="加载连接…" />
         ) : connItems.length === 0 ? (
-          <div className="text-xs text-slate-400">尚未创建连接</div>
+          <div className="text-xs text-slate-600">尚未创建连接</div>
         ) : (
           <div className="space-y-2">
             {connItems.map((c) => {
@@ -640,18 +641,18 @@ export function ModelCapabilitiesPanel() {
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium text-slate-800">{c.displayName}</span>
-                      <span className="font-mono text-xs text-slate-400">{c.connectionKey}</span>
+                      <span className="font-mono text-xs text-slate-600">{c.connectionKey}</span>
                       <Badge>{c.kind}</Badge>
                       <Badge>{c.adapter}</Badge>
                       <Badge tone={c.enabled ? 'green' : 'gray'}>{c.enabled ? '启用' : '停用'}</Badge>
                       {c.hasSecret ? <Badge tone="green">密钥 {c.secretHint ?? '已保存'}</Badge> : <Badge>无密钥</Badge>}
                     </div>
-                    <div className="text-xs text-slate-400">
+                    <div className="text-xs text-slate-600">
                       {c.baseUrl ?? '本地离线'} · 策略 {c.dataPolicy.processingLocation}
                       {c.dataPolicy.allowPrivateNetwork ? ' · 允许私有网络' : ''} · 能力{' '}
                       {c.declaredCapabilities.length ? c.declaredCapabilities.join('、') : '无'}
                     </div>
-                    <div className="text-xs text-slate-400">
+                    <div className="text-xs text-slate-600">
                       {c.pricing
                         ? `价格版本 ${c.pricing.version}（${c.pricing.currency}）`
                         : '价格未配置：成本未知（CNY/USD 预算将 fail-closed）'}
@@ -690,7 +691,7 @@ export function ModelCapabilitiesPanel() {
       <Card className="space-y-4">
         <div>
           <div className="text-base font-semibold text-slate-800">能力路由</div>
-          <p className="mt-1 text-xs text-slate-400">
+          <p className="mt-1 text-xs text-slate-600">
             路由把能力绑定到主连接与回退链。只有 llm.chat 支持按任务类型细分路由（如 conversation / reflection / planning）。
           </p>
         </div>
@@ -826,7 +827,7 @@ export function ModelCapabilitiesPanel() {
         {routes.isLoading ? (
           <Spinner text="加载能力路由…" />
         ) : routeItems.length === 0 ? (
-          <div className="text-xs text-slate-400">尚未配置能力路由</div>
+          <div className="text-xs text-slate-600">尚未配置能力路由</div>
         ) : (
           <div className="space-y-2">
             {routeItems.map((r) => {
@@ -844,7 +845,7 @@ export function ModelCapabilitiesPanel() {
                       {r.isDefault && <Badge tone="green">默认</Badge>}
                       <Badge tone={r.enabled ? 'green' : 'gray'}>{r.enabled ? '启用' : '停用'}</Badge>
                     </div>
-                    <div className="text-xs text-slate-400">
+                    <div className="text-xs text-slate-600">
                       主连接：{primary ? `${primary.displayName}（${primary.connectionKey}）` : r.primaryConnectionKey ?? r.primaryConnectionId}
                       {r.primaryModel ? ` / ${r.primaryModel}` : ''} · 回退 {r.fallbackChain.length} 个
                       {r.fallbackChain.length > 0 &&
@@ -853,7 +854,7 @@ export function ModelCapabilitiesPanel() {
                           .join(' → ')}）`}
                     </div>
                     {r.constraints && Object.keys(r.constraints).length > 0 && (
-                      <div className="text-xs text-slate-400">
+                      <div className="text-xs text-slate-600">
                         约束：{Object.entries(r.constraints)
                           .map(([k, v]) => `${k}=${Array.isArray(v) ? v.join('/') : String(v)}`)
                           .join(' · ')}

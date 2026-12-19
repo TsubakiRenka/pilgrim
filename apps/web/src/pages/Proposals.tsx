@@ -149,7 +149,7 @@ export default function Proposals() {
                     <Badge>{p.operation}</Badge>
                     <StatusBadge status={p.state} />
                     {typeof p.confidence === 'number' && (
-                      <span className="text-xs text-slate-400">
+                      <span className="text-xs text-slate-600">
                         置信度 {Math.round(p.confidence * 100)}%
                       </span>
                     )}
@@ -158,7 +158,7 @@ export default function Proposals() {
                     <p className="mb-2 text-sm text-slate-600">理由：{p.rationale}</p>
                   )}
                   {Array.isArray(p.evidenceRefs) && p.evidenceRefs.length > 0 && (
-                    <div className="mb-2 flex flex-wrap items-center gap-1 text-xs text-slate-500">
+                    <div className="mb-2 flex flex-wrap items-center gap-1 text-xs text-slate-600">
                       <span>证据引用：</span>
                       {p.evidenceRefs.map((ref: unknown) => (
                         <code
@@ -174,7 +174,7 @@ export default function Proposals() {
                   <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
                     {JSON.stringify(p.proposedPatch, null, 2)}
                   </pre>
-                  <div className="mt-2 text-xs text-slate-400">{formatDate(p.createdAt)}</div>
+                  <div className="mt-2 text-xs text-slate-600">{formatDate(p.createdAt)}</div>
                 </div>
 
                 {p.state === 'proposed' && (

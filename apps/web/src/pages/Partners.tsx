@@ -368,7 +368,7 @@ function PersonaTab({
           {notice}
         </div>
       )}
-      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
         <Badge tone="blue">人设卡 v{persona.version}</Badge>
         <span>更新于 {formatDate(persona.updatedAt)}</span>
         <span>· 修改将生成新版本，不覆盖历史</span>
@@ -469,8 +469,8 @@ function PersonaTab({
               >
                 <div>
                   <span className="font-medium text-slate-700">v{v.version}</span>
-                  <span className="ml-2 text-slate-400">{formatDate(v.updatedAt)}</span>
-                  <span className="ml-2 text-slate-500">
+                  <span className="ml-2 text-slate-600">{formatDate(v.updatedAt)}</span>
+                  <span className="ml-2 text-slate-600">
                     {v.name}
                     {v.tagline ? ` · ${v.tagline}` : ''}
                   </span>
@@ -484,7 +484,7 @@ function PersonaTab({
             ))}
           </div>
         ) : (
-          <div className="text-xs text-slate-400">暂无历史版本</div>
+          <div className="text-xs text-slate-600">暂无历史版本</div>
         )}
       </div>
     </div>
@@ -578,7 +578,7 @@ function MemoryItemCard({
         <Badge tone={clarity.tone}>{clarity.label}</Badge>
         {item.status !== 'active' && <Badge tone="violet">{item.status}</Badge>}
         {item.conflicts.length > 0 && <Badge tone="red">冲突待确认</Badge>}
-        <span className="text-slate-400">
+        <span className="text-slate-600">
           置信 {item.confidence.toFixed(2)} · 召回 {item.recallCount} 次
           {item.lastSeenAt ? ` · 最近 ${formatDate(item.lastSeenAt)}` : ''}
         </span>
@@ -712,7 +712,7 @@ function MemoryCardTab({
         <Empty text="暂无记忆" />
       ) : (
         <>
-          <div className="flex flex-wrap gap-3 text-xs text-slate-500">
+          <div className="flex flex-wrap gap-3 text-xs text-slate-600">
             <span>有效记忆 {data?.counts.total ?? 0}</span>
             <span>置顶 {data?.counts.pinned ?? 0}</span>
             <span>待确认候选 {data?.counts.pending ?? 0}</span>
@@ -729,10 +729,10 @@ function MemoryCardTab({
                 <div className="flex items-center gap-2">
                   <span className="text-sm font-semibold text-slate-800">{SECTION_META[sec].label}</span>
                   <Badge>{items.length}</Badge>
-                  <span className="text-xs text-slate-400">{SECTION_META[sec].hint}</span>
+                  <span className="text-xs text-slate-600">{SECTION_META[sec].hint}</span>
                 </div>
                 {items.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-slate-200 px-3 py-2 text-xs text-slate-400">
+                  <div className="rounded-lg border border-dashed border-slate-200 px-3 py-2 text-xs text-slate-600">
                     这个分区还没有记忆
                   </div>
                 ) : (
@@ -832,7 +832,7 @@ function DangerTab({ detail }: { detail: AgentDetailDTO }) {
 
       <div className="rounded-xl border border-slate-200 p-3">
         <div className="text-sm font-medium text-slate-700">归档 / 恢复</div>
-        <p className="mt-1 text-xs text-slate-400">
+        <p className="mt-1 text-xs text-slate-600">
           归档后该伙伴不再出现在聊天切换列表，数据保留；已绑定外部渠道的伙伴需先解除绑定。
         </p>
         <div className="mt-2">
@@ -1014,8 +1014,8 @@ export default function Partners() {
                       {a.isActive && <Badge tone="green">当前</Badge>}
                       {a.isArchived && <Badge>已归档</Badge>}
                     </div>
-                    <div className="truncate text-xs text-slate-500">{a.tagline || '还没有签名'}</div>
-                    <div className="mt-1 text-xs text-slate-400">
+                    <div className="truncate text-xs text-slate-600">{a.tagline || '还没有签名'}</div>
+                    <div className="mt-1 text-xs text-slate-600">
                       v{a.personaVersion} · 记忆 {a.memoryCount}
                     </div>
                   </div>
@@ -1077,7 +1077,7 @@ export default function Partners() {
                       {detailData.isActive ? <Badge tone="green">当前伙伴</Badge> : <Badge>未切换</Badge>}
                       {detailData.isArchived && <Badge>已归档</Badge>}
                     </div>
-                    <div className="text-xs text-slate-500">{detailData.tagline || '还没有签名'}</div>
+                    <div className="text-xs text-slate-600">{detailData.tagline || '还没有签名'}</div>
                   </div>
                 </div>
                 <Button

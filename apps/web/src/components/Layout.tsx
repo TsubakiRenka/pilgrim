@@ -133,11 +133,11 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                 <div className="truncate text-sm font-semibold text-slate-800">
                   {me?.agent?.name ?? '尚未创建伙伴'}
                 </div>
-                <div className="truncate text-xs text-slate-400">
+                <div className="truncate text-xs text-slate-600">
                   {me?.agent?.tagline || '陪伴型 AI'}
                 </div>
               </div>
-              <span className="text-xs text-slate-400">{switchingId ? '…' : menuOpen ? '▴' : '▾'}</span>
+              <span className="text-xs text-slate-600">{switchingId ? '…' : menuOpen ? '▴' : '▾'}</span>
             </button>
           ) : (
             <NavLink
@@ -157,7 +157,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                 <div className="truncate text-sm font-semibold text-slate-800">
                   {me?.agent?.name ?? (agents.data && activeAgents.length === 0 ? '创建你的第一位伙伴' : '尚未创建伙伴')}
                 </div>
-                <div className="truncate text-xs text-slate-400">
+                <div className="truncate text-xs text-slate-600">
                   {me?.agent?.tagline || (activeAgents.length === 0 ? '点击前往创建引导' : '陪伴型 AI')}
                 </div>
               </div>
@@ -190,7 +190,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                   )}
                   <span className="min-w-0 flex-1 truncate">{a.name}</span>
                   {switchingId === a.id ? (
-                    <span className="text-xs text-slate-400">切换中…</span>
+                    <span className="text-xs text-slate-600">切换中…</span>
                   ) : a.id === currentId ? (
                     <span className="text-xs">✓</span>
                   ) : null}
@@ -219,7 +219,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         <nav aria-label="主导航" className="flex-1 overflow-x-auto px-2 pb-2 md:overflow-y-auto">
           {NAV.map((section) => (
             <div key={section.group} className="mb-2">
-              <div className="hidden px-3 py-1 text-xs font-medium text-slate-400 md:block">
+              <div className="hidden px-3 py-1 text-xs font-medium text-slate-600 md:block">
                 {section.group}
               </div>
               <div className="flex gap-1 md:flex-col">
@@ -254,13 +254,13 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           <div className="flex items-center justify-between">
             <div className="min-w-0">
               <div className="truncate text-sm text-slate-700">{me?.user.username}</div>
-              <div className="text-xs text-slate-400">
+              <div className="text-xs text-slate-600">
                 {me?.user.role === 'owner' ? '所有者' : '成员'}
               </div>
             </div>
             <button
               onClick={() => logout()}
-              className="rounded-md px-2 py-1 text-xs text-slate-500 hover:bg-slate-100"
+              className="rounded-md px-2 py-1 text-xs text-slate-600 hover:bg-slate-100"
             >
               退出
             </button>
@@ -278,7 +278,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           logout();
           navigate('/login');
         }}
-        className="fixed bottom-3 right-3 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-500 shadow md:hidden"
+        className="fixed bottom-3 right-3 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-600 shadow md:hidden"
       >
         退出登录
       </button>

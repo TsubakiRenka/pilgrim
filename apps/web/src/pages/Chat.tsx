@@ -309,7 +309,7 @@ export default function Chat() {
       <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
         <div className="flex items-center gap-2 text-sm">
           <span className="font-medium text-slate-700">{me?.agent?.name ?? '对话'}</span>
-          {me?.agent?.tagline && <span className="text-xs text-slate-400">{me.agent.tagline}</span>}
+          {me?.agent?.tagline && <span className="text-xs text-slate-600">{me.agent.tagline}</span>}
           <Badge tone="blue">专属单对话</Badge>
         </div>
         <div className="flex gap-3 text-xs">
@@ -350,7 +350,7 @@ export default function Chat() {
             ))}
             {pendingUser && <MessageBubble role="user" content={pendingUser} />}
             {streaming && <MessageBubble role="assistant" content={streaming} streaming />}
-            {busy && !streaming && <div className="text-xs text-slate-400">伙伴正在思考…</div>}
+            {busy && !streaming && <div className="text-xs text-slate-600">伙伴正在思考…</div>}
             {proposals.length > 0 && (
               <div className="space-y-2 rounded-xl border border-indigo-100 bg-indigo-50/60 p-3">
                 <div className="text-xs font-medium text-indigo-700">
@@ -401,7 +401,7 @@ export default function Chat() {
                 <button
                   type="button"
                   onClick={() => removeAttachment(a.mediaId)}
-                  className="text-slate-400 hover:text-rose-600"
+                  className="text-slate-600 hover:text-rose-600"
                   aria-label={`移除附件 ${a.name}`}
                 >
                   ✕
@@ -600,7 +600,7 @@ function MessageBubble({
               type="button"
               onClick={() => void speak()}
               disabled={ttsBusy}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-500 hover:bg-white disabled:opacity-50"
+              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
             >
               {ttsBusy ? '生成语音…' : '🔊 朗读'}
             </button>
@@ -608,7 +608,7 @@ function MessageBubble({
               type="button"
               disabled={feedbackBusy}
               onClick={() => void sendFeedback('positive')}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-500 hover:bg-white disabled:opacity-50"
+              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
               title="这条回复有帮助"
             >
               👍
@@ -617,7 +617,7 @@ function MessageBubble({
               type="button"
               disabled={feedbackBusy}
               onClick={() => void sendFeedback('negative')}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-500 hover:bg-white disabled:opacity-50"
+              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
               title="这条回复不满意"
             >
               👎
@@ -626,7 +626,7 @@ function MessageBubble({
               type="button"
               disabled={feedbackBusy}
               onClick={() => void sendFeedback('correction')}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-500 hover:bg-white disabled:opacity-50"
+              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
               title="纠正这条回复"
             >
               ✏️ 纠正

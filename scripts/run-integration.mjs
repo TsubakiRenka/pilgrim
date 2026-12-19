@@ -1225,8 +1225,24 @@ async function main() {
       delInUse.status === 409 && delInUse.data?.error?.code === 'CONNECTION_IN_USE',
       `引用中的连接应返回 409 CONNECTION_IN_USE：${delInUse.status} ${JSON.stringify(delInUse.data)}`,
     );
+    // R-06：不能直接删除最后一个启用的默认路由；先停用再删除。
+    const delAudioRouteDefault = await apiCall('DELETE', `/capability-routes/${m7AudioRouteId}`);
+    assert(
+      delAudioRouteDefault.status === 409 && delAudioRouteDefault.data?.error?.code === 'ROUTE_IS_DEFAULT',
+      `删除最后一个启用默认路由应返回 409 ROUTE_IS_DEFAULT：${delAudioRouteDefault.status} ${JSON.stringify(delAudioRouteDefault.data)}`,
+    );
+    const disableAudioRoute = await apiCall('PUT', `/capability-routes/${m7AudioRouteId}`, { enabled: false, expectedVersion: 1 });
+    assert(
+      disableAudioRoute.ok && disableAudioRoute.data?.enabled === false,
+      `停用语音合成路由失败：${disableAudioRoute.status} ${JSON.stringify(disableAudioRoute.data)}`,
+    );
     const delAudioRoute = await apiCall('DELETE', `/capability-routes/${m7AudioRouteId}`);
     assert(delAudioRoute.ok, `删除语音合成路由失败：${delAudioRoute.status} ${JSON.stringify(delAudioRoute.data)}`);
+    const disableRoute = await apiCall('PUT', `/capability-routes/${m7RouteId}`, { enabled: false, expectedVersion: 1 });
+    assert(
+      disableRoute.ok && disableRoute.data?.enabled === false,
+      `停用视觉路由失败：${disableRoute.status} ${JSON.stringify(disableRoute.data)}`,
+    );
     const delRoute = await apiCall('DELETE', `/capability-routes/${m7RouteId}`);
     assert(delRoute.ok, `删除路由失败：${delRoute.status} ${JSON.stringify(delRoute.data)}`);
     const delConn = await apiCall('DELETE', `/connections/${m7ConnId}`);
@@ -1702,7 +1718,7 @@ async function main() {
   // ---------- 5.9) v0.3 复核修复迁移与 schema 断言（0024–0029） ----------
   {
     const pgMod = await import('pg');
-    const PgClient = pgMod.default?.Client ? pgMod.default : pgMod;
+    const PgClient = pgMod.Client ?? pgMod.default?.Client;
     const migClient = new PgClient({ connectionString: process.env.DATABASE_URL });
     await migClient.connect();
     try {

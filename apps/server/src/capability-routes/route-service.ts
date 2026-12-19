@@ -512,7 +512,7 @@ export async function deleteCapabilityRoute(
     if (bindTable.rows[0]?.reg) {
       const bound = await client.query<{ n: number }>(
         `SELECT count(*)::int AS n FROM plugin_route_bindings
-         WHERE tenant_id=$1 AND route_id=$2 AND deleted_at IS NULL`,
+         WHERE tenant_id=$1 AND route_id=$2`,
         [tenantId, id],
       );
       if ((bound.rows[0]?.n ?? 0) > 0) {

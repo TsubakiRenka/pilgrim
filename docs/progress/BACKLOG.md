@@ -34,3 +34,18 @@
 | 备份恢复演练、Docker 构建、浏览器 E2E、CI 实跑 | 未验证（缺 pg_dump/restore/Docker/Playwright） |
 | R2+ 动态行动、第三方插件沙箱 token | 本轮未实现/延后，文档与验收矩阵明确标注 |
 
+## Phase 2 真实环境门禁执行结果（2026-12-19，云主机）
+
+| 事项 | 状态/说明 |
+| --- | --- |
+| 真实 PG16.16 + pgvector 1.0.0 空库 `0001→0029`（0028 排除） | **PASS**：应用 28 个迁移，二次幂等 0 个 |
+| 旧版升级迁移 + 四条数据迁移 dry-run→apply | **PASS**：`0001–0015` 旧库升级应用 `0016–0029` 13 个，数据迁移 `fail=0`，`verify-data-migrations.sql` 11 项全 0 |
+| `scripts/verify.sh`（全新隔离库）与 0024–0029 集成断言、多用户知识 ACL | **PASS**：build、19/196 单测、replay、插件 syntax、集成、drill 全通过；真实库修复 5 处脚本/服务问题并已入库 |
+| Retention 12 条规则真实 dry-run/apply | **PASS**：回执/审计/软删清文本/媒体文件删除生效；`reconcileDeletionResiduals` 仍报 1 个软删来源引用与 1 个待清理软删媒体，属软删设计保留残留，生产自动清理前需 lead 确认默认值与口径 |
+| 实际备份/恢复与 `restore-drill.sh` | **PASS**：checksum 校验、600 权限、隔离库计数一致、生产库名拒绝、篡改 dump 拒绝；drill 已补 `drill.dump.sha256` 并验证通过 |
+| 浏览器 E2E / PWA / 375px / axe 无障碍 | **PASS**：Playwright+Chromium 72 项检查全通过，19 路由、聊天发送、375px 无横向溢出、SW 仅缓存壳可离线、10 页面 axe 0 违规（修复 3 处 critical 标签缺失与低对比度） |
+| Docker 构建/运行 | **未通过（环境阻塞）**：云主机嵌套容器无 CAP_SYS_ADMIN/cgroup 只读，rootful 与 rootless（20.10）均可启动 daemon 但 runc 挂载 `/proc` 报 EPERM，无法执行 `docker build` RUN 与 `docker run`；需正常 Docker 宿主机/CI 执行 |
+| GitHub Actions 托管 CI 实跑 | **未验证**：未触发托管 CI；等价步骤已在云主机直接执行 |
+| BL-13 其他残留 | D-19 旧路由直达仍保留；`deploy/Caddyfile.https.example` 未实跑（`deploy/Caddyfile` 已 `caddy validate`）；0028 仍不批准不执行 |
+| 门禁结论 | **不标记主干完成、不打正式标签**：待补 Docker 构建/运行与 CI 托管实跑（及 lead 复核）后再决定 |
+
