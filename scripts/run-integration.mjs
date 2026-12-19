@@ -2289,8 +2289,9 @@ async function main() {
       );
       await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'青禾')`, [a, t]);
       const relId = randomUUID();
+      const u2RelId = randomUUID();
       await db.query(`INSERT INTO relationship_states(id, tenant_id, agent_id, user_id) VALUES ($1,$2,$3,$4)`, [relId, ...args1]);
-      await db.query(`INSERT INTO relationship_states(id, tenant_id, agent_id, user_id) VALUES ($1,$2,$3,$4)`, [randomUUID(), t, a, u2]);
+      await db.query(`INSERT INTO relationship_states(id, tenant_id, agent_id, user_id) VALUES ($1,$2,$3,$4)`, [u2RelId, t, a, u2]);
       await builderMod.ensureIdentity(t, a);
       const conv = await chatMod.ensureCanonicalConversation(...args1);
       const identRow = (await db.query(
@@ -2426,6 +2427,71 @@ async function main() {
          VALUES ($1,$2,$3,'contextmarker','摄影','exploring',0.8,0.7)`,
         [interestId, t, a],
       );
+      // P2 真库断言：proactive 解析与上下文统一允许 agent 级（user_id IS NULL）goal/interest。
+      const agentInterestTrigger = await cogMod.resolveProactiveTrigger({ tenantId: t, agentId: a, userId: u2 });
+      assert(
+        agentInterestTrigger.ok &&
+          agentInterestTrigger.trigger?.kind === 'interest' &&
+          agentInterestTrigger.trigger.interestId === interestId,
+        `M8.2：确定性主动触发应允许 agent 级兴趣：${JSON.stringify(agentInterestTrigger)}`,
+      );
+      const explicitAgentInterest = await cogMod.resolveProactiveTrigger({
+        tenantId: t,
+        agentId: a,
+        userId: u2,
+        interestId,
+      });
+      assert(
+        explicitAgentInterest.ok &&
+          explicitAgentInterest.trigger?.kind === 'interest' &&
+          explicitAgentInterest.trigger.interestId === interestId,
+        `M8.2：显式 agent 级兴趣触发校验失败：${JSON.stringify(explicitAgentInterest)}`,
+      );
+      const agentGoalId = randomUUID();
+      await db.query(
+        `INSERT INTO goals(id, tenant_id, agent_id, user_id, origin, state, title, description, priority)
+         VALUES ($1,$2,$3,NULL,'identity','active','agent 级共享目标','m82 agent goal',50)`,
+        [agentGoalId, t, a],
+      );
+      const explicitAgentGoal = await cogMod.resolveProactiveTrigger({
+        tenantId: t,
+        agentId: a,
+        userId: u2,
+        goalId: agentGoalId,
+      });
+      assert(
+        explicitAgentGoal.ok &&
+          explicitAgentGoal.trigger?.kind === 'goal' &&
+          explicitAgentGoal.trigger.goalId === agentGoalId,
+        `M8.2：显式 agent 级目标触发校验失败：${JSON.stringify(explicitAgentGoal)}`,
+      );
+      const convU2 = await chatMod.ensureCanonicalConversation(t, a, u2);
+      const builtAgentGoal = await cogMod.buildUnifiedProactiveContext({
+        tenantId: t,
+        agentId: a,
+        userId: u2,
+        userName: 'm82_u2',
+        conversationId: convU2.id,
+        trigger: { kind: 'goal', goalId: agentGoalId },
+      });
+      assert(
+        builtAgentGoal.goals.some((g) => g.id === agentGoalId) &&
+          builtAgentGoal.snapshot.triggerRefs.includes(`goal:${agentGoalId}`),
+        `M8.2：proactive 上下文未包含显式 agent 级目标：${JSON.stringify(builtAgentGoal.goals)}`,
+      );
+      const builtAgentInterest = await cogMod.buildUnifiedProactiveContext({
+        tenantId: t,
+        agentId: a,
+        userId: u2,
+        userName: 'm82_u2',
+        conversationId: convU2.id,
+        trigger: { kind: 'interest', interestId },
+      });
+      assert(
+        builtAgentInterest.interests.some((i) => i.id === interestId) &&
+          builtAgentInterest.snapshot.triggerRefs.includes(`interest:${interestId}`),
+        `M8.2：proactive 上下文未包含显式 agent 级兴趣：${JSON.stringify(builtAgentInterest.interests)}`,
+      );
 
       // 规划 / 兴趣复审 / 反思：internal 受众，只读本人 private，不读 group/public 消息或群记忆；证据只来自选中记录。
       const goalRow = (await db.query(`SELECT * FROM goals WHERE id=$1 AND tenant_id=$2`, [goalId, t])).rows[0];
@@ -2447,7 +2513,7 @@ async function main() {
 
       // 审计核对：5 类任务 task_type 齐全、同 identityVersion/关系版本、triggerRefs 正确、包内绝不含正文。
       const pkgRows = (await db.query(
-        `SELECT task_type, session_id, package FROM context_packages WHERE tenant_id=$1 ORDER BY created_at`,
+        `SELECT user_id, task_type, session_id, package FROM context_packages WHERE tenant_id=$1 ORDER BY created_at`,
         [t],
       )).rows;
       const taskTypes = new Set(pkgRows.map((r) => r.task_type));
@@ -2456,8 +2522,9 @@ async function main() {
       }
       for (const row of pkgRows) {
         const meta = row.package?.meta ?? {};
+        const expectedRelId = row.user_id === u2 ? u2RelId : relId;
         assert(meta.identitySnapshotRef === identRow.id && meta.identityVersion === identRow.version, `M8.2：${row.task_type} identity 版本不一致：${JSON.stringify(meta)}`);
-        assert(meta.relationshipRef === relRow.id && meta.relationshipVersion === relRow.version && meta.relationshipStatus === relRow.status, `M8.2：${row.task_type} 关系版本不一致：${JSON.stringify(meta)}`);
+        assert(meta.relationshipRef === expectedRelId && meta.relationshipVersion === relRow.version && meta.relationshipStatus === relRow.status, `M8.2：${row.task_type} 关系版本不一致：${JSON.stringify(meta)}`);
         assert(meta.engine === 'unified' && Array.isArray(meta.triggerRefs) && meta.triggerRefs.length > 0, `M8.2：${row.task_type} 审计缺失 engine/triggerRefs`);
         for (const section of row.package?.sections ?? []) {
           assert(
@@ -2482,7 +2549,9 @@ async function main() {
       }
       const convPkg = pkgRows.find((r) => r.task_type === 'conversation' && r.session_id === conv.id);
       assert(convPkg && convPkg.package.meta.triggerRefs.some((r) => r === `message:${privTriggerId}` || r === `message:${groupTriggerId}`), 'M8.2：conversation 审计 triggerRefs 缺失');
-      const proactivePkg = pkgRows.find((r) => r.task_type === 'proactive');
+      const proactivePkg = pkgRows.find(
+        (r) => r.task_type === 'proactive' && r.package?.meta?.triggerRefs?.includes(`goal:${goalId}`),
+      );
       assert(proactivePkg?.package.meta.triggerRefs.includes(`goal:${goalId}`), `M8.2：proactive triggerRefs 缺失：${JSON.stringify(proactivePkg?.package?.meta?.triggerRefs)}`);
       const interestPkg = pkgRows.find((r) => r.task_type === 'interest_review');
       assert(interestPkg?.package.meta.triggerRefs.includes(`interest:${interestId}`), 'M8.2：interest_review triggerRefs 缺失');
@@ -2490,6 +2559,20 @@ async function main() {
       assert(planningPkg?.package.meta.triggerRefs.includes(`goal:${goalId}`), 'M8.2：planning triggerRefs 缺失');
       const reflectionPkg = pkgRows.find((r) => r.task_type === 'reflection');
       assert(reflectionPkg?.package.meta.triggerRefs.includes(`job:${reflectionJobId}`) && reflectionPkg?.package.meta.triggerRefs.includes('trigger:manual'), 'M8.2：reflection triggerRefs 缺失');
+
+      // legacy 路径真库冒烟：即使默认 CONTEXT_ENGINE=unified，显式调用 legacy builder 仍可读本人私聊历史/当前输入。
+      const builtLegacy = await builderMod.buildConversationContextLegacy({
+        tenantId: t,
+        agentId: a,
+        userId: u1,
+        conversationId: conv.id,
+        triggerMessageId: privTriggerId,
+      });
+      const legacyMsgText = JSON.stringify(builtLegacy.messages);
+      assert(
+        legacyMsgText.includes('PRIVATE_HISTORY_SECRET') && legacyMsgText.includes('CURRENT_PRIVATE_INPUT_SECRET'),
+        'M8.2：legacy 真库冒烟未读到本人私聊历史/当前输入',
+      );
     } finally {
       await poolMod.closePool().catch(() => undefined);
       await db.end();

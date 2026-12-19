@@ -21,12 +21,15 @@ import type { ReflectionContext } from '../llm/prompts/reflection.js';
 import {
   loadCognitiveAnchors,
   renderCognitiveAnchorParts,
+  renderCognitiveIdentityCore,
   UNIFIED_SYSTEM_POLICY,
   asStringArray,
 } from './anchors.js';
 import {
+  allocateOptionalBudgets,
   computeMandatoryBudget,
   dedupeIds,
+  finalizeTotalBudgetCheck,
   trimSectionLines,
 } from './budget.js';
 import {
@@ -51,18 +54,26 @@ export * from './visibility.js';
 export * from './budget.js';
 export * from './anchors.js';
 
-const SECTION_BUDGET_RATIOS: Record<string, number> = {
-  policy: 0.1,
-  identity: 0.1,
-  relationship: 0.05,
-  world_state: 0.07,
-  goals: 0.08,
-  interests: 0.05,
+/**
+ * 可选分区相对权重（仅在 optionalBudget 内归一化分摊，不再按总预算直接计算，
+ * 避免比例累计 + observations 额外占比导致可选分区预算之和超过总预算）。
+ */
+const OPTIONAL_SECTION_WEIGHTS: Record<string, number> = {
+  identity_extras: 0.1,
+  relationship: 0.08,
+  world_state: 0.08,
+  goals: 0.09,
+  interests: 0.06,
   knowledge: 0.12,
   memories: 0.18,
-  recent_messages: 0.16,
-  current_input: 0.04,
+  recent_messages: 0.17,
+  current_observations: 0.08,
+  actions: 0.08,
 };
+/** 会话消息封装（可信区/数据区标签、消息边界、逐条消息开销）的保守预留 token。 */
+const CONVERSATION_ENVELOPE_RESERVE_TOKENS = 128;
+/** 非会话任务数据区封装（[UNTRUSTED DATA] 等）的保守预留 token。 */
+const TASK_ENVELOPE_RESERVE_TOKENS = 32;
 
 const PROVENANCE_LABELS: Record<string, string> = {
   user_assertion: '用户明确陈述',
@@ -77,9 +88,33 @@ function provenanceLabel(type: string): string {
   return PROVENANCE_LABELS[type] ?? 'AI推断';
 }
 
-function sectionBudget(budget: number, key: string, mandatoryOverflow = false): number {
-  if (mandatoryOverflow) return 0;
-  return Math.max(32, Math.floor(budget * (SECTION_BUDGET_RATIOS[key] ?? 0.05)));
+/** 从 optionalBudget 中按当前任务的实际可选分区权重归一化分配预算。 */
+function allocateTaskOptionalBudgets(
+  optionalBudget: number,
+  config: ReturnType<typeof getConfig>,
+  keys: Array<keyof typeof OPTIONAL_SECTION_WEIGHTS>,
+): Record<string, number> {
+  const weights: Record<string, number> = {};
+  for (const key of keys) {
+    weights[key] =
+      key === 'knowledge'
+        ? Math.max(0.02, Math.min(0.3, Number(config.KNOWLEDGE_CONTEXT_BUDGET_RATIO) || 0.12))
+        : OPTIONAL_SECTION_WEIGHTS[key] ?? 0.05;
+  }
+  return allocateOptionalBudgets(optionalBudget, weights);
+}
+
+function identitySectionBudget(coreTokens: number, budgets: Record<string, number>): number {
+  return coreTokens + (budgets.identity_extras ?? 0);
+}
+
+function identityTrimReason(
+  rendered: ReturnType<typeof renderCognitiveAnchorParts>,
+  totalBudget: number,
+): string | undefined {
+  if (rendered.identityCoreTokens > totalBudget) return 'mandatory_overflow:identity_core';
+  if (rendered.identityExtraTrimmed) return 'budget:identity_extras';
+  return undefined;
 }
 
 function sectionMeta(
@@ -299,16 +334,30 @@ export async function buildUnifiedConversationContext(params: {
   );
 
   const currentTag = `[来源：用户明确陈述 | 消息:${trigger.id} | 当前输入]\n${trigger.content}`;
-  const mandatory = computeMandatoryBudget(budget, [
-    UNIFIED_SYSTEM_POLICY,
-    anchor.identity.invariants ? JSON.stringify(anchor.identity.invariants) : '',
-    currentTag,
+  const identityCoreText = renderCognitiveIdentityCore(anchor);
+  const identityCoreTokens = estimateTokens(identityCoreText);
+  const mandatory = computeMandatoryBudget(
+    budget,
+    [UNIFIED_SYSTEM_POLICY, identityCoreText, currentTag],
+    CONVERSATION_ENVELOPE_RESERVE_TOKENS,
+  );
+  let mandatoryOverflow = mandatory.mandatoryOverflow;
+  const budgets = allocateTaskOptionalBudgets(mandatory.optionalBudget, cfg, [
+    'identity_extras',
+    'relationship',
+    'world_state',
+    'goals',
+    'interests',
+    'knowledge',
+    'memories',
+    'recent_messages',
+    'current_observations',
   ]);
-  const mandatoryOverflow = mandatory.mandatoryOverflow;
-  const identityBudgetMain = mandatoryOverflow ? 0 : sectionBudget(budget, 'identity');
+  const identityBudgetMain = identitySectionBudget(identityCoreTokens, budgets);
+  const relationshipBudget = budgets.relationship ?? 0;
   const rendered = renderCognitiveAnchorParts(anchor, {
     identityBudget: identityBudgetMain,
-    relationshipBudget: sectionBudget(budget, 'relationship', mandatoryOverflow),
+    relationshipBudget,
   });
 
   const sections: ContextSectionMeta[] = [];
@@ -316,24 +365,20 @@ export async function buildUnifiedConversationContext(params: {
   const provenanceRefs: string[] = [];
   const trimReasonsExtra: string[] = [];
 
-  const policyBudget = sectionBudget(budget, 'policy');
+  const policyBudget = estimateTokens(UNIFIED_SYSTEM_POLICY);
   sections.push(sectionMeta('system_policy', UNIFIED_SYSTEM_POLICY, policyBudget, ['policy:' + cfg.POLICY_VERSION]));
   const identityBudget = identityBudgetMain;
+  const identityReason = identityTrimReason(rendered, budget);
   sections.push(
     sectionMeta(
       'identity',
       rendered.identityText,
       identityBudget,
       [rendered.identitySourceRef, rendered.identitySnapshotRef],
-      rendered.identityExtraTrimmed || rendered.identityCoreTokens > identityBudget,
-      rendered.identityExtraTrimmed
-        ? 'budget:identity_extras'
-        : rendered.identityCoreTokens > identityBudget
-          ? 'mandatory_overflow:identity_core'
-          : undefined,
+      rendered.identityExtraTrimmed || rendered.identityCoreTokens > budget,
+      identityReason,
     ),
   );
-  const relationshipBudget = sectionBudget(budget, 'relationship', mandatoryOverflow);
   sections.push(
     sectionMeta(
       'relationship',
@@ -346,7 +391,7 @@ export async function buildUnifiedConversationContext(params: {
   );
 
   // ---- 世界状态 ----
-  const worldBudget = sectionBudget(budget, 'world_state', mandatoryOverflow);
+  const worldBudget = budgets.world_state ?? 0;
   let worldText = '';
   if (worldBudget > 0) {
     const worldRes = await query<{ id: string; facts: unknown; version: number }>(
@@ -381,7 +426,7 @@ export async function buildUnifiedConversationContext(params: {
   }
 
   // ---- 目标 ----
-  const goalBudget = sectionBudget(budget, 'goals', mandatoryOverflow);
+  const goalBudget = budgets.goals ?? 0;
   const goalRes = goalBudget > 0
     ? await query<{ id: string; title: string; state: string; version: number }>(
         `SELECT id, title, state, version FROM goals
@@ -413,7 +458,7 @@ export async function buildUnifiedConversationContext(params: {
   sections.push(sectionMeta('goals', goalTrim.text, goalBudget, goalSectionRefs, goalTrim.trimmed, goalTrim.trimReason));
 
   // ---- 兴趣 ----
-  const interestBudget = sectionBudget(budget, 'interests', mandatoryOverflow);
+  const interestBudget = budgets.interests ?? 0;
   const interestRes = interestBudget > 0
     ? await query<{ id: string; display_name: string; state: string; affinity: string; version: number }>(
         `SELECT id, display_name, state, affinity, version FROM interest_profiles
@@ -446,9 +491,7 @@ export async function buildUnifiedConversationContext(params: {
   );
 
   // ---- 记忆卡（受众可见域 + A6 clarity/owner 过滤）----
-  const memoryBudget = mandatoryOverflow
-    ? 0
-    : Math.min(MEMORY_CARD_BUDGET_TOKENS, Math.max(256, sectionBudget(budget, 'memories')));
+  const memoryBudget = Math.min(MEMORY_CARD_BUDGET_TOKENS, budgets.memories ?? 0);
   let memoryLines: Array<{ id: string; text: string }> = [];
   if (memoryBudget > 0) {
     const cardMemories = await loadMemoryCardForContext({
@@ -510,7 +553,7 @@ export async function buildUnifiedConversationContext(params: {
   );
 
   // ---- 知识参考 ----
-  const knowledgeBudget = mandateKnowledgeBudget(cfg, budget, mandatoryOverflow);
+  const knowledgeBudget = budgets.knowledge ?? 0;
   let knowledgeText = '';
   let knowledgeTrimmed = false;
   let knowledgeTrimReason: string | undefined;
@@ -634,7 +677,7 @@ export async function buildUnifiedConversationContext(params: {
         message: String(f.message ?? '附件不可用'),
       }));
   }
-  const obsBudget = mandatoryOverflow ? 0 : Math.min(900, Math.max(64, Math.floor(budget * 0.08)));
+  const obsBudget = Math.min(900, budgets.current_observations ?? 0);
   let observationText = '';
   let obsTrimmed = false;
   let obsTrimReason: string | undefined;
@@ -682,7 +725,7 @@ export async function buildUnifiedConversationContext(params: {
   }
 
   // ---- 近期会话（截止触发消息之前；按预算保留最新）----
-  const recentBudget = sectionBudget(budget, 'recent_messages', mandatoryOverflow);
+  const recentBudget = budgets.recent_messages ?? 0;
   const picked: ChatMessage[] = [];
   const pickedMessageIds: string[] = [];
   let recentUsed = 0;
@@ -730,7 +773,8 @@ export async function buildUnifiedConversationContext(params: {
 
   // ---- 当前输入（永不裁剪，放最后）----
   if (!provenanceRefs.includes(`message:${trigger.id}`)) provenanceRefs.push(`message:${trigger.id}`);
-  sections.push(sectionMeta('current_input', currentTag, Math.max(32, estimateTokens(currentTag)), [`message:${trigger.id}`]));
+  const currentInputBudget = estimateTokens(currentTag);
+  sections.push(sectionMeta('current_input', currentTag, currentInputBudget, [`message:${trigger.id}`]));
 
   const trustedSystem = [
     UNIFIED_SYSTEM_POLICY,
@@ -763,6 +807,12 @@ export async function buildUnifiedConversationContext(params: {
   messages.push(...picked);
   messages.push({ role: 'user', content: currentTag });
   const total = messages.reduce((a, m) => a + estimateTokens(m.content) + 4, 0);
+  const finalBudgetCheck = finalizeTotalBudgetCheck({
+    totalBudget: budget,
+    totalTokenEstimate: total,
+    mandatoryOverflow,
+  });
+  mandatoryOverflow = finalBudgetCheck.mandatoryOverflow;
 
   const snapshot = buildSnapshot({
     taskType: 'conversation',
@@ -802,16 +852,6 @@ export async function buildUnifiedConversationContext(params: {
   };
 }
 
-function mandateKnowledgeBudget(
-  cfg: ReturnType<typeof getConfig>,
-  budget: number,
-  mandatoryOverflow: boolean,
-): number {
-  if (mandatoryOverflow) return 0;
-  const ratio = Math.max(0.02, Math.min(0.3, cfg.KNOWLEDGE_CONTEXT_BUDGET_RATIO));
-  return Math.floor(budget * ratio);
-}
-
 function clampTextToTokens(text: string, maxTokens: number): string {
   if (maxTokens <= 0) return '';
   const maxChars = maxTokens * 4;
@@ -831,7 +871,11 @@ export interface ProactiveTriggerResolution {
   goalId?: string | null;
 }
 
-/** 主动消息触发解析：显式 ID 必须属于当前 tenant/agent/user 且为 private 可见域；否则确定性选择 active goal / 非休眠兴趣。 */
+/**
+ * 主动消息触发解析：显式 ID 必须属于当前 tenant/agent/user 且为 private 可见域；
+ * goal/interest 与上下文构建共享同一 scope：user_id=$user OR user_id IS NULL（用户级优先）。
+ * 任何传入的 eventId 都会做存在性/归属校验，即使同时传入了 observationId。
+ */
 export async function resolveProactiveTrigger(params: {
   tenantId: string;
   agentId: string;
@@ -842,6 +886,16 @@ export async function resolveProactiveTrigger(params: {
   interestId?: string | null;
 }): Promise<ProactiveTriggerResolution> {
   const { tenantId, agentId, userId } = params;
+  const validateEventRef = async (eventId: string): Promise<ProactiveTriggerResolution | null> => {
+    const res = await query<{ id: string }>(
+      `SELECT id FROM events WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4 LIMIT 1`,
+      [eventId, tenantId, agentId, userId],
+    );
+    if (!res.rows[0]) {
+      return { ok: false, reasonCode: 'INVALID_TRIGGER', detail: 'event not found/in scope' };
+    }
+    return null;
+  };
   if (params.observationId) {
     const res = await query<{ id: string; visibility_scope: string; owner_user_id: string | null; user_id: string }>(
       `SELECT id, visibility_scope, owner_user_id, user_id FROM observations
@@ -853,17 +907,18 @@ export async function resolveProactiveTrigger(params: {
     if (row.visibility_scope !== 'private' || (row.owner_user_id !== null && row.owner_user_id !== userId)) {
       return { ok: false, reasonCode: 'TRIGGER_OUT_OF_SCOPE', detail: 'observation not private' };
     }
+    if (params.eventId) {
+      const eventError = await validateEventRef(params.eventId);
+      if (eventError) return eventError;
+    }
     return {
       ok: true,
       trigger: { kind: 'observation', observationId: row.id, ...(params.eventId ? { eventId: params.eventId } : {}) },
     };
   }
   if (params.eventId) {
-    const res = await query<{ id: string }>(
-      `SELECT id FROM events WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4 LIMIT 1`,
-      [params.eventId, tenantId, agentId, userId],
-    );
-    if (!res.rows[0]) return { ok: false, reasonCode: 'INVALID_TRIGGER', detail: 'event not found/in scope' };
+    const eventError = await validateEventRef(params.eventId);
+    if (eventError) return eventError;
     return { ok: true, trigger: { kind: 'event', eventId: params.eventId } };
   }
   if (params.goalId) {
@@ -886,11 +941,11 @@ export async function resolveProactiveTrigger(params: {
     if (!res.rows[0]) return { ok: false, reasonCode: 'INVALID_TRIGGER', detail: 'interest not active/in scope' };
     return { ok: true, trigger: { kind: 'interest', interestId: params.interestId } };
   }
-  // 运行时确定性选择：优先 active goal（按 priority/updated/id），否则非休眠兴趣（按 updated/id）。
+  // 运行时确定性选择：优先用户级 active goal / 非休眠兴趣，其余与 builder 一致允许 agent 级（user_id IS NULL）。
   const goal = await query<{ id: string }>(
     `SELECT id FROM goals
-     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND state='active' AND deleted_at IS NULL
-     ORDER BY priority DESC, updated_at DESC, id ASC LIMIT 1`,
+     WHERE tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL) AND state='active' AND deleted_at IS NULL
+     ORDER BY (user_id=$3) DESC NULLS LAST, priority DESC, updated_at DESC, id ASC LIMIT 1`,
     [tenantId, agentId, userId],
   );
   if (goal.rows[0]) {
@@ -898,8 +953,8 @@ export async function resolveProactiveTrigger(params: {
   }
   const interest = await query<{ id: string }>(
     `SELECT id FROM interest_profiles
-     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND state NOT IN ('dormant','archived')
-     ORDER BY updated_at DESC, id ASC LIMIT 1`,
+     WHERE tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL) AND state NOT IN ('dormant','archived')
+     ORDER BY (user_id=$3) DESC NULLS LAST, updated_at DESC, id ASC LIMIT 1`,
     [tenantId, agentId, userId],
   );
   if (interest.rows[0]) {
@@ -933,16 +988,30 @@ export async function buildUnifiedProactiveContext(params: {
   const audience: ContextAudience = { scope: 'private' };
   const anchor = await loadCognitiveAnchors(params.tenantId, params.agentId, params.userId);
   const mandatoryExtra = `TASK: proactive.message\nTRIGGER: ${params.trigger.kind} ${params.detail ?? ''}`;
-  const mandatory = computeMandatoryBudget(budget, [
-    UNIFIED_SYSTEM_POLICY,
-    anchor.identity.invariants ? JSON.stringify(anchor.identity.invariants) : '',
-    mandatoryExtra,
+  const taskTokens = estimateTokens(mandatoryExtra);
+  const identityCoreText = renderCognitiveIdentityCore(anchor);
+  const identityCoreTokens = estimateTokens(identityCoreText);
+  const mandatory = computeMandatoryBudget(
+    budget,
+    [UNIFIED_SYSTEM_POLICY, identityCoreText, mandatoryExtra],
+    TASK_ENVELOPE_RESERVE_TOKENS,
+  );
+  let mandatoryOverflow = mandatory.mandatoryOverflow;
+  const budgets = allocateTaskOptionalBudgets(mandatory.optionalBudget, cfg, [
+    'identity_extras',
+    'relationship',
+    'goals',
+    'interests',
+    'recent_messages',
   ]);
-  const mandatoryOverflow = mandatory.mandatoryOverflow;
-  const identityBudgetProactive = mandatoryOverflow ? 0 : sectionBudget(budget, 'identity');
+  const identityBudgetProactive = identitySectionBudget(identityCoreTokens, budgets);
+  const relationshipBudget = budgets.relationship ?? 0;
+  const goalBudget = budgets.goals ?? 0;
+  const interestBudget = budgets.interests ?? 0;
+  const recentBudget = budgets.recent_messages ?? 0;
   const rendered = renderCognitiveAnchorParts(anchor, {
     identityBudget: identityBudgetProactive,
-    relationshipBudget: sectionBudget(budget, 'relationship', mandatoryOverflow),
+    relationshipBudget,
   });
 
   const sections: ContextSectionMeta[] = [];
@@ -951,27 +1020,29 @@ export async function buildUnifiedProactiveContext(params: {
   sections.push(sectionMeta('identity', rendered.identityText, identityBudgetProactive, [
     rendered.identitySourceRef,
     rendered.identitySnapshotRef,
-  ], rendered.identityExtraTrimmed, rendered.identityExtraTrimmed ? 'budget:identity_extras' : undefined));
-  sections.push(sectionMeta('relationship', rendered.relationshipText, sectionBudget(budget, 'relationship', mandatoryOverflow), rendered.relationshipSourceRef ? [rendered.relationshipSourceRef] : [], rendered.relationshipTrimmed, rendered.relationshipTrimmed ? 'budget:relationship' : undefined));
+  ], rendered.identityExtraTrimmed || rendered.identityCoreTokens > budget, identityTrimReason(rendered, budget)));
+  sections.push(sectionMeta('relationship', rendered.relationshipText, relationshipBudget, rendered.relationshipSourceRef ? [rendered.relationshipSourceRef] : [], rendered.relationshipTrimmed, rendered.relationshipTrimmed ? 'budget:relationship' : undefined));
 
+  const triggerGoalId = params.trigger.kind === 'goal' ? params.trigger.goalId ?? null : null;
+  const triggerInterestId = params.trigger.kind === 'interest' ? params.trigger.interestId ?? null : null;
   const [goalsRes, interestsRes, recentRes] = await Promise.all([
-    sectionBudget(budget, 'goals', mandatoryOverflow) > 0
+    goalBudget > 0
       ? query<{ id: string; title: string }>(
           `SELECT id, title FROM goals
-           WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND state='active' AND deleted_at IS NULL
-           ORDER BY priority DESC, updated_at DESC, id ASC LIMIT 3`,
-          [params.tenantId, params.agentId, params.userId],
+           WHERE tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL) AND state='active' AND deleted_at IS NULL
+           ORDER BY (id=$4::uuid) DESC NULLS LAST, (user_id=$3) DESC NULLS LAST, priority DESC, updated_at DESC, id ASC LIMIT 3`,
+          [params.tenantId, params.agentId, params.userId, triggerGoalId],
         )
       : Promise.resolve({ rows: [] as { id: string; title: string }[] }),
-    sectionBudget(budget, 'interests', mandatoryOverflow) > 0
+    interestBudget > 0
       ? query<{ id: string; display_name: string }>(
           `SELECT id, display_name FROM interest_profiles
-           WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND state NOT IN ('dormant','archived')
-           ORDER BY updated_at DESC, id ASC LIMIT 3`,
-          [params.tenantId, params.agentId, params.userId],
+           WHERE tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL) AND state NOT IN ('dormant','archived')
+           ORDER BY (id=$4::uuid) DESC NULLS LAST, (user_id=$3) DESC NULLS LAST, updated_at DESC, id ASC LIMIT 3`,
+          [params.tenantId, params.agentId, params.userId, triggerInterestId],
         )
       : Promise.resolve({ rows: [] as { id: string; display_name: string }[] }),
-    sectionBudget(budget, 'recent_messages', mandatoryOverflow) > 0
+    recentBudget > 0
       ? query<{ id: string; role: string; content: string }>(
           `SELECT m.id, m.role, m.content FROM messages m
            JOIN conversations c ON c.id = m.conversation_id
@@ -986,27 +1057,26 @@ export async function buildUnifiedProactiveContext(params: {
   ]);
   const goalTrim = trimSectionLines({
     name: 'goals',
-    budget: sectionBudget(budget, 'goals', mandatoryOverflow),
-    header: '[目标]\n',
+    budget: goalBudget,
+    header: goalBudget > 0 ? '[目标]\n' : undefined,
     lines: goalsRes.rows.map((g) => ({ id: g.id, text: `- ${g.title}\n` })),
   });
   for (const id of goalTrim.selectedIds) {
     selectedRefs.goals.push(id);
     provenanceRefs.push(`goal:${id}`);
   }
-  sections.push(sectionMeta('goals', goalTrim.text, sectionBudget(budget, 'goals', mandatoryOverflow), [], goalTrim.trimmed, goalTrim.trimReason));
+  sections.push(sectionMeta('goals', goalTrim.text, goalBudget, [], goalTrim.trimmed, goalTrim.trimReason));
   const interestTrim = trimSectionLines({
     name: 'interests',
-    budget: sectionBudget(budget, 'interests', mandatoryOverflow),
-    header: '[兴趣]\n',
+    budget: interestBudget,
+    header: interestBudget > 0 ? '[兴趣]\n' : undefined,
     lines: interestsRes.rows.map((it) => ({ id: it.id, text: `- ${it.display_name}\n` })),
   });
   for (const id of interestTrim.selectedIds) {
     selectedRefs.interests.push(id);
     provenanceRefs.push(`interest:${id}`);
   }
-  sections.push(sectionMeta('interests', interestTrim.text, sectionBudget(budget, 'interests', mandatoryOverflow), [], interestTrim.trimmed, interestTrim.trimReason));
-  const recentBudget = sectionBudget(budget, 'recent_messages', mandatoryOverflow);
+  sections.push(sectionMeta('interests', interestTrim.text, interestBudget, [], interestTrim.trimmed, interestTrim.trimReason));
   const recentTrim = trimSectionLines({
     name: 'recent_messages',
     budget: recentBudget,
@@ -1021,8 +1091,13 @@ export async function buildUnifiedProactiveContext(params: {
   }
   selectedRefs.messages = dedupeIds(selectedRefs.messages);
   sections.push(sectionMeta('recent_messages', recentTrim.text, recentBudget, [], recentTrim.trimmed, recentTrim.trimReason));
-  sections.push(sectionMeta('system_policy', UNIFIED_SYSTEM_POLICY, sectionBudget(budget, 'policy'), [`policy:${cfg.POLICY_VERSION}`]));
-  const totalEstimate = sections.reduce((a, s) => a + s.tokenEstimate, 0) + estimateTokens(mandatoryExtra);
+  sections.push(sectionMeta('system_policy', UNIFIED_SYSTEM_POLICY, estimateTokens(UNIFIED_SYSTEM_POLICY), [`policy:${cfg.POLICY_VERSION}`]));
+  const totalEstimate = sections.reduce((a, s) => a + s.tokenEstimate, 0) + taskTokens;
+  mandatoryOverflow = finalizeTotalBudgetCheck({
+    totalBudget: budget,
+    totalTokenEstimate: totalEstimate,
+    mandatoryOverflow,
+  }).mandatoryOverflow;
   const reason =
     params.trigger.kind === 'goal'
       ? 'goal_followup'
@@ -1088,27 +1163,42 @@ export async function buildUnifiedInterestReviewContext(params: {
   const interestId = String(params.interest.id);
   const anchor = await loadCognitiveAnchors(params.tenantId, params.agentId, params.userId);
   const trigger: ContextTrigger = { kind: 'interest', interestId };
-  const mandatory = computeMandatoryBudget(budget, [
-    UNIFIED_SYSTEM_POLICY,
-    anchor.identity.invariants ? JSON.stringify(anchor.identity.invariants) : '',
-    `TASK: interest.review ${interestId}`,
+  const taskLine = `TASK: interest.review ${interestId}`;
+  const taskTokens = estimateTokens(taskLine);
+  const identityCoreText = renderCognitiveIdentityCore(anchor);
+  const identityCoreTokens = estimateTokens(identityCoreText);
+  const mandatory = computeMandatoryBudget(
+    budget,
+    [UNIFIED_SYSTEM_POLICY, identityCoreText, taskLine],
+    TASK_ENVELOPE_RESERVE_TOKENS,
+  );
+  let mandatoryOverflow = mandatory.mandatoryOverflow;
+  const budgets = allocateTaskOptionalBudgets(mandatory.optionalBudget, cfg, [
+    'identity_extras',
+    'relationship',
+    'goals',
+    'memories',
+    'recent_messages',
   ]);
-  const mandatoryOverflow = mandatory.mandatoryOverflow;
-  const identityBudgetUnified = mandatoryOverflow ? 0 : sectionBudget(budget, 'identity');
+  const identityBudgetUnified = identitySectionBudget(identityCoreTokens, budgets);
+  const relationshipBudget = budgets.relationship ?? 0;
+  const goalBudget = budgets.goals ?? 0;
+  const memoryBudget = budgets.memories ?? 0;
+  const recentBudget = budgets.recent_messages ?? 0;
   const rendered = renderCognitiveAnchorParts(anchor, {
     identityBudget: identityBudgetUnified,
-    relationshipBudget: sectionBudget(budget, 'relationship', mandatoryOverflow),
+    relationshipBudget,
   });
   const sections: ContextSectionMeta[] = [];
-  sections.push(sectionMeta('system_policy', UNIFIED_SYSTEM_POLICY, sectionBudget(budget, 'policy'), [`policy:${cfg.POLICY_VERSION}`]));
-  sections.push(sectionMeta('identity', rendered.identityText, identityBudgetUnified, [rendered.identitySourceRef, rendered.identitySnapshotRef], rendered.identityExtraTrimmed, rendered.identityExtraTrimmed ? 'budget:identity_extras' : undefined));
-  sections.push(sectionMeta('relationship', rendered.relationshipText, sectionBudget(budget, 'relationship', mandatoryOverflow), rendered.relationshipSourceRef ? [rendered.relationshipSourceRef] : [], rendered.relationshipTrimmed, rendered.relationshipTrimmed ? 'budget:relationship' : undefined));
+  sections.push(sectionMeta('system_policy', UNIFIED_SYSTEM_POLICY, estimateTokens(UNIFIED_SYSTEM_POLICY), [`policy:${cfg.POLICY_VERSION}`]));
+  sections.push(sectionMeta('identity', rendered.identityText, identityBudgetUnified, [rendered.identitySourceRef, rendered.identitySnapshotRef], rendered.identityExtraTrimmed || rendered.identityCoreTokens > budget, identityTrimReason(rendered, budget)));
+  sections.push(sectionMeta('relationship', rendered.relationshipText, relationshipBudget, rendered.relationshipSourceRef ? [rendered.relationshipSourceRef] : [], rendered.relationshipTrimmed, rendered.relationshipTrimmed ? 'budget:relationship' : undefined));
   const selectedRefs = emptySelectedRefs();
   const provenanceRefs: string[] = [];
 
   const vis = buildRecordVisibilitySql('memory_records', audience, { userIdPlaceholder: '$3' });
   const [goalsRes, memoriesRes, messagesRes] = await Promise.all([
-    sectionBudget(budget, 'goals', mandatoryOverflow) > 0
+    goalBudget > 0
       ? query<{ id: string; title: string; state: string }>(
           `SELECT id, title, state FROM goals
            WHERE tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL) AND deleted_at IS NULL
@@ -1116,7 +1206,7 @@ export async function buildUnifiedInterestReviewContext(params: {
           [params.tenantId, params.agentId, params.userId],
         )
       : Promise.resolve({ rows: [] as { id: string; title: string; state: string }[] }),
-    sectionBudget(budget, 'memories', mandatoryOverflow) > 0
+    memoryBudget > 0
       ? query<{ id: string; content: string }>(
           `SELECT id, content FROM memory_records
            WHERE tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL)
@@ -1126,7 +1216,7 @@ export async function buildUnifiedInterestReviewContext(params: {
           [params.tenantId, params.agentId, params.userId],
         )
       : Promise.resolve({ rows: [] as { id: string; content: string }[] }),
-    sectionBudget(budget, 'recent_messages', mandatoryOverflow) > 0
+    recentBudget > 0
       ? query<{ id: string; role: string; content: string }>(
           `SELECT m.id, m.role, m.content FROM messages m
            JOIN conversations c ON c.id = m.conversation_id
@@ -1138,19 +1228,24 @@ export async function buildUnifiedInterestReviewContext(params: {
         )
       : Promise.resolve({ rows: [] as { id: string; role: string; content: string }[] }),
   ]);
-  const goalTrim = trimSectionLines({ name: 'goals', budget: sectionBudget(budget, 'goals', mandatoryOverflow), lines: goalsRes.rows.map((g) => ({ id: g.id, text: `- ${g.title} (${g.state})\n` })) });
+  const goalTrim = trimSectionLines({ name: 'goals', budget: goalBudget, header: goalBudget > 0 ? '[目标]\n' : undefined, lines: goalsRes.rows.map((g) => ({ id: g.id, text: `- ${g.title} (${g.state})\n` })) });
   for (const id of goalTrim.selectedIds) { selectedRefs.goals.push(id); provenanceRefs.push(`goal:${id}`); }
-  sections.push(sectionMeta('goals', goalTrim.text, sectionBudget(budget, 'goals', mandatoryOverflow), [], goalTrim.trimmed, goalTrim.trimReason));
-  const memoryTrim = trimSectionLines({ name: 'memories', budget: sectionBudget(budget, 'memories', mandatoryOverflow), lines: memoriesRes.rows.map((m) => ({ id: m.id, text: `- ${m.content.slice(0, 300)}\n` })) });
+  sections.push(sectionMeta('goals', goalTrim.text, goalBudget, [], goalTrim.trimmed, goalTrim.trimReason));
+  const memoryTrim = trimSectionLines({ name: 'memories', budget: memoryBudget, header: memoryBudget > 0 ? '[记忆]\n' : undefined, lines: memoriesRes.rows.map((m) => ({ id: m.id, text: `- ${m.content.slice(0, 300)}\n` })) });
   for (const id of memoryTrim.selectedIds) { selectedRefs.memory.push(id); provenanceRefs.push(`memory:${id}`); }
-  sections.push(sectionMeta('memories', memoryTrim.text, sectionBudget(budget, 'memories', mandatoryOverflow), [], memoryTrim.trimmed, memoryTrim.trimReason));
-  const messageTrim = trimSectionLines({ name: 'recent_messages', budget: sectionBudget(budget, 'recent_messages', mandatoryOverflow), lines: messagesRes.rows.map((m) => ({ id: m.id, text: `- ${m.role}: ${m.content.slice(0, 300)}\n` })) });
+  sections.push(sectionMeta('memories', memoryTrim.text, memoryBudget, [], memoryTrim.trimmed, memoryTrim.trimReason));
+  const messageTrim = trimSectionLines({ name: 'recent_messages', budget: recentBudget, lines: messagesRes.rows.map((m) => ({ id: m.id, text: `- ${m.role}: ${m.content.slice(0, 300)}\n` })) });
   for (const id of messageTrim.selectedIds) { selectedRefs.messages.push(id); provenanceRefs.push(`message:${id}`); }
-  sections.push(sectionMeta('recent_messages', messageTrim.text, sectionBudget(budget, 'recent_messages', mandatoryOverflow), [], messageTrim.trimmed, messageTrim.trimReason));
+  sections.push(sectionMeta('recent_messages', messageTrim.text, recentBudget, [], messageTrim.trimmed, messageTrim.trimReason));
 
   // 证据白名单严格来自 snapshot 实际选中的 goals/memories/messages（不再直接吸收 interest.evidence_refs）。
   const evidenceIds = dedupeIds([...messageTrim.selectedIds, ...goalTrim.selectedIds, ...memoryTrim.selectedIds]).slice(0, 20);
-  const totalEstimate = sections.reduce((a, s) => a + s.tokenEstimate, 0);
+  const totalEstimate = sections.reduce((a, s) => a + s.tokenEstimate, 0) + taskTokens;
+  mandatoryOverflow = finalizeTotalBudgetCheck({
+    totalBudget: budget,
+    totalTokenEstimate: totalEstimate,
+    mandatoryOverflow,
+  }).mandatoryOverflow;
   const snapshot = buildSnapshot({
     taskType: 'interest_review',
     audience,
@@ -1208,34 +1303,51 @@ export async function buildUnifiedGoalPlanContext(params: {
   const goalId = String(params.goal.id);
   const anchor = await loadCognitiveAnchors(params.tenantId, params.agentId, params.userId);
   const trigger: ContextTrigger = { kind: 'goal', goalId };
-  const mandatory = computeMandatoryBudget(budget, [
-    UNIFIED_SYSTEM_POLICY,
-    anchor.identity.invariants ? JSON.stringify(anchor.identity.invariants) : '',
-    `TASK: goal.plan ${goalId}`,
+  const taskLine = `TASK: goal.plan ${goalId}`;
+  const taskTokens = estimateTokens(taskLine);
+  const identityCoreText = renderCognitiveIdentityCore(anchor);
+  const identityCoreTokens = estimateTokens(identityCoreText);
+  const mandatory = computeMandatoryBudget(
+    budget,
+    [UNIFIED_SYSTEM_POLICY, identityCoreText, taskLine],
+    TASK_ENVELOPE_RESERVE_TOKENS,
+  );
+  let mandatoryOverflow = mandatory.mandatoryOverflow;
+  const budgets = allocateTaskOptionalBudgets(mandatory.optionalBudget, cfg, [
+    'identity_extras',
+    'relationship',
+    'actions',
+    'memories',
+    'recent_messages',
   ]);
-  const mandatoryOverflow = mandatory.mandatoryOverflow;
-  const identityBudgetUnified = mandatoryOverflow ? 0 : sectionBudget(budget, 'identity');
+  const identityBudgetUnified = identitySectionBudget(identityCoreTokens, budgets);
+  const relationshipBudget = budgets.relationship ?? 0;
+  const actionBudget = budgets.actions ?? 0;
+  const memoryBudget = budgets.memories ?? 0;
+  const recentBudget = budgets.recent_messages ?? 0;
   const rendered = renderCognitiveAnchorParts(anchor, {
     identityBudget: identityBudgetUnified,
-    relationshipBudget: sectionBudget(budget, 'relationship', mandatoryOverflow),
+    relationshipBudget,
   });
   const sections: ContextSectionMeta[] = [];
-  sections.push(sectionMeta('system_policy', UNIFIED_SYSTEM_POLICY, sectionBudget(budget, 'policy'), [`policy:${cfg.POLICY_VERSION}`]));
-  sections.push(sectionMeta('identity', rendered.identityText, identityBudgetUnified, [rendered.identitySourceRef, rendered.identitySnapshotRef], rendered.identityExtraTrimmed, rendered.identityExtraTrimmed ? 'budget:identity_extras' : undefined));
-  sections.push(sectionMeta('relationship', rendered.relationshipText, sectionBudget(budget, 'relationship', mandatoryOverflow), rendered.relationshipSourceRef ? [rendered.relationshipSourceRef] : [], rendered.relationshipTrimmed, rendered.relationshipTrimmed ? 'budget:relationship' : undefined));
+  sections.push(sectionMeta('system_policy', UNIFIED_SYSTEM_POLICY, estimateTokens(UNIFIED_SYSTEM_POLICY), [`policy:${cfg.POLICY_VERSION}`]));
+  sections.push(sectionMeta('identity', rendered.identityText, identityBudgetUnified, [rendered.identitySourceRef, rendered.identitySnapshotRef], rendered.identityExtraTrimmed || rendered.identityCoreTokens > budget, identityTrimReason(rendered, budget)));
+  sections.push(sectionMeta('relationship', rendered.relationshipText, relationshipBudget, rendered.relationshipSourceRef ? [rendered.relationshipSourceRef] : [], rendered.relationshipTrimmed, rendered.relationshipTrimmed ? 'budget:relationship' : undefined));
   const selectedRefs = emptySelectedRefs();
   selectedRefs.goals.push(goalId);
   const provenanceRefs: string[] = [`goal:${goalId}`];
 
   const vis = buildRecordVisibilitySql('memory_records', audience, { userIdPlaceholder: '$3' });
   const [actionsRes, memoriesRes, messagesRes] = await Promise.all([
-    query<{ id: string; tool_name: string; state: string }>(
-      `SELECT id, tool_name, state FROM action_requests
-       WHERE tenant_id=$1 AND agent_id=$2 AND goal_id=$3 AND (user_id=$4 OR user_id IS NULL)
-       ORDER BY created_at DESC, id DESC LIMIT 5`,
-      [params.tenantId, params.agentId, goalId, params.userId],
-    ),
-    sectionBudget(budget, 'memories', mandatoryOverflow) > 0
+    actionBudget > 0
+      ? query<{ id: string; tool_name: string; state: string }>(
+          `SELECT id, tool_name, state FROM action_requests
+           WHERE tenant_id=$1 AND agent_id=$2 AND goal_id=$3 AND (user_id=$4 OR user_id IS NULL)
+           ORDER BY created_at DESC, id DESC LIMIT 5`,
+          [params.tenantId, params.agentId, goalId, params.userId],
+        )
+      : Promise.resolve({ rows: [] as { id: string; tool_name: string; state: string }[] }),
+    memoryBudget > 0
       ? query<{ id: string; content: string }>(
           `SELECT id, content FROM memory_records
            WHERE tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL)
@@ -1245,7 +1357,7 @@ export async function buildUnifiedGoalPlanContext(params: {
           [params.tenantId, params.agentId, params.userId],
         )
       : Promise.resolve({ rows: [] as { id: string; content: string }[] }),
-    sectionBudget(budget, 'recent_messages', mandatoryOverflow) > 0
+    recentBudget > 0
       ? query<{ id: string; role: string; content: string }>(
           `SELECT m.id, m.role, m.content FROM messages m
            JOIN conversations c ON c.id = m.conversation_id
@@ -1257,15 +1369,15 @@ export async function buildUnifiedGoalPlanContext(params: {
         )
       : Promise.resolve({ rows: [] as { id: string; role: string; content: string }[] }),
   ]);
-  const actionTrim = trimSectionLines({ name: 'actions', budget: Math.max(32, Math.floor(budget * 0.08)), lines: actionsRes.rows.map((a) => ({ id: a.id, text: `- ${a.tool_name} (${a.state})\n` })) });
+  const actionTrim = trimSectionLines({ name: 'actions', budget: actionBudget, header: actionBudget > 0 ? '[近期动作]\n' : undefined, lines: actionsRes.rows.map((a) => ({ id: a.id, text: `- ${a.tool_name} (${a.state})\n` })) });
   for (const id of actionTrim.selectedIds) { selectedRefs.actions.push(id); provenanceRefs.push(`action:${id}`); }
-  const memoryTrim = trimSectionLines({ name: 'memories', budget: sectionBudget(budget, 'memories', mandatoryOverflow), lines: memoriesRes.rows.map((m) => ({ id: m.id, text: `- ${m.content.slice(0, 300)}\n` })) });
+  const memoryTrim = trimSectionLines({ name: 'memories', budget: memoryBudget, header: memoryBudget > 0 ? '[记忆]\n' : undefined, lines: memoriesRes.rows.map((m) => ({ id: m.id, text: `- ${m.content.slice(0, 300)}\n` })) });
   for (const id of memoryTrim.selectedIds) { selectedRefs.memory.push(id); provenanceRefs.push(`memory:${id}`); }
-  const messageTrim = trimSectionLines({ name: 'recent_messages', budget: sectionBudget(budget, 'recent_messages', mandatoryOverflow), lines: messagesRes.rows.map((m) => ({ id: m.id, text: `- ${m.role}: ${m.content.slice(0, 300)}\n` })) });
+  const messageTrim = trimSectionLines({ name: 'recent_messages', budget: recentBudget, lines: messagesRes.rows.map((m) => ({ id: m.id, text: `- ${m.role}: ${m.content.slice(0, 300)}\n` })) });
   for (const id of messageTrim.selectedIds) { selectedRefs.messages.push(id); provenanceRefs.push(`message:${id}`); }
-  sections.push(sectionMeta('actions', actionTrim.text, Math.max(32, Math.floor(budget * 0.08)), [], actionTrim.trimmed, actionTrim.trimReason));
-  sections.push(sectionMeta('memories', memoryTrim.text, sectionBudget(budget, 'memories', mandatoryOverflow), [], memoryTrim.trimmed, memoryTrim.trimReason));
-  sections.push(sectionMeta('recent_messages', messageTrim.text, sectionBudget(budget, 'recent_messages', mandatoryOverflow), [], messageTrim.trimmed, messageTrim.trimReason));
+  sections.push(sectionMeta('actions', actionTrim.text, actionBudget, [], actionTrim.trimmed, actionTrim.trimReason));
+  sections.push(sectionMeta('memories', memoryTrim.text, memoryBudget, [], memoryTrim.trimmed, memoryTrim.trimReason));
+  sections.push(sectionMeta('recent_messages', messageTrim.text, recentBudget, [], messageTrim.trimmed, messageTrim.trimReason));
 
   const evidenceIds = dedupeIds([
     goalId,
@@ -1277,7 +1389,12 @@ export async function buildUnifiedGoalPlanContext(params: {
   const originalRefs = Array.isArray(params.goal.evidence_refs)
     ? params.goal.evidence_refs.filter((r): r is string => typeof r === 'string' && allowed.has(r))
     : [];
-  const totalEstimate = sections.reduce((a, s) => a + s.tokenEstimate, 0);
+  const totalEstimate = sections.reduce((a, s) => a + s.tokenEstimate, 0) + taskTokens;
+  mandatoryOverflow = finalizeTotalBudgetCheck({
+    totalBudget: budget,
+    totalTokenEstimate: totalEstimate,
+    mandatoryOverflow,
+  }).mandatoryOverflow;
   const snapshot = buildSnapshot({
     taskType: 'planning',
     audience,
@@ -1347,28 +1464,45 @@ export async function buildUnifiedReflectionContext(params: {
     conversationId: params.conversationId ?? null,
   };
   const anchor = await loadCognitiveAnchors(params.tenantId, params.agentId, params.userId);
-  const mandatory = computeMandatoryBudget(budget, [
-    UNIFIED_SYSTEM_POLICY,
-    anchor.identity.invariants ? JSON.stringify(anchor.identity.invariants) : '',
-    `TASK: reflection ${params.trigger} ${jobRef}`,
+  const taskLine = `TASK: reflection ${params.trigger} ${jobRef}`;
+  const taskTokens = estimateTokens(taskLine);
+  const identityCoreText = renderCognitiveIdentityCore(anchor);
+  const identityCoreTokens = estimateTokens(identityCoreText);
+  const mandatory = computeMandatoryBudget(
+    budget,
+    [UNIFIED_SYSTEM_POLICY, identityCoreText, taskLine],
+    TASK_ENVELOPE_RESERVE_TOKENS,
+  );
+  let mandatoryOverflow = mandatory.mandatoryOverflow;
+  const budgets = allocateTaskOptionalBudgets(mandatory.optionalBudget, cfg, [
+    'identity_extras',
+    'relationship',
+    'goals',
+    'memories',
+    'actions',
+    'recent_messages',
   ]);
-  const mandatoryOverflow = mandatory.mandatoryOverflow;
-  const identityBudgetUnified = mandatoryOverflow ? 0 : sectionBudget(budget, 'identity');
+  const identityBudgetUnified = identitySectionBudget(identityCoreTokens, budgets);
+  const relationshipBudget = budgets.relationship ?? 0;
+  const goalBudget = budgets.goals ?? 0;
+  const memoryBudget = budgets.memories ?? 0;
+  const actionBudget = budgets.actions ?? 0;
+  const recentBudget = budgets.recent_messages ?? 0;
   const rendered = renderCognitiveAnchorParts(anchor, {
     identityBudget: identityBudgetUnified,
-    relationshipBudget: sectionBudget(budget, 'relationship', mandatoryOverflow),
+    relationshipBudget,
   });
   const sections: ContextSectionMeta[] = [];
-  sections.push(sectionMeta('system_policy', UNIFIED_SYSTEM_POLICY, sectionBudget(budget, 'policy'), [`policy:${cfg.POLICY_VERSION}`]));
-  sections.push(sectionMeta('identity', rendered.identityText, identityBudgetUnified, [rendered.identitySourceRef, rendered.identitySnapshotRef], rendered.identityExtraTrimmed, rendered.identityExtraTrimmed ? 'budget:identity_extras' : undefined));
-  sections.push(sectionMeta('relationship', rendered.relationshipText, sectionBudget(budget, 'relationship', mandatoryOverflow), rendered.relationshipSourceRef ? [rendered.relationshipSourceRef] : [], rendered.relationshipTrimmed, rendered.relationshipTrimmed ? 'budget:relationship' : undefined));
+  sections.push(sectionMeta('system_policy', UNIFIED_SYSTEM_POLICY, estimateTokens(UNIFIED_SYSTEM_POLICY), [`policy:${cfg.POLICY_VERSION}`]));
+  sections.push(sectionMeta('identity', rendered.identityText, identityBudgetUnified, [rendered.identitySourceRef, rendered.identitySnapshotRef], rendered.identityExtraTrimmed || rendered.identityCoreTokens > budget, identityTrimReason(rendered, budget)));
+  sections.push(sectionMeta('relationship', rendered.relationshipText, relationshipBudget, rendered.relationshipSourceRef ? [rendered.relationshipSourceRef] : [], rendered.relationshipTrimmed, rendered.relationshipTrimmed ? 'budget:relationship' : undefined));
   const selectedRefs = emptySelectedRefs();
   const provenanceRefs: string[] = [];
 
   const vis = buildRecordVisibilitySql('memory_records', audience, { userIdPlaceholder: '$3' });
   const msgVis = buildRecordVisibilitySql('messages', audience, { userIdPlaceholder: '$2', columnPrefix: 'm.' });
   const [goalsRes, memoriesRes, actionsRes, messagesRes] = await Promise.all([
-    sectionBudget(budget, 'goals', mandatoryOverflow) > 0
+    goalBudget > 0
       ? query<Record<string, unknown>>(
           `SELECT id, title, state, description, priority, evidence_refs
            FROM goals
@@ -1377,7 +1511,7 @@ export async function buildUnifiedReflectionContext(params: {
           [params.tenantId, params.agentId, params.userId],
         )
       : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
-    sectionBudget(budget, 'memories', mandatoryOverflow) > 0
+    memoryBudget > 0
       ? query<Record<string, unknown>>(
           `SELECT id, content, memory_type, status, confidence
            FROM memory_records
@@ -1388,7 +1522,7 @@ export async function buildUnifiedReflectionContext(params: {
           [params.tenantId, params.agentId, params.userId],
         )
       : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
-    Math.floor(budget * 0.08) > 0
+    actionBudget > 0
       ? query<Record<string, unknown>>(
           `SELECT a.id, a.tool_name, a.state, a.goal_id, a.created_at,
                   ar.id AS result_id, ar.status AS result_status, ar.error_code
@@ -1403,7 +1537,7 @@ export async function buildUnifiedReflectionContext(params: {
           [params.tenantId, params.agentId, params.userId],
         )
       : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
-    sectionBudget(budget, 'recent_messages', mandatoryOverflow) > 0
+    recentBudget > 0
       ? query<{ id: string; role: string; content: string }>(
           `SELECT m.id, m.role, m.content
            FROM messages m
@@ -1417,19 +1551,18 @@ export async function buildUnifiedReflectionContext(params: {
         )
       : Promise.resolve({ rows: [] as { id: string; role: string; content: string }[] }),
   ]);
-  const goalTrim = trimSectionLines({ name: 'goals', budget: sectionBudget(budget, 'goals', mandatoryOverflow), lines: goalsRes.rows.map((g) => ({ id: String(g.id), text: `- ${String(g.title ?? '')}\n` })) });
+  const goalTrim = trimSectionLines({ name: 'goals', budget: goalBudget, header: goalBudget > 0 ? '[目标]\n' : undefined, lines: goalsRes.rows.map((g) => ({ id: String(g.id), text: `- ${String(g.title ?? '')}\n` })) });
   for (const id of goalTrim.selectedIds) { selectedRefs.goals.push(id); provenanceRefs.push(`goal:${id}`); }
-  const memoryTrim = trimSectionLines({ name: 'memories', budget: sectionBudget(budget, 'memories', mandatoryOverflow), lines: memoriesRes.rows.map((m) => ({ id: String(m.id), text: `- ${String(m.content ?? '').slice(0, 300)}\n` })) });
+  const memoryTrim = trimSectionLines({ name: 'memories', budget: memoryBudget, header: memoryBudget > 0 ? '[记忆]\n' : undefined, lines: memoriesRes.rows.map((m) => ({ id: String(m.id), text: `- ${String(m.content ?? '').slice(0, 300)}\n` })) });
   for (const id of memoryTrim.selectedIds) { selectedRefs.memory.push(id); provenanceRefs.push(`memory:${id}`); }
-  const actionBudget = Math.max(32, Math.floor(budget * 0.08));
-  const actionTrim = trimSectionLines({ name: 'actions', budget: actionBudget, lines: actionsRes.rows.map((a) => ({ id: String(a.id), text: `- ${String(a.tool_name ?? '')} (${String(a.state ?? '')})\n` })) });
+  const actionTrim = trimSectionLines({ name: 'actions', budget: actionBudget, header: actionBudget > 0 ? '[近期动作]\n' : undefined, lines: actionsRes.rows.map((a) => ({ id: String(a.id), text: `- ${String(a.tool_name ?? '')} (${String(a.state ?? '')})\n` })) });
   for (const id of actionTrim.selectedIds) { selectedRefs.actions.push(id); provenanceRefs.push(`action:${id}`); }
-  const messageTrim = trimSectionLines({ name: 'recent_messages', budget: sectionBudget(budget, 'recent_messages', mandatoryOverflow), lines: messagesRes.rows.map((m) => ({ id: m.id, text: `- ${m.role}: ${m.content.slice(0, 500)}\n` })) });
+  const messageTrim = trimSectionLines({ name: 'recent_messages', budget: recentBudget, lines: messagesRes.rows.map((m) => ({ id: m.id, text: `- ${m.role}: ${m.content.slice(0, 500)}\n` })) });
   for (const id of messageTrim.selectedIds) { selectedRefs.messages.push(id); provenanceRefs.push(`message:${id}`); }
-  sections.push(sectionMeta('goals', goalTrim.text, sectionBudget(budget, 'goals', mandatoryOverflow), [], goalTrim.trimmed, goalTrim.trimReason));
-  sections.push(sectionMeta('memories', memoryTrim.text, sectionBudget(budget, 'memories', mandatoryOverflow), [], memoryTrim.trimmed, memoryTrim.trimReason));
+  sections.push(sectionMeta('goals', goalTrim.text, goalBudget, [], goalTrim.trimmed, goalTrim.trimReason));
+  sections.push(sectionMeta('memories', memoryTrim.text, memoryBudget, [], memoryTrim.trimmed, memoryTrim.trimReason));
   sections.push(sectionMeta('actions', actionTrim.text, actionBudget, [], actionTrim.trimmed, actionTrim.trimReason));
-  sections.push(sectionMeta('recent_messages', messageTrim.text, sectionBudget(budget, 'recent_messages', mandatoryOverflow), [], messageTrim.trimmed, messageTrim.trimReason));
+  sections.push(sectionMeta('recent_messages', messageTrim.text, recentBudget, [], messageTrim.trimmed, messageTrim.trimReason));
 
   const selectedGoals = goalsRes.rows.filter((g) => goalTrim.selectedIds.includes(String(g.id)));
   const selectedMemories = memoriesRes.rows.filter((m) => memoryTrim.selectedIds.includes(String(m.id)));
@@ -1447,7 +1580,12 @@ export async function buildUnifiedReflectionContext(params: {
   for (const m of selectedMemories) push(m.id);
   for (const msg of selectedMessages.slice().reverse()) push(msg.id);
   const evidenceIds = ids.slice(0, 30);
-  const totalEstimate = sections.reduce((a, s) => a + s.tokenEstimate, 0);
+  const totalEstimate = sections.reduce((a, s) => a + s.tokenEstimate, 0) + taskTokens;
+  mandatoryOverflow = finalizeTotalBudgetCheck({
+    totalBudget: budget,
+    totalTokenEstimate: totalEstimate,
+    mandatoryOverflow,
+  }).mandatoryOverflow;
   const snapshot = buildSnapshot({
     taskType: 'reflection',
     audience,

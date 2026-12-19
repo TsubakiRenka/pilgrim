@@ -132,14 +132,10 @@ export interface RenderedCognitiveAnchors {
 }
 
 /**
- * 共享锚点文本渲染（5 类任务共用）：
- * - 身份核心（名字/签名/不变量/边界）永不裁剪；extras 按剩余预算裁剪；
- * - 关系优先保留当前状态、用户边界、沟通偏好，再附 commitments/sharedContextRefs。
+ * 身份核心（来源、名称/签名、不可修改约束、边界）永不裁剪。
+ * 该文本同时作为强制 token 计算的输入，必须与 renderCognitiveAnchorParts 实际渲染的 core 完全一致。
  */
-export function renderCognitiveAnchorParts(
-  anchor: CognitiveContextAnchor,
-  opts: { identityBudget: number; relationshipBudget: number },
-): RenderedCognitiveAnchors {
+export function renderCognitiveIdentityCore(anchor: CognitiveContextAnchor): string {
   const id = anchor.identity;
   const identitySourceRef = `identity:${anchor.agentId}:v${id.version}`;
   const identitySnapshotRef = `identity_snapshot:${id.id}`;
@@ -151,7 +147,22 @@ export function renderCognitiveAnchorParts(
     `不可修改的核心约束：${invariants.join('；')}`,
   ];
   if (boundaries.length > 0) coreLines.push(`不可越过的边界：${boundaries.join('；')}`);
-  const identityCoreText = coreLines.join('\n');
+  return coreLines.join('\n');
+}
+
+/**
+ * 共享锚点文本渲染（5 类任务共用）：
+ * - 身份核心（名字/签名/不变量/边界）永不裁剪；extras 按剩余预算裁剪；
+ * - 关系优先保留当前状态、用户边界、沟通偏好，再附 commitments/sharedContextRefs。
+ */
+export function renderCognitiveAnchorParts(
+  anchor: CognitiveContextAnchor,
+  opts: { identityBudget: number; relationshipBudget: number },
+): RenderedCognitiveAnchors {
+  const id = anchor.identity;
+  const identitySourceRef = `identity:${anchor.agentId}:v${id.version}`;
+  const identitySnapshotRef = `identity_snapshot:${id.id}`;
+  const identityCoreText = renderCognitiveIdentityCore(anchor);
 
   const style = asObject(id.speakingStyle);
   const scene = asObject(id.sceneTones);
@@ -177,13 +188,21 @@ export function renderCognitiveAnchorParts(
   let identityExtraTrimmed = false;
   let identityText = identityCoreText;
   if (extrasRaw) {
-    const remaining = Math.max(0, opts.identityBudget - coreTokens);
-    if (estimateTokens(extrasRaw) <= remaining) {
-      identityText = `${identityCoreText}\n${extrasRaw}`;
+    const fullText = `${identityCoreText}\n${extrasRaw}`;
+    if (estimateTokens(fullText) <= opts.identityBudget) {
+      identityText = fullText;
     } else {
       identityExtraTrimmed = true;
-      const clipped = clampToTokens(extrasRaw, remaining);
-      if (clipped) identityText = `${identityCoreText}\n${clipped}`;
+      let remaining = Math.max(0, opts.identityBudget - coreTokens);
+      while (remaining > 0) {
+        const clipped = clampToTokens(extrasRaw, remaining);
+        const candidate = clipped ? `${identityCoreText}\n${clipped}` : identityCoreText;
+        if (estimateTokens(candidate) <= opts.identityBudget) {
+          identityText = candidate;
+          break;
+        }
+        remaining -= 1;
+      }
     }
   }
 

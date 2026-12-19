@@ -20,18 +20,77 @@ export interface MandatoryBudgetPlan {
 }
 
 /**
- * 强制部分（系统策略、身份不变量、当前输入/任务触发指令）永不裁剪；
+ * 强制部分（系统策略、完整身份核心、当前输入/任务触发指令，以及少量消息封装预留）永不裁剪；
  * 若强制部分本身超过总预算，则记录 mandatoryOverflow 并把可选分区预算降为 0。
  */
-export function computeMandatoryBudget(totalBudget: number, mandatoryTexts: string[]): MandatoryBudgetPlan {
+export function computeMandatoryBudget(
+  totalBudget: number,
+  mandatoryTexts: string[],
+  reservedTokens = 0,
+): MandatoryBudgetPlan {
   const budget = Math.max(0, Math.floor(totalBudget));
-  const mandatoryTokens = mandatoryTexts.reduce((sum, text) => sum + estimateTokens(text ?? ''), 0);
+  const contentTokens = mandatoryTexts.reduce((sum, text) => sum + estimateTokens(text ?? ''), 0);
+  const mandatoryTokens = contentTokens + Math.max(0, Math.floor(reservedTokens));
   const mandatoryOverflow = mandatoryTokens > budget;
   return {
     mandatoryTokens,
     optionalBudget: mandatoryOverflow ? 0 : Math.max(0, budget - mandatoryTokens),
     mandatoryOverflow,
   };
+}
+
+/**
+ * 可选分区只从 optionalBudget（总预算扣除强制部分后的余额）分摊。
+ * 权重按当前任务实际参与的可选分区归一化，各分区预算之和严格不超过 optionalBudget。
+ */
+export function allocateOptionalBudgets(
+  optionalBudget: number,
+  weights: Record<string, number>,
+): Record<string, number> {
+  const budget = Math.max(0, Math.floor(optionalBudget));
+  const entries = Object.entries(weights).filter(([, weight]) => Number.isFinite(weight) && weight > 0);
+  const result: Record<string, number> = {};
+  for (const key of Object.keys(weights)) result[key] = 0;
+  if (budget <= 0 || entries.length === 0) return result;
+  const totalWeight = entries.reduce((sum, [, weight]) => sum + weight, 0);
+  if (totalWeight <= 0) return result;
+  let remaining = budget;
+  for (const [key, weight] of entries) {
+    const share = Math.min(remaining, Math.max(0, Math.floor((budget * weight) / totalWeight)));
+    result[key] = share;
+    remaining -= share;
+  }
+  // 分配余数（仅由向下取整产生，最多为 entries.length - 1）按权重顺序回填，保证不浪费且不超 optionalBudget。
+  for (const [key] of entries) {
+    if (remaining <= 0) break;
+    result[key] = (result[key] ?? 0) + 1;
+    remaining -= 1;
+  }
+  return result;
+}
+
+export interface FinalBudgetCheck {
+  mandatoryOverflow: boolean;
+  overBudgetWithoutMandatoryOverflow: boolean;
+}
+
+/**
+ * 构建结束时的最后一道总预算校验：
+ * - 若 totalTokenEstimate > totalBudget 且此前未标记 mandatoryOverflow，则保守升级为 mandatoryOverflow，
+ *   确保审计结果不会出现「总量超预算但 mandatoryOverflow=false」的假安全状态；
+ * - 正常情况下（可选分区严格从 optionalBudget 分摊并预留消息封装开销）不应触发该兜底。
+ */
+export function finalizeTotalBudgetCheck(input: {
+  totalBudget: number;
+  totalTokenEstimate: number;
+  mandatoryOverflow: boolean;
+}): FinalBudgetCheck {
+  const budget = Math.max(0, Math.floor(input.totalBudget));
+  const over = Math.max(0, Math.floor(input.totalTokenEstimate)) > budget;
+  if (over && !input.mandatoryOverflow) {
+    return { mandatoryOverflow: true, overBudgetWithoutMandatoryOverflow: true };
+  }
+  return { mandatoryOverflow: input.mandatoryOverflow, overBudgetWithoutMandatoryOverflow: false };
 }
 
 export interface BudgetLine {

@@ -41,6 +41,7 @@ import {
   type BuiltContext,
 } from '../../src/context/builder.js';
 import {
+  allocateOptionalBudgets,
   buildRecordVisibilitySql,
   buildUnifiedGoalPlanContext,
   buildUnifiedInterestReviewContext,
@@ -48,11 +49,14 @@ import {
   buildUnifiedReflectionContext,
   compareContextSummaries,
   computeMandatoryBudget,
+  finalizeTotalBudgetCheck,
   isKnowledgeVisibleForAudience,
   isRecordVisible,
   knowledgeAllowedScopesForAudience,
   loadCognitiveAnchors,
   renderCognitiveAnchorParts,
+  renderCognitiveIdentityCore,
+  resolveProactiveTrigger,
   summarizeContextForCompare,
   triggerRefsFor,
   trimSectionLines,
@@ -81,6 +85,7 @@ const GOAL_ID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const INTEREST_ID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const ACTION_ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 const WORLD_ID = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+const OBS_ID = '12121212-1212-4121-8121-121212121212';
 
 const ANCHOR_ROW = {
   identity: {
@@ -108,13 +113,13 @@ const ANCHOR_ROW = {
   },
 };
 
-function loadEnv(engine: 'unified' | 'legacy' = 'unified') {
+function loadEnv(engine: 'unified' | 'legacy' = 'unified', budget = 4000) {
   resetConfigCacheForTests();
   loadConfig({
     NODE_ENV: 'test',
     DATABASE_URL: 'postgresql://test:test@127.0.0.1:5432/test',
     APP_MASTER_KEY: '0123456789abcdef0123456789abcdef',
-    CONTEXT_TOKEN_BUDGET: '4000',
+    CONTEXT_TOKEN_BUDGET: String(budget),
     POLICY_VERSION: 'policy-test',
     KNOWLEDGE_CONTEXT_BUDGET_RATIO: '0.12',
     CONTEXT_ENGINE: engine,
@@ -354,6 +359,77 @@ describe('M8.2 预算裁剪与对照摘要', () => {
     expect(plan.optionalBudget).toBe(0);
   });
 
+  it('身份核心计入强制预算且永不裁剪：超长核心下可选预算为 0 并标记 mandatoryOverflow', () => {
+    const longInvariant = '核心约束不可裁剪'.repeat(120);
+    const longAnchor = {
+      agentId: AGENT,
+      userId: USER,
+      identity: {
+        id: IDENTITY_ID,
+        version: 2,
+        displayName: 'Pilgrim',
+        tagline: '克制而可靠',
+        background: '背景'.repeat(50),
+        coreValues: ['诚实'],
+        personalityTraits: ['温和'],
+        selfConcept: ['观察者'],
+        speakingStyle: { tone: '简洁' },
+        boundaries: ['不越界'],
+        sceneTones: { default: '平静' },
+        invariants: [longInvariant],
+      },
+      relationship: {
+        exists: true,
+        id: REL_ID,
+        status: 'active',
+        version: 3,
+        boundaries: ['夜间勿扰'],
+        communicationPreferences: { style: 'short' },
+        commitments: [],
+        sharedContextRefs: [],
+      },
+    };
+    const coreText = renderCognitiveIdentityCore(longAnchor);
+    expect(coreText).toContain(longInvariant);
+    const coreTokens = computeMandatoryBudget(10, [coreText]);
+    expect(coreTokens.mandatoryOverflow).toBe(true);
+    expect(coreTokens.optionalBudget).toBe(0);
+    const rendered = renderCognitiveAnchorParts(longAnchor, { identityBudget: 10, relationshipBudget: 0 });
+    // 身份核心不可裁剪：即使 identityBudget 小于核心长度，也必须完整保留核心文本。
+    expect(rendered.identityCoreText).toBe(coreText);
+    expect(rendered.identityText).toBe(coreText);
+    expect(rendered.identityCoreTokens).toBeGreaterThan(10);
+    expect(rendered.identityExtraTrimmed).toBe(true);
+    expect(rendered.relationshipText).toBe('');
+  });
+
+  it('可选分区预算只从 optionalBudget 分摊且总和不超余额；总预算校验兜底不会假安全', () => {
+    const plan = computeMandatoryBudget(1000, ['强制内容'], 128);
+    expect(plan.mandatoryTokens).toBeGreaterThanOrEqual(128);
+    expect(plan.optionalBudget).toBe(1000 - plan.mandatoryTokens);
+    const budgets = allocateOptionalBudgets(plan.optionalBudget, {
+      identity_extras: 0.1,
+      relationship: 0.08,
+      world_state: 0.08,
+      goals: 0.09,
+      interests: 0.06,
+      knowledge: 0.12,
+      memories: 0.18,
+      recent_messages: 0.17,
+      current_observations: 0.08,
+    });
+    const total = Object.values(budgets).reduce((a, b) => a + b, 0);
+    expect(total).toBeLessThanOrEqual(plan.optionalBudget);
+    expect(total).toBeGreaterThan(0);
+    expect(allocateOptionalBudgets(0, { goals: 1, memories: 1 })).toEqual({ goals: 0, memories: 0 });
+    expect(
+      finalizeTotalBudgetCheck({ totalBudget: 100, totalTokenEstimate: 120, mandatoryOverflow: false }),
+    ).toEqual({ mandatoryOverflow: true, overBudgetWithoutMandatoryOverflow: true });
+    expect(
+      finalizeTotalBudgetCheck({ totalBudget: 100, totalTokenEstimate: 90, mandatoryOverflow: false }),
+    ).toEqual({ mandatoryOverflow: false, overBudgetWithoutMandatoryOverflow: false });
+  });
+
   it('可选分区先去重再按预算裁剪，记录 trimReason 且不含正文审计', () => {
     const res = trimSectionLines({
       name: 'memories',
@@ -538,6 +614,147 @@ describe('M8.2 对话统一上下文（可信锚点 + 不可信数据 + 审计�
     expect(memorySection?.budget).toBe(0);
   });
 
+  it('大量可选内容 + 长强制内容场景下总 token 仍不超预算，可选分区只从 optionalBudget 分摊', async () => {
+    loadEnv('unified', 1000);
+    q.mockImplementation(async (sql: string) => {
+      const s = String(sql);
+      if (s.includes('AS identity') && s.includes('relationship_states')) {
+        return { rows: [ANCHOR_ROW], rowCount: 1 };
+      }
+      if (s.includes('FROM world_states')) {
+        return { rows: [{ id: WORLD_ID, facts: ['世界状态长事实'.repeat(400)], version: 4 }], rowCount: 1 };
+      }
+      if (s.includes('FROM goals')) {
+        return {
+          rows: [{ id: GOAL_ID, title: '目标长正文'.repeat(200), state: 'active', version: 2 }],
+          rowCount: 1,
+        };
+      }
+      if (s.includes('FROM interest_profiles')) {
+        return {
+          rows: [{ id: INTEREST_ID, display_name: '兴趣长正文'.repeat(200), state: 'active', affinity: '0.8', version: 1 }],
+          rowCount: 1,
+        };
+      }
+      if (s.includes('INSERT INTO context_packages')) return { rows: [], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
+    });
+    setupConversationMocks('当前输入'.repeat(20));
+    loadMemoryCardForContext.mockResolvedValue([
+      {
+        id: MEM_ID,
+        content: '记忆卡长正文'.repeat(500),
+        section: 'about_user',
+        clarity: 'vivid',
+        status: 'active',
+        provenanceType: 'user_assertion',
+        pinned: false,
+        importance: 0.5,
+        confidence: 0.8,
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    getRecentMessages.mockResolvedValue(
+      Array.from({ length: 5 }, (_, i) => ({
+        id: `hist-${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: '历史长消息'.repeat(300),
+      })),
+    );
+    retrieveKnowledge.mockResolvedValue({
+      items: [
+        {
+          id: KNOW_ID,
+          knowledgeType: 'fact',
+          statement: '知识长正文'.repeat(300),
+          summary: null,
+          domainTags: [],
+          epistemicStatus: 'supported',
+          confidence: 0.8,
+          visibilityScope: 'tenant',
+          evidenceCount: 1,
+          independentSupportCount: 0,
+          sourceIds: [ACTION_ID],
+          sourceLabels: ['来源标题'],
+          score: 0.9,
+          matchMode: 'keyword',
+        },
+      ],
+      usedVector: false,
+      embeddingModel: null,
+      warnings: [],
+      totalCandidates: 1,
+    });
+    const built = await buildConversationContext({
+      tenantId: TENANT,
+      agentId: AGENT,
+      userId: USER,
+      conversationId: CONV,
+      triggerMessageId: MSG_ID,
+      currentObservations: [
+        {
+          id: OBS_ID,
+          modality: 'image',
+          content: '观察长正文'.repeat(300),
+          label: '[图片理解|模型推断|基于 media:media-1]',
+          mediaId: 'media-1',
+        },
+      ],
+    });
+    const snap = (built as BuiltContext & { snapshot: Parameters<typeof summarizeContextForCompare>[0] }).snapshot;
+    const meta = getPackages()[0]!.pkg.meta as Record<string, unknown>;
+    expect(meta.mandatoryOverflow).toBe(false);
+    expect(snap.totalTokenEstimate).toBeLessThanOrEqual(1000);
+    expect(built.totalTokenEstimate).toBeLessThanOrEqual(1000);
+    expect(built.totalTokenEstimate).toBe(
+      built.messages.reduce((a, m) => a + Math.max(1, Math.ceil(m.content.length / 4)) + 4, 0),
+    );
+    // 所有分区预算（强制实际 + 可选分摊）之和不超过总预算（为封装预留了余量）。
+    const sectionBudgetSum = built.sections.reduce((a, s) => a + s.budget, 0);
+    expect(sectionBudgetSum).toBeLessThanOrEqual(1000);
+    for (const s of built.sections) {
+      expect(s.tokenEstimate).toBeLessThanOrEqual(s.budget);
+    }
+  });
+
+  it('身份核心很长时计入强制 token：即使无其他强制文本也会触发 mandatoryOverflow 且核心不被裁剪', async () => {
+    loadEnv('unified', 1200);
+    const longInvariant = '超长身份核心约束'.repeat(700);
+    const longAnchorRow = {
+      ...ANCHOR_ROW,
+      identity: { ...ANCHOR_ROW.identity, invariants: [longInvariant] },
+    };
+    q.mockImplementation(async (sql: string) => {
+      const s = String(sql);
+      if (s.includes('AS identity') && s.includes('relationship_states')) {
+        return { rows: [longAnchorRow], rowCount: 1 };
+      }
+      if (s.includes('INSERT INTO context_packages')) return { rows: [], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
+    });
+    setupConversationMocks('短输入');
+    const built = await buildConversationContext({
+      tenantId: TENANT,
+      agentId: AGENT,
+      userId: USER,
+      conversationId: CONV,
+      triggerMessageId: MSG_ID,
+    });
+    const snap = (built as BuiltContext & { snapshot: Parameters<typeof summarizeContextForCompare>[0] }).snapshot;
+    const meta = getPackages()[0]!.pkg.meta as Record<string, unknown>;
+    expect(meta.mandatoryOverflow).toBe(true);
+    expect(meta.trimReasons).toContain('mandatory_overflow');
+    const sections = getPackages()[0]!.pkg.sections as Array<Record<string, unknown>>;
+    const identitySection = sections.find((s) => s.name === 'identity');
+    expect(identitySection?.trimmed).toBe(true);
+    expect(identitySection?.trimReason).toBe('mandatory_overflow:identity_core');
+    expect(loadMemoryCardForContext).not.toHaveBeenCalled();
+    expect(retrieveKnowledge).not.toHaveBeenCalled();
+    expect(built.messages[0]!.content).toContain(longInvariant);
+    expect(built.messages[built.messages.length - 1]!.content).toContain('短输入');
+    expect(snap.totalTokenEstimate).toBeGreaterThan(1200);
+  });
+
   it('CONTEXT_ENGINE=legacy 时对话入口回退旧结构且仍可构造', async () => {
     loadEnv('legacy');
     getMessageForContext.mockResolvedValue({ id: MSG_ID, role: 'user', content: '旧路径当前输入', meta: {}, createdAt: '2026-12-20T00:00:00Z' });
@@ -597,6 +814,147 @@ describe('M8.2 主动/规划/兴趣复审/反思上下文与 Prompt', () => {
     expect(messages[1]!.content).toContain('[UNTRUSTED DATA]');
     expect(messages[1]!.content).not.toContain(`identity:${AGENT}:v2`);
     expect(messages[1]!.content).not.toContain('夜间勿扰');
+  });
+
+  it('proactive 触发解析与统一上下文共享 goal/interest scope：允许 agent 级且显式触发进入上下文', async () => {
+    let goalRows = [{ id: GOAL_ID, title: '共享目标', state: 'active', version: 1 }];
+    const interestRows = [
+      { id: INTEREST_ID, display_name: '共享兴趣', state: 'active', affinity: '0.5', version: 1 },
+    ];
+    q.mockImplementation(async (sql: string) => {
+      const s = String(sql);
+      if (s.includes('AS identity')) return { rows: [ANCHOR_ROW], rowCount: 1 };
+      if (s.includes('FROM goals')) return { rows: goalRows, rowCount: goalRows.length };
+      if (s.includes('FROM interest_profiles')) return { rows: interestRows, rowCount: interestRows.length };
+      if (s.includes('FROM messages m')) return { rows: [], rowCount: 0 };
+      if (s.includes('INSERT INTO context_packages')) return { rows: [], rowCount: 1 };
+      return { rows: [], rowCount: 0 };
+    });
+
+    const explicitGoal = await resolveProactiveTrigger({
+      tenantId: TENANT,
+      agentId: AGENT,
+      userId: USER,
+      goalId: GOAL_ID,
+    });
+    expect(explicitGoal.ok).toBe(true);
+    expect(explicitGoal.trigger).toEqual({ kind: 'goal', goalId: GOAL_ID });
+    const explicitInterest = await resolveProactiveTrigger({
+      tenantId: TENANT,
+      agentId: AGENT,
+      userId: USER,
+      interestId: INTEREST_ID,
+    });
+    expect(explicitInterest.ok).toBe(true);
+    expect(explicitInterest.trigger).toEqual({ kind: 'interest', interestId: INTEREST_ID });
+
+    const deterministicGoal = await resolveProactiveTrigger({ tenantId: TENANT, agentId: AGENT, userId: USER });
+    expect(deterministicGoal.ok).toBe(true);
+    expect(deterministicGoal.goalId).toBe(GOAL_ID);
+    goalRows = [];
+    const deterministicInterest = await resolveProactiveTrigger({ tenantId: TENANT, agentId: AGENT, userId: USER });
+    expect(deterministicInterest.ok).toBe(true);
+    expect(deterministicInterest.trigger).toEqual({ kind: 'interest', interestId: INTEREST_ID });
+    goalRows = [{ id: GOAL_ID, title: '共享目标', state: 'active', version: 1 }];
+
+    const goalSqls = q.mock.calls
+      .map((c) => String(c[0]))
+      .filter((s) => s.includes('FROM goals'));
+    expect(goalSqls.some((s) => s.includes('WHERE id=$1') && s.includes('(user_id=$4 OR user_id IS NULL)'))).toBe(true);
+    expect(goalSqls.some((s) => s.includes('ORDER BY (user_id=$3)') && s.includes('(user_id=$3 OR user_id IS NULL)'))).toBe(true);
+    const interestSqls = q.mock.calls
+      .map((c) => String(c[0]))
+      .filter((s) => s.includes('FROM interest_profiles'));
+    expect(interestSqls.some((s) => s.includes('WHERE id=$1') && s.includes('(user_id=$4 OR user_id IS NULL)'))).toBe(true);
+    expect(
+      interestSqls.some((s) => s.includes('ORDER BY (user_id=$3)') && s.includes('(user_id=$3 OR user_id IS NULL)')),
+    ).toBe(true);
+
+    const goalCtx = await buildUnifiedProactiveContext({
+      tenantId: TENANT,
+      agentId: AGENT,
+      userId: USER,
+      userName: 'owner',
+      conversationId: CONV,
+      trigger: { kind: 'goal', goalId: GOAL_ID },
+    });
+    expect(goalCtx.goals.map((g) => g.id)).toContain(GOAL_ID);
+    const goalBuilderCall = q.mock.calls.find(
+      (c) => String(c[0]).includes('SELECT id, title FROM goals') && (c[1] as unknown[])[3] === GOAL_ID,
+    )!;
+    expect(String(goalBuilderCall[0])).toContain('(user_id=$3 OR user_id IS NULL)');
+    expect(String(goalBuilderCall[0])).toContain('(id=$4::uuid) DESC');
+    expect((goalBuilderCall[1] as unknown[])[3]).toBe(GOAL_ID);
+
+    const interestCtx = await buildUnifiedProactiveContext({
+      tenantId: TENANT,
+      agentId: AGENT,
+      userId: USER,
+      userName: 'owner',
+      conversationId: CONV,
+      trigger: { kind: 'interest', interestId: INTEREST_ID },
+    });
+    expect(interestCtx.interests.map((i) => i.id)).toContain(INTEREST_ID);
+    const interestBuilderCall = q.mock.calls.find(
+      (c) =>
+        String(c[0]).includes('SELECT id, display_name FROM interest_profiles') &&
+        (c[1] as unknown[])[3] === INTEREST_ID,
+    )!;
+    expect(String(interestBuilderCall[0])).toContain('(user_id=$3 OR user_id IS NULL)');
+    expect(String(interestBuilderCall[0])).toContain('(id=$4::uuid) DESC');
+    expect((interestBuilderCall[1] as unknown[])[3]).toBe(INTEREST_ID);
+  });
+
+  it('observationId + eventId 同时传入时校验 eventId 存在性与归属，缺失/越权拒绝', async () => {
+    let eventRows: Array<{ id: string }> = [];
+    q.mockImplementation(async (sql: string) => {
+      const s = String(sql);
+      if (s.includes('FROM observations')) {
+        return {
+          rows: [{ id: OBS_ID, visibility_scope: 'private', owner_user_id: USER, user_id: USER }],
+          rowCount: 1,
+        };
+      }
+      if (s.includes('FROM events')) return { rows: eventRows, rowCount: eventRows.length };
+      return { rows: [], rowCount: 0 };
+    });
+    const rejected = await resolveProactiveTrigger({
+      tenantId: TENANT,
+      agentId: AGENT,
+      userId: USER,
+      observationId: OBS_ID,
+      eventId: ACTION_ID,
+    });
+    expect(rejected.ok).toBe(false);
+    expect(rejected.reasonCode).toBe('INVALID_TRIGGER');
+    expect(rejected.detail).toContain('event');
+    const eventCall = q.mock.calls.find((c) => String(c[0]).includes('FROM events'))!;
+    expect(String(eventCall[0])).toContain('tenant_id=$2');
+    expect(String(eventCall[0])).toContain('agent_id=$3');
+    expect(String(eventCall[0])).toContain('user_id=$4');
+    expect(eventCall[1]).toEqual([ACTION_ID, TENANT, AGENT, USER]);
+
+    eventRows = [{ id: ACTION_ID }];
+    const accepted = await resolveProactiveTrigger({
+      tenantId: TENANT,
+      agentId: AGENT,
+      userId: USER,
+      observationId: OBS_ID,
+      eventId: ACTION_ID,
+    });
+    expect(accepted.ok).toBe(true);
+    expect(accepted.trigger).toEqual({ kind: 'observation', observationId: OBS_ID, eventId: ACTION_ID });
+    expect(triggerRefsFor(accepted.trigger!)).toEqual([`observation:${OBS_ID}`, `event:${ACTION_ID}`]);
+
+    eventRows = [];
+    const eventOnlyRejected = await resolveProactiveTrigger({
+      tenantId: TENANT,
+      agentId: AGENT,
+      userId: USER,
+      eventId: ACTION_ID,
+    });
+    expect(eventOnlyRejected.ok).toBe(false);
+    expect(eventOnlyRejected.reasonCode).toBe('INVALID_TRIGGER');
   });
 
   it('兴趣复审统一上下文：internal 可见域（排除 group/public 与非本人），证据白名单只来自选中记录', async () => {
