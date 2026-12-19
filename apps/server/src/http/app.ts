@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { getConfig } from '../config.js';
 import { AppError } from '../lib/errors.js';
 import { isUuid } from '../lib/ids.js';
+import { LOG_REDACT_PATHS } from '../lib/log-redaction.js';
 import healthRoutes from './routes-health.js';
 import authRoutes from './routes-auth.js';
 import chatRoutes from './routes-chat.js';
@@ -18,6 +19,7 @@ import knowledgeRoutes from './routes-knowledge.js';
 import operationRoutes from './routes-operations.js';
 import channelRoutes from './routes-channels.js';
 import feedbackRoutes from './routes-feedback.js';
+import autonomyRoutes from './routes-autonomy.js';
 
 export async function buildApp() {
   const config = getConfig();
@@ -27,7 +29,11 @@ export async function buildApp() {
     .map((s) => s.trim())
     .filter(Boolean);
   const app = Fastify({
-    logger: { level: config.LOG_LEVEL },
+    logger: {
+      level: config.LOG_LEVEL,
+      // Phase 6：结构化日志脱敏（Authorization/Cookie/密码/令牌/反馈原文等不落日志）。
+      redact: { paths: LOG_REDACT_PATHS, censor: '[REDACTED]' },
+    },
     bodyLimit: 1024 * 1024, // JSON 请求体 1MB（文档 13.1）
     trustProxy: trustedProxies.length > 0 ? trustedProxies : false,
   });
@@ -125,6 +131,7 @@ await api.register(knowledgeRoutes);
   await api.register(operationRoutes);
   await api.register(channelRoutes);
   await api.register(feedbackRoutes);
+      await api.register(autonomyRoutes);
       await api.register(partnerRoutes);
       await api.register(opsRoutes);
     },

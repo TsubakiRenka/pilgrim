@@ -449,6 +449,32 @@ export async function listActions(tenantId: string, userId: string, stateFilter?
   return decorateActions(tenantId, camelRows(rows));
 }
 
+/** Phase 6：供 Chat 轮询最近的 expression.play 成功结果（仅当前用户）。 */
+export async function listRecentExpressionEffects(
+  tenantId: string,
+  userId: string,
+  since?: string | null,
+  limit = 3,
+) {
+  const safeLimit = Math.max(1, Math.min(20, Math.trunc(limit || 3)));
+  const params: unknown[] = [tenantId, userId];
+  let where = '';
+  if (since && !Number.isNaN(Date.parse(since))) {
+    params.push(new Date(since));
+    where = 'AND r.created_at > $3';
+  }
+  const { rows } = await query(
+    `SELECT r.id, r.action_request_id, r.status, r.output_summary, r.created_at
+     FROM action_results r
+     JOIN action_requests a ON a.id = r.action_request_id AND a.tenant_id = r.tenant_id
+     WHERE r.tenant_id=$1 AND a.user_id=$2 AND a.tool_name='expression.play' AND r.status='succeeded'
+       ${where}
+     ORDER BY r.created_at DESC LIMIT ${safeLimit}`,
+    params,
+  );
+  return camelRows(rows).reverse();
+}
+
 /** 用户确认（FIX-03）：只允许 proposed + require_confirmation 决策，且必须绑定当前参数哈希/版本/有效期。 */
 export async function confirmAction(
   tenantId: string,

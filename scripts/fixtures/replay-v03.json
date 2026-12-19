@@ -1,0 +1,81 @@
+{
+  "version": "v03-phase6",
+  "description": "评估回放最小夹具：FakeClock + 固定事件序列，断言身份版本/记忆/目标/关系/删除/渠道投递投影。",
+  "clockStart": "2026-01-01T00:00:00.000Z",
+  "scenarios": [
+    {
+      "id": "GS-001-identity-memory-goal",
+      "kind": "aggregate",
+      "events": [
+        { "type": "identity.proposed", "expectedVersion": 1 },
+        { "type": "identity.applied", "expectedVersion": 2 },
+        { "type": "memory.candidate", "id": "m1", "confidence": 0.5 },
+        { "type": "memory.validated", "id": "m1" },
+        { "type": "memory.forgotten", "id": "m1" },
+        { "type": "goal.created", "id": "g1" },
+        { "type": "goal.activated", "id": "g1" }
+      ],
+      "expect": {
+        "identityVersion": 2,
+        "activeMemories": 0,
+        "goalStates": { "g1": "active" }
+      }
+    },
+    {
+      "id": "GS-014-relationship-invariants",
+      "kind": "relationship",
+      "steps": [
+        { "from": "active", "to": "ended_by_system", "actor": "user", "reason": "disagreement", "expectError": true },
+        { "from": "repair_pending", "to": "active", "actor": "user", "reason": "repaired", "expectError": false },
+        { "from": "paused_by_user", "to": "active", "actor": "agent", "reason": "resume", "expectError": true }
+      ],
+      "expectProactive": [
+        { "status": "active", "allowed": true },
+        { "status": "paused_by_user", "allowed": false },
+        { "status": "ended_by_user", "allowed": false },
+        { "status": "ended_by_system", "allowed": false }
+      ]
+    },
+    {
+      "id": "GS-018-020-channel-and-cost",
+      "kind": "channel_and_cost",
+      "steps": [
+        { "type": "ingest", "channel": "qq", "externalMessageId": "ext-1" },
+        { "type": "ingest", "channel": "qq", "externalMessageId": "ext-1" },
+        { "type": "deliver", "messageId": "msg-1", "outcome": "unknown" },
+        { "type": "retry", "messageId": "msg-1" },
+        { "type": "deliver", "messageId": "msg-2", "outcome": "sent" },
+        { "type": "deliver", "messageId": "msg-2", "outcome": "sent" }
+      ],
+      "expect": {
+        "uniqueInbound": 1,
+        "msg-1Receipt": "unknown",
+        "msg-1Retries": 0,
+        "msg-2Receipt": "sent",
+        "costUnknownFailClosed": true
+      }
+    },
+    {
+      "id": "GS-021-operation-r2-and-ssrf",
+      "kind": "policy",
+      "expect": {
+        "operationR2PlusDirectDenied": true,
+        "ssrfPrivateDenied": true
+      }
+    },
+    {
+      "id": "GS-022-deletion-retention",
+      "kind": "deletion_retention",
+      "events": [
+        { "type": "source.deleted", "sourceId": "s1", "knowledgeIds": ["k1", "k2"], "evidence": 2, "embeddings": 2 },
+        { "type": "retention.expired", "table": "media_objects", "rows": 3 }
+      ],
+      "expect": {
+        "remainingKnowledge": 0,
+        "remainingEvidence": 0,
+        "remainingEmbeddings": 0,
+        "mediaDeleted": 3
+      }
+    }
+  ]
+}

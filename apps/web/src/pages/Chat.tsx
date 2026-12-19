@@ -48,6 +48,27 @@ interface ActionProposalNotice {
   message?: string;
 }
 
+const EXPRESSION_EMOJI: Record<string, string> = {
+  happy: '😊',
+  smile: '🙂',
+  sad: '😢',
+  thinking: '🤔',
+  surprised: '😮',
+  apologetic: '🙇',
+  calm: '😌',
+  excited: '✨',
+};
+const EXPRESSION_LABEL: Record<string, string> = {
+  happy: '开心',
+  smile: '微笑',
+  sad: '难过',
+  thinking: '思考',
+  surprised: '惊讶',
+  apologetic: '抱歉',
+  calm: '平静',
+  excited: '兴奋',
+};
+
 function newClientMessageId() {
   if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
     return crypto.randomUUID();
@@ -67,6 +88,26 @@ export default function Chat() {
   const [stopping, setStopping] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [proposals, setProposals] = useState<ActionProposalNotice[]>([]);
+  const [expressionEffect, setExpressionEffect] = useState<{ id: string; expression: string } | null>(null);
+  // Phase 6：轮询最近成功的 expression.play 动作结果，在 Web UI 显示伙伴表情/状态。
+  const expressionEffects = useQuery({
+    queryKey: ['expression-effects', agentId],
+    enabled: !!agentId,
+    retry: false,
+    refetchInterval: 8000,
+    queryFn: () =>
+      api.get<{ items: { id: string; outputSummary?: { expression?: string } | null; output_summary?: { expression?: string } | null }[] }>(
+        '/actions/effects/latest?limit=1',
+      ),
+  });
+  const latestEffect = expressionEffects.data?.items?.[expressionEffects.data.items.length - 1];
+  const latestEffectExpr = latestEffect?.outputSummary?.expression ?? latestEffect?.output_summary?.expression ?? '';
+  useEffect(() => {
+    if (!latestEffect?.id || !latestEffectExpr) return;
+    setExpressionEffect({ id: latestEffect.id, expression: latestEffectExpr });
+    const t = window.setTimeout(() => setExpressionEffect(null), 6000);
+    return () => window.clearTimeout(t);
+  }, [latestEffect?.id, latestEffectExpr]);
   const [attached, setAttached] = useState<UploadedMedia[]>([]);
   const [uploading, setUploading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -272,6 +313,15 @@ export default function Chat() {
           <Badge tone="blue">专属单对话</Badge>
         </div>
         <div className="flex gap-3 text-xs">
+          {expressionEffect && (
+            <span
+              aria-live="polite"
+              className="rounded-full border border-indigo-100 bg-indigo-50 px-2.5 py-1 text-indigo-700"
+              title="伙伴表情状态（expression.play）"
+            >
+              {EXPRESSION_EMOJI[expressionEffect.expression] ?? '🙂'} {EXPRESSION_LABEL[expressionEffect.expression] ?? expressionEffect.expression}
+            </span>
+          )}
           <Link to="/partners" className="text-indigo-600 hover:underline">
             人设卡与记忆卡
           </Link>

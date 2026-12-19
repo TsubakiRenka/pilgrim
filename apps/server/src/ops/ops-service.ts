@@ -38,6 +38,56 @@ export async function getStats(tenantId: string) {
   };
 }
 
+/** Phase 6：运维健康摘要（DB 可达、队列积压、失败/死信、近 24h 错误率与用量）。 */
+export async function getHealthSummary(tenantId: string) {
+  const started = Date.now();
+  let dbOk = true;
+  try {
+    await query('SELECT 1');
+  } catch {
+    dbOk = false;
+  }
+  const dbLatencyMs = Date.now() - started;
+  if (!dbOk) {
+    return { dbOk: false, dbLatencyMs, status: 'degraded' as const };
+  }
+  const [stats, failed24h, usage24h, recentErrors] = await Promise.all([
+    getStats(tenantId),
+    query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM jobs
+       WHERE tenant_id=$1 AND status='failed' AND updated_at >= now() - interval '24 hours'`,
+      [tenantId],
+    ),
+    query<{ n: number; cost: number }>(
+      `SELECT count(*)::int AS n, COALESCE(sum(cost),0)::float AS cost FROM usage_records
+       WHERE tenant_id=$1 AND created_at >= now() - interval '24 hours'`,
+      [tenantId],
+    ),
+    query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM outbox
+       WHERE tenant_id=$1 AND status='failed' AND created_at >= now() - interval '24 hours'`,
+      [tenantId],
+    ),
+  ]);
+  const pendingJobs = stats.jobs.pending ?? 0;
+  const pendingOutbox = stats.outbox.pending ?? 0;
+  const failed = failed24h.rows[0]?.n ?? 0;
+  const outboxFailed = recentErrors.rows[0]?.n ?? 0;
+  const status = stats.deadLetters > 0 || failed > 0 ? ('attention' as const) : ('ok' as const);
+  return {
+    dbOk: true,
+    dbLatencyMs,
+    status,
+    stats,
+    failedJobs24h: failed,
+    failedOutbox24h: outboxFailed,
+    pendingJobs,
+    pendingOutbox,
+    usage24h: { requests: usage24h.rows[0]?.n ?? 0, cost: usage24h.rows[0]?.cost ?? 0 },
+    checkedAt: new Date().toISOString(),
+  };
+}
+
 /** FIX-25：统一 limit（1..200，超限夹取）+ cursor 分页。 */
 export async function listJobs(
   tenantId: string,

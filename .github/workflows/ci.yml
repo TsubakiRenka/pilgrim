@@ -1,0 +1,67 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Build (contracts/server/web)
+        run: npm run build
+      - name: Unit tests
+        run: npm test
+      - name: Replay fixtures (FakeClock, no DB/网络)
+        run: npm run replay
+      - name: Plugin syntax checks
+        run: |
+          node --check plugins/sdk/index.js
+          node --check plugins/first-party/qq-onebot/dist/index.js
+          node --check plugins/first-party/qq-onebot/lib.js
+          node --check plugins/first-party/web-expression/dist/index.js
+          node --check plugins/first-party/fake-device/dist/index.js
+      - name: Shell script syntax
+        run: |
+          bash -n scripts/verify.sh
+          bash -n scripts/backup.sh
+          bash -n scripts/restore.sh
+          bash -n scripts/restore-drill.sh
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: build-test
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: companion
+          POSTGRES_PASSWORD: companion_test
+          POSTGRES_DB: companion_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U companion -d companion_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://companion:companion_test@localhost:5432/companion_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - name: Run migrations + isolated integration (Fake Provider，不访问外网)
+        run: npm run test:integration

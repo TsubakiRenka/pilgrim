@@ -31,6 +31,7 @@ import {
   proposeAction,
   getAction,
   listActions,
+  listRecentExpressionEffects,
   confirmAction,
   executeAction,
   authorizeAction,
@@ -156,6 +157,15 @@ export default async function governanceRoutes(app: FastifyInstance): Promise<vo
     const a = req.auth!;
     const q = (req.query ?? {}) as { state?: string };
     return { items: await listActions(a.tenantId, a.userId, q.state) };
+  });
+
+  // Phase 6：Chat 轮询最近成功表情动作（expression.play，仅当前用户）。
+  app.get('/actions/effects/latest', async (req) => {
+    const a = req.auth!;
+    const q = (req.query ?? {}) as { since?: string; limit?: string };
+    return {
+      items: await listRecentExpressionEffects(a.tenantId, a.userId, q.since ?? null, q.limit ? Number(q.limit) : 3),
+    };
   });
 
   app.get('/actions/:id', async (req) => {

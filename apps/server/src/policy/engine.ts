@@ -71,6 +71,38 @@ async function executeVoice(args: Record<string, unknown>, ctx?: ToolExecuteCont
   });
 }
 
+const expressionArgsSchema = z.object({
+  expression: z.enum(['happy', 'smile', 'sad', 'thinking', 'surprised', 'apologetic', 'calm', 'excited']),
+  intensity: z.number().min(0).max(1).optional(),
+  durationMs: z.number().int().min(500).max(30000).optional(),
+});
+
+const deviceControlArgsSchema = z.object({
+  deviceId: z.string().trim().min(1).max(80),
+  action: z.enum(['lock', 'unlock', 'power_on', 'power_off']),
+  durationMs: z.number().int().min(1).max(60000).optional(),
+});
+
+/** 表情/状态输出（本地可逆、无外部副作用）：仅返回可供 Web UI 渲染的表情摘要。 */
+async function executeExpression(args: Record<string, unknown>): Promise<unknown> {
+  const parsed = expressionArgsSchema.parse(args);
+  const intensity = parsed.intensity ?? 0.6;
+  const durationMs = parsed.durationMs ?? 4000;
+  return {
+    outputSummary: {
+      expression: parsed.expression,
+      intensity,
+      durationMs,
+      renderer: 'web-expression',
+    },
+  };
+}
+
+async function executeDeviceControl(): Promise<unknown> {
+  // 策略层对 physical 始终 deny，正常路径不应到达；双保险直接拒绝。
+  throw new Error('device.control 默认禁止，不接入真实设备');
+}
+
 /** 服务端硬编码工具白名单；模型文本不能注册或选择白名单外工具。 */
 export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
   'web.fetch_readonly': {
@@ -117,6 +149,20 @@ export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
     description: '朗读回复文本（communication.voice 的别名）',
     parameters: voiceArgsSchema,
     execute: executeVoice,
+  },
+  'expression.play': {
+    name: 'expression.play',
+    impactLevel: 'local_reversible',
+    description: '在 Web 界面展示伙伴表情/状态（本地可逆，不控制真实设备）',
+    parameters: expressionArgsSchema,
+    execute: executeExpression,
+  },
+  'device.control': {
+    name: 'device.control',
+    impactLevel: 'physical',
+    description: '真实设备控制（高风险，默认禁止；仅保留接口与模拟器契约）',
+    parameters: deviceControlArgsSchema,
+    execute: executeDeviceControl,
   },
 };
 

@@ -19,6 +19,7 @@ import {
 import { computeProactiveWindow } from './proactive-service.js';
 import { query as poolQuery } from '../db/pool.js';
 import { memoryDecaySchedule } from './memory-decay-service.js';
+import { extractExplorationUrl } from '../autonomy/exploration-service.js';
 
 export type DbExecutor = pg.Pool | pg.PoolClient;
 
@@ -26,6 +27,7 @@ export interface SchedulerScanResult {
   dueInterests: number;
   dueGoals: number;
   proactiveCandidates: number;
+  explorationCandidates: number;
   memoryDecayCandidates: number;
   enqueued: number;
 }
@@ -72,6 +74,7 @@ export async function scanSchedulesForTenant(
     dueInterests: 0,
     dueGoals: 0,
     proactiveCandidates: 0,
+    explorationCandidates: 0,
     memoryDecayCandidates: 0,
     enqueued: 0,
   };
@@ -177,6 +180,41 @@ export async function scanSchedulesForTenant(
         payload: { agentId: p.agent_id, userId: p.user_id },
         aggregateId: p.user_id,
         partitionKey: `proactive:${p.user_id}`,
+        availableAt: now,
+      });
+      if (ok) result.enqueued += 1;
+    }
+
+    // Phase 6：自主只读探索候选——仅 owner 开启主动设置且非静默时段，扫描含公开 URL 的 active 目标；
+    // 真正执行前 exploration-service 会再次校验关系/同意/每日预算/Policy，且只走 web.fetch_readonly (R0)。
+    const exploreGoals = await db.query<{
+      id: string;
+      agent_id: string;
+      user_id: string;
+      description: string | null;
+    }>(
+      `SELECT g.id, g.agent_id, g.user_id, g.description
+       FROM goals g
+       JOIN relationship_states r
+         ON r.tenant_id=g.tenant_id AND r.agent_id=g.agent_id AND r.user_id=g.user_id AND r.status='active'
+       WHERE g.tenant_id=$1 AND g.state='active' AND g.deleted_at IS NULL AND g.user_id IS NOT NULL
+         AND g.description ILIKE '%http%'
+       ORDER BY COALESCE(g.next_plan_at, g.due_at, g.updated_at) ASC
+       LIMIT 30`,
+      [tenantId],
+    );
+    result.explorationCandidates = exploreGoals.rows.length;
+    const exploreDateKey = localDateKey(now, settings.quietHours.timezone);
+    for (const g of exploreGoals.rows) {
+      const url = extractExplorationUrl(g.description);
+      if (!url) continue;
+      const ok = await enqueueJob(db, {
+        tenantId,
+        jobType: 'exploration.readonly',
+        idempotencyKey: `exploration.readonly:${g.id}:${exploreDateKey}`,
+        payload: { agentId: g.agent_id, userId: g.user_id, goalId: g.id, url },
+        aggregateId: g.id,
+        partitionKey: `exploration:${g.agent_id}`,
         availableAt: now,
       });
       if (ok) result.enqueued += 1;

@@ -8,6 +8,8 @@ import { runExport, cleanupExpiredExports } from '../privacy/export-service.js';
 import { applyActionFeedback } from '../domain/feedback-service.js';
 import { applyMessageFeedback } from '../domain/message-feedback-service.js';
 import { handleChannelReplyJob, handleChannelDeliverJob } from '../channels/channel-service.js';
+import { evaluateObservationAttention } from '../perception/attention-service.js';
+import { runScheduledReadonlyExploration } from '../autonomy/exploration-service.js';
 import {
   evaluateAttention,
   attentionJobPayloadFromEvent,
@@ -571,6 +573,45 @@ registerJobHandler('world.extract', async (job) => {
   });
 });
 
+// Phase 6：感知注意力评估（规则基线；按 messageId/observationId 幂等）。
+registerJobHandler('attention.observation', async (job) => {
+  const p = (job.payload ?? {}) as Record<string, unknown>;
+  const agentId = typeof p.agentId === 'string' ? p.agentId : '';
+  const targetId =
+    typeof p.messageId === 'string'
+      ? p.messageId
+      : typeof p.observationId === 'string'
+        ? p.observationId
+        : '';
+  if (!agentId || !targetId) throw new NonRetryableError('attention.observation 缺少 agentId/目标 ID');
+  await evaluateObservationAttention(
+    job.tenant_id,
+    agentId,
+    targetId,
+    isUuid(p.correlationId) ? String(p.correlationId) : null,
+  );
+});
+
+// Phase 6：自主只读探索（R0，经 ActionGateway；门禁不满足直接 skipped）。
+registerJobHandler('exploration.readonly', async (job) => {
+  const p = (job.payload ?? {}) as Record<string, unknown>;
+  const agentId = typeof p.agentId === 'string' ? p.agentId : '';
+  const userId = typeof p.userId === 'string' ? p.userId : '';
+  const goalId = typeof p.goalId === 'string' ? p.goalId : '';
+  const url = typeof p.url === 'string' ? p.url : '';
+  if (!agentId || !userId || !goalId || !url) {
+    throw new NonRetryableError('exploration.readonly 缺少 agentId/userId/goalId/url');
+  }
+  await runScheduledReadonlyExploration(
+    job.tenant_id,
+    agentId,
+    userId,
+    goalId,
+    url,
+    isUuid(p.correlationId) ? String(p.correlationId) : null,
+  );
+});
+
 registerEventConsumer(
   'autonomy-attention',
   (type) =>
@@ -614,6 +655,19 @@ registerEventConsumer(
       },
       aggregateId: event.aggregate_id,
       partitionKey: `world:${event.agent_id}`,
+    });
+    // Phase 6：同一消息的观察进入感知注意力评估（幂等，不阻塞消息链路）。
+    await enqueueJob(client, {
+      tenantId: event.tenant_id,
+      jobType: 'attention.observation',
+      idempotencyKey: `attention-observation:${event.aggregate_id}`,
+      payload: {
+        agentId: event.agent_id,
+        userId: event.user_id,
+        messageId: event.aggregate_id,
+      },
+      aggregateId: event.aggregate_id,
+      partitionKey: `attention-observation:${event.agent_id}`,
     });
   },
 );

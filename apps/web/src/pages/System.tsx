@@ -307,6 +307,98 @@ interface DeadLetterItem {
   requeuedAt?: string | null;
 }
 
+function OpsHardeningPanel() {
+  const [msg, setMsg] = useState<unknown>(null);
+  const [runResult, setRunResult] = useState<Record<string, unknown> | null>(null);
+  const [busy, setBusy] = useState(false);
+  const health = useQuery({
+    queryKey: ['ops-health'],
+    queryFn: () => api.get<Record<string, unknown>>('/ops/health'),
+    refetchInterval: 30_000,
+  });
+  const retention = useQuery({
+    queryKey: ['ops-retention'],
+    queryFn: () =>
+      api.get<{
+        rules: { id: string; label: string; days: number; defaultDays: number }[];
+        runs: { id: string; totalDeleted?: number; total_deleted?: number; createdAt?: string; created_at?: string }[];
+      }>('/ops/retention'),
+  });
+  const reconcile = useQuery({
+    queryKey: ['ops-deletion-reconcile'],
+    queryFn: () => api.get<{ residualCount: number; findings: { id: string; count: number }[] }>('/ops/deletion-reconcile'),
+  });
+
+  const runRetention = async (dryRun: boolean) => {
+    if (!dryRun && !window.confirm('确认执行真实到期删除？该操作不可逆，请先在隔离库演练并确认保留期规则。')) return;
+    setBusy(true);
+    setMsg(null);
+    try {
+      const res = await api.post<Record<string, unknown>>('/ops/retention/run', { dryRun });
+      setRunResult(res);
+    } catch (e) {
+      setMsg(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="text-base font-semibold text-slate-800">健康摘要与保留期</div>
+          <p className="mt-1 text-xs text-slate-400">DB 连通性、24h 失败任务/用量；保留期支持先 dry-run 演练再执行，执行会写回执与审计。</p>
+        </div>
+        {health.data && (
+          <Badge tone={health.data.status === 'ok' ? 'green' : 'red'}>
+            {String(health.data.status ?? 'unknown')} · {String(health.data.dbLatencyMs ?? 0)}ms
+          </Badge>
+        )}
+      </div>
+      <ErrorText error={msg} />
+      {health.data && (
+        <div className="grid gap-2 text-xs sm:grid-cols-3">
+          <div className="rounded-lg bg-slate-50 p-2">待处理 Job：{String(health.data.pendingJobs ?? 0)}</div>
+          <div className="rounded-lg bg-slate-50 p-2">24h 失败任务：{String(health.data.failedJobs24h ?? 0)}</div>
+          <div className="rounded-lg bg-slate-50 p-2">
+            24h 用量：{String((health.data.usage24h as { requests?: number } | undefined)?.requests ?? 0)} 次 / ¥
+            {Number((health.data.usage24h as { cost?: number } | undefined)?.cost ?? 0).toFixed(4)}
+          </div>
+        </div>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Button variant="secondary" loading={busy} onClick={() => void runRetention(true)}>
+          保留期演练（dry-run）
+        </Button>
+        <Button variant="danger" loading={busy} onClick={() => void runRetention(false)}>
+          执行到期清理
+        </Button>
+      </div>
+      {retention.data?.rules?.length ? (
+        <div className="flex flex-wrap gap-1.5 text-xs text-slate-500">
+          {retention.data.rules.map((r) => (
+            <span key={r.id} className="rounded bg-slate-100 px-2 py-0.5">
+              {r.label} {r.days} 天
+            </span>
+          ))}
+        </div>
+      ) : null}
+      {runResult && (
+        <pre className="max-h-48 overflow-auto rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
+          {JSON.stringify(runResult, null, 2)}
+        </pre>
+      )}
+      <div className="text-xs text-slate-500">
+        删除对账残留：{reconcile.isLoading ? '检查中…' : String(reconcile.data?.residualCount ?? 0)}
+        {reconcile.data?.findings?.filter((f) => f.count > 0).map((f) => (
+          <span key={f.id} className="ml-2 text-rose-600">{f.id}={f.count}</span>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
 export function Ops() {
   const qc = useQueryClient();
   const [error, setError] = useState<unknown>(null);
@@ -352,6 +444,7 @@ export function Ops() {
     <div className="space-y-5">
       <PageHeader title="运维与用量" description="后台任务、死信队列与模型 Token 用量。" />
       <ErrorText error={error} />
+      <OpsHardeningPanel />
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {stats.isLoading ? (
@@ -463,7 +556,7 @@ export function Ops() {
 
 /* ================= M6：主动行为 / 默认预算设置 ================= */
 
-function ProactiveSettingsCard() {
+export function ProactiveSettingsCard() {
   const qc = useQueryClient();
   const q = useQuery({
     queryKey: ['settings-proactive'],

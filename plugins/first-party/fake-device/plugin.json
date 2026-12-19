@@ -1,0 +1,31 @@
+{
+  "manifestVersion": 1,
+  "id": "fake-device",
+  "name": "虚拟设备模拟器（第一方参考）",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "kind": "tool",
+  "description": "device.status/device.control 的离线模拟器契约参考；不连接任何真实门锁/电源/车辆，device.control 仍由策略层默认拒绝。",
+  "entry": { "type": "process", "command": "node", "args": ["dist/index.js"] },
+  "requires": { "capabilities": [] },
+  "permissions": {
+    "capabilities": [],
+    "network": false,
+    "storage": "plugin",
+    "maxConcurrentCalls": 1,
+    "maxExecutionMs": 5000
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "simulatedDevices": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": ["sim-light-1", "sim-lock-1"]
+      }
+    },
+    "additionalProperties": false
+  },
+  "provides": { "actions": ["device.status", "device.control"] },
+  "limits": { "timeoutMs": 5000 }
+}

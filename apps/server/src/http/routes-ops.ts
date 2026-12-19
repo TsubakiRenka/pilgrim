@@ -9,7 +9,13 @@ import {
   listDeadLetters,
   requeueDeadLetter,
   getUsage,
+  getHealthSummary,
 } from '../ops/ops-service.js';
+import {
+  getRetentionOverview,
+  runRetention,
+  reconcileDeletionResiduals,
+} from '../ops/retention-service.js';
 import {
   requestExport,
   listExports,
@@ -31,6 +37,42 @@ export default async function opsRoutes(app: FastifyInstance): Promise<void> {
   app.get('/ops/stats', async (req) => {
     requireOwner(req);
     return getStats(req.auth!.tenantId);
+  });
+
+  // Phase 6：运维健康面板（DB/队列/失败/24h 用量）。
+  app.get('/ops/health', async (req) => {
+    requireOwner(req);
+    return getHealthSummary(req.auth!.tenantId);
+  });
+
+  // Phase 6：保留期规则与执行回执；默认 dry-run 演练，显式 dryRun=false 才删除。
+  app.get('/ops/retention', async (req) => {
+    requireOwner(req);
+    return getRetentionOverview(req.auth!.tenantId);
+  });
+
+  app.post('/ops/retention/run', async (req) => {
+    requireOwner(req);
+    const a = req.auth!;
+    const body = (req.body ?? {}) as { dryRun?: unknown; ruleIds?: unknown };
+    const dryRun = body.dryRun !== false;
+    const ruleIds = Array.isArray(body.ruleIds)
+      ? body.ruleIds.filter((x): x is string => typeof x === 'string').slice(0, 50)
+      : undefined;
+    const rules = ruleIds?.length ? ruleIds.map((id) => ({ id })) : undefined;
+    // 校验未知规则由 runRetention 抛出 VALIDATION_ERROR。
+    return runRetention(a.tenantId, {
+      dryRun,
+      rules: rules && rules.length ? rules : undefined,
+      actorId: a.userId,
+      correlationId: req.correlationId ?? null,
+    });
+  });
+
+  // Phase 6：删除对账（知识/来源/媒体残留，只读检查）。
+  app.get('/ops/deletion-reconcile', async (req) => {
+    requireOwner(req);
+    return reconcileDeletionResiduals(req.auth!.tenantId);
   });
 
   app.get('/ops/jobs', async (req) => {

@@ -1,0 +1,40 @@
+# HTTPS 反向代理示例（PWA Service Worker / 麦克风录音 / 安全 Cookie 需要 HTTPS）
+# 使用真实证书（Let's Encrypt/云厂商证书）时替换域名与邮箱；内网/测试可用 tls internal（Caddy 本地 CA，需要客户端信任）。
+# 说明：Caddy 会自动管理证书与 80→443 跳转；请勿把 /internal 暴露到公网（本文件默认不代理 /internal）。
+
+{
+	email admin@example.com
+}
+
+companion.example.com {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		X-Frame-Options "DENY"
+	}
+	# 安全要求：内部插件宿主端点不可由公网访问
+	@internal path /internal/*
+	respond @internal 404
+
+	@api path /api/*
+	handle @api {
+		reverse_proxy api:3000
+	}
+	@health path /healthz
+	handle @health {
+		reverse_proxy api:3000
+	}
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+}
+
+# 本地/隔离 HTTPS 测试示例（Caddy 自签内部 CA；仅测试环境）：
+# companion.localhost {
+# 	tls internal
+# 	reverse_proxy api:3000
+# }

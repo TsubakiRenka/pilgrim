@@ -358,8 +358,10 @@ export async function runWorldExtractJob(payload: Record<string, unknown>): Prom
     .filter((s) => /(我(喜欢|爱|住|在|是|叫|有|想|讨厌|习惯|希望|正在|最近)|我的[^，。]{1,20})/.test(s))
     .slice(0, 3);
   let inserted = 0;
+  let proposalIds = 0;
   for (const statement of candidates) {
     const dedupeKey = sha256(`${agentId}:${statement}`);
+    const entryId = newId();
     const res = await withTransaction((client) =>
       client.query(
         `INSERT INTO world_entries(
@@ -368,7 +370,7 @@ export async function runWorldExtractJob(payload: Record<string, unknown>): Prom
          ON CONFLICT (tenant_id, agent_id, dedupe_key) DO NOTHING
          RETURNING id`,
         [
-          newId(),
+          entryId,
           tenantId,
           agentId,
           userId,
@@ -380,7 +382,39 @@ export async function runWorldExtractJob(payload: Record<string, unknown>): Prom
         ],
       ),
     );
-    if (res.rowCount && res.rowCount > 0) inserted += 1;
+    if (res.rowCount && res.rowCount > 0) {
+      inserted += 1;
+      // Phase 6：候选世界状态进入既有 ReflectionProposal 审批流（world_state），绝不静默写入。
+      if (userId) {
+        try {
+          await createProposal(
+            tenantId,
+            agentId,
+            userId,
+            {
+              targetType: 'world_state',
+              operation: 'add',
+              proposedPatch: {
+                statement,
+                confidence: 0.4,
+                sourceRefs: [`message:${messageId}`],
+                status: 'candidate',
+              },
+              evidenceRefs: [`message:${messageId}`],
+              confidence: 0.4,
+              rationale: '从用户消息抽取的世界状态候选（需审批，不自动覆盖）',
+              idempotencyKey: `world-proposal:${entryId}`,
+              actorType: 'agent_runtime',
+              actorId: 'world.extract',
+            },
+            undefined,
+          );
+          proposalIds += 1;
+        } catch {
+          /* 提案创建失败不影响候选条目留存，后续可重试 */
+        }
+      }
+    }
   }
   if (inserted > 0) {
     await writeAudit(getPool(), {
@@ -391,10 +425,10 @@ export async function runWorldExtractJob(payload: Record<string, unknown>): Prom
       targetType: 'message',
       targetId: messageId,
       outcome: 'success',
-      metadata: { inserted, status: 'candidate' },
+      metadata: { inserted, proposals: proposalIds, status: 'candidate' },
     }).catch(() => undefined);
   }
-  return { inserted, status: 'candidate' };
+  return { inserted, proposals: proposalIds, status: 'candidate' };
 }
 
 /**

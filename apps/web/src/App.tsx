@@ -17,6 +17,8 @@ import { Privacy, Audit, Ops, Settings } from './pages/System';
 import Plugins from './pages/Plugins';
 import KnowledgeBase from './pages/KnowledgeBase';
 import Channels from './pages/Channels';
+import Growth from './pages/Growth';
+import SystemHub from './pages/SystemHub';
 
 function Shell({ children }: { children: React.ReactNode }) {
   return (
@@ -142,6 +144,30 @@ export default function App() {
           element={
             <Shell>
               <Settings />
+            </Shell>
+          }
+        />
+        <Route
+          path="/capabilities"
+          element={
+            <Shell>
+              <Settings />
+            </Shell>
+          }
+        />
+        <Route
+          path="/growth"
+          element={
+            <Shell>
+              <Growth />
+            </Shell>
+          }
+        />
+        <Route
+          path="/system"
+          element={
+            <Shell>
+              <SystemHub />
             </Shell>
           }
         />

@@ -1,0 +1,19 @@
+{
+  "name": "陪伴型 AI",
+  "short_name": "陪伴AI",
+  "description": "本地优先的陪伴型 AI 工作台：对话、记忆、成长、知识与隐私控制。",
+  "start_url": "/chat",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#4f46e5",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

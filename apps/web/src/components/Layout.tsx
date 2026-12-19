@@ -7,42 +7,50 @@ import { api } from '../api/client';
 import { activatePartnerAndRefresh } from '../partners/partner-actions';
 import { cn } from './ui';
 
+// Phase 6 / D-19 导航 IA：对话 → 成长 → 能力与插件 → 治理 → 数据与系统；旧路由保留兼容。
 const NAV: { group: string; items: { to: string; label: string; icon: string }[] }[] = [
   {
-    group: '陪伴',
+    group: '对话',
     items: [
+      { to: '/chat', label: '对话', icon: '💬' },
       { to: '/partners', label: '伙伴与人设卡', icon: '🎭' },
-      { to: '/chat', label: '聊天', icon: '💬' },
     ],
   },
   {
-    group: '认知',
+    group: '记忆与成长',
     items: [
+      { to: '/growth', label: '成长总览', icon: '🌱' },
       { to: '/companion', label: '伙伴身份', icon: '🪪' },
       { to: '/memories', label: '记忆', icon: '🧠' },
       { to: '/goals', label: '目标', icon: '🎯' },
       { to: '/interests', label: '兴趣', icon: '✨' },
       { to: '/relationship', label: '关系', icon: '🤝' },
+      { to: '/proposals', label: '提案审批', icon: '📝' },
+    ],
+  },
+  {
+    group: '能力与插件',
+    items: [
+      { to: '/capabilities', label: '模型与能力', icon: '🧩' },
+      { to: '/knowledge', label: '知识与来源', icon: '📚' },
+      { to: '/plugins', label: '插件管理', icon: '🔌' },
+      { to: '/channels', label: '渠道与消息', icon: '📨' },
     ],
   },
   {
     group: '治理',
     items: [
-      { to: '/proposals', label: '提案审批', icon: '📝' },
       { to: '/consents', label: '授权同意', icon: '🔐' },
       { to: '/actions', label: '行动网关', icon: '⚙️' },
     ],
   },
   {
-    group: '系统',
+    group: '数据与系统',
     items: [
       { to: '/privacy', label: '隐私与数据', icon: '🗑️' },
+      { to: '/system', label: '系统与账户', icon: '🛠️' },
       { to: '/audit', label: '审计日志', icon: '📜' },
       { to: '/ops', label: '运维与用量', icon: '📊' },
-      { to: '/settings', label: '模型与能力', icon: '🧩' },
-      { to: '/knowledge', label: '知识与来源', icon: '📚' },
-      { to: '/plugins', label: '插件管理', icon: '🔌' },
-      { to: '/channels', label: '渠道与消息', icon: '📨' },
     ],
   },
 ];
@@ -208,7 +216,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
             </div>
           )}
         </div>
-        <nav className="flex-1 overflow-x-auto px-2 pb-2 md:overflow-y-auto">
+        <nav aria-label="主导航" className="flex-1 overflow-x-auto px-2 pb-2 md:overflow-y-auto">
           {NAV.map((section) => (
             <div key={section.group} className="mb-2">
               <div className="hidden px-3 py-1 text-xs font-medium text-slate-400 md:block">
