@@ -133,6 +133,7 @@ export const timelineKinds = [
   'behavior',
   'action',
   'proactive',
+  'contact_control',
   'relationship',
   'motivation',
 ] as const;

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { proactiveContextSchema } from './proactive.js';
 
 export const createConversationSchema = z.object({
   title: z.string().trim().min(1).max(120).optional(),
@@ -52,6 +53,7 @@ export const messageDTO = z.object({
   meta: z.record(z.string(), z.unknown()).default({}),
   citations: z.array(citationDTO).default([]),
   citationInvalidated: z.boolean().optional(),
+  proactiveContext: proactiveContextSchema.nullable().optional(),
   createdAt: z.string(),
 });
 export const assistantDonePayloadSchema = z.object({

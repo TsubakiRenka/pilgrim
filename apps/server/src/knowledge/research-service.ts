@@ -3,6 +3,7 @@ import { getPool, query, withTransaction } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';
 import { writeAudit } from '../lib/audit.js';
+import { appendEvent } from '../events/outbox.js';
 import { camelRow, camelRows } from '../lib/mapper.js';
 import { enqueueJob, type DbExecutor } from '../jobs/queue.js';
 import { completeChat } from '../capabilities/gateway.js';
@@ -1205,6 +1206,26 @@ async function executeResearchRun(
       modelCallsUsed: row.model_calls_used,
       citationCount: finalOutcome.citations.length,
     }, correlationId);
+    // M14：仅 answered / conflicted 终态在同一事务写研究完成领域事件；payload 不含问题/结论/证据正文。
+    if (finalOutcome.state === 'answered' || finalOutcome.state === 'conflicted') {
+      const updatedRow = updated.rows[0]!;
+      await appendEvent(client, {
+        tenantId,
+        agentId: row.agent_id,
+        userId: row.user_id,
+        correlationId,
+        eventType: 'research.question_completed',
+        aggregateType: 'research_question',
+        aggregateId: row.id,
+        aggregateVersion: updatedRow.version,
+        idempotencyKey: `research:question-completed:${row.id}:v${updatedRow.version}:${finalOutcome.state}`,
+        payload: {
+          questionId: row.id,
+          state: finalOutcome.state,
+          version: updatedRow.version,
+        },
+      });
+    }
     return { question: researchQuestionDto(updated.rows[0]!), runId, steps: steps.length };
   });
 }

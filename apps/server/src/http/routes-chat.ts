@@ -339,6 +339,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       send('done', {
         duplicate: true,
         assistantMessageId: existingReply.id,
+        proactiveContext: null,
         citations: invalidated ? [] : (map.get(String(existingReply.id)) ?? []),
         ...(invalidated ? { citationInvalidated: true } : {}),
         cancelled: false,
@@ -530,6 +531,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       duplicate: savedDuplicate,
       cancelled: false,
       assistantMessageId,
+      proactiveContext: null,
       citations: assistantCitations,
       provider: currentMeta.connectionKey,
       model,

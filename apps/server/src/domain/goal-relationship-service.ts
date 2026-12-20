@@ -5,6 +5,8 @@ import { camelRows, camelRow } from '../lib/mapper.js';
 import { AppError } from '../lib/errors.js';
 import { appendEvent } from '../events/outbox.js';
 import { writeAudit } from '../lib/audit.js';
+import { assertRelationshipTransition, type RelationshipStatus } from '../autonomy/relationship-guards.js';
+import { cleanupProactiveQueueForRelationshipInTx } from './contact-control-service.js';
 
 export const GOAL_COLUMNS = `id, tenant_id, agent_id, user_id, origin, state, title, description,
   success_criteria, constraints, priority, resource_budget, evidence_refs,
@@ -435,6 +437,8 @@ export interface RelationshipTransitionParams {
   expectedVersion: number;
   correlationId?: string;
   actorType?: 'user' | 'agent_runtime' | 'system';
+  /** M14：guard 用原因（如 no_reply/disagreement/ordinary_conflict）。 */
+  reason?: string;
 }
 
 export async function transitionRelationshipInTx(
@@ -456,6 +460,14 @@ export async function transitionRelationshipInTx(
   if (!(REL_TRANSITIONS[fromStatus] ?? []).includes(p.toState)) {
     throw AppError.validation(`关系不能从 ${fromStatus} 迁移到 ${p.toState}`);
   }
+  const guardActor = p.actorType === 'agent_runtime' ? 'agent' : p.actorType === 'system' ? 'system' : 'user';
+  const deniedReason = assertRelationshipTransition(
+    fromStatus as RelationshipStatus,
+    p.toState as RelationshipStatus,
+    guardActor,
+    p.reason,
+  );
+  if (deniedReason) throw AppError.validation(deniedReason);
   const res = await client.query(
     `UPDATE relationship_states SET status=$4, version=version+1,
             last_interaction_at=now(), updated_at=now()
@@ -465,6 +477,22 @@ export async function transitionRelationshipInTx(
   );
   if ((res.rowCount ?? 0) === 0) {
     throw AppError.conflict('VERSION_CONFLICT', '关系状态版本冲突');
+  }
+  // M14：暂停/结束/归档时在同一事务内清理 pending 主动 job 与 pending/deferred contact 候选。
+  if (
+    p.toState === 'paused_by_user' ||
+    p.toState === 'paused' ||
+    p.toState === 'ended_by_user' ||
+    p.toState === 'ended_by_system' ||
+    p.toState === 'archived'
+  ) {
+    await cleanupProactiveQueueForRelationshipInTx(client, {
+      tenantId: p.tenantId,
+      agentId: p.agentId,
+      userId: p.userId,
+      toState: p.toState,
+      correlationId: p.correlationId ?? null,
+    });
   }
   await appendEvent(client, {
     tenantId: p.tenantId,

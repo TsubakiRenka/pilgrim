@@ -256,6 +256,7 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         preferenceProfiles: number;
         preferenceVersions: number;
         memoryCorrections: number;
+        contactControls: number;
         internalStates: number;
         motivationCandidates: number;
         behaviorCandidates: number;
@@ -288,6 +289,7 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         preferenceProfiles: 0,
         preferenceVersions: 0,
         memoryCorrections: 0,
+        contactControls: 0,
         internalStates: 0,
         motivationCandidates: 0,
         behaviorCandidates: 0,
@@ -466,6 +468,9 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
           counts.memoryCorrections += Number(prefCnt.rows[0]?.c ?? 0);
           await client.query(`DELETE FROM preference_profiles WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
           await client.query(`DELETE FROM memory_corrections WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
+          // M14：伙伴删除同步清理该伙伴下的联系控制行并计数。
+          const ccAgentDel = await client.query(`DELETE FROM contact_controls WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
+          counts.contactControls += ccAgentDel.rowCount ?? 0;
           await client.query(`DELETE FROM external_conversation_refs WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
           await client.query(
             `DELETE FROM channel_delivery_receipts WHERE tenant_id=$1 AND message_id IN (
@@ -1329,6 +1334,9 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         await client.query(`DELETE FROM message_feedback WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
         await client.query(`DELETE FROM preference_profiles WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
         await client.query(`DELETE FROM memory_corrections WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+        // M14：账户级删除清理本人全部联系控制行并计数。
+        const ccUserDel = await client.query(`DELETE FROM contact_controls WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+        counts.contactControls += ccUserDel.rowCount ?? 0;
         const internalStateDelete = await client.query(
           `DELETE FROM internal_states WHERE tenant_id=$1 AND user_id=$2`,
           [tenantId, userId],
@@ -1507,6 +1515,11 @@ export async function verifyNoRemaining(
         `SELECT count(*)::int AS n FROM message_feedback WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
         [tenantId, targetAgentIds],
       );
+      // M14：联系控制在目标伙伴范围零残留。
+      await count(
+        `SELECT count(*)::int AS n FROM contact_controls WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
     }
   } else if (bulk && CATEGORIES.every((category) => types.includes(category))) {
     await count(
@@ -1565,6 +1578,11 @@ export async function verifyNoRemaining(
       `SELECT count(*)::int AS n FROM reflection_proposals
        WHERE tenant_id=$1 AND user_id=$2 AND target_type IN ('preference','memory')
          AND state IN ('proposed','validating')`,
+      [tenantId, userId],
+    );
+    // M14：账户级删除后联系控制零残留。
+    await count(
+      `SELECT count(*)::int AS n FROM contact_controls WHERE tenant_id=$1 AND user_id=$2`,
       [tenantId, userId],
     );
   }

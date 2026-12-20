@@ -31,11 +31,20 @@ interface CitationItem {
   statement: string;
   sourceUrl: string | null;
 }
+interface ProactiveContext {
+  version: number;
+  whyNow: string;
+  source: { type: string; id: string | null; label: string };
+  topicKey: string;
+  topicLabel: string;
+  shareKind?: string;
+}
 interface Message {
   id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
   meta?: Record<string, unknown>;
+  proactiveContext?: ProactiveContext | null;
   citations?: CitationItem[];
   citationInvalidated?: boolean;
   createdAt?: string;
@@ -361,6 +370,7 @@ export default function Chat() {
                 attachments={Array.isArray(m.meta?.attachments) ? (m.meta!.attachments as MessageAttachment[]) : []}
                 hasObservation={Array.isArray(m.meta?.observationRefs) && (m.meta!.observationRefs as unknown[]).length > 0}
                 proactive={m.meta?.proactive === true}
+                proactiveContext={m.proactiveContext ?? null}
                 citations={m.role === 'assistant' ? (m.citations ?? []) : []}
                 citationInvalidated={
                   m.role === 'assistant' &&
@@ -485,6 +495,7 @@ function MessageBubble({
   content,
   streaming,
   proactive,
+  proactiveContext,
   attachments,
   hasObservation,
   citations,
@@ -496,6 +507,7 @@ function MessageBubble({
   content: string;
   streaming?: boolean;
   proactive?: boolean;
+  proactiveContext?: ProactiveContext | null;
   attachments?: MessageAttachment[];
   hasObservation?: boolean;
   citations?: CitationItem[];
@@ -507,6 +519,9 @@ function MessageBubble({
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [ttsError, setTtsError] = useState<string | null>(null);
   const [feedbackBusy, setFeedbackBusy] = useState(false);
+  const [contactBusy, setContactBusy] = useState<null | 'pause_all' | 'reduce_topic'>(null);
+  const [contactDone, setContactDone] = useState<string | null>(null);
+  const [contactError, setContactError] = useState<string | null>(null);
   const [feedbackDone, setFeedbackDone] = useState<string | null>(null);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const qc = useQueryClient();
@@ -616,6 +631,39 @@ function MessageBubble({
       setFeedbackError(err instanceof Error ? err.message : '反馈提交失败');
     } finally {
       setFeedbackBusy(false);
+    }
+  };
+
+  const submitContactControl = async (kind: 'pause_all' | 'reduce_topic') => {
+    if (!id || contactBusy) return;
+    setContactError(null);
+    setContactDone(null);
+    setContactBusy(kind);
+    try {
+      const body: Record<string, unknown> = {
+        kind,
+        sourceMessageId: id,
+        clientRequestId: newClientMessageId(),
+      };
+      if (kind === 'reduce_topic') {
+        if (!proactiveContext?.topicKey) {
+          setContactError('这条主动消息缺少可识别的话题类别');
+          return;
+        }
+        body.topicKey = proactiveContext.topicKey;
+      }
+      await api.post('/contact-controls', body);
+      setContactDone(
+        kind === 'pause_all'
+          ? '已暂停主动提醒，可在「成长 → 主动表达与联系节奏」恢复'
+          : `已减少「${proactiveContext?.topicLabel ?? '此类'}」提醒，可在「成长 → 主动表达与联系节奏」恢复`,
+      );
+      qc.invalidateQueries({ queryKey: ['growth-timeline'] });
+      qc.invalidateQueries({ queryKey: ['contact-controls'] });
+    } catch (err) {
+      setContactError(err instanceof Error ? err.message : '联系控制提交失败');
+    } finally {
+      setContactBusy(null);
     }
   };
 
@@ -773,6 +821,55 @@ function MessageBubble({
         {!isUser && role === 'assistant' && citationInvalidated && !streaming && (
           <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800">
             参考来源已失效，原引用不再展示，请重新核验相关内容。
+          </div>
+        )}
+        {proactive && !isUser && !streaming && (
+          <div className="mt-2 rounded-lg border border-violet-200 bg-white/70 px-2.5 py-1.5 text-xs text-slate-700">
+            <details>
+              <summary className="cursor-pointer font-medium text-violet-700">为什么现在</summary>
+              <div className="mt-1 space-y-0.5">
+                <div>{proactiveContext?.whyNow ?? '基于当前关系与节奏的主动关心。'}</div>
+                {proactiveContext && (
+                  <div className="text-slate-500">
+                    来源：{proactiveContext.source.label} · 类别：{proactiveContext.topicLabel}
+                  </div>
+                )}
+              </div>
+            </details>
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={contactBusy !== null}
+                onClick={() => void submitContactControl('pause_all')}
+                className="rounded border border-violet-300 px-1.5 py-0.5 text-violet-700 hover:bg-violet-50 disabled:opacity-50"
+              >
+                {contactBusy === 'pause_all' ? '暂停中…' : '暂停主动提醒'}
+              </button>
+              {proactiveContext?.topicKey && (
+                <button
+                  type="button"
+                  disabled={contactBusy !== null}
+                  onClick={() => void submitContactControl('reduce_topic')}
+                  className="rounded border border-violet-300 px-1.5 py-0.5 text-violet-700 hover:bg-violet-50 disabled:opacity-50"
+                >
+                  {contactBusy === 'reduce_topic' ? '提交中…' : '减少这类提醒'}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={feedbackBusy || contactBusy !== null}
+                onClick={() => {
+                  setCorrectionTarget('memory');
+                  setPanel(panel === 'correction' ? null : 'correction');
+                  setFeedbackError(null);
+                }}
+                className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
+              >
+                纠正记忆
+              </button>
+            </div>
+            {contactDone && <div className="mt-1 text-emerald-700">{contactDone}</div>}
+            {contactError && <div className="mt-1 text-rose-600">{contactError}</div>}
           </div>
         )}
         {!isUser && role === 'assistant' && !citationInvalidated && citations && citations.length > 0 && !streaming && (

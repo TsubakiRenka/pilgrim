@@ -7,6 +7,7 @@ import { appendEvent } from '../events/outbox.js';
 import { appendObservationCreatedEvent } from '../events/observation-events.js';
 import { pageParams, slicePage } from '../lib/pagination.js';
 import { loadMessageCitations, writeMessageCitationsInTx } from '../knowledge/research-service.js';
+import { deriveProactiveContextFromMeta } from './contact-rules.js';
 
 const CONV_COLUMNS = 'id, tenant_id, agent_id, user_id, title, created_at, updated_at';
 const MSG_COLUMNS = 'id, tenant_id, conversation_id, role, content, meta, client_message_id, created_at';
@@ -164,6 +165,7 @@ export async function listMessages(
     const invalidated = m.role === 'assistant' && !!meta.citationInvalidatedAt;
     return {
       ...m,
+      proactiveContext: deriveProactiveContextFromMeta(meta),
       citations: m.role === 'assistant' && !invalidated ? (citationMap.get(String(m.id)) ?? []) : [],
       ...(invalidated ? { citationInvalidated: true } : {}),
     };

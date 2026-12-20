@@ -73,6 +73,7 @@ const KIND_LABEL: Record<string, string> = {
   proactive: '主动表达',
   relationship: '关系',
   motivation: '动机',
+  contact_control: '联系控制',
 };
 
 const PHASE_LABEL: Record<string, string> = {
@@ -324,6 +325,82 @@ function PreferencesPanel() {
   );
 }
 
+interface ContactControl {
+  id: string;
+  kind: 'pause_all' | 'reduce_topic';
+  topicKey: string | null;
+  topicLabel: string | null;
+  state: 'active' | 'resumed';
+  sourceMessageId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  resumedAt: string | null;
+}
+
+function ContactControlsCard() {
+  const qc = useQueryClient();
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const query = useQuery({
+    queryKey: ['contact-controls', 'active'],
+    queryFn: () => api.get<{ items: ContactControl[]; nextCursor?: string | null }>('/contact-controls?state=active&limit=50'),
+  });
+
+  const resume = async (control: ContactControl) => {
+    if (busyId) return;
+    setBusyId(control.id);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.post(`/contact-controls/${control.id}/resume`, {
+        clientRequestId: `ui-contact-resume-${control.id}-${Date.now()}`,
+      });
+      setNotice('已恢复，之后可按正常节奏接收主动消息；不会补发暂停期间的内容。');
+      await qc.invalidateQueries({ queryKey: ['contact-controls'] });
+      await qc.invalidateQueries({ queryKey: ['growth-timeline'] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '恢复失败');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <Card className="space-y-3">
+      <div>
+        <div className="text-base font-semibold text-slate-800">主动表达与联系节奏</div>
+        <p className="mt-1 text-xs text-slate-600">
+          暂停只影响主动消息，普通聊天正常。恢复后不会补发暂停期间的内容，也不会创建新的主动消息。
+        </p>
+      </div>
+      {notice && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{notice}</div>}
+      {error && <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</div>}
+      {query.isLoading ? (
+        <Spinner />
+      ) : query.data?.items?.length ? (
+        <ul className="divide-y divide-slate-100 text-sm">
+          {query.data.items.map((c) => (
+            <li key={c.id} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
+              <div className="min-w-0">
+                <div className="font-medium text-slate-800">
+                  {c.kind === 'pause_all' ? '暂停全部主动提醒' : `减少类别：${c.topicLabel ?? c.topicKey ?? '未知类别'}`}
+                </div>
+                <div className="mt-0.5 text-xs text-slate-500">设置时间：{formatDate(c.createdAt)}</div>
+              </div>
+              <Button variant="secondary" loading={busyId === c.id} disabled={busyId !== null} onClick={() => void resume(c)}>
+                恢复
+              </Button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <Empty text="当前没有生效中的联系控制；可在那条主动消息下方选择暂停或减少这类提醒" />
+      )}
+    </Card>
+  );
+}
+
 export default function Growth() {
   const { me } = useAuth();
   const isOwner = me?.user.role === 'owner';
@@ -386,6 +463,7 @@ export default function Growth() {
           </div>
 
           {isOwner && <ProactiveSettingsCard />}
+          {isOwner && <ContactControlsCard />}
 
           <Card className="space-y-3">
             <div>

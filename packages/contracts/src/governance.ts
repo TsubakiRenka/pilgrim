@@ -106,6 +106,7 @@ export const exportTypes = [
   'research',
   'feedback',
   'preferences',
+  'contact_controls',
 ] as const;
 export type ExportType = (typeof exportTypes)[number];
 
