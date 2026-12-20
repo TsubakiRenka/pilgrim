@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import {
   createMediaSessionSchema,
   mediaSessionActionSchema,
+  mediaSessionTtsRequestSchema,
   uploadChunkQuerySchema,
 } from '@pilgrim/contracts';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
@@ -15,6 +16,7 @@ import {
   submitMediaSessionTurn,
   uploadMediaSessionChunk,
 } from '../media/media-session-service.js';
+import { synthesizeMediaSessionTurnSpeech } from '../media/media-session-tts-service.js';
 
 export default async function mediaSessionRoutes(app: FastifyInstance): Promise<void> {
   app.addHook('preHandler', requireAuth);
@@ -79,5 +81,21 @@ export default async function mediaSessionRoutes(app: FastifyInstance): Promise<
     return submitMediaSessionTurn(auth.tenantId, auth.agentId, auth.userId, id, {
       correlationId: req.correlationId ?? null,
     });
+  });
+
+  app.post('/media/sessions/:id/turns/:turnId/tts', async (req) => {
+    const auth = req.auth!;
+    if (!auth.agentId) throw new AppError('PARTNER_REQUIRED', '请先创建并选择一个伙伴');
+    const { id, turnId } = req.params as { id: string; turnId: string };
+    const body = parse(mediaSessionTtsRequestSchema, req.body ?? {});
+    return synthesizeMediaSessionTurnSpeech(
+      auth.tenantId,
+      auth.agentId,
+      auth.userId,
+      id,
+      turnId,
+      { epoch: body.epoch },
+      { correlationId: req.correlationId ?? null },
+    );
   });
 }

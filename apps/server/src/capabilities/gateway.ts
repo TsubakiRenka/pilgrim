@@ -523,8 +523,17 @@ async function invokeAdapter(
     if (capabilityKey === 'audio.synthesize') {
       const text = String(input.text ?? '');
       // 生成合法的短 WAV（固定低频提示音），使媒体 magic-byte 校验与播放链路真实可用。
+      const cfg = (conn.config && typeof conn.config === 'object' ? conn.config : {}) as Record<string, unknown>;
+      const configuredDelay = Number(cfg.fakeAudioDelayMs);
+      if (Number.isFinite(configuredDelay) && configuredDelay > 0) {
+        await new Promise((resolveDelay) => setTimeout(resolveDelay, Math.min(5_000, configuredDelay)));
+      }
       const sampleRate = 8000;
-      const durationMs = 120;
+      const configuredDuration = Number(cfg.fakeAudioDurationMs);
+      const durationMs =
+        Number.isFinite(configuredDuration) && configuredDuration > 0
+          ? Math.min(15_000, Math.max(20, Math.round(configuredDuration)))
+          : 120;
       const samples = Math.round((sampleRate * durationMs) / 1000);
       const dataSize = samples * 2;
       const wav = Buffer.alloc(44 + dataSize);

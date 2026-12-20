@@ -360,6 +360,7 @@ export function MediaCapturePanel({ conversationId, disabled, onUploaded }: Prop
         <span className="font-medium text-slate-600">单次采集（预览确认后才上传，不自动发送）：</span>
         <button
           type="button"
+          data-testid="capture-camera"
           className="rounded-md border border-slate-300 bg-white px-2 py-1 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           disabled={off || busy || recording}
           onClick={() => void captureCamera()}
@@ -368,6 +369,7 @@ export function MediaCapturePanel({ conversationId, disabled, onUploaded }: Prop
         </button>
         <button
           type="button"
+          data-testid="capture-mic"
           className="rounded-md border border-slate-300 bg-white px-2 py-1 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           disabled={off || busy}
           onClick={() => void (recording ? stopMic(false) : startMic())}
@@ -376,6 +378,7 @@ export function MediaCapturePanel({ conversationId, disabled, onUploaded }: Prop
         </button>
         <button
           type="button"
+          data-testid="capture-screen"
           className="rounded-md border border-slate-300 bg-white px-2 py-1 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           disabled={off || busy || recording}
           onClick={() => void captureScreen()}
@@ -391,7 +394,7 @@ export function MediaCapturePanel({ conversationId, disabled, onUploaded }: Prop
         </div>
       )}
       {pending && (
-        <div className="mt-2 rounded-md border border-indigo-200 bg-white p-2 text-xs">
+        <div data-testid="capture-pending" className="mt-2 rounded-md border border-indigo-200 bg-white p-2 text-xs">
           <div className="mb-1.5 text-slate-600">
             <span className="font-medium">{captureLabel(pending.source, 'chat')}</span> · 同意范围{' '}
             {pending.kind === 'image' ? 'media.image' : 'media.audio'} · 保留期限 session 类（按媒体保留策略） · 尚未上传
@@ -404,6 +407,7 @@ export function MediaCapturePanel({ conversationId, disabled, onUploaded }: Prop
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <button
               type="button"
+              data-testid="capture-confirm"
               className="rounded-md bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
               disabled={busy || off}
               onClick={() => void confirmUpload()}
@@ -412,6 +416,7 @@ export function MediaCapturePanel({ conversationId, disabled, onUploaded }: Prop
             </button>
             <button
               type="button"
+              data-testid="capture-cancel"
               className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
               disabled={busy}
               onClick={cancelPending}
@@ -424,8 +429,8 @@ export function MediaCapturePanel({ conversationId, disabled, onUploaded }: Prop
           </div>
         </div>
       )}
-      {note && <div className="mt-1.5 text-xs text-slate-600">{note}</div>}
-      <div className="mt-1 text-[11px] text-slate-400">
+      {note && <div data-testid="capture-note" className="mt-1.5 text-xs text-slate-600">{note}</div>}
+      <div className="mt-1 text-[11px] text-slate-600">
         停止采集/取消/卸载时立即停掉媒体轨道并递增请求代际，旧回调结果不会上传；失败不会锁定文字聊天或文件上传。
       </div>
     </div>

@@ -10,11 +10,13 @@ import {
   deviceSimulatorCommandSchema,
   exportTypes,
   mediaSessionActionSchema,
+  mediaSessionTtsRequestSchema,
   patchDeviceSimulatorStateSchema,
   uploadChunkQuerySchema,
 } from '@pilgrim/contracts';
 import { applySimulatorAction, parseSimulatorState } from '../../src/device/device-simulator-service.js';
 import { validateCaptureCombination } from '../../src/media/media-service.js';
+import { evaluateMediaSessionTtsGate } from '../../src/media/media-session-tts-gate.js';
 import { selectExportSections } from '../../src/privacy/export-service.js';
 import {
   captureUploadQuery,
@@ -53,6 +55,14 @@ describe('M15 契约与迁移', () => {
   it('不改旧迁移：M12/M13/M14/M15 各自迁移编号独立且未触碰 0028 草稿', () => {
     expect(migration).not.toContain('0028');
     expect(migration).not.toContain('DROP TABLE');
+    const ttsMigration = read('apps/server/migrations/0039_media_session_tts_requests.sql');
+    expect(ttsMigration).toContain('CREATE TABLE IF NOT EXISTS media_session_tts_requests');
+    expect(ttsMigration).toContain('CREATE UNIQUE INDEX IF NOT EXISTS media_session_tts_turn_active_uidx');
+    expect(ttsMigration).toContain('epoch integer NOT NULL CHECK (epoch >= 1)');
+    expect(ttsMigration).not.toContain('0038');
+    expect(ttsMigration).not.toContain('DROP TABLE');
+    // 0038 原样保留（返工不改已提交迁移）：0039 只新增 TTS 绑定表，不改写 0038。
+    expect(migration).not.toContain('media_session_tts_requests');
   });
 
   it('采集组合校验只允许 camera/screen 图片与 microphone 音频', () => {
@@ -72,6 +82,9 @@ describe('M15 契约与迁移', () => {
     expect(uploadChunkQuerySchema.safeParse({ epoch: 0, seq: 0, kind: 'audio' }).success).toBe(false);
     expect(mediaSessionActionSchema.safeParse({ action: 'interrupt' }).success).toBe(true);
     expect(mediaSessionActionSchema.safeParse({ action: 'merge' }).success).toBe(false);
+    expect(mediaSessionTtsRequestSchema.parse({ epoch: 2 })).toEqual({ epoch: 2 });
+    expect(mediaSessionTtsRequestSchema.safeParse({ epoch: 0 }).success).toBe(false);
+    expect(mediaSessionTtsRequestSchema.safeParse({}).success).toBe(false);
     expect(createMediaClaimSchema.safeParse({ text: '' }).success).toBe(false);
     expect(createMediaClaimSchema.safeParse({ text: '  这是我家的客厅  ' }).data?.text).toBe('这是我家的客厅');
     expect(createDeviceSimulatorSchema.safeParse({ name: '台灯', deviceType: 'light' }).success).toBe(true);
@@ -94,6 +107,9 @@ describe('M15 契约与迁移', () => {
       'media.session_disconnected',
       'media.session_expired',
       'media.session_chunk_discarded',
+      'media.session_tts_requested',
+      'media.session_tts_ready',
+      'media.session_tts_discarded',
     ]) {
       expect(MVP_EVENT_TYPES).toContain(evt);
     }
@@ -209,6 +225,121 @@ describe('M15 前端采集纯逻辑', () => {
     expect(sessionPanel).toContain('stopMedia()');
     const chatPage = read('apps/web/src/pages/Chat.tsx');
     expect(chatPage).toContain('附件已删除或不可访问');
+  });
+it('会话按需 TTS：客户端/服务端状态门禁、绑定 session/turn/epoch 且审计不含正文', () => {
+    const panel = read('apps/web/src/components/MediaSessionPanel.tsx');
+    expect(panel).toContain('/turns/${reply.turnId}/tts');
+    expect(panel).toContain('epoch: reply.epoch');
+    expect(panel).toContain('正在说话（说话/表情状态同步）');
+    expect(panel).toContain('朗读本条回复');
+    expect(panel).toContain('session-tts-audio');
+    expect(panel).toContain('stopVoice');
+    expect(panel).not.toContain('autoPlay');
+    const chat = read('apps/web/src/pages/Chat.tsx');
+    expect(chat).toContain('onVoiceChange={handleVoiceChange}');
+    expect(chat).toContain("toolName: 'expression.play'");
+    expect(chat).toContain('正在说话');
+    const routes = src('http/routes-media-sessions.ts');
+    expect(routes).toContain('/media/sessions/:id/turns/:turnId/tts');
+    expect(routes).toContain('mediaSessionTtsRequestSchema');
+    const ttsSvc = src('media/media-session-tts-service.ts');
+    expect(ttsSvc).toContain('voiceSpeak');
+    expect(ttsSvc).toContain('evaluateMediaSessionTtsGate');
+    expect(ttsSvc).toContain('media.session_tts_discarded');
+    expect(ttsSvc).toContain('media.session_tts_ready');
+    expect(ttsSvc).toContain('tombstoneTtsMediaInTx');
+    expect(ttsSvc).toContain('media-tts-late-discard');
+    expect(ttsSvc).not.toContain('INSERT INTO messages');
+    expect(ttsSvc).not.toContain('UPDATE messages');
+    const auditBlocks = [...ttsSvc.matchAll(/writeAudit\(client,\s*\{([\s\S]*?)\}\);/g)].map((m) => m[1]);
+    expect(auditBlocks.length).toBeGreaterThanOrEqual(4);
+    for (const block of auditBlocks) {
+      if (!block.includes('media.session_tts_')) continue;
+      const metadata = block.slice(block.indexOf('metadata:'));
+      expect(metadata).not.toMatch(/\btext\s*:/);
+      expect(metadata).not.toMatch(/\bcontent\s*:/);
+    }
+    const sessionSvc = src('media/media-session-service.ts');
+    expect(sessionSvc).toContain('invalidateSessionTtsInTx');
+    expect(sessionSvc).toContain("'new_turn'");
+    expect(sessionSvc).toContain("'interrupted'");
+    expect(sessionSvc).toContain("'session_paused'");
+    expect(sessionSvc).toContain("'session_disconnected'");
+  });
+});
+
+describe('M15 可控延迟 fake TTS：迟到结果丢弃', () => {
+  const baseSnapshot = {
+    sessionState: 'active',
+    sessionEpoch: 2,
+    ttsState: 'generating' as const,
+    ttsReason: null as string | null,
+    ttsEpoch: 2,
+    turnState: 'completed',
+    turnEpoch: 2,
+    turnBelongsToSession: true,
+    latestTurnId: 'turn-1',
+    turnId: 'turn-1',
+    consentValid: true,
+  };
+
+  it('暂停/结束/撤销/打断在 TTS 生成期间发生时，迟到结果在提交门禁被丢弃', async () => {
+    const cases: Array<{
+      action: 'pause' | 'end' | 'revoke' | 'interrupt';
+      expectedReason: string;
+      sessionState: string;
+      ttsReason: string;
+    }> = [
+      { action: 'pause', expectedReason: 'session_paused', sessionState: 'paused', ttsReason: 'session_paused' },
+      { action: 'end', expectedReason: 'session_ended', sessionState: 'ended', ttsReason: 'session_ended' },
+      { action: 'revoke', expectedReason: 'session_revoked', sessionState: 'revoked', ttsReason: 'session_revoked' },
+      { action: 'interrupt', expectedReason: 'interrupted', sessionState: 'active', ttsReason: 'interrupted' },
+    ];
+    for (const c of cases) {
+      let resolveFakeTts!: (lateText: string) => void;
+      const delayedFakeTts = new Promise<string>((resolve) => {
+        resolveFakeTts = resolve;
+      });
+      let gateResult: ReturnType<typeof evaluateMediaSessionTtsGate> | null = null;
+      const pending = delayedFakeTts.then((lateText) => {
+        // 模拟服务端最终提交门禁：此时 action 已把 TTS 请求标记为 discarded。
+        gateResult = evaluateMediaSessionTtsGate({
+          ...baseSnapshot,
+          sessionState: c.sessionState,
+          ttsState: 'discarded',
+          ttsReason: c.ttsReason,
+        });
+        return { discarded: gateResult.discarded, reason: gateResult.reason };
+      });
+      // 合成尚未返回时用户触发暂停/结束/撤销/打断。
+      await Promise.resolve();
+      resolveFakeTts('M15_TTS_LATE_SECRET_TEXT');
+      const late = await pending;
+      expect(late.discarded).toBe(true);
+      expect(late.reason).toBe(c.expectedReason);
+      // 迟到文本不得作为媒体/消息结果暴露；门禁返回值只含 discarded/reason。
+      expect(Object.keys(late).sort()).toEqual(['discarded', 'reason']);
+      expect(JSON.stringify(late)).not.toContain('M15_TTS_LATE_SECRET_TEXT');
+    }
+  });
+
+  it('活跃会话当前 completed 最新轮次通过门禁；旧 epoch/撤权/非最新轮次被丢弃', () => {
+    expect(evaluateMediaSessionTtsGate(baseSnapshot)).toEqual({ discarded: false, reason: null });
+    expect(
+      evaluateMediaSessionTtsGate({ ...baseSnapshot, sessionState: 'paused' }),
+    ).toEqual({ discarded: true, reason: 'session_paused' });
+    expect(
+      evaluateMediaSessionTtsGate({ ...baseSnapshot, sessionEpoch: 3 }),
+    ).toEqual({ discarded: true, reason: 'epoch_changed' });
+    expect(
+      evaluateMediaSessionTtsGate({ ...baseSnapshot, consentValid: false }),
+    ).toEqual({ discarded: true, reason: 'consent_revoked' });
+    expect(
+      evaluateMediaSessionTtsGate({ ...baseSnapshot, latestTurnId: 'turn-2' }),
+    ).toEqual({ discarded: true, reason: 'newer_turn' });
+    expect(
+      evaluateMediaSessionTtsGate({ ...baseSnapshot, turnState: 'interrupted' }),
+    ).toEqual({ discarded: true, reason: 'turn_interrupted' });
   });
 });
 

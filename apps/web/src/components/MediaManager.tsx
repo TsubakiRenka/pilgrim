@@ -92,8 +92,8 @@ function MediaCard({ item, onDeleted }: { item: MediaItem; onDeleted: () => void
   };
   const previewImpact = async () => {
     try {
-      const res = await api.get<{ impact: Impact }>(`/media/${item.mediaId}/impact`);
-      setImpact(res.impact);
+      const res = await api.get<Impact & { impact?: Impact }>(`/media/${item.mediaId}/impact`);
+      setImpact(res.impact ?? res);
     } catch (err) {
       setNote(err instanceof Error ? err.message : '获取删除影响失败');
     }
@@ -109,7 +109,7 @@ function MediaCard({ item, onDeleted }: { item: MediaItem; onDeleted: () => void
     }
   };
   return (
-    <div className="rounded-xl border border-slate-200 bg-white p-3 text-sm">
+    <div data-testid="media-card" data-media-id={item.mediaId} className="rounded-xl border border-slate-200 bg-white p-3 text-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <Badge tone="blue">{item.kind}</Badge>
@@ -283,7 +283,7 @@ function DeviceSimulatorPanel() {
                   </button>
                 </div>
               </div>
-              <div className="mt-1 text-[11px] text-slate-400">{s.disclaimer ?? '设备模拟器（仅模拟，不会控制真实设备）'}</div>
+              <div className="mt-1 text-[11px] text-slate-600">{s.disclaimer ?? '设备模拟器（仅模拟，不会控制真实设备）'}</div>
             </div>
           ))}
         </div>

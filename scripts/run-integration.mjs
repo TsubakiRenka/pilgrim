@@ -10232,6 +10232,7 @@ async function main() {
     const claimsSvc = await mod('apps/server/dist/media/media-claims-service.js');
     const sessionSvc = await mod('apps/server/dist/media/media-session-service.js');
     const sessionWorker = await mod('apps/server/dist/media/media-session-worker.js');
+    const ttsSvc = await mod('apps/server/dist/media/media-session-tts-service.js');
     const simSvc = await mod('apps/server/dist/device/device-simulator-service.js');
     const poolMod = await mod('apps/server/dist/db/pool.js');
     const fsMod = await import('node:fs');
@@ -10297,20 +10298,31 @@ async function main() {
         [randomUUID(), t, `m15-${cap}`, cap, m15FakeConn, cap === 'vision.analyze' ? 'fake-vision' : 'fake-audio-transcribe'],
       );
     }
+    // M15 fake TTS 能力路由（仅集成测试 fake 连接，延迟可控；真实 TTS provider 未配置，不代表真实语音合成）
+    const m15FakeTtsConn = randomUUID();
+    await db.query(
+      `INSERT INTO connections(id, tenant_id, connection_key, display_name, adapter, declared_capabilities, config)
+       VALUES ($1,$2,'m15-fake-tts','M15 Fake TTS 连接','fake','["audio.synthesize"]'::jsonb,'{"fakeAudioDelayMs":150,"fakeAudioDurationMs":420}'::jsonb)`,
+      [m15FakeTtsConn, t],
+    );
     try {
-      // 1) 迁移 0038 台账/幂等重跑 + 真实表列索引
+      // 1) 迁移 0038/0039 台账/幂等重跑 + 真实表列索引
       const led = await db.query(`SELECT version FROM schema_migrations WHERE version LIKE '0038%'`);
       assert(led.rows.length === 1, `M15：schema_migrations 未记录 0038：${JSON.stringify(led.rows)}`);
+      const led39 = await db.query(`SELECT version FROM schema_migrations WHERE version LIKE '0039%'`);
+      assert(led39.rows.length === 1, `M15：schema_migrations 未记录 0039：${JSON.stringify(led39.rows)}`);
       const migRerun = spawnSync(process.execPath, [join(root, 'apps/server/dist/db/migrate.js')], { cwd: root, env: sharedEnv, encoding: 'utf8' });
-      assert(migRerun.status === 0, `M15：0038 重跑迁移失败：${migRerun.stderr || migRerun.stdout}`);
+      assert(migRerun.status === 0, `M15：0038/0039 重跑迁移失败：${migRerun.stderr || migRerun.stdout}`);
       const mcols = await db.query(`SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='media_objects' AND column_name IN ('capture_source','capture_purpose')`);
       assert(mcols.rows.length === 2, 'M15：media_objects 缺少 capture_source/capture_purpose');
-      for (const tbl of ['media_claims','media_sessions','media_session_chunks','media_session_turns','device_simulators','device_simulator_commands']) {
+      const ttsCols = await db.query(`SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='media_session_tts_requests' AND column_name IN ('session_id','turn_id','epoch','state','media_id','reason')`);
+      assert(ttsCols.rows.length === 6, `M15：media_session_tts_requests 列缺失：${JSON.stringify(ttsCols.rows)}`);
+      for (const tbl of ['media_claims','media_sessions','media_session_chunks','media_session_turns','media_session_tts_requests','device_simulators','device_simulator_commands']) {
         const r = await db.query(`SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename=$1`, [tbl]);
         assert(r.rows.length === 1, `M15：缺少表 ${tbl}`);
       }
       const idxs = (await db.query(`SELECT indexname FROM pg_indexes WHERE schemaname='public'`)).rows.map((r) => r.indexname);
-      for (const name of ['media_sessions_one_active_uidx','media_claims_media_idx','device_simulator_commands_sim_idx']) {
+      for (const name of ['media_sessions_one_active_uidx','media_claims_media_idx','device_simulator_commands_sim_idx','media_session_tts_session_idx','media_session_tts_turn_idx','media_session_tts_turn_active_uidx']) {
         assert(idxs.includes(name), `M15：缺少索引 ${name}`);
       }
 
@@ -10467,6 +10479,158 @@ async function main() {
       assert(consentAfter?.revoked_at !== null, 'M15：撤销会话未撤销关联媒体同意');
       const pathAfter = (await db.query(`SELECT storage_path FROM media_session_chunks WHERE session_id=$1`, [sid3])).rows;
       assert(pathAfter.every((r) => r.storage_path === ''), 'M15：撤销后分片路径未清理');
+
+      // 3.5) 按需语音 TTS：复用 voice.speak/audio.synthesize 网关 + 0039 绑定表；fake TTS 非真实语音合成
+      // 路由到 M15 fake TTS 连接（保留既有默认路由唯一性；延迟 150ms，时长 420ms）
+      const existingTtsRoute = await db.query(
+        `SELECT id FROM capability_routes WHERE tenant_id=$1 AND capability_key='audio.synthesize' AND is_default=true LIMIT 1`,
+        [t],
+      );
+      if (existingTtsRoute.rows[0]) {
+        await db.query(
+          `UPDATE capability_routes SET primary_connection_id=$1, primary_model='fake-audio-synthesize' WHERE id=$2`,
+          [m15FakeTtsConn, existingTtsRoute.rows[0].id],
+        );
+      } else {
+        await db.query(
+          `INSERT INTO capability_routes(id, tenant_id, route_name, capability_key, primary_connection_id, primary_model, is_default)
+           VALUES ($1,$2,'m15-audio-synthesize','audio.synthesize',$3,'fake-audio-synthesize',true)`,
+          [randomUUID(), t, m15FakeTtsConn],
+        );
+      }
+      const allowedTtsMetaKeys = new Set(['sessionId', 'ttsId', 'turnId', 'epoch', 'mediaId', 'result', 'reason', 'late']);
+      const assertTtsAuditSafe = async (ttsId, forbiddenText) => {
+        const audits = (await db.query(
+          `SELECT action, metadata_redacted AS metadata FROM audit_records WHERE tenant_id=$1 AND target_id=$2 AND action LIKE 'media.session_tts_%' ORDER BY created_at`,
+          [t, ttsId],
+        )).rows;
+        for (const row of audits) {
+          const meta = row.metadata ?? {};
+          const raw = JSON.stringify(meta);
+          assert(!raw.includes(forbiddenText) && !raw.includes('不得入审计'), `M15 TTS：审计泄漏回复正文：${raw}`);
+          for (const k of Object.keys(meta)) {
+            assert(allowedTtsMetaKeys.has(k), `M15 TTS：审计出现未允许字段 ${k}：${raw}`);
+          }
+        }
+        return audits;
+      };
+      const startTtsSession = async (label) => {
+        await insertConsent(t, u, ['media.audio', 'media.image', 'cloud.llm']);
+        const sr = await apiCall('POST', '/media/sessions', { mode: 'audio', conversationId: conv.id }, a.AH);
+        assert(sr.status === 201 && sr.data?.session?.state === 'active' && sr.data.session.epoch === 1, `M15 TTS(${label})：创建会话失败：${sr.status} ${JSON.stringify(sr.data)}`);
+        const sidT = sr.data.session.id;
+        const up = await uploadMultipart(`/media/sessions/${sidT}/chunks?epoch=1&seq=0&kind=audio`, makeWav(400), `${label}.wav`, a.AH);
+        assert(up.status === 201, `M15 TTS(${label})：上传分片失败：${up.status} ${JSON.stringify(up.data)}`);
+        await poll(
+          () => apiCall('GET', `/media/sessions/${sidT}`, undefined, a.AH),
+          (r) => r.ok && r.data.chunks.some((c) => c.epoch === 1 && c.seq === 0 && c.status === 'processed'),
+          `M15 TTS(${label}) 分片处理完成`,
+          30_000,
+        );
+        const replyText = `M15 TTS(${label}) 回复正文_不得入审计`;
+        const rep = await sessionSvc.submitMediaSessionTurn(t, a.id, u, sidT, {
+          replyGenerator: async () => ({ text: replyText, model: 'fake-scripted' }),
+        });
+        assert(rep.discarded === false && rep.state === 'completed' && rep.epoch === 1 && rep.assistantMessageId, `M15 TTS(${label})：轮次未完成：${JSON.stringify(rep)}`);
+        return { sid: sidT, turnId: rep.turnId, assistantMessageId: rep.assistantMessageId, epoch: rep.epoch, replyText };
+      };
+
+      // 3.5.1) HTTP 路由真实链路：POST tts -> voiceSpeak -> audio.synthesize(fake) -> 媒体对象；复用/详情/越权/无正文审计
+      const sReady = await startTtsSession('ready');
+      const readyMsgCountBefore = Number((await db.query(`SELECT count(*)::int AS n FROM messages WHERE tenant_id=$1 AND conversation_id=$2 AND role='assistant'`, [t, conv.id])).rows[0].n);
+      const ttsHttp = await apiCall('POST', `/media/sessions/${sReady.sid}/turns/${sReady.turnId}/tts`, { epoch: 1 }, a.AH);
+      assert(
+        ttsHttp.ok && ttsHttp.data?.state === 'ready' && ttsHttp.data?.discarded === false && ttsHttp.data?.mediaId && ttsHttp.data?.url === `/api/media/${ttsHttp.data.mediaId}` && ttsHttp.data?.mimeType === 'audio/wav',
+        `M15 TTS：按需语音生成失败：${ttsHttp.status} ${JSON.stringify(ttsHttp.data)}`,
+      );
+      const ttsAudioRes = await fetch(`${BASE}/api/media/${ttsHttp.data.mediaId}`, { headers: { ...headers(), ...a.AH } });
+      assert(ttsAudioRes.ok, `M15 TTS：生成音频不可读取：${ttsAudioRes.status}`);
+      const ttsAudioBytes = Buffer.from(await ttsAudioRes.arrayBuffer());
+      assert(ttsAudioBytes.length >= 44 && ttsAudioBytes.subarray(0, 4).toString('ascii') === 'RIFF', 'M15 TTS：生成媒体不是合法 WAV');
+      const ttsReuse = await apiCall('POST', `/media/sessions/${sReady.sid}/turns/${sReady.turnId}/tts`, { epoch: 1 }, a.AH);
+      assert(ttsReuse.ok && ttsReuse.data?.reused === true && ttsReuse.data?.ttsId === ttsHttp.data.ttsId && ttsReuse.data?.mediaId === ttsHttp.data.mediaId, `M15 TTS：重复请求未复用：${ttsReuse.status} ${JSON.stringify(ttsReuse.data)}`);
+      const ttsCross = await apiCall('POST', `/media/sessions/${sReady.sid}/turns/${sReady.turnId}/tts`, { epoch: 1 }, aOther.AH);
+      assert(ttsCross.status === 404, `M15 TTS：非归属伙伴可请求语音：${ttsCross.status}`);
+      const ttsBadEpoch = await apiCall('POST', `/media/sessions/${sReady.sid}/turns/${sReady.turnId}/tts`, { epoch: 2 }, a.AH);
+      assert(ttsBadEpoch.status === 409 && ttsBadEpoch.data?.error?.code === 'MEDIA_SESSION_OLD_EPOCH', `M15 TTS：旧 epoch 请求未拒绝：${ttsBadEpoch.status} ${JSON.stringify(ttsBadEpoch.data)}`);
+      const ttsDetail = await apiCall('GET', `/media/sessions/${sReady.sid}`, undefined, a.AH);
+      assert(
+        ttsDetail.ok && Array.isArray(ttsDetail.data.ttsRequests) && ttsDetail.data.ttsRequests.some((x) => x.id === ttsHttp.data.ttsId && x.state === 'ready' && x.turnId === sReady.turnId && x.mediaId === ttsHttp.data.mediaId),
+        `M15 TTS：会话详情缺少 TTS 绑定：${JSON.stringify(ttsDetail.data?.ttsRequests)}`,
+      );
+      const readyAudits = await assertTtsAuditSafe(ttsHttp.data.ttsId, sReady.replyText);
+      assert(readyAudits.some((x) => x.action === 'media.session_tts_requested') && readyAudits.some((x) => x.action === 'media.session_tts_ready'), `M15 TTS：缺少 requested/ready 审计：${JSON.stringify(readyAudits.map((x) => x.action))}`);
+      const readyMsgCountAfter = Number((await db.query(`SELECT count(*)::int AS n FROM messages WHERE tenant_id=$1 AND conversation_id=$2 AND role='assistant'`, [t, conv.id])).rows[0].n);
+      assert(readyMsgCountAfter === readyMsgCountBefore, 'M15 TTS：生成语音写入了额外 assistant 消息');
+      const endReady = await apiCall('POST', `/media/sessions/${sReady.sid}/actions`, { action: 'end' }, a.AH);
+      assert(endReady.ok, `M15 TTS：结束 ready 会话失败：${endReady.status}`);
+      const readyDetailAfterEnd = await apiCall('GET', `/media/sessions/${sReady.sid}`, undefined, a.AH);
+      assert(
+        readyDetailAfterEnd.ok && readyDetailAfterEnd.data.ttsRequests.some((x) => x.id === ttsHttp.data.ttsId && x.state === 'discarded' && x.reason === 'session_ended'),
+        `M15 TTS：结束会话未作废 ready 语音：${JSON.stringify(readyDetailAfterEnd.data?.ttsRequests)}`,
+      );
+      const ttsAudioAfterEnd = await fetch(`${BASE}/api/media/${ttsHttp.data.mediaId}`, { headers: { ...headers(), ...a.AH } });
+      assert(ttsAudioAfterEnd.status === 404, `M15 TTS：结束会话后音频仍可读取：${ttsAudioAfterEnd.status}`);
+
+      // 3.5.2) 可控延迟 fake TTS：pause/end/revoke/interrupt 后迟到结果被服务端门禁丢弃、媒体立即吊销、不写消息、审计无正文
+      const runLateTtsRace = async (label, action, expectedReason) => {
+        const s = await startTtsSession(label);
+        const msgBefore = Number((await db.query(`SELECT count(*)::int AS n FROM messages WHERE tenant_id=$1 AND conversation_id=$2 AND role='assistant'`, [t, conv.id])).rows[0].n);
+        const upMedia = await uploadMultipart(`/media?retentionClass=session&conversationId=${conv.id}`, makeWav(300), `${label}-tts.wav`, a.AH);
+        assert(upMedia.status === 201 && upMedia.data?.media?.mediaId, `M15 TTS(${label})：迟到媒体夹具上传失败：${upMedia.status} ${JSON.stringify(upMedia.data)}`);
+        const lateMediaId = upMedia.data.media.mediaId;
+        let releaseSynth = () => {};
+        const synthGate = new Promise((resolve) => { releaseSynth = resolve; });
+        let markEntered = () => {};
+        const entered = new Promise((resolve) => { markEntered = resolve; });
+        const pending = ttsSvc.synthesizeMediaSessionTurnSpeech(t, a.id, u, s.sid, s.turnId, { epoch: s.epoch }, {
+          synthesize: async (input) => {
+            assert(input.text === s.replyText, `M15 TTS(${label})：合成输入正文不符`);
+            markEntered();
+            await synthGate;
+            return { mediaId: lateMediaId, mimeType: 'audio/wav', durationMs: 300, url: `/api/media/${lateMediaId}`, viaPlugin: true };
+          },
+        });
+        await entered;
+        const actBody = action === 'interrupt' ? { action: 'interrupt', turnId: s.turnId } : { action };
+        const act = await apiCall('POST', `/media/sessions/${s.sid}/actions`, actBody, a.AH);
+        assert(act.ok, `M15 TTS(${label})：动作 ${action} 失败：${act.status} ${JSON.stringify(act.data)}`);
+        if (action === 'interrupt') {
+          assert(Number(act.data?.ttsDiscardedCount ?? 0) >= 1, `M15 TTS(${label})：打断未记录 TTS 作废：${JSON.stringify(act.data)}`);
+        }
+        releaseSynth();
+        const late = await pending;
+        assert(
+          late.state === 'discarded' && late.discarded === true && late.reason === expectedReason && late.mediaId === null && late.url === null && late.mimeType === null,
+          `M15 TTS(${label})：迟到 TTS 未按预期丢弃：${JSON.stringify(late)}`,
+        );
+        const ttsRow = (await db.query(`SELECT state, reason, media_id FROM media_session_tts_requests WHERE id=$1`, [late.ttsId])).rows[0];
+        assert(ttsRow?.state === 'discarded' && ttsRow.reason === expectedReason && ttsRow.media_id === null, `M15 TTS(${label})：TTS 台账状态异常：${JSON.stringify(ttsRow)}`);
+        const mediaRow = (await db.query(`SELECT deleted_at FROM media_objects WHERE id=$1`, [lateMediaId])).rows[0];
+        assert(mediaRow?.deleted_at !== null, `M15 TTS(${label})：迟到 TTS 媒体未立即吊销`);
+        const mediaGet = await fetch(`${BASE}/api/media/${lateMediaId}`, { headers: { ...headers(), ...a.AH } });
+        assert(mediaGet.status === 404, `M15 TTS(${label})：迟到 TTS 媒体仍可读取：${mediaGet.status}`);
+        const msgAfter = Number((await db.query(`SELECT count(*)::int AS n FROM messages WHERE tenant_id=$1 AND conversation_id=$2 AND role='assistant'`, [t, conv.id])).rows[0].n);
+        assert(msgAfter === msgBefore, `M15 TTS(${label})：迟到 TTS 写入了 assistant 消息`);
+        const lateAudits = await assertTtsAuditSafe(late.ttsId, s.replyText);
+        assert(
+          lateAudits.some((x) => x.action === 'media.session_tts_discarded' && x.metadata?.reason === expectedReason && x.metadata?.result === 'discarded'),
+          `M15 TTS(${label})：缺少 discarded 审计：${JSON.stringify(lateAudits.map((x) => x.metadata))}`,
+        );
+        const lateEvent = Number((await db.query(`SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND event_type='media.session_tts_discarded' AND aggregate_id=$2`, [t, late.ttsId])).rows[0].n);
+        assert(lateEvent >= 1, `M15 TTS(${label})：缺少 discarded 事件`);
+        const cleanupJob = await db.query(`SELECT count(*)::int AS n FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [t, `media-tts-late-discard:${late.ttsId}`]);
+        assert(Number(cleanupJob.rows[0].n) >= 1, `M15 TTS(${label})：缺少媒体清理任务`);
+        if (action === 'pause' || action === 'interrupt') {
+          const endAct = await apiCall('POST', `/media/sessions/${s.sid}/actions`, { action: 'end' }, a.AH);
+          assert(endAct.ok, `M15 TTS(${label})：收尾结束会话失败：${endAct.status}`);
+        }
+        return late;
+      };
+      await runLateTtsRace('pause', 'pause', 'session_paused');
+      await runLateTtsRace('end', 'end', 'session_ended');
+      await runLateTtsRace('revoke', 'revoke', 'session_revoked');
+      await runLateTtsRace('interrupt', 'interrupt', 'interrupted');
 
       // 控制器时钟扫描：空闲断线 -> 重连宽限过期，分片物理文件删除（独立租户避免影响主租户）
       const tSweep = randomUUID(); const uSweep = randomUUID(); const aSweep = randomUUID(); const cSweep = randomUUID();
@@ -10652,6 +10816,7 @@ async function main() {
            (SELECT count(*)::int FROM media_sessions WHERE tenant_id=$1 AND agent_id=$2) AS ms,
            (SELECT count(*)::int FROM media_session_chunks WHERE tenant_id=$1 AND agent_id=$2) AS msc,
            (SELECT count(*)::int FROM media_session_turns WHERE tenant_id=$1 AND agent_id=$2) AS mst,
+           (SELECT count(*)::int FROM media_session_tts_requests WHERE tenant_id=$1 AND agent_id=$2) AS mtt,
            (SELECT count(*)::int FROM device_simulators WHERE tenant_id=$1 AND agent_id=$2) AS ds,
            (SELECT count(*)::int FROM device_simulator_commands WHERE tenant_id=$1 AND agent_id=$2) AS dsc`,
         [t, a.id],
@@ -10689,6 +10854,7 @@ async function main() {
            (SELECT count(*)::int FROM media_sessions WHERE tenant_id=$1 AND user_id=$2) AS ms,
            (SELECT count(*)::int FROM media_session_chunks WHERE tenant_id=$1 AND user_id=$2) AS msc,
            (SELECT count(*)::int FROM media_session_turns WHERE tenant_id=$1 AND user_id=$2) AS mst,
+           (SELECT count(*)::int FROM media_session_tts_requests WHERE tenant_id=$1 AND user_id=$2) AS mtt,
            (SELECT count(*)::int FROM device_simulators WHERE tenant_id=$1 AND user_id=$2) AS ds,
            (SELECT count(*)::int FROM device_simulator_commands WHERE tenant_id=$1 AND user_id=$2) AS dsc,
            (SELECT count(*)::int FROM media_objects WHERE tenant_id=$1 AND user_id=$2 AND deleted_at IS NULL) AS mo`,

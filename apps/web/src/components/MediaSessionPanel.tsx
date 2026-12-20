@@ -28,15 +28,61 @@ interface TurnDto {
   interruptedAt: string | null;
 }
 
+interface TtsRequestDto {
+  id: string;
+  turnId: string;
+  epoch: number;
+  state: string;
+  mediaId: string | null;
+  mediaUrl: string | null;
+  reason: string | null;
+}
+
 interface DetailDto {
   session: SessionDto;
   chunks: ChunkDto[];
   turns: TurnDto[];
   transcripts: { chunkId: string; observationId: string | null }[];
+  ttsRequests?: TtsRequestDto[];
+}
+
+interface VoiceStateMeta {
+  sessionId: string;
+  turnId: string;
+  epoch: number;
+}
+
+interface TtsResponseDto {
+  ttsId: string;
+  sessionId: string;
+  turnId: string;
+  epoch: number;
+  state: 'ready' | 'discarded';
+  discarded: boolean;
+  reason: string | null;
+  mediaId: string | null;
+  url: string | null;
+}
+
+type TtsUiStatus = 'idle' | 'generating' | 'ready' | 'playing' | 'stopped' | 'discarded' | 'failed';
+
+interface ReplyState {
+  discarded: boolean;
+  text: string;
+  reason?: string;
+  sessionId?: string;
+  turnId?: string;
+  epoch?: number;
+  assistantMessageId?: string | null;
+  ttsStatus?: TtsUiStatus;
+  ttsError?: string | null;
+  audioUrl?: string | null;
+  ttsId?: string | null;
 }
 
 interface Props {
   conversationId: string | null;
+  onVoiceChange?: (speaking: boolean, meta?: VoiceStateMeta) => void;
 }
 
 const STATE_LABEL: Record<string, string> = {
@@ -48,11 +94,11 @@ const STATE_LABEL: Record<string, string> = {
   expired: '已过期',
 };
 
-export function MediaSessionPanel({ conversationId }: Props) {
+export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
   const [session, setSession] = useState<SessionDto | null>(null);
   const [detail, setDetail] = useState<DetailDto | null>(null);
   const [note, setNote] = useState<string | null>(null);
-  const [lastReply, setLastReply] = useState<{ discarded: boolean; text: string; reason?: string } | null>(null);
+  const [lastReply, setLastReply] = useState<ReplyState | null>(null);
   const [busy, setBusy] = useState(false);
   const [capturing, setCapturing] = useState(false);
 
@@ -68,6 +114,58 @@ export function MediaSessionPanel({ conversationId }: Props) {
   const flushTimerRef = useRef<number | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const uploadingRef = useRef(false);
+
+  const lastReplyRef = useRef<ReplyState | null>(null);
+  const voiceTokenRef = useRef(0);
+  const speakingRef = useRef(false);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const onVoiceChangeRef = useRef<Props['onVoiceChange']>(onVoiceChange);
+
+  useEffect(() => {
+    onVoiceChangeRef.current = onVoiceChange;
+  }, [onVoiceChange]);
+
+  const updateLastReply = (next: ReplyState | null | ((prev: ReplyState | null) => ReplyState | null)) => {
+    const value = typeof next === 'function' ? next(lastReplyRef.current) : next;
+    lastReplyRef.current = value;
+    setLastReply(value);
+  };
+
+  const notifyVoice = (speaking: boolean, meta?: VoiceStateMeta) => {
+    if (speakingRef.current === speaking) return;
+    speakingRef.current = speaking;
+    onVoiceChangeRef.current?.(speaking, speaking ? meta : undefined);
+  };
+
+  const stopVoice = (nextStatus?: TtsUiStatus, reason?: string) => {
+    voiceTokenRef.current += 1;
+    const audio = audioRef.current;
+    if (audio) {
+      try {
+        audio.pause();
+      } catch {
+        /* noop */
+      }
+      try {
+        audio.removeAttribute('src');
+        audio.load();
+      } catch {
+        /* noop */
+      }
+    }
+    notifyVoice(false);
+    const current = lastReplyRef.current;
+    if (current && nextStatus !== undefined) {
+      updateLastReply({
+        ...current,
+        audioUrl: null,
+        ttsStatus: nextStatus,
+        ttsError: reason ?? null,
+      });
+    } else if (current && current.audioUrl) {
+      updateLastReply({ ...current, audioUrl: null });
+    }
+  };
 
   const updateSession = (s: SessionDto | null) => {
     sessionRef.current = s;
@@ -99,10 +197,12 @@ export function MediaSessionPanel({ conversationId }: Props) {
   const disconnectNow = () => {
     const s = sessionRef.current;
     if (!s || stateRef.current !== 'active') {
+      stopVoice('discarded', 'session_disconnected');
       stopMedia();
       return;
     }
     stateRef.current = 'disconnected';
+    stopVoice('discarded', 'session_disconnected');
     stopMedia();
     void api.post(`/media/sessions/${s.id}/actions`, { action: 'disconnect' }).catch(() => undefined);
   };
@@ -123,8 +223,27 @@ export function MediaSessionPanel({ conversationId }: Props) {
       const d = await api.get<DetailDto>(`/media/sessions/${id}`);
       setDetail(d);
       if (d.session) {
+        const prev = sessionRef.current;
+        const epochChanged = !!prev && prev.id === d.session.id && prev.epoch !== d.session.epoch;
         updateSession(d.session);
         if (['ended', 'revoked', 'expired'].includes(d.session.state)) stopMedia();
+        const reply = lastReplyRef.current;
+        if (reply && reply.sessionId === d.session.id) {
+          const latestTurn = d.turns.length > 0 ? d.turns[d.turns.length - 1]!.id : null;
+          const activeVoice = ['generating', 'ready', 'playing'].includes(reply.ttsStatus ?? '');
+          const latestTts = (d.ttsRequests ?? [])
+            .filter((r) => r.turnId === reply.turnId)
+            .slice(-1)[0];
+          if (activeVoice && d.session.state !== 'active') {
+            stopVoice('discarded', `session_${d.session.state}`);
+          } else if (activeVoice && epochChanged) {
+            stopVoice('discarded', 'epoch_changed');
+          } else if (activeVoice && latestTurn && reply.turnId && latestTurn !== reply.turnId) {
+            stopVoice('discarded', 'newer_turn');
+          } else if (activeVoice && latestTts?.state === 'discarded') {
+            stopVoice('discarded', latestTts.reason ?? 'discarded');
+          }
+        }
       }
     } catch {
       /* 轮询失败不打断当前操作 */
@@ -137,6 +256,67 @@ export function MediaSessionPanel({ conversationId }: Props) {
     const t = window.setInterval(() => void refresh(id), 1500);
     return () => window.clearInterval(t);
   }, [session?.id]);
+
+  // 显式点击“朗读本条回复”并拿到 TTS 媒体后播放；audioUrl 变化才触发，绝不自动播放。
+  useEffect(() => {
+    const url = lastReply?.audioUrl;
+    if (!url) return;
+    const audio = audioRef.current;
+    const meta =
+      lastReply.sessionId && lastReply.turnId && typeof lastReply.epoch === 'number'
+        ? { sessionId: lastReply.sessionId, turnId: lastReply.turnId, epoch: lastReply.epoch }
+        : null;
+    if (!audio || !meta) return;
+    const token = voiceTokenRef.current;
+    const onPlaying = () => {
+      if (token !== voiceTokenRef.current) {
+        audio.pause();
+        return;
+      }
+      const cur = lastReplyRef.current;
+      const cs = sessionRef.current;
+      if (
+        !cur ||
+        cur.sessionId !== meta.sessionId ||
+        cur.turnId !== meta.turnId ||
+        cur.epoch !== meta.epoch ||
+        !cs ||
+        cs.id !== meta.sessionId ||
+        cs.state !== 'active' ||
+        cs.epoch !== meta.epoch
+      ) {
+        stopVoice('discarded', 'session_changed');
+        return;
+      }
+      if (cur.ttsStatus !== 'playing') updateLastReply({ ...cur, ttsStatus: 'playing', ttsError: null });
+      notifyVoice(true, meta);
+    };
+    const onEnded = () => {
+      if (token !== voiceTokenRef.current) return;
+      stopVoice('idle');
+    };
+    const onError = () => {
+      if (token !== voiceTokenRef.current) return;
+      stopVoice('failed', '语音播放失败');
+    };
+    audio.addEventListener('playing', onPlaying);
+    audio.addEventListener('ended', onEnded);
+    audio.addEventListener('error', onError);
+    try {
+      audio.currentTime = 0;
+    } catch {
+      /* noop */
+    }
+    void audio.play().catch(() => {
+      if (token !== voiceTokenRef.current) return;
+      stopVoice('failed', '浏览器无法播放语音，可点击重试');
+    });
+    return () => {
+      audio.removeEventListener('playing', onPlaying);
+      audio.removeEventListener('ended', onEnded);
+      audio.removeEventListener('error', onError);
+    };
+  }, [lastReply?.audioUrl]);
 
   const uploadChunk = async (blob: Blob, name: string, kind: 'audio' | 'frame') => {
     const s = sessionRef.current;
@@ -238,7 +418,10 @@ export function MediaSessionPanel({ conversationId }: Props) {
     if (!conversationId || busy) return;
     setBusy(true);
     setNote(null);
-    setLastReply(null);
+    stopVoice('discarded', 'new_session');
+    updateLastReply(null);
+    setDetail(null);
+    seqRef.current = 0;
     try {
       const res = await api.post<{ session: SessionDto }>('/media/sessions', { mode, conversationId });
       updateSession(res.session);
@@ -267,12 +450,23 @@ export function MediaSessionPanel({ conversationId }: Props) {
     const s = sessionRef.current;
     if (!s || busy) return;
     setBusy(true);
+    if (action === 'pause' || action === 'disconnect' || action === 'end' || action === 'revoke') {
+      stopVoice('discarded', action === 'pause' ? 'session_paused' : action === 'revoke' ? 'session_revoked' : action === 'end' ? 'session_ended' : 'session_disconnected');
+      stopMedia();
+    } else if (action === 'interrupt') {
+      stopVoice('stopped', 'interrupted');
+    } else {
+      stopVoice('discarded', 'epoch_changed');
+    }
     try {
-      const res = await api.post<{ session?: SessionDto; interruptedCount?: number }>(`/media/sessions/${s.id}/actions`, {
-        action,
-      });
+      const res = await api.post<{ session?: SessionDto; interruptedCount?: number; ttsDiscardedCount?: number }>(
+        `/media/sessions/${s.id}/actions`,
+        { action },
+      );
       if (action === 'interrupt') {
-        setNote(`已打断 ${res.interruptedCount ?? 0} 个进行中的轮次；迟到回复将被丢弃。`);
+        setNote(
+          `已打断 ${res.interruptedCount ?? 0} 个进行中的轮次，并丢弃 ${res.ttsDiscardedCount ?? 0} 条语音结果；迟到回复/语音将被丢弃。`,
+        );
       } else if (res.session) {
         updateSession(res.session);
         if (action === 'pause' || action === 'disconnect' || action === 'end' || action === 'revoke') stopMedia();
@@ -299,28 +493,113 @@ export function MediaSessionPanel({ conversationId }: Props) {
     }
   };
 
+  const playReplySpeech = async () => {
+    const s = sessionRef.current;
+    const reply = lastReplyRef.current;
+    if (!s || !reply || reply.discarded || busy) return;
+    if (s.state !== 'active') {
+      setNote('会话未处于进行中，无法播放语音。');
+      return;
+    }
+    if (!reply.turnId || reply.sessionId !== s.id || reply.epoch !== s.epoch) {
+      setNote('该轮语音绑定已过期（session/turn/epoch 已变化），请对新一轮回复再点击朗读。');
+      return;
+    }
+    const token = voiceTokenRef.current + 1;
+    voiceTokenRef.current = token;
+    updateLastReply({ ...reply, ttsStatus: 'generating', ttsError: null, audioUrl: null });
+    try {
+      const res = await api.post<TtsResponseDto>(`/media/sessions/${s.id}/turns/${reply.turnId}/tts`, {
+        epoch: reply.epoch,
+      });
+      const currentSession = sessionRef.current;
+      const currentReply = lastReplyRef.current;
+      const stale =
+        token !== voiceTokenRef.current ||
+        !currentSession ||
+        currentSession.id !== s.id ||
+        currentSession.state !== 'active' ||
+        currentSession.epoch !== reply.epoch ||
+        !currentReply ||
+        currentReply.turnId !== reply.turnId ||
+        currentReply.sessionId !== s.id;
+      if (stale || res.discarded || !res.mediaId || !res.url) {
+        if (token === voiceTokenRef.current && currentReply && currentReply.turnId === reply.turnId) {
+          const reason = res.reason ?? (stale ? 'stale_response' : 'discarded');
+          updateLastReply({ ...currentReply, ttsStatus: 'discarded', audioUrl: null, ttsError: reason });
+          setNote(`语音结果已丢弃（${reason}），不会播放，也不会写入消息。`);
+        }
+        return;
+      }
+      if (res.sessionId !== s.id || res.turnId !== reply.turnId || res.epoch !== reply.epoch) {
+        updateLastReply({
+          ...currentReply,
+          ttsStatus: 'discarded',
+          audioUrl: null,
+          ttsError: 'binding_mismatch',
+        });
+        setNote('语音结果绑定不匹配，已丢弃。');
+        return;
+      }
+      updateLastReply({
+        ...currentReply,
+        ttsStatus: 'ready',
+        audioUrl: res.url,
+        ttsId: res.ttsId,
+        ttsError: null,
+      });
+    } catch (err) {
+      if (token !== voiceTokenRef.current) return;
+      const currentReply = lastReplyRef.current;
+      if (currentReply && currentReply.turnId === reply.turnId) {
+        updateLastReply({
+          ...currentReply,
+          ttsStatus: 'failed',
+          audioUrl: null,
+          ttsError: err instanceof Error ? err.message : '语音生成失败',
+        });
+      }
+      setNote(err instanceof Error ? err.message : '语音生成失败');
+    }
+  };
+
   const sendTurn = async () => {
     const s = sessionRef.current;
     if (!s || busy) return;
     setBusy(true);
     setNote(null);
+    stopVoice('discarded', 'new_turn');
+    updateLastReply(null);
     try {
       const res = await api.post<{
+        turnId: string;
+        epoch?: number;
+        assistantMessageId?: string | null;
         discarded: boolean;
         state: string;
         reason?: string | null;
         reply: { text: string } | null;
       }>(`/media/sessions/${s.id}/turns`);
       if (res.discarded) {
-        setLastReply({
+        updateLastReply({
           discarded: true,
           text: '该轮回复因暂停/结束/撤销/epoch 变化被丢弃，未写入助手消息。',
           reason: res.reason ?? undefined,
+          sessionId: s.id,
+          turnId: res.turnId,
+          epoch: res.epoch ?? s.epoch,
         });
       } else {
-        setLastReply({
+        updateLastReply({
           discarded: false,
           text: res.reply?.text ?? '',
+          sessionId: s.id,
+          turnId: res.turnId,
+          epoch: res.epoch ?? s.epoch,
+          assistantMessageId: res.assistantMessageId ?? null,
+          ttsStatus: 'idle',
+          ttsError: null,
+          audioUrl: null,
         });
       }
       await refresh(s.id);
@@ -336,18 +615,37 @@ export function MediaSessionPanel({ conversationId }: Props) {
 
   const processedCount = detail?.chunks.filter((c) => c.status === 'processed').length ?? 0;
   const discardedCount = detail?.chunks.filter((c) => c.status === 'discarded').length ?? 0;
+  const isLatestTurn =
+    !detail || detail.turns.length === 0 || !lastReply?.turnId || detail.turns[detail.turns.length - 1]!.id === lastReply.turnId;
+  const canSpeakReply =
+    !!session &&
+    session.state === 'active' &&
+    !!lastReply &&
+    !lastReply.discarded &&
+    !!lastReply.turnId &&
+    lastReply.sessionId === session.id &&
+    lastReply.epoch === session.epoch &&
+    isLatestTurn;
+  const replySpeaking = lastReply?.ttsStatus === 'playing';
 
   return (
-    <div className="mb-2 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 text-xs">
+    <div
+      data-testid="media-session-panel"
+      data-session-id={session?.id ?? ''}
+      data-session-state={session?.state ?? ''}
+      data-session-epoch={session?.epoch ?? ''}
+      className="mb-2 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 text-xs"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <span className="font-semibold text-slate-800">实时语音 / 画面会话</span>
           <span className="ml-2 text-slate-500">分片与转写/视觉结果均标注「模型推断」，不会混充用户事实。</span>
         </div>
-        {!session && (
+        {(!session || ['ended', 'revoked', 'expired'].includes(session.state)) && (
           <div className="flex gap-2">
             <button
               type="button"
+              data-testid="session-start-audio"
               className="rounded-md bg-indigo-600 px-2.5 py-1.5 font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
               disabled={!conversationId || busy}
               onClick={() => void startSession('audio')}
@@ -356,6 +654,7 @@ export function MediaSessionPanel({ conversationId }: Props) {
             </button>
             <button
               type="button"
+              data-testid="session-start-video"
               className="rounded-md border border-indigo-300 bg-white px-2.5 py-1.5 font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
               disabled={!conversationId || busy}
               onClick={() => void startSession('video')}
@@ -379,36 +678,84 @@ export function MediaSessionPanel({ conversationId }: Props) {
             <div className="ml-auto flex flex-wrap gap-1.5">
               {session.state === 'active' && (
                 <>
-                  <button type="button" className="rounded border border-slate-300 bg-white px-2 py-1" disabled={busy} onClick={() => void act('pause')}>
+                  <button
+                    type="button"
+                    data-testid="session-pause"
+                    className="rounded border border-slate-300 bg-white px-2 py-1"
+                    disabled={busy}
+                    onClick={() => void act('pause')}
+                  >
                     暂停
                   </button>
-                  <button type="button" className="rounded border border-slate-300 bg-white px-2 py-1" disabled={busy} onClick={() => void act('interrupt')}>
+                  <button
+                    type="button"
+                    data-testid="session-interrupt"
+                    className="rounded border border-slate-300 bg-white px-2 py-1"
+                    disabled={busy}
+                    onClick={() => void act('interrupt')}
+                  >
                     打断当前回复
                   </button>
-                  <button type="button" className="rounded border border-slate-300 bg-white px-2 py-1" disabled={busy} onClick={() => void act('disconnect')}>
+                  <button
+                    type="button"
+                    data-testid="session-disconnect"
+                    className="rounded border border-slate-300 bg-white px-2 py-1"
+                    disabled={busy}
+                    onClick={() => void act('disconnect')}
+                  >
                     模拟断线
                   </button>
-                  <button type="button" className="rounded bg-indigo-600 px-2 py-1 text-white" disabled={busy} onClick={() => void sendTurn()}>
+                  <button
+                    type="button"
+                    data-testid="session-send-turn"
+                    className="rounded bg-indigo-600 px-2 py-1 text-white"
+                    disabled={busy}
+                    onClick={() => void sendTurn()}
+                  >
                     发送本段并生成回复
                   </button>
                 </>
               )}
               {session.state === 'paused' && (
-                <button type="button" className="rounded bg-indigo-600 px-2 py-1 text-white" disabled={busy} onClick={() => void act('resume')}>
+                <button
+                  type="button"
+                  data-testid="session-resume"
+                  className="rounded bg-indigo-600 px-2 py-1 text-white"
+                  disabled={busy}
+                  onClick={() => void act('resume')}
+                >
                   恢复（新 epoch）
                 </button>
               )}
               {session.state === 'disconnected' && (
-                <button type="button" className="rounded bg-indigo-600 px-2 py-1 text-white" disabled={busy} onClick={() => void act('reconnect')}>
+                <button
+                  type="button"
+                  data-testid="session-reconnect"
+                  className="rounded bg-indigo-600 px-2 py-1 text-white"
+                  disabled={busy}
+                  onClick={() => void act('reconnect')}
+                >
                   重连（新 epoch）
                 </button>
               )}
               {['active', 'paused', 'disconnected'].includes(session.state) && (
                 <>
-                  <button type="button" className="rounded border border-rose-300 bg-white px-2 py-1 text-rose-700" disabled={busy} onClick={() => void act('end')}>
+                  <button
+                    type="button"
+                    data-testid="session-end"
+                    className="rounded border border-rose-300 bg-white px-2 py-1 text-rose-700"
+                    disabled={busy}
+                    onClick={() => void act('end')}
+                  >
                     结束
                   </button>
-                  <button type="button" className="rounded border border-rose-300 bg-white px-2 py-1 text-rose-700" disabled={busy} onClick={() => void act('revoke')}>
+                  <button
+                    type="button"
+                    data-testid="session-revoke"
+                    className="rounded border border-rose-300 bg-white px-2 py-1 text-rose-700"
+                    disabled={busy}
+                    onClick={() => void act('revoke')}
+                  >
                     结束并撤销媒体同意
                   </button>
                 </>
@@ -450,6 +797,7 @@ export function MediaSessionPanel({ conversationId }: Props) {
       {note && <div className="mt-2 rounded-lg border border-indigo-200 bg-white px-2.5 py-2 text-slate-700">{note}</div>}
       {lastReply && (
         <div
+          data-testid="session-reply"
           className={`mt-2 rounded-lg border px-2.5 py-2 ${
             lastReply.discarded
               ? 'border-amber-200 bg-amber-50 text-amber-800'
@@ -463,14 +811,81 @@ export function MediaSessionPanel({ conversationId }: Props) {
             </div>
           ) : (
             <div>
-              <span className="rounded bg-white px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">模型回复</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded bg-white px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">模型回复</span>
+                {lastReply.turnId && (
+                  <span className="text-[11px] text-slate-500">
+                    绑定 turn {lastReply.turnId.slice(0, 8)} · epoch {lastReply.epoch}
+                  </span>
+                )}
+                {canSpeakReply && !replySpeaking && (
+                  <button
+                    type="button"
+                    data-testid="session-tts-play"
+                    title="播放语音"
+                    className="rounded border border-emerald-300 bg-white px-2 py-0.5 text-[11px] font-medium text-emerald-700 disabled:opacity-50"
+                    disabled={busy || lastReply.ttsStatus === 'generating' || !isLatestTurn}
+                    onClick={() => void playReplySpeech()}
+                  >
+                    {lastReply.ttsStatus === 'generating'
+                      ? '语音生成中…'
+                      : lastReply.ttsStatus === 'failed'
+                        ? '重试朗读本条回复'
+                        : '🔊 朗读本条回复'}
+                  </button>
+                )}
+                {replySpeaking && (
+                  <button
+                    type="button"
+                    data-testid="session-tts-stop"
+                    className="rounded border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-700"
+                    onClick={() => stopVoice('idle')}
+                  >
+                    停止朗读
+                  </button>
+                )}
+                {lastReply.ttsStatus === 'playing' && (
+                  <span data-testid="session-tts-status" className="font-medium text-indigo-700">
+                    🔊 正在说话（说话/表情状态同步）
+                  </span>
+                )}
+                {lastReply.ttsStatus === 'generating' && (
+                  <span data-testid="session-tts-status" className="text-slate-600">
+                    语音生成中…
+                  </span>
+                )}
+                {lastReply.ttsStatus === 'discarded' && (
+                  <span data-testid="session-tts-status" className="text-amber-800">
+                    语音结果已丢弃{lastReply.ttsError ? `（${lastReply.ttsError}）` : ''}
+                  </span>
+                )}
+                {lastReply.ttsStatus === 'failed' && (
+                  <span data-testid="session-tts-status" className="text-rose-700">
+                    语音不可用{lastReply.ttsError ? `：${lastReply.ttsError}` : ''}
+                  </span>
+                )}
+              </div>
               <div className="mt-1 whitespace-pre-wrap text-slate-800">{lastReply.text}</div>
+              {lastReply.audioUrl && (
+                <audio
+                  ref={audioRef}
+                  data-testid="session-tts-audio"
+                  controls
+                  playsInline
+                  src={lastReply.audioUrl}
+                  className="mt-2 h-8 w-full max-w-xs"
+                />
+              )}
+              {lastReply.turnId && session && lastReply.epoch !== session.epoch && (
+                <div className="mt-1 text-[11px] text-amber-700">旧轮次/旧 epoch 的语音绑定已失效，迟到 TTS 不会播放。</div>
+              )}
             </div>
           )}
         </div>
       )}
-      <div className="mt-2 text-[11px] text-slate-400">
-        会话需要已授予 media.audio（视频还需 media.image）同意；暂停/结束/撤销/断线/过期后，仍在处理的迟到分片与回复会被丢弃并留审计。
+      <div className="mt-2 text-[11px] text-slate-600">
+        会话需要已授予 media.audio（视频还需 media.image）同意；暂停/结束/撤销/断线/过期后，仍在处理的迟到分片、回复与语音结果会被丢弃并留审计。
+        朗读仅在点击后按需生成（绑定 session/turn/epoch），不自动播放；说话状态只同步现有 expression.play 表情，不含角色动画或音素级口型。
       </div>
     </div>
   );

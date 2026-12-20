@@ -1643,6 +1643,11 @@ export async function verifyNoRemaining(
         `SELECT count(*)::int AS n FROM media_session_turns WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
         [tenantId, targetAgentIds],
       );
+      // M15 返工：会话 TTS 请求绑定表随轮次级联删除，目标范围零残留。
+      await count(
+        `SELECT count(*)::int AS n FROM media_session_tts_requests WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
       await count(
         `SELECT count(*)::int AS n FROM device_simulators WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
         [tenantId, targetAgentIds],

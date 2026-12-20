@@ -15,6 +15,15 @@ export const mediaChunkKinds = ['audio', 'frame'] as const;
 export type MediaChunkKind = (typeof mediaChunkKinds)[number];
 export const mediaChunkStatuses = ['received', 'processing', 'processed', 'discarded', 'failed'] as const;
 export const mediaTurnStates = ['pending', 'generating', 'completed', 'interrupted', 'discarded', 'failed'] as const;
+export const mediaSessionTtsStates = ['generating', 'ready', 'discarded', 'failed'] as const;
+export type MediaSessionTtsState = (typeof mediaSessionTtsStates)[number];
+
+export const mediaSessionTtsRequestSchema = z
+  .object({
+    epoch: z.number().int().min(1),
+  })
+  .strict();
+export type MediaSessionTtsRequest = z.infer<typeof mediaSessionTtsRequestSchema>;
 
 export const createMediaClaimSchema = z.object({
   text: z.string().trim().min(1, '说明不能为空').max(500, '说明最多 500 字'),

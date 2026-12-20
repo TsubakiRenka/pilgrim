@@ -32,7 +32,7 @@ export const MEDIA_SESSION_LIMITS = {
 
 const TERMINAL_STATES = new Set(['ended', 'revoked', 'expired']);
 
-interface SessionRow {
+export interface SessionRow {
   id: string;
   tenant_id: string;
   agent_id: string;
@@ -242,6 +242,93 @@ export async function startMediaSession(
   }
 }
 
+interface ActiveTtsRow {
+  id: string;
+  turn_id: string;
+  epoch: number;
+  media_id: string | null;
+  state: string;
+}
+
+/**
+ * M15 返工：会话状态/epoch/轮次变化时作废未完成的 TTS 请求并立即吊销其媒体读取。
+ * 审计只记录 ids/turnId/epoch/result/reason，不记录回复正文或合成文本。
+ */
+export async function invalidateSessionTtsInTx(
+  client: pg.PoolClient,
+  session: Pick<SessionRow, 'id' | 'tenant_id' | 'agent_id' | 'user_id' | 'epoch'>,
+  reason: string,
+  now: Date,
+  opts?: { turnId?: string | null },
+): Promise<number> {
+  const params: unknown[] = [session.id];
+  let sql = `SELECT id, turn_id, epoch, media_id, state
+             FROM media_session_tts_requests
+             WHERE session_id=$1 AND state IN ('generating','ready')`;
+  if (opts?.turnId) {
+    params.push(opts.turnId);
+    sql += ` AND turn_id=$${params.length}`;
+  }
+  sql += ' FOR UPDATE';
+  const active = await client.query<ActiveTtsRow>(sql, params);
+  if (active.rows.length === 0) return 0;
+
+  const ids = active.rows.map((r) => r.id);
+  await client.query(
+    `UPDATE media_session_tts_requests
+     SET state='discarded', reason=$2, discarded_at=$3, updated_at=$3
+     WHERE id = ANY($1::uuid[])`,
+    [ids, reason, now],
+  );
+  for (const row of active.rows) {
+    if (row.media_id) {
+      await client.query(
+        `UPDATE media_objects SET deleted_at=COALESCE(deleted_at,$3)
+         WHERE tenant_id=$1 AND id=$2`,
+        [session.tenant_id, row.media_id, now],
+      );
+      await enqueueJob(client, {
+        tenantId: session.tenant_id,
+        jobType: 'media.cleanup',
+        idempotencyKey: `media-tts-discard:${row.id}`,
+        payload: { mediaId: row.media_id, tenantId: session.tenant_id, reason: 'tts_discarded' },
+        aggregateId: row.media_id,
+      });
+    }
+    await appendEvent(client, {
+      tenantId: session.tenant_id,
+      agentId: session.agent_id,
+      userId: session.user_id,
+      eventType: 'media.session_tts_discarded',
+      aggregateType: 'media_session_tts',
+      aggregateId: row.id,
+      aggregateVersion: 1,
+      idempotencyKey: `media-session-tts-discarded:${row.id}`,
+      payload: { sessionId: session.id, ttsId: row.id, turnId: row.turn_id, epoch: Number(row.epoch), reason },
+    });
+    await writeAudit(client, {
+      tenantId: session.tenant_id,
+      actorType: 'system',
+      actorId: 'media-session-tts-gate',
+      action: 'media.session_tts_discarded',
+      targetType: 'media_session_tts',
+      targetId: row.id,
+      outcome: 'denied',
+      reasonCode: reason,
+      metadata: {
+        sessionId: session.id,
+        ttsId: row.id,
+        turnId: row.turn_id,
+        epoch: Number(row.epoch),
+        mediaId: row.media_id,
+        result: 'discarded',
+        reason,
+      },
+    });
+  }
+  return active.rows.length;
+}
+
 export async function markSessionTerminalInTx(
   client: pg.PoolClient,
   session: SessionRow,
@@ -267,6 +354,9 @@ export async function markSessionTerminalInTx(
      WHERE session_id=$1 AND state IN ('pending','generating')`,
     [session.id],
   );
+  const ttsReason =
+    nextState === 'revoked' && endReason === 'consent_revoked' ? 'consent_revoked' : `session_${nextState}`;
+  await invalidateSessionTtsInTx(client, session, ttsReason, now);
   const eventType =
     nextState === 'ended' ? 'media.session_ended' : nextState === 'revoked' ? 'media.session_revoked' : 'media.session_expired';
   await appendEvent(client, {
@@ -343,6 +433,9 @@ export async function actionMediaSession(
         opts?.turnId ? [sessionId, now, opts.turnId] : [sessionId, now],
       );
       interruptCount = upd.rowCount ?? 0;
+      const ttsDiscardedCount = await invalidateSessionTtsInTx(client, session, 'interrupted', now, {
+        turnId: opts?.turnId ?? null,
+      });
       await client.query(`UPDATE media_sessions SET last_activity_at=$2, updated_at=$2 WHERE id=$1`, [session.id, now]);
       await writeAudit(client, {
         tenantId,
@@ -352,9 +445,13 @@ export async function actionMediaSession(
         targetType: 'media_session',
         targetId: session.id,
         outcome: 'success',
-        metadata: { sessionId: session.id, interruptedCount: interruptCount },
+        metadata: { sessionId: session.id, interruptedCount: interruptCount, ttsDiscardedCount },
       });
-      return { session: sessionDto({ ...session, last_activity_at: now }), interruptedCount: interruptCount };
+      return {
+        session: sessionDto({ ...session, last_activity_at: now }),
+        interruptedCount: interruptCount,
+        ttsDiscardedCount,
+      };
     }
     if (TERMINAL_STATES.has(session.state)) {
       throw new AppError('MEDIA_SESSION_TERMINAL', '会话已处于终态');
@@ -366,6 +463,7 @@ export async function actionMediaSession(
          WHERE id=$1 RETURNING *`,
         [session.id, now],
       );
+      await invalidateSessionTtsInTx(client, session, 'session_paused', now);
       await appendEvent(client, {
         tenantId,
         agentId,
@@ -416,6 +514,7 @@ export async function actionMediaSession(
          WHERE id=$1 RETURNING *`,
         [session.id, now],
       );
+      await invalidateSessionTtsInTx(client, upd.rows[0]!, 'epoch_changed', now);
       await appendEvent(client, {
         tenantId,
         agentId,
@@ -446,6 +545,7 @@ export async function actionMediaSession(
          WHERE id=$1 RETURNING *`,
         [session.id, now],
       );
+      await invalidateSessionTtsInTx(client, session, 'session_disconnected', now);
       await appendEvent(client, {
         tenantId,
         agentId,
@@ -499,6 +599,7 @@ export async function actionMediaSession(
          WHERE id=$1 RETURNING *`,
         [session.id, now],
       );
+      await invalidateSessionTtsInTx(client, upd.rows[0]!, 'epoch_changed', now);
       await appendEvent(client, {
         tenantId,
         agentId,
@@ -562,6 +663,21 @@ export async function getMediaSessionDetail(
      FROM media_session_turns WHERE session_id=$1 ORDER BY created_at ASC`,
     [sessionId],
   );
+  const ttsRequests = await query<{
+    id: string;
+    turn_id: string;
+    epoch: number;
+    state: string;
+    media_id: string | null;
+    reason: string | null;
+    created_at: Date;
+    completed_at: Date | null;
+    discarded_at: Date | null;
+  }>(
+    `SELECT id, turn_id, epoch, state, media_id, reason, created_at, completed_at, discarded_at
+     FROM media_session_tts_requests WHERE session_id=$1 ORDER BY created_at ASC, id ASC`,
+    [sessionId],
+  );
   const latestEpoch = Number(session.epoch);
   const processed = chunks.rows.filter((c) => c.status === 'processed' && Number(c.epoch) === latestEpoch);
   const transcripts = processed.filter((c) => c.kind === 'audio').map((c) => ({
@@ -587,6 +703,18 @@ export async function getMediaSessionDetail(
       interruptedAt: r.interrupted_at ? new Date(r.interrupted_at as Date).toISOString() : null,
     })),
     transcripts,
+    ttsRequests: ttsRequests.rows.map((r) => ({
+      id: r.id,
+      turnId: r.turn_id,
+      epoch: Number(r.epoch),
+      state: r.state,
+      mediaId: r.media_id,
+      mediaUrl: r.state === 'ready' && r.media_id ? `/api/media/${r.media_id}` : null,
+      reason: r.reason,
+      createdAt: new Date(r.created_at).toISOString(),
+      completedAt: r.completed_at ? new Date(r.completed_at).toISOString() : null,
+      discardedAt: r.discarded_at ? new Date(r.discarded_at).toISOString() : null,
+    })),
   };
 }
 
@@ -808,6 +936,8 @@ export async function submitMediaSessionTurn(
       if (c.kind === 'audio') audioTexts.push(text);
     }
     transcriptText = audioTexts.join('\n');
+    // 切换到新轮次：旧轮次尚未完成/尚未播放的 TTS 立即失效，迟到结果不得进入新轮次。
+    await invalidateSessionTtsInTx(client, session, 'new_turn', now);
     const inserted = await client.query<{ id: string }>(
       `INSERT INTO media_session_turns(
          id, session_id, tenant_id, agent_id, user_id, epoch, state, from_seq, to_seq
@@ -1004,6 +1134,7 @@ export async function submitMediaSessionTurn(
       discarded: true,
       reason: commit.reason,
       reply: null,
+      epoch,
     };
   }
   return {
@@ -1014,6 +1145,7 @@ export async function submitMediaSessionTurn(
     discarded: false,
     reason: null,
     reply: { text: replyText, model: replyModel, ttsSuppressed: false },
+    epoch,
   };
 }
 
@@ -1054,6 +1186,7 @@ export async function sweepMediaSessions(now: Date = clockNow(), tenantId?: stri
             `UPDATE media_sessions SET state='disconnected', disconnected_at=$2, updated_at=$2 WHERE id=$1`,
             [session.id, now],
           );
+          await invalidateSessionTtsInTx(client, session, 'session_disconnected', now);
           await appendEvent(client, {
             tenantId: session.tenant_id,
             agentId: session.agent_id,
