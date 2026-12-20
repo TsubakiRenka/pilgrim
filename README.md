@@ -1,4 +1,4 @@
-<h1 align="center">pilgrim</h1>
+<h1 align="center">Pilgrim</h1>
 
 <p align="center">
   <strong>在遥远未来的那片长空下，<br>与相识已久的你，初次见面。</strong>
