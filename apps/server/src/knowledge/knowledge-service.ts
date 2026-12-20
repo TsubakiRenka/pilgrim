@@ -478,17 +478,9 @@ export async function validateKnowledgeForJob(
           ]),
         ),
       );
-      const lastValidatedMs = item.last_validated_at ? new Date(item.last_validated_at as Date).getTime() : null;
-      const touchedRes = await client.query<{ touched: boolean }>(
-        `SELECT EXISTS (
-           SELECT 1 FROM knowledge_evidence e
-           JOIN external_sources s ON s.id=e.external_source_id AND s.tenant_id=e.tenant_id
-           WHERE e.tenant_id=$1 AND e.knowledge_item_id=$2
-             AND ($3::timestamptz IS NULL OR e.created_at > $3::timestamptz OR s.updated_at > $3::timestamptz)
-         ) AS touched`,
-        [tenantId, id, item.last_validated_at ?? null],
-      );
-      const evidenceTouchedSinceLastValidation = touchedRes.rows[0]?.touched === true;
+      // 严格比较上一次保存的有效证据摘要；来源元数据 updated_at 变化不代表证据集合变化。
+      const previousEvidenceDigest =
+        typeof item.evidence_digest === 'string' && item.evidence_digest.trim() ? item.evidence_digest.trim() : null;
       const evidence: EvidenceLite[] = evRows.rows.map((r) => ({
         role: r.evidence_role as EvidenceLite['role'],
         independenceGroup: r.independence_group,
@@ -553,9 +545,10 @@ export async function validateKnowledgeForJob(
         nextVersion = Number(item.version) + 1;
         await client.query(
           `UPDATE knowledge_items
-           SET epistemic_status=$2, version=$3, last_validated_at=now(), validation_rule_version=$4, updated_at=now()
+           SET epistemic_status=$2, version=$3, last_validated_at=now(), validation_rule_version=$4,
+               evidence_digest=$6, updated_at=now()
            WHERE id=$1 AND tenant_id=$5`,
-          [id, target, nextVersion, KNOWLEDGE_RULE_VERSION, tenantId],
+          [id, target, nextVersion, KNOWLEDGE_RULE_VERSION, tenantId, evidenceFingerprint],
         );
         const eventType =
           target === 'supported'
@@ -606,13 +599,26 @@ export async function validateKnowledgeForJob(
         });
       } else {
         await client.query(
-          `UPDATE knowledge_items SET last_validated_at=now(), validation_rule_version=$2, updated_at=now()
-           WHERE id=$1 AND tenant_id=$3`,
-          [id, KNOWLEDGE_RULE_VERSION, tenantId],
+          `UPDATE knowledge_items SET last_validated_at=now(), validation_rule_version=$2,
+             evidence_digest=$3, updated_at=now()
+           WHERE id=$1 AND tenant_id=$4`,
+          [id, KNOWLEDGE_RULE_VERSION, evidenceFingerprint, tenantId],
         );
       }
-      // 有效证据集合在验证之间发生变化时（例如补证/来源恢复），即使状态保持 conflicted 也发出幂等通知。
-      if (target === 'conflicted' && target === current && evidenceTouchedSinceLastValidation) {
+      // 仅当有效证据集合摘要真实变化、或存在等待该知识证据的未决候选时通知；
+      // 后者覆盖“证据曾短暂不可用但期间未验证，恢复后摘要回到原值”的补证场景。
+      // 旧行无历史摘要时按已变化处理一次并写入基线。幂等键只由知识项与摘要组成，不含验证时间。
+      let hasUnresolvedMotivationCandidate = false;
+      if (target === 'conflicted' && target === current && previousEvidenceDigest === evidenceFingerprint) {
+        const pending = await client.query(
+          `SELECT 1 FROM motivation_candidates
+           WHERE tenant_id=$1 AND state IN ('candidate','deferred') AND reason_code='evidence_unresolved'
+             AND evidence_refs @> $2::jsonb LIMIT 1`,
+          [tenantId, JSON.stringify([`knowledge:${id}`])],
+        );
+        hasUnresolvedMotivationCandidate = (pending.rowCount ?? 0) > 0;
+      }
+      if (target === 'conflicted' && target === current && (previousEvidenceDigest !== evidenceFingerprint || hasUnresolvedMotivationCandidate)) {
         await appendEvent(client, {
           tenantId,
           agentId: String(item.agent_id),
@@ -622,7 +628,7 @@ export async function validateKnowledgeForJob(
           aggregateType: 'knowledge_item',
           aggregateId: id,
           aggregateVersion: nextVersion,
-          idempotencyKey: `knowledge-evidence:${id}:${evidenceFingerprint.slice(0, 24)}:${lastValidatedMs ?? 0}`,
+          idempotencyKey: `knowledge-evidence:${id}:${evidenceFingerprint}`,
           payload: { itemId: id, version: nextVersion, evidenceVersion: evidenceFingerprint },
         });
       }

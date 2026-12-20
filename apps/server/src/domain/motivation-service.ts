@@ -1054,6 +1054,18 @@ export async function reviewMotivationCandidateInTx(
     const nowMs = now.getTime();
     const dueAt = goalRow.due_at ? new Date(goalRow.due_at) : null;
     const dueMs = dueAt ? dueAt.getTime() : null;
+    // proposed/evaluating 目标尚未激活但候选仍应保持关联：滚动复审与截止，避免待批超过 7 天后
+    // 候选过期、随后目标获批进入 active 形成“active Goal + expired 候选”的不一致。
+    if (goalRow.state === 'proposed' || goalRow.state === 'evaluating') {
+      const next = new Date(nowMs + MOTIVATION_REVIEW_WINDOW_MS);
+      const row = await touchCandidateReasonInTx(client, candidate, 'goal_pending', {
+        now,
+        nextReviewAt: next,
+        reviewDeadline: next,
+        action: 'motivation.reviewed',
+      });
+      return { status: 'reviewed', changed: row.version !== candidate.version, reason: 'goal_pending', candidate: row };
+    }
     if (goalRow.state === 'blocked' || goalRow.state === 'paused') {
       const preservedReason =
         candidate.reason_code && /(budget|blocked|paused)/i.test(candidate.reason_code)
@@ -1759,7 +1771,7 @@ async function handleGoalActivated(
     dueMs !== null && dueMs > nowMs ? dueAt! : next;
   const changed: string[] = [];
   for (const c of rows.rows) {
-    if (!['goal_paused', 'goal_blocked', 'goal_budget_exceeded', 'goal_due_pending'].includes(c.reason_code ?? '')) {
+    if (!['goal_pending', 'goal_paused', 'goal_blocked', 'goal_budget_exceeded', 'goal_due_pending'].includes(c.reason_code ?? '')) {
       continue;
     }
     const reason = dueMs !== null && dueMs <= nowMs ? 'goal_due_pending' : 'goal_linked';

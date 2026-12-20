@@ -3268,6 +3268,13 @@ async function main() {
       assert(mig.length === 1, `M10：schema_migrations 未记录 0031：${JSON.stringify(mig)}`);
       const mig32 = (await db.query(`SELECT version FROM schema_migrations WHERE version LIKE '0032%'`)).rows;
       assert(mig32.length === 1, `M10：schema_migrations 未记录 0032：${JSON.stringify(mig32)}`);
+      const mig33 = (await db.query(`SELECT version FROM schema_migrations WHERE version LIKE '0033%'`)).rows;
+      assert(mig33.length === 1, `M10：schema_migrations 未记录 0033：${JSON.stringify(mig33)}`);
+      const digestCol = (await db.query(
+        `SELECT data_type FROM information_schema.columns
+         WHERE table_schema='public' AND table_name='knowledge_items' AND column_name='evidence_digest'`,
+      )).rows;
+      assert(digestCol.length === 1 && digestCol[0].data_type === 'text', `M10：0033 未创建 knowledge_items.evidence_digest：${JSON.stringify(digestCol)}`);
       const reviewCols = (await db.query(
         `SELECT column_name, is_nullable FROM information_schema.columns
          WHERE table_schema='public' AND table_name='motivation_candidates'
@@ -4432,6 +4439,84 @@ async function main() {
         `M10 K3：冲突已解后 link 必须终止候选且不建 Goal：${JSON.stringify(kResolvedRes)}`,
       );
 
+      // K 追加：有效证据摘要比较——来源元数据变化不误发，证据行删除但状态仍 conflicted 必须补发；幂等键只由知识项+摘要组成。
+      const kDigestItem = randomUUID();
+      const kDigestSrcS = randomUUID();
+      const kDigestSrcR1 = randomUUID();
+      const kDigestSrcR2 = randomUUID();
+      const kDigestEvS = randomUUID();
+      const kDigestEvR1 = randomUUID();
+      const kDigestEvR2 = randomUUID();
+      const kDigestBase = new Date(kBase.getTime() - 2 * 24 * 3600 * 1000);
+      await db.query(
+        `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, title, visibility_scope, source_status, content_hash, updated_at)
+         VALUES ($1,$2,$3,$4,'user','document','M10 K 摘要支持源','user','available',$5,$8),
+                ($6,$2,$3,$4,'user','document','M10 K 摘要反驳源1','user','available',$7,$8),
+                ($9,$2,$3,$4,'user','document','M10 K 摘要反驳源2','user','available',$10,$8)`,
+        [kDigestSrcS, t, a1, u1, `m10-kdigest-s-${kDigestSrcS}`, kDigestSrcR1, `m10-kdigest-r1-${kDigestSrcR1}`, kDigestBase, kDigestSrcR2, `m10-kdigest-r2-${kDigestSrcR2}`],
+      );
+      await db.query(
+        `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, knowledge_type, subject, predicate,
+           statement, epistemic_status, evidence_refs, visibility_scope, version)
+         VALUES ($1,$2,$3,$4,$4,'fact','M10 K 摘要主题','结论','M10 K 摘要陈述','candidate',$5::jsonb,'user',1)`,
+        [kDigestItem, t, a1, u1, JSON.stringify([kDigestEvS, kDigestEvR1, kDigestEvR2])],
+      );
+      await db.query(
+        `INSERT INTO knowledge_evidence(id, tenant_id, knowledge_item_id, external_source_id, evidence_role, excerpt_hash, independence_group)
+         VALUES ($1,$2,$3,$4,'supports','m10-kdigest-s','m10-kdigest-gs'),
+                ($5,$2,$3,$6,'refutes','m10-kdigest-r1','m10-kdigest-gr1'),
+                ($7,$2,$3,$8,'refutes','m10-kdigest-r2','m10-kdigest-gr2')`,
+        [kDigestEvS, t, kDigestItem, kDigestSrcS, kDigestEvR1, kDigestSrcR1, kDigestEvR2, kDigestSrcR2],
+      );
+      const kDigestCount = async () => Number((await db.query(
+        `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND event_type='knowledge.evidence_changed' AND aggregate_id=$2`,
+        [t, kDigestItem],
+      )).rows[0].n);
+      const kDigestValidate = () => knowMod.validateKnowledgeForJob(t, {
+        itemIds: [kDigestItem],
+        agentId: a1,
+        actorUserId: u1,
+        correlationId: null,
+      });
+      assert((await kDigestValidate()).validated === 1, 'M10 K 摘要：首次验证未执行');
+      const kDigestRow0 = (await db.query(`SELECT epistemic_status, evidence_digest FROM knowledge_items WHERE id=$1 AND tenant_id=$2`, [kDigestItem, t])).rows[0];
+      assert(
+        kDigestRow0?.epistemic_status === 'conflicted' && typeof kDigestRow0?.evidence_digest === 'string' && kDigestRow0.evidence_digest.length > 0,
+        `M10 K 摘要：首次冲突验证应保存有效证据摘要：${JSON.stringify(kDigestRow0)}`,
+      );
+      assert((await kDigestCount()) === 0, 'M10 K 摘要：首次状态变更不应额外发 evidence_changed');
+      // 来源元数据更新但有效证据集合未变：不得误发。
+      await db.query(`UPDATE external_sources SET updated_at=$2 WHERE id=$1 AND tenant_id=$3`, [kDigestSrcS, new Date(kDigestBase.getTime() + 3600 * 1000), t]);
+      assert((await kDigestValidate()).validated === 1, 'M10 K 摘要：元数据更新后验证未执行');
+      const kDigestRow1 = (await db.query(`SELECT epistemic_status, evidence_digest FROM knowledge_items WHERE id=$1 AND tenant_id=$2`, [kDigestItem, t])).rows[0];
+      assert(
+        kDigestRow1?.epistemic_status === 'conflicted' &&
+          kDigestRow1?.evidence_digest === kDigestRow0.evidence_digest &&
+          (await kDigestCount()) === 0,
+        `M10 K 摘要：来源元数据更新不得误发 evidence_changed：${JSON.stringify({ kDigestRow1, events: await kDigestCount() })}`,
+      );
+      // 证据行被删除（剩余来源没有更新）但状态仍 conflicted：必须发一次且幂等键只含知识项+新摘要。
+      await db.query(`DELETE FROM knowledge_evidence WHERE id=$1 AND tenant_id=$2`, [kDigestEvR2, t]);
+      assert((await kDigestValidate()).validated === 1, 'M10 K 摘要：证据删除后验证未执行');
+      const kDigestRow2 = (await db.query(`SELECT epistemic_status, evidence_digest FROM knowledge_items WHERE id=$1 AND tenant_id=$2`, [kDigestItem, t])).rows[0];
+      const kDigestEvents = (await db.query(
+        `SELECT idempotency_key, payload FROM events
+         WHERE tenant_id=$1 AND event_type='knowledge.evidence_changed' AND aggregate_id=$2 ORDER BY recorded_at DESC`,
+        [t, kDigestItem],
+      )).rows;
+      assert(
+        kDigestRow2?.epistemic_status === 'conflicted' &&
+          kDigestRow2?.evidence_digest !== kDigestRow0.evidence_digest &&
+          kDigestEvents.length === 1 &&
+          kDigestEvents[0].payload?.evidenceVersion === kDigestRow2.evidence_digest &&
+          kDigestEvents[0].idempotency_key === `knowledge-evidence:${kDigestItem}:${kDigestRow2.evidence_digest}`,
+        `M10 K 摘要：删除证据行但状态仍 conflicted 必须按新摘要发一次稳定幂等事件：${JSON.stringify({ kDigestRow2, kDigestEvents })}`,
+      );
+      // 再改来源元数据并重复验证：摘要不变，仍只有一条事件。
+      await db.query(`UPDATE external_sources SET updated_at=$2 WHERE id=$1 AND tenant_id=$3`, [kDigestSrcR1, new Date(kDigestBase.getTime() + 7200 * 1000), t]);
+      assert((await kDigestValidate()).validated === 1, 'M10 K 摘要：重复验证未执行');
+      assert((await kDigestCount()) === 1, `M10 K 摘要：重复验证/元数据更新不得重复发事件：${await kDigestCount()}`);
+
       // 2.4) G 补充修复：长时目标持续关联、无期限滚动复核、Goal 生命周期/删除一致与确定性时钟。
       const waitLinkedForGoal = async (goalId) => {
         for (let i = 0; i < 160; i += 1) {
@@ -4528,6 +4613,97 @@ async function main() {
           long8AfterDup?.version === long8Closed?.version,
         `M10 G1：无期限目标完成后仅关闭一次并保留原因：${JSON.stringify({ long8Complete1, long8Closed, long8Complete2, long8AfterDup })}`,
       );
+      // G 追加：兴趣探索的 proposed/evaluating 目标待批超过 7 天时，候选保持 linked 并滚动复审；获批后不出现 active+expired。
+      const gPendingInterestId = randomUUID();
+      const gPendingBase = new Date(now.getTime() + 60 * 24 * 3600 * 1000);
+      await db.query(
+        `INSERT INTO interest_profiles(id, tenant_id, agent_id, user_id, topic_key, display_name, state, affinity, curiosity)
+         VALUES ($1,$2,$3,$4,$5,'M10 G 待批长时兴趣','discovered',0.5,0.6)`,
+        [gPendingInterestId, t, a1, u1, `m10-g-pending-${t.slice(0, 8)}`],
+      );
+      const gPendingCreated = await withTransaction((client) =>
+        planMod.createInterestExplorationGoalInTx(client, {
+          tenantId: t,
+          agentId: a1,
+          userId: u1,
+          interestId: gPendingInterestId,
+          jobId: randomUUID(),
+          goalKey: `m10-g-pending-goal:${gPendingInterestId}`,
+          proposed: {
+            title: 'M10 G 待批超过七天的兴趣目标',
+            description: 'M10 G proposed/evaluating 策略验证',
+            successCriteria: ['保持待批关联'],
+            constraints: ['不自动执行外部动作'],
+            priority: 30,
+            resourceBudget: {},
+            evidenceRefs: [],
+            rationale: 'M10 G proposed/evaluating 滚动复核',
+          },
+          now: gPendingBase,
+          correlationId: null,
+        }),
+      );
+      assert(
+        !gPendingCreated.skipped && gPendingCreated.goalId && gPendingCreated.candidateId,
+        `M10 G proposed：待批目标/候选创建失败：${JSON.stringify(gPendingCreated)}`,
+      );
+      const gPendingGoalId = gPendingCreated.goalId;
+      const gPendingCandId = gPendingCreated.candidateId;
+      const gPendingRow0 = (await candidatesFor(`AND id=$2`, [gPendingCandId]))[0];
+      assert(
+        gPendingRow0?.state === 'linked' &&
+          gPendingRow0?.goal_id === gPendingGoalId &&
+          new Date(gPendingRow0.review_deadline).getTime() > gPendingBase.getTime() + 6 * 24 * 3600 * 1000,
+        `M10 G proposed：待批目标初始关联/7d 截止异常：${JSON.stringify(gPendingRow0)}`,
+      );
+      const gPendingAfter7dAt = new Date(gPendingBase.getTime() + 8 * 24 * 3600 * 1000);
+      const gPendingReview1 = await svc.reviewMotivationCandidateById(t, gPendingCandId, gPendingAfter7dAt);
+      const gPendingRow1 = (await candidatesFor(`AND id=$2`, [gPendingCandId]))[0];
+      assert(
+        gPendingReview1.status === 'reviewed' &&
+          gPendingReview1.reason === 'goal_pending' &&
+          gPendingRow1?.state === 'linked' &&
+          gPendingRow1?.goal_id === gPendingGoalId &&
+          gPendingRow1?.reason_code === 'goal_pending' &&
+          new Date(gPendingRow1.next_review_at).getTime() > gPendingAfter7dAt.getTime() &&
+          new Date(gPendingRow1.review_deadline).getTime() > gPendingAfter7dAt.getTime(),
+        `M10 G proposed：超过 7 天的 proposed 目标候选必须保持 linked 并滚动复审：${JSON.stringify({ gPendingReview1, gPendingRow1 })}`,
+      );
+      const gEvalAt = new Date(gPendingBase.getTime() + 9 * 24 * 3600 * 1000);
+      await db.query(
+        `UPDATE goals SET state='evaluating', version=version+1, updated_at=$2 WHERE id=$1 AND tenant_id=$3`,
+        [gPendingGoalId, gEvalAt, t],
+      );
+      const gEvalReview = await svc.reviewMotivationCandidateById(t, gPendingCandId, new Date(gEvalAt.getTime() + 3600 * 1000));
+      const gPendingRow2 = (await candidatesFor(`AND id=$2`, [gPendingCandId]))[0];
+      assert(
+        gEvalReview.status === 'reviewed' &&
+          gEvalReview.reason === 'goal_pending' &&
+          gPendingRow2?.state === 'linked' &&
+          gPendingRow2?.goal_id === gPendingGoalId &&
+          new Date(gPendingRow2.next_review_at).getTime() > gEvalAt.getTime() &&
+          new Date(gPendingRow2.review_deadline).getTime() > gEvalAt.getTime(),
+        `M10 G evaluating：evaluating 目标候选必须保持 linked 并滚动复审：${JSON.stringify({ gEvalReview, gPendingRow2 })}`,
+      );
+      const gPendingActivatedAt = new Date(gPendingBase.getTime() + 10 * 24 * 3600 * 1000);
+      await db.query(
+        `UPDATE goals SET state='active', version=version+1, updated_at=$2 WHERE id=$1 AND tenant_id=$3`,
+        [gPendingGoalId, gPendingActivatedAt, t],
+      );
+      await applyMot(
+        await insertEvent(randomUUID(), 'goal.activated', gPendingGoalId, { toState: 'active' }, { at: gPendingActivatedAt }),
+        gPendingActivatedAt,
+      );
+      const gPendingRow3 = (await candidatesFor(`AND id=$2`, [gPendingCandId]))[0];
+      const gPendingGoal3 = (await db.query(`SELECT state FROM goals WHERE id=$1 AND tenant_id=$2`, [gPendingGoalId, t])).rows[0];
+      assert(
+        gPendingGoal3?.state === 'active' &&
+          gPendingRow3?.state === 'linked' &&
+          gPendingRow3?.goal_id === gPendingGoalId &&
+          gPendingRow3?.reason_code === 'goal_linked',
+        `M10 G proposed：待批超过 7 天后获批进入 active，不得出现 active Goal + expired 候选：${JSON.stringify({ gPendingGoal3, gPendingRow3 })}`,
+      );
+
       // Goal 暂停 → 激活、预算阻塞 → 激活：保留具体原因并推进复核，不建新 Goal。
       const pauseAt = new Date(longReviewAt.getTime() + 3600 * 1000);
       await db.query(
@@ -5408,8 +5584,14 @@ async function main() {
       assert(!!schedStatus.nextDue, `M10：nextDue 应含动机候选到期时间：${JSON.stringify(schedStatus)}`);
       const reviewed = await svc.reviewMotivationCandidateById(t, cBlock.id, reviewNow);
       assert(
-        reviewed.status === 'reviewed' && reviewed.changed && reviewed.candidate?.state === 'expired' && reviewed.candidate?.reason_code === 'review_deadline',
-        `M10：到期复审应过期候选：${JSON.stringify(reviewed)}`,
+        reviewed.status === 'reviewed' &&
+          reviewed.changed &&
+          reviewed.candidate?.state === 'linked' &&
+          reviewed.candidate?.goal_id === cBlock.goal_id &&
+          reviewed.candidate?.reason_code === 'goal_pending' &&
+          new Date(reviewed.candidate.next_review_at).getTime() > reviewNow.getTime() &&
+          new Date(reviewed.candidate.review_deadline).getTime() > reviewNow.getTime(),
+        `M10：proposed 目标到期复审应保持 linked 并滚动推进，不再过期候选：${JSON.stringify(reviewed)}`,
       );
 
       // 7) 单伙伴删除保留其他伙伴候选；导出包含本人候选且不泄露正文。
