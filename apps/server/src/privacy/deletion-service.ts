@@ -240,6 +240,7 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
       const deletedObservationIds = new Set<string>();
       const accountLevelDeletion = isAccountLevelDeletion(types, bulk);
       let deletionAgentIds: string[] = [];
+      const externalSourceAffectedKnowledgeIds = new Set<string>();
 
       // ---- 0) 伙伴删除（显式 types:['agent']，不随 all 隐式触发，避免清空全部数据时误删伙伴）----
       // 注意：deleteAgent 已在同一事务中立即软删伙伴（deleted_at/archived_at），
@@ -753,6 +754,7 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             [tenantId, sourceIds],
           );
           const affectedIds = affectedRes.rows.map((r) => r.knowledge_item_id);
+          for (const kid of affectedIds) externalSourceAffectedKnowledgeIds.add(kid);
           const removedEv = await client.query(
             `DELETE FROM knowledge_evidence WHERE tenant_id=$1 AND external_source_id = ANY($2::uuid[])`,
             [tenantId, sourceIds],
@@ -988,7 +990,15 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
       }
 
       // ---- 6) 完成前校验：范围内无遗漏（FIX-06）----
-      const remaining = await verifyNoRemaining(client, tenantId, userId, types, ids, bulk);
+      const remaining = await verifyNoRemaining(
+        client,
+        tenantId,
+        userId,
+        types,
+        ids,
+        bulk,
+        externalSourceAffectedKnowledgeIds,
+      );
       if (remaining > 0) {
         throw new Error(`删除未完全生效，仍有 ${remaining} 条记录残留，任务回滚待重试`);
       }
@@ -1064,6 +1074,7 @@ async function verifyNoRemaining(
   types: Category[],
   ids: string[],
   bulk: boolean,
+  externalSourceAffectedKnowledgeIds: ReadonlySet<string> = new Set(),
 ): Promise<number> {
   let remaining = 0;
   const count = async (sql: string, params: unknown[]) => {
@@ -1353,6 +1364,14 @@ async function verifyNoRemaining(
        WHERE s.tenant_id=$1 AND s.owner_user_id=$2${bulk ? '' : ' AND s.id = ANY($3::uuid[])'}`,
       scopeParams,
     );
+    if (externalSourceAffectedKnowledgeIds.size > 0) {
+      const affectedTokens = [...externalSourceAffectedKnowledgeIds].map((kid) => `knowledge:${kid}`);
+      await count(
+        `SELECT count(*)::int AS n FROM motivation_candidates
+         WHERE tenant_id=$1 AND user_id=$2 AND evidence_refs ?| $3::text[]`,
+        [tenantId, userId, affectedTokens],
+      );
+    }
   }
   return remaining;
 }

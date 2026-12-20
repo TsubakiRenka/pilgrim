@@ -191,6 +191,22 @@ export async function evidenceExists(
          JOIN action_requests a ON a.id = ar.action_request_id AND a.tenant_id = ar.tenant_id
          WHERE ar.id=$4 AND ar.tenant_id=$1 AND a.agent_id=$2 AND a.user_id=$3
        )
+       OR EXISTS (
+         SELECT 1
+         FROM knowledge_evidence e
+         JOIN knowledge_items ki ON ki.id=e.knowledge_item_id AND ki.tenant_id=e.tenant_id
+         JOIN external_sources s ON s.id=e.external_source_id AND s.tenant_id=e.tenant_id
+         WHERE e.id=$4 AND e.tenant_id=$1 AND ki.agent_id=$2
+           AND ki.deleted_at IS NULL
+           AND ki.epistemic_status NOT IN ('retracted','archived','superseded')
+           AND (ki.owner_user_id=$3 OR ki.user_id=$3
+                OR ki.visibility_scope IN ('public','tenant')
+                OR (ki.visibility_scope='agent' AND ki.agent_id=$2))
+           AND s.agent_id=$2 AND s.deleted_at IS NULL AND s.source_status='available'
+           AND (s.visibility_scope IN ('public','tenant')
+                OR (s.visibility_scope='agent' AND s.agent_id=$2)
+                OR (s.visibility_scope='user' AND s.owner_user_id=$3))
+       )
      ) AS found`,
     [tenantId, agentId, userId, id],
   );

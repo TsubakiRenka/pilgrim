@@ -40,6 +40,7 @@ describe('M7-1 能力中心契约', () => {
     ]);
     expect([...capabilityTaskTypes]).toContain('conversation');
     expect([...capabilityTaskTypes]).toContain('reflection');
+    expect([...capabilityTaskTypes]).toContain('knowledge_extract');
   });
 
   it('连接创建 Schema 校验 key 格式、补齐默认值并限制能力枚举', () => {

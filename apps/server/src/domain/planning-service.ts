@@ -35,6 +35,7 @@ import { proposeAction } from '../actions/gateway.js';
 import { getConfig } from '../config.js';
 import { upsertMotivationCandidateInTx } from './motivation-service.js';
 import {
+  MOTIVATION_TERMINAL_COOLDOWN_DAYS,
   buildQuestionKey,
   defaultStopCondition,
   normalizeQuestionText,
@@ -447,6 +448,9 @@ export async function createInterestExplorationGoalInTx(
 ): Promise<{ skipped: boolean; goalId?: string; candidateId?: string; reason?: string; existingGoalId?: string }> {
   const question = normalizeQuestionText(input.proposed.title);
   const questionKey = buildQuestionKey(question);
+  await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+    `motivation:${input.tenantId}:${input.agentId}:${input.userId}:private::interest_exploration:${questionKey}`,
+  ]);
   const existingCandidate = await client.query<{ id: string; goal_id: string | null }>(
     `SELECT id, goal_id FROM motivation_candidates
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND visibility_scope='private' AND group_id IS NULL
@@ -491,6 +495,38 @@ export async function createInterestExplorationGoalInTx(
     };
   }
 
+  const terminalRes = await client.query<{ id: string; state: string }>(
+    `SELECT id, state FROM motivation_candidates
+     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND visibility_scope='private' AND group_id IS NULL
+       AND motivation='interest_exploration' AND question_key=$4
+       AND state IN ('revoked','expired')
+       AND updated_at >= $5::timestamptz - make_interval(days => $6)
+     ORDER BY updated_at DESC LIMIT 1`,
+    [input.tenantId, input.agentId, input.userId, questionKey, input.now, MOTIVATION_TERMINAL_COOLDOWN_DAYS],
+  );
+  const terminal = terminalRes.rows[0];
+  if (terminal) {
+    await writeAudit(client, {
+      tenantId: input.tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'interest_review',
+      action: 'motivation.suppressed_terminal',
+      targetType: 'motivation_candidate',
+      targetId: terminal.id,
+      outcome: 'denied',
+      correlationId: input.correlationId ?? null,
+      metadata: {
+        motivation: 'interest_exploration',
+        terminalState: terminal.state,
+        cooldownDays: MOTIVATION_TERMINAL_COOLDOWN_DAYS,
+        interestId: input.interestId,
+        jobId: input.jobId,
+      },
+    });
+    return { skipped: true, reason: 'terminal_cooldown', candidateId: terminal.id };
+  }
+
+  await client.query('SAVEPOINT motivation_interest_goal');
   const goalId = newId();
   const priority = input.proposed.priority ?? 0;
   await client.query(
@@ -575,6 +611,39 @@ export async function createInterestExplorationGoalInTx(
     now: input.now,
     enqueueLink: false,
   });
+  if (cand.action === 'suppressed_terminal') {
+    await client.query('ROLLBACK TO SAVEPOINT motivation_interest_goal');
+    await client.query('RELEASE SAVEPOINT motivation_interest_goal');
+    const terminalAfter = await client.query<{ id: string; state: string }>(
+      `SELECT id, state FROM motivation_candidates
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND visibility_scope='private' AND group_id IS NULL
+         AND motivation='interest_exploration' AND question_key=$4
+         AND state IN ('revoked','expired')
+       ORDER BY updated_at DESC LIMIT 1`,
+      [input.tenantId, input.agentId, input.userId, questionKey],
+    );
+    const terminalRow = terminalAfter.rows[0];
+    await writeAudit(client, {
+      tenantId: input.tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'interest_review',
+      action: 'motivation.suppressed_terminal',
+      targetType: 'motivation_candidate',
+      targetId: terminalRow?.id ?? null,
+      outcome: 'denied',
+      correlationId: input.correlationId ?? null,
+      metadata: {
+        motivation: 'interest_exploration',
+        terminalState: terminalRow?.state ?? 'terminal',
+        cooldownDays: MOTIVATION_TERMINAL_COOLDOWN_DAYS,
+        interestId: input.interestId,
+        jobId: input.jobId,
+        rolledBackGoalId: goalId,
+      },
+    });
+    return { skipped: true, reason: 'terminal_cooldown', candidateId: terminalRow?.id };
+  }
+  await client.query('RELEASE SAVEPOINT motivation_interest_goal');
   return { skipped: false, goalId, candidateId: cand.row?.id };
 }
 
@@ -803,7 +872,6 @@ export async function runInterestReview(
       const row = cur.rows[0];
       if (!row) throw new Error('兴趣不存在');
       const countAfter = Number(row.exploration_count ?? 0) + 1;
-      const nextAt = computeNextInterestReviewAt(now, countAfter, true);
       const goalIds: string[] = [];
       for (let i = 0; i < parsed.goals.length; i++) {
         const g = parsed.goals[i]!;
@@ -829,6 +897,8 @@ export async function runInterestReview(
         });
         if (!created.skipped && created.goalId) goalIds.push(created.goalId);
       }
+      const produced = goalIds.length > 0;
+      const nextAt = computeNextInterestReviewAt(now, countAfter, produced);
       const upd = await client.query(
         `UPDATE interest_profiles
          SET last_explored_at=$3, next_review_at=$4, exploration_count=exploration_count+1,
@@ -851,7 +921,8 @@ export async function runInterestReview(
         payload: {
           interestId,
           jobId,
-          produced: true,
+          produced,
+          reasonCode: produced ? null : 'INTEREST_GOAL_SKIPPED',
           goalIds,
           nextReviewAt: nextAt.toISOString(),
         },
@@ -864,11 +935,20 @@ export async function runInterestReview(
         targetType: 'interest_profile',
         targetId: interestId,
         outcome: 'success',
+        reasonCode: produced ? null : 'INTEREST_GOAL_SKIPPED',
         correlationId,
-        metadata: { jobId, produced: true, goalIds, nextReviewAt: nextAt.toISOString() },
+        metadata: { jobId, produced, goalIds, nextReviewAt: nextAt.toISOString() },
       });
-      return { nextAt, goalIds };
+      return { nextAt, goalIds, produced };
     });
+    if (!result.produced) {
+      return {
+        status: 'skipped',
+        reasonCode: 'INTEREST_GOAL_SKIPPED',
+        goalIds: [],
+        nextAt: result.nextAt.toISOString(),
+      };
+    }
     return {
       status: 'created',
       reasonCode: null,

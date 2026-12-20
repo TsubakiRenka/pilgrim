@@ -73,6 +73,8 @@ describe('M10 动机引擎（纯规则 + 静态门禁）', () => {
     expect(sql).toContain('motivation_candidates_goal_idx');
     expect(sql).toContain("visibility_scope = 'group' AND group_id IS NOT NULL");
     expect(sql).toContain("char_length(question) >= 1 AND char_length(question) <= 300");
+    expect(sql).toContain('next_review_at timestamptz NOT NULL');
+    expect(sql).toContain('review_deadline timestamptz NOT NULL');
     expect(sql).toMatch(/DROP CONSTRAINT IF EXISTS goals_motivation_check/);
     expect(sql).toMatch(/ADD CONSTRAINT goals_motivation_check/);
     for (const m of [
@@ -111,6 +113,12 @@ describe('M10 动机引擎（纯规则 + 静态门禁）', () => {
     expect(buildStrategyQuestion('web.fetch_readonly', 2)).toBe(
       '工具 web.fetch_readonly 在 24 小时内失败 2 次,是否需要改进策略',
     );
+    const goalScopedStrategy = buildStrategyQuestion('web.fetch_readonly', 2, ID);
+    expect(goalScopedStrategy).toBe(
+      normalizeQuestionText(`工具 web.fetch_readonly（目标 ${ID}） 在 24 小时内失败 2 次，是否需要改进策略？`),
+    );
+    expect(goalScopedStrategy).toContain(ID);
+    expect(goalScopedStrategy).not.toBe(buildStrategyQuestion('web.fetch_readonly', 2));
   });
 
   it('证据引用白名单与 evidence_version：只允许约定 token/UUID，排序去重且元数据变化会变版本', () => {
@@ -240,6 +248,10 @@ describe('M10 动机引擎（纯规则 + 静态门禁）', () => {
     expect(service).toContain('MOTIVATION_REVIEW_JOB');
     expect(service).toContain('MOTIVATION_EVALUATE_JOB');
     expect(service).toContain('resolveGoalEvidenceInTx');
+    expect(service).toContain('questionKeyOverride');
+    expect(service).toContain('ignored_goal_terminal');
+    expect(service).toContain('goal_reused');
+    expect(service).toContain('actionGoalId');
     for (const ev of [
       'goal.proposed',
       'goal.completed',
@@ -284,6 +296,9 @@ describe('M10 动机引擎（纯规则 + 静态门禁）', () => {
     expect(planning).toContain('interest_duplicate');
     expect(planning).toContain('existingCandidateId');
     expect(planning).toContain('sourceInterestId');
+    expect(planning).toContain('terminal_cooldown');
+    expect(planning).toContain('SAVEPOINT motivation_interest_goal');
+    expect(planning).toContain('motivation.suppressed_terminal');
   });
 
   it('静态门禁：scheduler 扫描到期候选与 24h 约定并过滤停用/归档；状态计数含 dueMotivationCandidates', () => {
@@ -305,6 +320,7 @@ describe('M10 动机引擎（纯规则 + 静态门禁）', () => {
     expect(del).toContain('DELETE FROM motivation_candidates WHERE tenant_id=$1 AND user_id=$2');
     expect(del).toContain("evidence_refs ?| $4::text[]");
     expect(del).toContain("knowledge:${r.id}");
+    expect(del).toContain('externalSourceAffectedKnowledgeIds');
     expect(del).toContain('motivationCandidates');
     const exp = serverSrc('privacy/export-service.ts');
     expect(exp).toContain('motivationCandidates');
@@ -315,5 +331,27 @@ describe('M10 动机引擎（纯规则 + 静态门禁）', () => {
     const createBlock = goals.slice(goals.indexOf('export async function createUserGoal'), goals.indexOf('// ---------------- Interests'));
     expect(createBlock).toContain('motivation, initiated_by, interest_refs');
     expect(createBlock).toContain("'user_request','user','[]'::jsonb");
+  });
+
+  it('复审契约：知识证据统一校验、阻塞复审推进、策略失败阈值与兴趣 produced=false', () => {
+    const service = serverSrc('domain/motivation-service.ts');
+    expect(service).toContain('FROM knowledge_evidence e');
+    expect(service).toContain('JOIN knowledge_items ki');
+    expect(service).toContain('JOIN external_sources s');
+    expect(service).toContain("s.source_status='available'");
+    expect(service).toContain("ki.epistemic_status NOT IN ('retracted','archived','superseded')");
+    expect(service).not.toContain('failureCount >= MOTIVATION_STRATEGY_FAILURE_LIMIT && !existing');
+    expect(service).toContain('preservedReason');
+    expect(service).toMatch(/nextReviewAt:\s*next/);
+    expect(service).toContain("candidate.reason_code === 'evidence_unresolved'");
+    const reflection = serverSrc('domain/reflection-service.ts');
+    expect(reflection).toContain('FROM knowledge_evidence e');
+    expect(reflection).toContain('JOIN knowledge_items ki');
+    expect(reflection).toContain('JOIN external_sources s');
+    const planning = serverSrc('domain/planning-service.ts');
+    expect(planning).toContain('const produced = goalIds.length > 0');
+    expect(planning).toContain('INTEREST_GOAL_SKIPPED');
+    expect(planning).toContain('computeNextInterestReviewAt(now, countAfter, produced)');
+    expect(planning).toContain('produced,');
   });
 });

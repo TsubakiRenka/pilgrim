@@ -174,6 +174,7 @@ interface UpsertCandidateInput {
   motivation: MotivationKind;
   initiatedBy: MotivationInitiator;
   question: string;
+  questionKeyOverride?: string;
   stopCondition?: string;
   evidenceRefs: string[];
   evidenceVersionMeta?: (string | number | null | undefined)[];
@@ -203,7 +204,7 @@ export async function upsertMotivationCandidateInTx(
   const groupId = scope === 'group' ? input.groupId ?? null : null;
   if (scope === 'group' && !groupId) throw new Error('group 候选必须提供 groupId');
   const question = normalizeQuestionText(input.question) || '待核对的动机问题';
-  const questionKey = buildQuestionKey(question);
+  const questionKey = input.questionKeyOverride || buildQuestionKey(question);
   const stopCondition =
     normalizeStopCondition(input.stopCondition ?? '') ||
     defaultStopCondition(input.motivation, input.motivation === 'strategy_improvement' ? question.slice(0, 40) : undefined);
@@ -219,7 +220,7 @@ export async function upsertMotivationCandidateInTx(
   const terminal = await client.query<{ id: string; state: string }>(
     `SELECT id, state FROM motivation_candidates
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND visibility_scope=$4
-       AND COALESCE(group_id,'')=$5 AND motivation=$6 AND question_key=$7
+       AND COALESCE(group_id,'')=$5 AND motivation=$6 AND (question_key=$7 OR question=$10)
        AND state IN ('revoked','expired')
        AND updated_at >= $8::timestamptz - make_interval(days => $9)
      ORDER BY updated_at DESC LIMIT 1`,
@@ -233,6 +234,7 @@ export async function upsertMotivationCandidateInTx(
       questionKey,
       input.now,
       MOTIVATION_TERMINAL_COOLDOWN_DAYS,
+      question,
     ],
   );
   if (terminal.rows[0]) {
@@ -328,6 +330,22 @@ export async function upsertMotivationCandidateInTx(
     const row = upd.rows[0]!;
     await appendCandidateEvent(client, row, 'motivation.candidate_updated');
     await auditCandidate(client, row, 'motivation.candidate_updated', { reason: 'upsert_refresh' });
+    if (
+      !row.goal_id &&
+      input.enqueueLink !== false &&
+      ((existing.state === 'deferred' && row.state === 'candidate') ||
+        (existing.evidence_version !== nextVersion && (row.state === 'candidate' || row.state === 'deferred')))
+    ) {
+      await enqueueJob(client, {
+        tenantId: row.tenant_id,
+        jobType: MOTIVATION_LINK_JOB,
+        idempotencyKey: `${MOTIVATION_LINK_JOB}:${row.id}:v${row.version}`,
+        payload: { candidateId: row.id },
+        aggregateId: row.id,
+        partitionKey: `motivation:${row.id}`,
+        availableAt: input.now,
+      });
+    }
     return { action: 'updated', row };
   }
 
@@ -490,6 +508,22 @@ async function evidenceExistsInTx(
          JOIN action_requests a ON a.id = ar.action_request_id AND a.tenant_id = ar.tenant_id
          WHERE ar.id=$4 AND ar.tenant_id=$1 AND a.agent_id=$2 AND a.user_id=$3
        )
+       OR EXISTS (
+         SELECT 1
+         FROM knowledge_evidence e
+         JOIN knowledge_items ki ON ki.id=e.knowledge_item_id AND ki.tenant_id=e.tenant_id
+         JOIN external_sources s ON s.id=e.external_source_id AND s.tenant_id=e.tenant_id
+         WHERE e.id=$4 AND e.tenant_id=$1 AND ki.agent_id=$2
+           AND ki.deleted_at IS NULL
+           AND ki.epistemic_status NOT IN ('retracted','archived','superseded')
+           AND (ki.owner_user_id=$3 OR ki.user_id=$3
+                OR ki.visibility_scope IN ('public','tenant')
+                OR (ki.visibility_scope='agent' AND ki.agent_id=$2))
+           AND s.agent_id=$2 AND s.deleted_at IS NULL AND s.source_status='available'
+           AND (s.visibility_scope IN ('public','tenant')
+                OR (s.visibility_scope='agent' AND s.agent_id=$2)
+                OR (s.visibility_scope='user' AND s.owner_user_id=$3))
+       )
      ) AS found`,
     [tenantId, agentId, userId, id],
   );
@@ -538,7 +572,10 @@ export async function resolveGoalEvidenceInTx(
       const itemRes = await client.query<{ evidence_refs: unknown; owner_user_id: string | null; user_id: string | null }>(
         `SELECT evidence_refs, owner_user_id, user_id FROM knowledge_items
          WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND deleted_at IS NULL
-           AND (owner_user_id=$4 OR user_id=$4 OR visibility_scope IN ('public','tenant','agent'))`,
+           AND epistemic_status NOT IN ('retracted','archived','superseded')
+           AND (owner_user_id=$4 OR user_id=$4 OR visibility_scope IN ('public','tenant','agent')
+                OR (visibility_scope='agent' AND agent_id=$3))
+           AND visibility_scope IN ('public','tenant','agent','user')`,
         [kid, tenantId, agentId, userId],
       );
       const item = itemRes.rows[0];
@@ -658,72 +695,106 @@ export async function linkMotivationCandidateInTx(
   const interestRef = (candidate.evidence_refs ?? []).find((r) => r.startsWith('interest:'));
   const interestId = interestRef ? interestRef.slice('interest:'.length) : null;
   const mapping = goalMappingForMotivation(candidate.motivation, { interestId });
-  const goalId = newId();
-  await client.query(
-    `INSERT INTO goals(
-       id, tenant_id, agent_id, user_id, origin, state, title, description,
-       success_criteria, constraints, priority, resource_budget, evidence_refs, due_at,
-       motivation, initiated_by, interest_refs, version, created_at, updated_at
-     ) VALUES ($1,$2,$3,$4,$5,'proposed',$6,$7,$8::jsonb,$9::jsonb,$10,'{}'::jsonb,$11::jsonb,$12,$13,$14,$15::jsonb,1,$16,$16)`,
-    [
-      goalId,
+  let goalId = newId();
+  let reusedGoal = false;
+  if (candidate.visibility_scope === 'private' && !candidate.group_id) {
+    const sameQuestion = normalizeQuestionText(candidate.question);
+    const existingGoals = await client.query<{ id: string; title: string }>(
+      `SELECT id, title FROM goals
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL
+         AND motivation=$4
+         AND state NOT IN ('completed','cancelled','abandoned','rejected','expired')
+       ORDER BY created_at ASC, id ASC`,
+      [tenantId, candidate.agent_id, candidate.user_id, candidate.motivation],
+    );
+    const matched = existingGoals.rows.find((r) => normalizeQuestionText(r.title) === sameQuestion);
+    if (matched) {
+      goalId = matched.id;
+      reusedGoal = true;
+    }
+  }
+  if (!reusedGoal) {
+    await client.query(
+      `INSERT INTO goals(
+         id, tenant_id, agent_id, user_id, origin, state, title, description,
+         success_criteria, constraints, priority, resource_budget, evidence_refs, due_at,
+         motivation, initiated_by, interest_refs, version, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,'proposed',$6,$7,$8::jsonb,$9::jsonb,$10,'{}'::jsonb,$11::jsonb,$12,$13,$14,$15::jsonb,1,$16,$16)`,
+      [
+        goalId,
+        tenantId,
+        candidate.agent_id,
+        candidate.user_id,
+        mapping.origin,
+        candidate.question,
+        `由动机候选 ${candidate.id} 生成的 proposed 目标`,
+        JSON.stringify(['解决该问题并记录证据']),
+        JSON.stringify([candidate.stop_condition]),
+        candidate.priority,
+        JSON.stringify(concreteEvidence),
+        candidate.review_deadline,
+        mapping.motivation,
+        mapping.initiatedBy,
+        JSON.stringify(mapping.interestRefs),
+        now,
+      ],
+    );
+    await appendEvent(client, {
       tenantId,
-      candidate.agent_id,
-      candidate.user_id,
-      mapping.origin,
-      candidate.question,
-      `由动机候选 ${candidate.id} 生成的 proposed 目标`,
-      JSON.stringify(['解决该问题并记录证据']),
-      JSON.stringify([candidate.stop_condition]),
-      candidate.priority,
-      JSON.stringify(concreteEvidence),
-      candidate.review_deadline,
-      mapping.motivation,
-      mapping.initiatedBy,
-      JSON.stringify(mapping.interestRefs),
-      now,
-    ],
-  );
-  await appendEvent(client, {
-    tenantId,
-    agentId: candidate.agent_id,
-    userId: candidate.user_id,
-    eventType: 'goal.proposed',
-    aggregateType: 'goal',
-    aggregateId: goalId,
-    aggregateVersion: 1,
-    idempotencyKey: `${MOTIVATION_LINK_JOB}:${candidate.id}:v${candidate.version}:goal`,
-    payload: {
-      origin: mapping.origin,
-      motivation: mapping.motivation,
-      initiatedBy: mapping.initiatedBy,
-      sourceCandidateId: candidate.id,
-      ...(interestId ? { sourceInterestId: interestId } : {}),
-      evidenceRefs: concreteEvidence,
-    },
-  });
-  await writeAudit(client, {
-    tenantId,
-    actorType: 'system',
-    actorId: 'motivation-engine',
-    action: 'goal.propose',
-    targetType: 'goal',
-    targetId: goalId,
-    outcome: 'success',
-    metadata: {
-      origin: mapping.origin,
-      motivation: mapping.motivation,
-      initiatedBy: mapping.initiatedBy,
-      sourceCandidateId: candidate.id,
-      evidenceCount: concreteEvidence.length,
-    },
-  });
+      agentId: candidate.agent_id,
+      userId: candidate.user_id,
+      eventType: 'goal.proposed',
+      aggregateType: 'goal',
+      aggregateId: goalId,
+      aggregateVersion: 1,
+      idempotencyKey: `${MOTIVATION_LINK_JOB}:${candidate.id}:v${candidate.version}:goal`,
+      payload: {
+        origin: mapping.origin,
+        motivation: mapping.motivation,
+        initiatedBy: mapping.initiatedBy,
+        sourceCandidateId: candidate.id,
+        ...(interestId ? { sourceInterestId: interestId } : {}),
+        evidenceRefs: concreteEvidence,
+      },
+    });
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'system',
+      actorId: 'motivation-engine',
+      action: 'goal.propose',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'success',
+      metadata: {
+        origin: mapping.origin,
+        motivation: mapping.motivation,
+        initiatedBy: mapping.initiatedBy,
+        sourceCandidateId: candidate.id,
+        evidenceCount: concreteEvidence.length,
+      },
+    });
+  } else {
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'system',
+      actorId: 'motivation-engine',
+      action: 'motivation.goal_reused',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'success',
+      metadata: {
+        candidateId: candidate.id,
+        motivation: candidate.motivation,
+        goalState: 'reused_nonterminal',
+      },
+    });
+  }
   const linked = await transitionCandidateInTx(client, candidate, 'linked', {
     now,
-    reasonCode: 'goal_created',
+    reasonCode: reusedGoal ? 'goal_reused' : 'goal_created',
     goalId,
     action: 'motivation.linked',
-    metadata: { createdGoalId: goalId },
+    metadata: reusedGoal ? { reusedGoalId: goalId } : { createdGoalId: goalId },
   });
   return { status: 'linked', candidateId, goalId: linked.goal_id };
 }
@@ -861,8 +932,17 @@ export async function reviewMotivationCandidateInTx(
       return { status: 'reviewed', changed: true, reason: closed.reasonCode, candidate: row };
     }
     if (goal.rows[0].state === 'blocked') {
-      const row = await touchCandidateReasonInTx(client, candidate, 'goal_blocked', { now, action: 'motivation.reviewed' });
-      return { status: 'reviewed', changed: row.version !== candidate.version, reason: 'goal_blocked', candidate: row };
+      const preservedReason =
+        candidate.reason_code && /(budget|blocked)/i.test(candidate.reason_code)
+          ? candidate.reason_code
+          : 'goal_blocked';
+      const next = new Date(now.getTime() + MOTIVATION_REVIEW_WINDOW_MS);
+      const row = await touchCandidateReasonInTx(client, candidate, preservedReason, {
+        now,
+        nextReviewAt: next,
+        action: 'motivation.reviewed',
+      });
+      return { status: 'reviewed', changed: row.version !== candidate.version, reason: preservedReason, candidate: row };
     }
   }
   const due = !candidate.next_review_at || new Date(candidate.next_review_at).getTime() <= now.getTime();
@@ -877,6 +957,25 @@ export async function reviewMotivationCandidateInTx(
       action: 'motivation.reviewed',
     });
     return { status: 'reviewed', changed: true, reason: 'review_deadline', candidate: row };
+  }
+
+  if (
+    !candidate.goal_id &&
+    candidate.reason_code === 'evidence_unresolved' &&
+    (candidate.state === 'candidate' || candidate.state === 'deferred')
+  ) {
+    const link = await linkMotivationCandidateInTx(client, tenantId, candidate.id, now);
+    const latestRes = await client.query<MotivationCandidateRow>(
+      `SELECT ${CANDIDATE_COLUMNS} FROM motivation_candidates WHERE id=$1 AND tenant_id=$2`,
+      [candidate.id, tenantId],
+    );
+    const latest = latestRes.rows[0] ?? candidate;
+    return {
+      status: 'reviewed',
+      changed: latest.version !== candidate.version,
+      reason: link.status === 'linked' || link.status === 'already_linked' ? 'goal_linked' : link.reason ?? link.status,
+      candidate: latest,
+    };
   }
 
   if (candidate.motivation === 'commitment') {
@@ -1040,6 +1139,21 @@ async function handleGoalProposed(
   if (!goal || goal.origin !== 'user_request') {
     return { handled: true, changed: false, action: 'goal_not_found' };
   }
+  const close = await goalCloseForState(goal.state);
+  if (close) {
+    const closed = await closeCandidatesByGoalStateInTx(client, event.tenant_id, goal.id, {
+      now,
+      toState: close.toState,
+      reasonCode: close.reasonCode,
+      action: 'motivation.goal_closed',
+    });
+    return {
+      handled: true,
+      changed: closed.length > 0,
+      action: 'ignored_goal_terminal',
+      candidateIds: closed.map((r) => r.id),
+    };
+  }
   const existingByGoal = await client.query<{ id: string }>(
     `SELECT id FROM motivation_candidates WHERE tenant_id=$1 AND goal_id=$2 AND ${ACTIVE_STATES_SQL} LIMIT 1`,
     [event.tenant_id, goal.id],
@@ -1050,13 +1164,15 @@ async function handleGoalProposed(
   const reviewDeadline = goal.due_at
     ? new Date(goal.due_at)
     : new Date(now.getTime() + MOTIVATION_REVIEW_WINDOW_MS);
+  const question = buildUserRequestQuestion(goal.title);
   const res = await upsertMotivationCandidateInTx(client, {
     tenantId: event.tenant_id,
     agentId: event.agent_id,
     userId: event.user_id,
     motivation: 'user_request',
     initiatedBy: 'user',
-    question: buildUserRequestQuestion(goal.title),
+    question,
+    questionKeyOverride: buildQuestionKey(`goal:${goal.id}:${question}`),
     stopCondition: defaultStopCondition('user_request', goal.id.slice(0, 24)),
     evidenceRefs: [`goal:${goal.id}`],
     evidenceVersionMeta: [goal.id, String(goal.state ?? '')],
@@ -1205,10 +1321,11 @@ async function handleActionFailed(
     agent_id: string;
     user_id: string | null;
     tool_name: string;
+    goal_id: string | null;
     state: string;
     updated_at: Date;
   }>(
-    `SELECT id, agent_id, user_id, tool_name, state, updated_at FROM action_requests
+    `SELECT id, agent_id, user_id, tool_name, goal_id, state, updated_at FROM action_requests
      WHERE id=$1 AND tenant_id=$2`,
     [event.aggregate_id, event.tenant_id],
   );
@@ -1220,19 +1337,24 @@ async function handleActionFailed(
   const userId = event.user_id ?? action.user_id;
   if (!userId) return { handled: true, changed: false, action: 'no_user_scope' };
   const windowStart = new Date(now.getTime() - MOTIVATION_FAILURE_WINDOW_MS);
+  const actionGoalId = action.goal_id ?? null;
   const failsRes = await client.query<{ id: string }>(
     `SELECT a.id FROM action_requests a
      WHERE a.tenant_id=$1 AND a.agent_id=$2 AND a.user_id=$3 AND a.tool_name=$4
+       AND (($6::uuid IS NOT NULL AND a.goal_id=$6::uuid) OR ($6::uuid IS NULL AND a.goal_id IS NULL))
        AND a.state IN ('failed','timed_out')
        AND GREATEST(a.updated_at, COALESCE((SELECT max(ar.completed_at) FROM action_results ar WHERE ar.action_request_id=a.id), a.updated_at)) >= $5
      ORDER BY a.updated_at DESC, a.id LIMIT 10`,
-    [event.tenant_id, action.agent_id, userId, action.tool_name, windowStart],
+    [event.tenant_id, action.agent_id, userId, action.tool_name, windowStart, actionGoalId],
   );
   const failureCount = failsRes.rows.length;
   if (failureCount < 2) return { handled: true, changed: false, action: 'below_threshold', candidateIds: [] };
   const failureRefs = failsRes.rows.map((r) => `action:${r.id}`);
-  const stopCondition = defaultStopCondition('strategy_improvement', action.tool_name.slice(0, 80));
-  const question = buildStrategyQuestion(action.tool_name, failureCount);
+  const groupingDetail = actionGoalId
+    ? `${action.tool_name.slice(0, 80)}@${actionGoalId}`
+    : action.tool_name.slice(0, 80);
+  const stopCondition = defaultStopCondition('strategy_improvement', groupingDetail);
+  const question = buildStrategyQuestion(action.tool_name, failureCount, actionGoalId);
   const existingRes = await client.query<MotivationCandidateRow>(
     `SELECT ${CANDIDATE_COLUMNS} FROM motivation_candidates
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND motivation='strategy_improvement'
@@ -1250,27 +1372,15 @@ async function handleActionFailed(
       targetType: 'action_request',
       targetId: action.id,
       outcome: 'denied',
-      metadata: { toolName: action.tool_name, failureCount, limit: MOTIVATION_STRATEGY_FAILURE_LIMIT },
+      metadata: { toolName: action.tool_name, goalId: actionGoalId, failureCount, limit: MOTIVATION_STRATEGY_FAILURE_LIMIT },
     });
     return { handled: true, changed: false, action: 'suppressed_attempt_limit', candidateIds: existing ? [existing.id] : [] };
-  }
-  if (failureCount >= MOTIVATION_STRATEGY_FAILURE_LIMIT && !existing) {
-    await writeAudit(client, {
-      tenantId: event.tenant_id,
-      actorType: 'system',
-      actorId: 'motivation-engine',
-      action: 'motivation.suppressed_attempt_limit',
-      targetType: 'action_request',
-      targetId: action.id,
-      outcome: 'denied',
-      metadata: { toolName: action.tool_name, failureCount, limit: MOTIVATION_STRATEGY_FAILURE_LIMIT },
-    });
-    return { handled: true, changed: false, action: 'suppressed_attempt_limit', candidateIds: [] };
   }
   if (existing) {
     const mergedRefs = normalizeEvidenceRefs([...(existing.evidence_refs ?? []), ...failureRefs]);
     const evidenceVersion = computeEvidenceVersionWithMeta(mergedRefs, [
       action.tool_name,
+      actionGoalId ?? 'no-goal',
       failureCount,
       ...failsRes.rows.map((r) => r.id),
     ]);
@@ -1309,7 +1419,7 @@ async function handleActionFailed(
     question,
     stopCondition,
     evidenceRefs: failureRefs,
-    evidenceVersionMeta: [action.tool_name, failureCount, ...failsRes.rows.map((r) => r.id)],
+    evidenceVersionMeta: [action.tool_name, actionGoalId ?? 'no-goal', failureCount, ...failsRes.rows.map((r) => r.id)],
     priority: 60,
     state: 'candidate',
     triggerEventId: event.event_id,

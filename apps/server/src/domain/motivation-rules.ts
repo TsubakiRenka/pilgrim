@@ -81,10 +81,15 @@ export function buildCommitmentQuestion(textOrTitle: string): string {
   return normalizeQuestionText(body ? `约定到期跟进：${body}` : '约定到期跟进');
 }
 
-export function buildStrategyQuestion(toolName: string, failureCount: number): string {
+export function buildStrategyQuestion(
+  toolName: string,
+  failureCount: number,
+  goalId?: string | null,
+): string {
   const tool = normalizeQuestionText(toolName || 'unknown_tool').slice(0, 80) || 'unknown_tool';
+  const goal = typeof goalId === 'string' && goalId.trim() ? `（目标 ${goalId.trim()}）` : '';
   const n = Math.max(2, Math.trunc(failureCount));
-  return normalizeQuestionText(`工具 ${tool} 在 24 小时内失败 ${n} 次，是否需要改进策略？`);
+  return normalizeQuestionText(`工具 ${tool}${goal} 在 24 小时内失败 ${n} 次，是否需要改进策略？`);
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

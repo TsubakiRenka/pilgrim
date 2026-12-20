@@ -3192,6 +3192,7 @@ async function main() {
     const delMod = await load('privacy/deletion-service');
     const exportMod = await load('privacy/export-service');
     const planMod = await load('domain/planning-service');
+    const knowMod = await load('knowledge/knowledge-service');
     const agentMod = await load('domain/agent-service');
     const goalMod = await load('domain/goal-relationship-service');
     const { readFile } = await import('node:fs/promises');
@@ -3293,6 +3294,19 @@ async function main() {
            'user_input',$5,'private')`,
         [obsId, t, a1, u1, now],
       );
+      // 隔离租户的 fake 连接与默认 llm.chat 路由，供真实知识抽取/兴趣复审链路使用。
+      const m10ConnId = randomUUID();
+      const m10RouteId = randomUUID();
+      await db.query(
+        `INSERT INTO connections(id, tenant_id, connection_key, display_name, adapter, declared_capabilities, config)
+         VALUES ($1,$2,'m10-fake','M10 Fake Provider','fake','["llm.chat"]'::jsonb,'{}'::jsonb)`,
+        [m10ConnId, t],
+      );
+      await db.query(
+        `INSERT INTO capability_routes(id, tenant_id, route_name, capability_key, primary_connection_id, primary_model, is_default)
+         VALUES ($1,$2,'m10-llm-default','llm.chat',$3,'fake-deterministic',true)`,
+        [m10RouteId, t, m10ConnId],
+      );
 
       // 1) user_request：真实 createUserGoal 事务显式写三字段 + outbox → Worker motivation-engine → linked 候选；
       // 同 Goal 去重；Goal 关闭 → expired；终态 7 天冷却。
@@ -3361,6 +3375,78 @@ async function main() {
       await applyMot(await insertEvent(randomUUID(), 'goal.blocked', gBlock, { reason: 'budget_exceeded', toState: 'blocked' }));
       const cBlock = (await candidatesFor(`AND goal_id=$2`, [gBlock]))[0];
       assert(cBlock?.state === 'linked' && cBlock?.reason_code === 'goal_budget_exceeded', `M10：budget_exceeded 应保持 linked 并写原因：${JSON.stringify(cBlock)}`);
+
+      // 1.2) goal.proposed 乱序/重放防护：终态 Goal 的迟到事件不创建候选；同名不同 Goal 各自得到独立候选。
+      const gLateTerminal = randomUUID();
+      await db.query(
+        `INSERT INTO goals(id, tenant_id, agent_id, user_id, origin, state, title, priority)
+         VALUES ($1,$2,$3,$4,'user_request','completed','M10 迟到终态目标',50)`,
+        [gLateTerminal, t, a1, u1],
+      );
+      const rLateTerminal = await applyMot(
+        await insertEvent(randomUUID(), 'goal.proposed', gLateTerminal, { origin: 'user_request' }),
+      );
+      assert(
+        rLateTerminal.handled && rLateTerminal.action === 'ignored_goal_terminal',
+        `M10：终态 Goal 迟到 goal.proposed 未忽略：${JSON.stringify(rLateTerminal)}`,
+      );
+      assert(
+        (await candidatesFor(`AND goal_id=$2`, [gLateTerminal])).length === 0,
+        'M10：终态 Goal 迟到 goal.proposed 不应创建候选',
+      );
+
+      const gSameA = randomUUID();
+      const gSameB = randomUUID();
+      await db.query(
+        `INSERT INTO goals(id, tenant_id, agent_id, user_id, origin, state, title, priority)
+         VALUES ($1,$2,$3,$4,'user_request','proposed','M10 同名用户目标',50),
+                ($5,$2,$3,$4,'user_request','proposed','M10 同名用户目标',50)`,
+        [gSameA, t, a1, u1, gSameB],
+      );
+      await applyMot(await insertEvent(randomUUID(), 'goal.proposed', gSameA, { origin: 'user_request' }));
+      await applyMot(await insertEvent(randomUUID(), 'goal.proposed', gSameB, { origin: 'user_request' }));
+      const sameCands = await candidatesFor(`AND goal_id = ANY($2::uuid[])`, [[gSameA, gSameB]]);
+      const sameA = sameCands.find((c) => c.goal_id === gSameA);
+      const sameB = sameCands.find((c) => c.goal_id === gSameB);
+      assert(
+        sameCands.length === 2 &&
+          sameA &&
+          sameB &&
+          sameA.id !== sameB.id &&
+          sameA.question === sameB.question &&
+          sameA.question_key !== sameB.question_key &&
+          sameA.state === 'linked' &&
+          sameB.state === 'linked',
+        `M10：同名不同 Goal 应得到独立候选且不改写 goal_id：${JSON.stringify(sameCands.map((c) => [c.id, c.goal_id, c.question_key]))}`,
+      );
+      // 重复投递各自不增建、不覆盖 goal_id。
+      await applyMot(await insertEvent(randomUUID(), 'goal.proposed', gSameA, { origin: 'user_request' }));
+      await applyMot(await insertEvent(randomUUID(), 'goal.proposed', gSameB, { origin: 'user_request' }));
+      const sameAfterReplay = await candidatesFor(`AND goal_id = ANY($2::uuid[])`, [[gSameA, gSameB]]);
+      assert(
+        sameAfterReplay.length === 2 &&
+          sameAfterReplay.some((c) => c.id === sameA.id && c.goal_id === gSameA) &&
+          sameAfterReplay.some((c) => c.id === sameB.id && c.goal_id === gSameB),
+        `M10：同名 Goal 重复投递不应增建或改写 goal_id：${JSON.stringify(sameAfterReplay.map((c) => [c.id, c.goal_id]))}`,
+      );
+      // 完成 A、取消 B：两条关联独立关闭。
+      await db.query(`UPDATE goals SET state='completed', version=version+1, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [gSameA, t]);
+      await applyMot(await insertEvent(randomUUID(), 'goal.completed', gSameA, { toState: 'completed' }));
+      await db.query(`UPDATE goals SET state='cancelled', version=version+1, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [gSameB, t]);
+      await applyMot(await insertEvent(randomUUID(), 'goal.cancelled', gSameB, { toState: 'cancelled' }));
+      const sameAfterClose = await candidatesFor(`AND id = ANY($2::uuid[])`, [[sameA.id, sameB.id]]);
+      const closedA = sameAfterClose.find((c) => c.id === sameA.id);
+      const closedB = sameAfterClose.find((c) => c.id === sameB.id);
+      assert(
+        sameAfterClose.length === 2 &&
+          closedA?.state === 'expired' &&
+          closedA?.reason_code === 'goal_completed' &&
+          closedA?.goal_id === gSameA &&
+          closedB?.state === 'revoked' &&
+          closedB?.reason_code === 'goal_cancelled' &&
+          closedB?.goal_id === gSameB,
+        `M10：同名 Goal 完成/取消应各自独立关闭候选：${JSON.stringify({ closedA, closedB })}`,
+      );
 
       // 2) uncertainty_reduction：knowledge.conflicted → 候选 → motivation.link Worker → proposed Goal；知识状态关闭。
       const k1 = randomUUID();
@@ -3460,6 +3546,314 @@ async function main() {
         `M10：知识撤回未即时关闭候选：${JSON.stringify(retractedCand)}`,
       );
 
+      // 2.2) P1-01：真实知识抽取 → 冲突判定 → 候选 → proposed Goal；证据可追溯、重复消费不增建、来源撤回拒绝旧证据、缺证据补齐后按版本重试。
+      const mkExtractSource = async (suffix, text) => {
+        const sourceId = randomUUID();
+        const observationId = randomUUID();
+        await db.query(
+          `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, canonical_url,
+             title, visibility_scope, source_status, content_hash)
+           VALUES ($1,$2,$3,$4,'user','web',$5,$6,'user','available',$7)`,
+          [
+            sourceId,
+            t,
+            a1,
+            u1,
+            `https://example.invalid/m10-${t.slice(0, 8)}-${suffix}`,
+            `M10 真实抽取来源 ${suffix}`,
+            `m10-real-hash-${sourceId}`,
+          ],
+        );
+        await db.query(
+          `INSERT INTO observations(id, tenant_id, agent_id, user_id, owner_user_id, modality, observation_type, content,
+             provenance_type, observed_at, source_ref, visibility_scope)
+           VALUES ($1,$2,$3,$4,$4,'text','m10_real_extract',$5::jsonb,'user_input',$6,$7,'private')`,
+          [observationId, t, a1, u1, JSON.stringify({ text }), now, `m10-extract:${suffix}`],
+        );
+        return { sourceId, observationId };
+      };
+      const realSrc1 = await mkExtractSource('r1', '咖啡适宜温度是九十度。');
+      const realEx1 = await knowMod.extractKnowledgeForJob(t, {
+        sourceId: realSrc1.sourceId,
+        observationId: realSrc1.observationId,
+        actorUserId: u1,
+        correlationId: null,
+      });
+      assert(realEx1.created >= 1, `M10：真实知识抽取未创建条目：${JSON.stringify(realEx1)}`);
+      let realItem1 = null;
+      let realEv1 = null;
+      for (let i = 0; i < 150; i += 1) {
+        const rows = (await db.query(
+          `SELECT k.id, k.epistemic_status, e.id AS evidence_id
+           FROM knowledge_items k
+           JOIN knowledge_evidence e ON e.knowledge_item_id=k.id AND e.tenant_id=k.tenant_id
+           WHERE k.tenant_id=$1 AND e.external_source_id=$2 AND k.deleted_at IS NULL
+           ORDER BY k.created_at, e.created_at`,
+          [t, realSrc1.sourceId],
+        )).rows;
+        if (rows[0]?.epistemic_status === 'supported') {
+          realItem1 = rows[0];
+          realEv1 = rows[0];
+          break;
+        }
+        await sleep(200);
+      }
+      assert(realItem1 && realEv1, `M10：真实抽取的首条知识未完成验证：${JSON.stringify(realItem1)}`);
+
+      const realSrc2 = await mkExtractSource('r2', '咖啡适宜温度是七十五度。');
+      const realEx2 = await knowMod.extractKnowledgeForJob(t, {
+        sourceId: realSrc2.sourceId,
+        observationId: realSrc2.observationId,
+        actorUserId: u1,
+        correlationId: null,
+      });
+      assert(realEx2.created >= 1, `M10：第二条真实知识抽取未创建条目：${JSON.stringify(realEx2)}`);
+      let realItem2 = null;
+      let realEv2 = null;
+      let realCand = null;
+      let realGoal = null;
+      for (let i = 0; i < 200; i += 1) {
+        if (!realItem2 || realItem2.epistemic_status !== 'conflicted') {
+          const rows = (await db.query(
+            `SELECT k.id, k.epistemic_status, e.id AS evidence_id
+             FROM knowledge_items k
+             JOIN knowledge_evidence e ON e.knowledge_item_id=k.id AND e.tenant_id=k.tenant_id
+             WHERE k.tenant_id=$1 AND e.external_source_id=$2 AND k.deleted_at IS NULL
+             ORDER BY k.created_at, e.created_at`,
+            [t, realSrc2.sourceId],
+          )).rows;
+          if (rows[0]) {
+            realItem2 = rows[0];
+            realEv2 = rows[0];
+          }
+        }
+        if (realItem2?.epistemic_status === 'conflicted') {
+          realCand = (await candidatesFor(`AND motivation='uncertainty_reduction' AND evidence_refs @> $2::jsonb`, [
+            JSON.stringify([`knowledge:${realItem2.id}`]),
+          ]))[0];
+          if (realCand?.goal_id) {
+            realGoal = (await db.query(`SELECT * FROM goals WHERE id=$1 AND tenant_id=$2`, [realCand.goal_id, t])).rows[0];
+            if (realGoal?.state === 'proposed') break;
+          }
+        }
+        await sleep(200);
+      }
+      assert(
+        realItem2?.epistemic_status === 'conflicted',
+        `M10：真实冲突判定未将第二条知识置为 conflicted：${JSON.stringify(realItem2)}`,
+      );
+      assert(
+        realCand && realGoal && realCand.state === 'linked' && realGoal.state === 'proposed' &&
+          realGoal.origin === 'curiosity' && realGoal.motivation === 'uncertainty_reduction' && realGoal.initiated_by === 'agent',
+        `M10：真实知识冲突未形成 linked 候选与 proposed Goal：${JSON.stringify({ realCand, realGoal })}`,
+      );
+      const realGoalEvidence = Array.isArray(realGoal.evidence_refs) ? realGoal.evidence_refs : [];
+      assert(
+        realGoalEvidence.includes(realEv2.evidence_id) && realGoalEvidence.every((x) => /^[0-9a-f-]{36}$/i.test(x)),
+        `M10：真实 knowledge_evidence 证据未被动机校验解析进 Goal：${JSON.stringify({ realGoalEvidence, evId: realEv2.evidence_id })}`,
+      );
+      assert(
+        !realGoalEvidence.includes(realSrc2.observationId) ||
+          realGoalEvidence.every((id) => id === realEv2.evidence_id || id === realSrc2.observationId),
+        `M10：Goal 证据引用异常：${JSON.stringify(realGoalEvidence)}`,
+      );
+      const realConfEvent = (await db.query(
+        `SELECT * FROM events WHERE tenant_id=$1 AND event_type='knowledge.conflicted' AND aggregate_id=$2 ORDER BY recorded_at DESC LIMIT 1`,
+        [t, realItem2.id],
+      )).rows[0];
+      assert(!!realConfEvent, 'M10：真实冲突判定未写入 knowledge.conflicted 事件');
+      const realReplay = await applyMot({
+        event_id: realConfEvent.event_id,
+        event_type: realConfEvent.event_type,
+        tenant_id: realConfEvent.tenant_id,
+        agent_id: realConfEvent.agent_id,
+        user_id: realConfEvent.user_id,
+        aggregate_id: realConfEvent.aggregate_id,
+        aggregate_version: realConfEvent.aggregate_version,
+        payload: realConfEvent.payload,
+      });
+      assert(realReplay.handled, `M10：重复消费知识冲突事件未处理：${JSON.stringify(realReplay)}`);
+      const replayedRealCand = (await candidatesFor(`AND id=$2`, [realCand.id]))[0];
+      assert(
+        replayedRealCand?.state === 'linked' && replayedRealCand?.goal_id === realGoal.id,
+        `M10：重复消费知识冲突事件不应改写已关联 Goal：${JSON.stringify(replayedRealCand)}`,
+      );
+      assert(
+        (await candidatesFor(`AND motivation='uncertainty_reduction' AND evidence_refs @> $2::jsonb`, [
+          JSON.stringify([`knowledge:${realItem2.id}`]),
+        ])).length === 1,
+        'M10：重复消费真实知识冲突事件不得新增候选',
+      );
+      assert(
+        Number((await db.query(
+          `SELECT count(*)::int AS n FROM goals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND title=$4`,
+          [t, a1, u1, realCand.question],
+        )).rows[0].n) === 1,
+        'M10：重复消费真实知识冲突事件不得新增 Goal',
+      );
+
+      // 来源撤回后拒绝旧证据（不再只凭 UUID 形态通过）。
+      await db.query(
+        `UPDATE external_sources SET source_status='deleted', deleted_at=now(), updated_at=now() WHERE id=$1 AND tenant_id=$2`,
+        [realSrc2.sourceId, t],
+      );
+      const withdrawnQuestion = rules.buildUncertaintyQuestion('M10 撤回校验', '温度');
+      const withdrawnUp = await withTransaction((client) =>
+        svc.upsertMotivationCandidateInTx(client, {
+          tenantId: t,
+          agentId: a1,
+          userId: u1,
+          motivation: 'uncertainty_reduction',
+          initiatedBy: 'agent',
+          question: withdrawnQuestion,
+          stopCondition: rules.defaultStopCondition('uncertainty_reduction', realItem2.id.slice(0, 24)),
+          evidenceRefs: [`knowledge:${realItem2.id}`],
+          evidenceVersionMeta: [realItem2.id, 'withdrawn-source'],
+          priority: 50,
+          state: 'candidate',
+          nextReviewAt: new Date(now.getTime() + 24 * 3600 * 1000),
+          reviewDeadline: new Date(now.getTime() + 7 * 24 * 3600 * 1000),
+          now,
+          enqueueLink: false,
+        }),
+      );
+      const withdrawnLink = await withTransaction((client) =>
+        svc.linkMotivationCandidateInTx(client, t, withdrawnUp.row.id, now),
+      );
+      const withdrawnCand = (await candidatesFor(`AND id=$2`, [withdrawnUp.row.id]))[0];
+      assert(
+        withdrawnLink.status === 'unresolved_evidence' &&
+          withdrawnCand?.state === 'candidate' &&
+          withdrawnCand?.reason_code === 'evidence_unresolved' &&
+          !withdrawnCand?.goal_id,
+        `M10：来源撤回后旧证据仍被接受：${JSON.stringify({ withdrawnLink, withdrawnCand })}`,
+      );
+      assert(
+        Number((await db.query(
+          `SELECT count(*)::int AS n FROM goals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND title=$4`,
+          [t, a1, u1, withdrawnQuestion],
+        )).rows[0].n) === 0,
+        'M10：来源撤回后不应新建 Goal',
+      );
+
+      // 先缺证据（unresolved），补齐 knowledge_evidence 后通过 evidence_version 变更重试成功。
+      const kMissing = randomUUID();
+      const missingEv = randomUUID();
+      await db.query(
+        `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, knowledge_type, subject, predicate,
+           statement, epistemic_status, evidence_refs, visibility_scope, version)
+         VALUES ($1,$2,$3,$4,$4,'fact','M10 缺证据主题','条件','M10 缺证据陈述','conflicted',$5::jsonb,'user',1)`,
+        [kMissing, t, a1, u1, JSON.stringify([missingEv])],
+      );
+      const missingQuestion = rules.buildUncertaintyQuestion('M10 缺证据主题', '条件');
+      const missingStop = rules.defaultStopCondition('uncertainty_reduction', kMissing.slice(0, 24));
+      const missingUp1 = await withTransaction((client) =>
+        svc.upsertMotivationCandidateInTx(client, {
+          tenantId: t,
+          agentId: a1,
+          userId: u1,
+          motivation: 'uncertainty_reduction',
+          initiatedBy: 'agent',
+          question: missingQuestion,
+          stopCondition: missingStop,
+          evidenceRefs: [`knowledge:${kMissing}`],
+          evidenceVersionMeta: [kMissing, 'v1'],
+          priority: 50,
+          state: 'candidate',
+          nextReviewAt: new Date(now.getTime() + 24 * 3600 * 1000),
+          reviewDeadline: new Date(now.getTime() + 7 * 24 * 3600 * 1000),
+          now,
+          enqueueLink: false,
+        }),
+      );
+      const missingLink1 = await withTransaction((client) =>
+        svc.linkMotivationCandidateInTx(client, t, missingUp1.row.id, now),
+      );
+      let missingCand = (await candidatesFor(`AND id=$2`, [missingUp1.row.id]))[0];
+      assert(
+        missingLink1.status === 'unresolved_evidence' &&
+          missingCand?.reason_code === 'evidence_unresolved' &&
+          !missingCand?.goal_id,
+        `M10：缺证据候选应先保持 unresolved：${JSON.stringify({ missingLink1, missingCand })}`,
+      );
+      const fixSourceId = randomUUID();
+      await db.query(
+        `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, title, visibility_scope, source_status, content_hash)
+         VALUES ($1,$2,$3,$4,'user','document','M10 补齐证据来源','user','available',$5)`,
+        [fixSourceId, t, a1, u1, `m10-fix-hash-${fixSourceId}`],
+      );
+      await db.query(
+        `INSERT INTO knowledge_evidence(id, tenant_id, knowledge_item_id, external_source_id, evidence_role, excerpt_hash, independence_group)
+         VALUES ($1,$2,$3,$4,'supports','m10-fix-excerpt','m10-fix-group')`,
+        [missingEv, t, kMissing, fixSourceId],
+      );
+      const missingUp2 = await withTransaction((client) =>
+        svc.upsertMotivationCandidateInTx(client, {
+          tenantId: t,
+          agentId: a1,
+          userId: u1,
+          motivation: 'uncertainty_reduction',
+          initiatedBy: 'agent',
+          question: missingQuestion,
+          stopCondition: missingStop,
+          evidenceRefs: [`knowledge:${kMissing}`],
+          evidenceVersionMeta: [kMissing, 'v2'],
+          priority: 50,
+          state: 'candidate',
+          nextReviewAt: new Date(now.getTime() + 24 * 3600 * 1000),
+          reviewDeadline: new Date(now.getTime() + 7 * 24 * 3600 * 1000),
+          reasonCode: 'evidence_unresolved',
+          now,
+          enqueueLink: true,
+        }),
+      );
+      assert(
+        missingUp2.action === 'updated' && missingUp2.row.evidence_version !== missingUp1.row.evidence_version,
+        `M10：补齐证据后 upsert 应按 evidence_version 更新并触发重试：${JSON.stringify({ a1: missingUp1.action, a2: missingUp2.action })}`,
+      );
+      let fixedCand = null;
+      let fixedGoal = null;
+      for (let i = 0; i < 150; i += 1) {
+        fixedCand = (await candidatesFor(`AND id=$2`, [missingUp1.row.id]))[0];
+        if (fixedCand?.goal_id) {
+          fixedGoal = (await db.query(`SELECT * FROM goals WHERE id=$1 AND tenant_id=$2`, [fixedCand.goal_id, t])).rows[0];
+          if (fixedGoal?.state === 'proposed') break;
+        }
+        await sleep(200);
+      }
+      assert(
+        fixedCand?.state === 'linked' && fixedGoal?.state === 'proposed' &&
+          Array.isArray(fixedGoal.evidence_refs) && fixedGoal.evidence_refs.includes(missingEv),
+        `M10：补证后按 evidence_version 重试未创建 proposed Goal：${JSON.stringify({ fixedCand, fixedGoal })}`,
+      );
+      const missingUp3 = await withTransaction((client) =>
+        svc.upsertMotivationCandidateInTx(client, {
+          tenantId: t,
+          agentId: a1,
+          userId: u1,
+          motivation: 'uncertainty_reduction',
+          initiatedBy: 'agent',
+          question: missingQuestion,
+          stopCondition: missingStop,
+          evidenceRefs: [`knowledge:${kMissing}`],
+          evidenceVersionMeta: [kMissing, 'v2'],
+          priority: 50,
+          state: 'candidate',
+          nextReviewAt: new Date(now.getTime() + 24 * 3600 * 1000),
+          reviewDeadline: new Date(now.getTime() + 7 * 24 * 3600 * 1000),
+          now,
+          enqueueLink: true,
+        }),
+      );
+      assert(missingUp3.action === 'unchanged', `M10：同版本证据重试应幂等：${JSON.stringify(missingUp3.action)}`);
+      assert(
+        Number((await db.query(
+          `SELECT count(*)::int AS n FROM goals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND title=$4`,
+          [t, a1, u1, missingQuestion],
+        )).rows[0].n) === 1,
+        'M10：补证重试与重复 upsert 不应增建 Goal',
+      );
+
       // 3) interest_exploration：复用 planning 事务 helper，显式三字段 + linked 候选；重复跳过并审计；不写 interest_profiles。
       const interestId = randomUUID();
       await db.query(
@@ -3553,6 +3947,213 @@ async function main() {
           String(interestAfter.curiosity) === String(interestBefore.curiosity) &&
           JSON.stringify(interestAfter.evidence_refs) === JSON.stringify(interestBefore.evidence_refs),
         `M10：M10 规则不得改写 interest_profiles：${JSON.stringify({ interestBefore, interestAfter })}`,
+      );
+
+      // 3.1) 兴趣复审终态冷却前置：候选进入终态后 7 天内再次复审不得先插 Goal 再被抑制。
+      await db.query(`UPDATE goals SET state='abandoned', version=version+1, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [iGoal.id, t]);
+      await applyMot(await insertEvent(randomUUID(), 'goal.abandoned', iGoal.id, { toState: 'abandoned' }));
+      const iCandTerminal = (await db.query(`SELECT * FROM motivation_candidates WHERE id=$1 AND tenant_id=$2`, [iCand.id, t])).rows[0];
+      assert(
+        iCandTerminal?.state === 'revoked' && iCandTerminal?.reason_code === 'goal_abandoned',
+        `M10：兴趣候选未随 Goal 放弃进入终态：${JSON.stringify(iCandTerminal)}`,
+      );
+      const cooldownJobId = randomUUID();
+      const createdCooldown = await withTransaction((client) =>
+        planMod.createInterestExplorationGoalInTx(client, {
+          tenantId: t,
+          agentId: a1,
+          userId: u1,
+          interestId,
+          jobId: cooldownJobId,
+          goalKey: `m10-it-interest-goal:${interestId}:cooldown`,
+          proposed: { title: 'M10 用户请求目标', evidenceRefs: [obsId], priority: 35 },
+          now,
+          correlationId: null,
+        }),
+      );
+      assert(
+        createdCooldown.skipped && createdCooldown.reason === 'terminal_cooldown' && !createdCooldown.goalId,
+        `M10：终态冷却期内兴趣复审不应创建 Goal：${JSON.stringify(createdCooldown)}`,
+      );
+      const iGoalsAfterCooldown = Number((await db.query(
+        `SELECT count(*)::int AS n FROM goals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND interest_refs @> $4::jsonb`,
+        [t, a1, u1, JSON.stringify([interestId])],
+      )).rows[0].n);
+      assert(iGoalsAfterCooldown === 1, `M10：终态冷却期内兴趣复审产生了额外 Goal：${iGoalsAfterCooldown}`);
+      assert(
+        (await db.query(
+          `SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='motivation.suppressed_terminal' AND target_id=$2`,
+          [t, iCand.id],
+        )).rows.length >= 1,
+        'M10：兴趣终态冷却抑制缺少审计',
+      );
+
+      // 3.1.1) P1-02：整批兴趣复审均被跳过时 interest.reviewed 标记 produced=false；冷却结束后并发重放最多一对目标/候选。
+      const iRun = randomUUID();
+      await db.query(
+        `INSERT INTO interest_profiles(id, tenant_id, agent_id, user_id, topic_key, display_name, state, affinity, curiosity, evidence_refs)
+         VALUES ($1,$2,$3,$4,$5,'M10 真实兴趣复审','discovered',0.5,0.6,$6::jsonb)`,
+        [iRun, t, a1, u1, `m10-it-run-${t.slice(0, 8)}`, JSON.stringify([obsId])],
+      );
+      const runJob1 = randomUUID();
+      const runJob2 = randomUUID();
+      const run1 = await planMod.runInterestReview(t, iRun, {
+        jobId: runJob1,
+        correlationId: null,
+        now,
+      });
+      assert(
+        run1.status === 'created' && !!run1.goalId && Array.isArray(run1.goalIds) && run1.goalIds.length === 1,
+        `M10：真实兴趣复审首次应创建一对目标/候选：${JSON.stringify(run1)}`,
+      );
+      const run2 = await planMod.runInterestReview(t, iRun, {
+        jobId: runJob2,
+        correlationId: null,
+        now: new Date(now.getTime() + 60_000),
+      });
+      assert(
+        run2.status === 'skipped' && run2.reasonCode === 'INTEREST_GOAL_SKIPPED' && (run2.goalIds?.length ?? 0) === 0,
+        `M10：整批跳过时兴趣复审应返回 skipped/INTEREST_GOAL_SKIPPED：${JSON.stringify(run2)}`,
+      );
+      const run2Event = (await db.query(
+        `SELECT payload FROM events WHERE tenant_id=$1 AND event_type='interest.reviewed' AND aggregate_id=$2
+           AND idempotency_key=$3 LIMIT 1`,
+        [t, iRun, `interest-reviewed:${runJob2}`],
+      )).rows[0];
+      assert(
+        run2Event && run2Event.payload?.produced === false && run2Event.payload?.reasonCode === 'INTEREST_GOAL_SKIPPED',
+        `M10：整批跳过 interest.reviewed 未标记 produced=false：${JSON.stringify(run2Event?.payload)}`,
+      );
+      const run2Audit = (await db.query(
+        `SELECT metadata_redacted, reason_code FROM audit_records
+         WHERE tenant_id=$1 AND action='interest.review' AND target_id=$2 AND correlation_id IS NULL
+           AND metadata_redacted->>'jobId'=$3 LIMIT 1`,
+        [t, iRun, runJob2],
+      )).rows[0];
+      assert(
+        run2Audit?.reason_code === 'INTEREST_GOAL_SKIPPED' && run2Audit?.metadata_redacted?.produced === false,
+        `M10：整批跳过审计未记录 produced=false：${JSON.stringify(run2Audit)}`,
+      );
+      assert(
+        Number((await db.query(
+          `SELECT count(*)::int AS n FROM goals WHERE tenant_id=$1 AND interest_refs @> $2::jsonb`,
+          [t, JSON.stringify([iRun])],
+        )).rows[0].n) === 1,
+        'M10：整批跳过不应新建 Goal',
+      );
+      // 将该兴趣候选置为 8 天前终态（已过 7 天冷却），并发重放两次。
+      await db.query(
+        `UPDATE goals SET state='cancelled', version=version+1, updated_at=$3 WHERE id=$1 AND tenant_id=$2`,
+        [run1.goalId, t, new Date(now.getTime() - 8 * 86400_000)],
+      );
+      await db.query(
+        `UPDATE motivation_candidates
+         SET state='revoked', reason_code='goal_cancelled', version=version+1, updated_at=$5
+         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND evidence_refs @> $4::jsonb`,
+        [t, a1, u1, JSON.stringify([`interest:${iRun}`]), new Date(now.getTime() - 8 * 86400_000)],
+      );
+      const replayAt = new Date(now.getTime() + 8 * 86400_000);
+      const replayTitle = 'M10 冷却后并发重放探索';
+      const replayGoalKey = `m10-it-replay-goal-${iRun}`;
+      const replayOnce = (jobId) =>
+        withTransaction((client) =>
+          planMod.createInterestExplorationGoalInTx(client, {
+            tenantId: t,
+            agentId: a1,
+            userId: u1,
+            interestId: iRun,
+            jobId,
+            goalKey: replayGoalKey,
+            proposed: { title: replayTitle, evidenceRefs: [obsId], priority: 35 },
+            now: replayAt,
+            correlationId: null,
+          }),
+        );
+      const [replayA, replayB] = await Promise.all([replayOnce(randomUUID()), replayOnce(randomUUID())]);
+      const replayCreated = [replayA, replayB].filter((r) => !r.skipped);
+      const replaySkipped = [replayA, replayB].filter((r) => r.skipped);
+      assert(
+        replayCreated.length === 1 && replaySkipped.length === 1 && replaySkipped[0].reason === 'interest_duplicate',
+        `M10：冷却结束后并发重放应最多形成一对目标/候选：${JSON.stringify({ replayA, replayB })}`,
+      );
+      const replayQuestionKey = rules.buildQuestionKey(rules.normalizeQuestionText(replayTitle));
+      assert(
+        Number((await db.query(
+          `SELECT count(*)::int AS n FROM goals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND title=$4`,
+          [t, a1, u1, replayTitle],
+        )).rows[0].n) === 1,
+        'M10：冷却后并发重放产生了多个 Goal',
+      );
+      assert(
+        Number((await db.query(
+          `SELECT count(*)::int AS n FROM motivation_candidates
+           WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND motivation='interest_exploration' AND question_key=$4`,
+          [t, a1, u1, replayQuestionKey],
+        )).rows[0].n) === 1,
+        'M10：冷却后并发重放产生了多个候选',
+      );
+
+      // 3.2) motivation.link 复用已有非终态 Goal（含 deferred 候选重试），不重复建 Goal。
+      const kReuse = randomUUID();
+      const reuseQuestion = rules.buildUncertaintyQuestion('M10 复用主题', '复用条件');
+      await db.query(
+        `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, knowledge_type, subject, predicate,
+           statement, epistemic_status, evidence_refs, visibility_scope, version)
+         VALUES ($1,$2,$3,$4,$4,'fact','M10 复用主题','复用条件','M10 复用知识','conflicted',$5::jsonb,'user',1)`,
+        [kReuse, t, a1, u1, JSON.stringify([obsId])],
+      );
+      const gReuse = randomUUID();
+      await db.query(
+        `INSERT INTO goals(id, tenant_id, agent_id, user_id, origin, state, title, priority, motivation, initiated_by, evidence_refs)
+         VALUES ($1,$2,$3,$4,'curiosity','proposed',$5,50,'uncertainty_reduction','agent',$6::jsonb)`,
+        [gReuse, t, a1, u1, reuseQuestion, JSON.stringify([obsId])],
+      );
+      const reuseOutcome = await withTransaction(async (client) => {
+        const up = await svc.upsertMotivationCandidateInTx(client, {
+          tenantId: t,
+          agentId: a1,
+          userId: u1,
+          motivation: 'uncertainty_reduction',
+          initiatedBy: 'agent',
+          question: reuseQuestion,
+          stopCondition: rules.defaultStopCondition('uncertainty_reduction', kReuse.slice(0, 24)),
+          evidenceRefs: [`knowledge:${kReuse}`],
+          evidenceVersionMeta: [kReuse],
+          priority: 70,
+          state: 'deferred',
+          nextReviewAt: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+          reviewDeadline: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000),
+          reasonCode: 'deferred_for_reuse_test',
+          now,
+          enqueueLink: false,
+        });
+        const linked = await svc.linkMotivationCandidateInTx(client, t, up.row.id, now);
+        return { up, linked };
+      });
+      assert(
+        reuseOutcome.up.action === 'inserted' &&
+          reuseOutcome.up.row?.state === 'deferred' &&
+          reuseOutcome.linked.status === 'linked' &&
+          reuseOutcome.linked.goalId === gReuse,
+        `M10：motivation.link 未复用已有非终态 Goal / deferred 重试失败：${JSON.stringify(reuseOutcome.linked)}`,
+      );
+      const reuseCand = (await db.query(`SELECT * FROM motivation_candidates WHERE id=$1 AND tenant_id=$2`, [reuseOutcome.up.row.id, t])).rows[0];
+      assert(
+        reuseCand?.state === 'linked' && reuseCand?.goal_id === gReuse && reuseCand?.reason_code === 'goal_reused',
+        `M10：复用 Goal 后候选关联异常：${JSON.stringify(reuseCand)}`,
+      );
+      const reuseGoals = Number((await db.query(
+        `SELECT count(*)::int AS n FROM goals
+         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND motivation='uncertainty_reduction' AND title=$4`,
+        [t, a1, u1, reuseQuestion],
+      )).rows[0].n);
+      assert(reuseGoals === 1, `M10：复用已有 Goal 时不应再插入新 Goal：${reuseGoals}`);
+      assert(
+        (await db.query(
+          `SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='motivation.goal_reused' AND target_id=$2`,
+          [t, gReuse],
+        )).rows.length >= 1,
+        'M10：复用已有 Goal 缺少审计',
       );
 
       // 4) commitment：24h 内 active 对象约定 → 调度器入队 evaluate（幂等）→ 候选；取消/关系变化撤销。
@@ -3675,6 +4276,241 @@ async function main() {
         'M10：尝试上限缺少审计',
       );
 
+      // 5.1) strategy_improvement 按 goal_id 分组：两个不同 Goal 使用同一工具失败互不污染。
+      const gStrat1 = randomUUID();
+      const gStrat2 = randomUUID();
+      await db.query(
+        `INSERT INTO goals(id, tenant_id, agent_id, user_id, origin, state, title, priority, motivation, initiated_by)
+         VALUES ($1,$2,$3,$4,'maintenance','active','M10 策略原目标一',50,'strategy_improvement','agent'),
+                ($5,$2,$3,$4,'maintenance','active','M10 策略原目标二',50,'strategy_improvement','agent')`,
+        [gStrat1, t, a1, u1, gStrat2],
+      );
+      const insertIsoFailedAction = async (goalId, atMs) => {
+        const aid = randomUUID();
+        await db.query(
+          `INSERT INTO action_requests(id, tenant_id, agent_id, user_id, tool_name, goal_id, arguments, args_hash, impact_level,
+             rationale, idempotency_key, authorized_scope, state, version, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,'m10.iso_tool',$5,'{}'::jsonb,'hash_m10_iso','read_only','M10_SECRET_ACTION_ISO',
+             $6,'[]'::jsonb,'failed',2,$7,$7)`,
+          [aid, t, a1, u1, goalId, `m10-iso-action:${aid}`, new Date(atMs)],
+        );
+        return aid;
+      };
+      const isoF1G1 = await insertIsoFailedAction(gStrat1, now.getTime() - 120_000);
+      const isoF1G2 = await insertIsoFailedAction(gStrat2, now.getTime() - 110_000);
+      const rIsoF1G1 = await applyMot(await insertEvent(randomUUID(), 'action.failed', isoF1G1, { status: 'failed', errorCode: 'E_M10_ISO' }));
+      const rIsoF1G2 = await applyMot(await insertEvent(randomUUID(), 'action.failed', isoF1G2, { status: 'failed', errorCode: 'E_M10_ISO' }));
+      assert(
+        rIsoF1G1.action === 'below_threshold' && rIsoF1G2.action === 'below_threshold',
+        `M10：不同 Goal 的同工具单次失败不应合并计数：${JSON.stringify([rIsoF1G1, rIsoF1G2])}`,
+      );
+      const isoCandBefore = await candidatesFor(`AND motivation='strategy_improvement' AND question LIKE '%m10.iso_tool%'`);
+      assert(isoCandBefore.length === 0, `M10：两个不同 Goal 各失败一次却生成了候选：${JSON.stringify(isoCandBefore)}`);
+
+      const isoF2G1 = await insertIsoFailedAction(gStrat1, now.getTime() - 60_000);
+      const rIsoF2G1 = await applyMot(await insertEvent(randomUUID(), 'action.failed', isoF2G1, { status: 'failed', errorCode: 'E_M10_ISO' }));
+      assert(rIsoF2G1.changed, `M10：Goal1 第二次失败未生成候选：${JSON.stringify(rIsoF2G1)}`);
+      let isoC1 = null;
+      let isoGoal1 = null;
+      for (let i = 0; i < 160; i += 1) {
+        isoC1 = (await candidatesFor(`AND motivation='strategy_improvement' AND question LIKE '%m10.iso_tool%' AND evidence_refs @> $2::jsonb`, [
+          JSON.stringify([`action:${isoF2G1}`]),
+        ]))[0];
+        if (isoC1?.goal_id) {
+          isoGoal1 = (await db.query(`SELECT * FROM goals WHERE id=$1 AND tenant_id=$2`, [isoC1.goal_id, t])).rows[0];
+          if (isoGoal1?.state === 'proposed') break;
+        }
+        await sleep(200);
+      }
+      assert(
+        isoC1 && isoGoal1 && isoC1.state === 'linked' && isoC1.question.includes(gStrat1) && !isoC1.question.includes(gStrat2),
+        `M10：Goal1 策略候选未按目标隔离或未关联 Goal：${JSON.stringify({ isoC1, isoGoal1 })}`,
+      );
+      const isoC1Refs = Array.isArray(isoC1.evidence_refs) ? isoC1.evidence_refs : [];
+      assert(
+        isoC1Refs.includes(`action:${isoF1G1}`) &&
+          isoC1Refs.includes(`action:${isoF2G1}`) &&
+          !isoC1Refs.includes(`action:${isoF1G2}`),
+        `M10：Goal1 策略候选证据混入其他目标失败：${JSON.stringify(isoC1Refs)}`,
+      );
+
+      const isoF2G2 = await insertIsoFailedAction(gStrat2, now.getTime() - 30_000);
+      const rIsoF2G2 = await applyMot(await insertEvent(randomUUID(), 'action.failed', isoF2G2, { status: 'failed', errorCode: 'E_M10_ISO' }));
+      assert(rIsoF2G2.changed, `M10：Goal2 第二次失败未生成候选：${JSON.stringify(rIsoF2G2)}`);
+      let isoC2 = null;
+      let isoGoal2 = null;
+      for (let i = 0; i < 160; i += 1) {
+        isoC2 = (await candidatesFor(`AND motivation='strategy_improvement' AND question LIKE '%m10.iso_tool%' AND evidence_refs @> $2::jsonb`, [
+          JSON.stringify([`action:${isoF2G2}`]),
+        ]))[0];
+        if (isoC2?.goal_id) {
+          isoGoal2 = (await db.query(`SELECT * FROM goals WHERE id=$1 AND tenant_id=$2`, [isoC2.goal_id, t])).rows[0];
+          if (isoGoal2?.state === 'proposed') break;
+        }
+        await sleep(200);
+      }
+      assert(
+        isoC2 &&
+          isoGoal2 &&
+          isoC2.id !== isoC1.id &&
+          isoC2.goal_id !== isoC1.goal_id &&
+          isoC2.question.includes(gStrat2) &&
+          isoC2.question !== isoC1.question &&
+          isoC2.state === 'linked',
+        `M10：Goal2 策略候选未独立于 Goal1：${JSON.stringify({ isoC1: isoC1?.id, isoC2: isoC2?.id, isoGoal2 })}`,
+      );
+      const isoC2Refs = Array.isArray(isoC2.evidence_refs) ? isoC2.evidence_refs : [];
+      assert(
+        isoC2Refs.includes(`action:${isoF1G2}`) &&
+          isoC2Refs.includes(`action:${isoF2G2}`) &&
+          !isoC2Refs.includes(`action:${isoF1G1}`) &&
+          !isoC2Refs.includes(`action:${isoF2G1}`),
+        `M10：Goal2 策略候选证据混入其他目标失败：${JSON.stringify(isoC2Refs)}`,
+      );
+      const isoCandsAfter = await candidatesFor(`AND motivation='strategy_improvement' AND question LIKE '%m10.iso_tool%'`);
+      assert(isoCandsAfter.length === 2, `M10：同一工具两个目标应各有一个候选，实际 ${isoCandsAfter.length}`);
+
+      // 5.2) P2-02：三条失败先全部入库，再按正序/逆序/重放消费，只产生一个候选且不自动重试原动作。
+      const uBulk = randomUUID();
+      await db.query(
+        `INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!m10_int','member')`,
+        [uBulk, t, `m10_bulk_${uBulk.slice(0, 8)}`],
+      );
+      const runBulkFailures = async (toolName, order) => {
+        const ids = [];
+        for (let i = 0; i < 3; i += 1) {
+          const aid = randomUUID();
+          ids.push(aid);
+          await db.query(
+            `INSERT INTO action_requests(id, tenant_id, agent_id, user_id, tool_name, arguments, args_hash, impact_level,
+               rationale, idempotency_key, authorized_scope, state, version, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,'{}'::jsonb,$6,'read_only','M10_SECRET_ACTION_BULK',
+               $7,'[]'::jsonb,'failed',2,$8,$8)`,
+            [aid, t, a1, uBulk, toolName, `hash-${toolName}`, `m10-bulk:${aid}`, new Date(now.getTime() - 120_000 + i * 1000)],
+          );
+        }
+        const results = [];
+        for (const idx of order) {
+          const ev = await insertEvent(randomUUID(), 'action.failed', ids[idx], { status: 'failed', errorCode: 'E_M10_BULK' }, { userId: uBulk });
+          results.push(await applyMot(ev));
+        }
+        const cands = await candidatesFor(`AND motivation='strategy_improvement' AND question LIKE $2`, [
+          `%${toolName}%`,
+        ]);
+        assert(
+          cands.length === 1 &&
+            results[0].changed === true &&
+            Array.isArray(cands[0].evidence_refs) &&
+            ids.every((id) => cands[0].evidence_refs.includes(`action:${id}`)),
+          `M10：批量失败 ${toolName} 应只形成一个候选并合并三条证据：${JSON.stringify({ results, cands })}`,
+        );
+        const actionRows = (await db.query(
+          `SELECT id, state FROM action_requests WHERE tenant_id=$1 AND user_id=$2 AND tool_name=$3 ORDER BY id`,
+          [t, uBulk, toolName],
+        )).rows;
+        assert(
+          actionRows.length === 3 && actionRows.every((r) => r.state === 'failed'),
+          `M10：策略候选不得自动重试或新增原动作：${JSON.stringify(actionRows)}`,
+        );
+      };
+      await runBulkFailures('m10.bulkfwd', [0, 1, 2]);
+      await runBulkFailures('m10.bulkrev', [2, 1, 0]);
+      await runBulkFailures('m10.bulkreplay', [0, 0, 1, 2]);
+
+      // 5.3) P2-01：100 条阻塞 Goal 候选 + 1 条正常到期候选；复审阻塞项推进 next_review_at 且保留原因，不饿死后继。
+      const tStarve = randomUUID();
+      const aStarve = randomUUID();
+      const uStarve = randomUUID();
+      const starveNow = new Date(now.getTime() + 365 * 24 * 3600 * 1000);
+      await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M10 阻塞复审隔离租户')`, [tStarve]);
+      await db.query(
+        `INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!m10_int','owner')`,
+        [uStarve, tStarve, `m10_starve_${uStarve.slice(0, 8)}`],
+      );
+      await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M10 阻塞伙伴')`, [aStarve, tStarve]);
+      const blockedCandIds = [];
+      for (let i = 0; i < 100; i += 1) {
+        const gid = randomUUID();
+        const cid = randomUUID();
+        blockedCandIds.push(cid);
+        await db.query(
+          `INSERT INTO goals(id, tenant_id, agent_id, user_id, origin, state, title, priority)
+           VALUES ($1,$2,$3,$4,'user_request','blocked',$5,50)`,
+          [gid, tStarve, aStarve, uStarve, `M10 阻塞目标 ${i + 1}`],
+        );
+        await db.query(
+          `INSERT INTO motivation_candidates(id, tenant_id, agent_id, user_id, visibility_scope, motivation, initiated_by,
+             question, question_key, evidence_refs, evidence_version, stop_condition, state, priority, goal_id,
+             next_review_at, review_deadline, reason_code)
+           VALUES ($1,$2,$3,$4,'private','user_request','agent',$5,$6,'[]'::jsonb,'v1',$7,'linked',50,$8,$9,$10,$11)`,
+          [
+            cid,
+            tStarve,
+            aStarve,
+            uStarve,
+            `M10 阻塞候选 ${i + 1}`,
+            `m10-starve-${i + 1}`,
+            `M10 阻塞停止条件 ${i + 1}`,
+            gid,
+            new Date(starveNow.getTime() - 10 * 3600 * 1000 + i * 1000),
+            new Date(starveNow.getTime() + 30 * 24 * 3600 * 1000),
+            'goal_budget_exceeded',
+          ],
+        );
+      }
+      const normalCandId = randomUUID();
+      await db.query(
+        `INSERT INTO motivation_candidates(id, tenant_id, agent_id, user_id, visibility_scope, motivation, initiated_by,
+           question, question_key, evidence_refs, evidence_version, stop_condition, state, priority,
+           next_review_at, review_deadline, reason_code)
+         VALUES ($1,$2,$3,$4,'private','user_request','agent','M10 第 101 条正常候选','m10-starve-normal',
+           '[]'::jsonb,'v1','M10 正常停止条件','candidate',50,$5,$6,'normal_review')`,
+        [
+          normalCandId,
+          tStarve,
+          aStarve,
+          uStarve,
+          new Date(starveNow.getTime() - 3600 * 1000),
+          new Date(starveNow.getTime() + 7 * 24 * 3600 * 1000),
+        ],
+      );
+      const starveScan1 = await schedMod.scanSchedulesForTenant(db, tStarve, starveNow);
+      assert(
+        starveScan1.dueMotivationCandidates === 100,
+        `M10：首轮扫描应恰好取到 100 条阻塞候选：${JSON.stringify(starveScan1)}`,
+      );
+      for (const cid of blockedCandIds) {
+        const r = await svc.reviewMotivationCandidateById(tStarve, cid, starveNow);
+        assert(
+          r.status === 'reviewed' && r.reason === 'goal_budget_exceeded' && r.candidate?.reason_code === 'goal_budget_exceeded',
+          `M10：阻塞候选复审应保留具体原因：${JSON.stringify(r)}`,
+        );
+        assert(
+          r.candidate?.next_review_at && new Date(r.candidate.next_review_at).getTime() > starveNow.getTime(),
+          `M10：阻塞候选复审应推进 next_review_at：${JSON.stringify(r.candidate?.next_review_at)}`,
+        );
+      }
+      const starveScan2 = await schedMod.scanSchedulesForTenant(db, tStarve, starveNow);
+      assert(
+        starveScan2.dueMotivationCandidates === 1,
+        `M10：推进阻塞候选后第二轮扫描应只处理第 101 条正常候选：${JSON.stringify(starveScan2)}`,
+      );
+      const normalJob = (await db.query(
+        `SELECT 1 FROM jobs WHERE tenant_id=$1 AND job_type='motivation.review' AND aggregate_id=$2`,
+        [tStarve, normalCandId],
+      )).rows.length;
+      assert(normalJob === 1, `M10：第 101 条正常候选未被入队：${normalJob}`);
+      const normalReview = await svc.reviewMotivationCandidateById(tStarve, normalCandId, starveNow);
+      assert(
+        normalReview.status === 'reviewed' && normalReview.changed,
+        `M10：第 101 条正常候选未被复审处理：${JSON.stringify(normalReview)}`,
+      );
+      const starveScan3 = await schedMod.scanSchedulesForTenant(db, tStarve, starveNow);
+      assert(
+        starveScan3.dueMotivationCandidates === 0,
+        `M10：阻塞候选与正常候选复审后不应继续占满到期扫描：${JSON.stringify(starveScan3)}`,
+      );
+
       // 6) 调度器到期复审 / 状态口径 / 幂等；direct review 到期过期。
       const reviewNow = new Date(now.getTime() + 25 * 3600 * 1000);
       const dueBlock = (await candidatesFor(`AND id=$2`, [cBlock.id]))[0];
@@ -3771,6 +4607,68 @@ async function main() {
       for (const text of [candRaw, evRaw, auditRaw]) {
         assert(!text.includes('M10_SECRET_'), 'M10：候选表/事件/审计泄露了正文标记');
       }
+
+      // 7.1) external_source 定向删除：删除受影响知识引用的候选，并由 verifyNoRemaining 校验无残留。
+      const srcId = randomUUID();
+      const kSrc = randomUUID();
+      await db.query(
+        `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, title, visibility_scope, source_status)
+         VALUES ($1,$2,$3,$4,'user','document','M10 待删来源','user','available')`,
+        [srcId, t, a1, u1],
+      );
+      await db.query(
+        `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, knowledge_type, subject, predicate,
+           statement, epistemic_status, evidence_refs, visibility_scope, version)
+         VALUES ($1,$2,$3,$4,$4,'fact','M10 待删来源','引用关系','M10 外部来源正文','supported','[]'::jsonb,'user',1)`,
+        [kSrc, t, a1, u1],
+      );
+      await db.query(
+        `INSERT INTO knowledge_evidence(id, tenant_id, knowledge_item_id, external_source_id, evidence_role, excerpt_hash, independence_group)
+         VALUES ($1,$2,$3,$4,'supports','m10-src-hash','m10-src-group')`,
+        [randomUUID(), t, kSrc, srcId],
+      );
+      const srcCand = await withTransaction((client) =>
+        svc.upsertMotivationCandidateInTx(client, {
+          tenantId: t,
+          agentId: a1,
+          userId: u1,
+          motivation: 'uncertainty_reduction',
+          initiatedBy: 'agent',
+          question: 'M10 外部来源候选',
+          stopCondition: rules.defaultStopCondition('uncertainty_reduction', kSrc.slice(0, 24)),
+          evidenceRefs: [`knowledge:${kSrc}`],
+          evidenceVersionMeta: [kSrc],
+          priority: 50,
+          state: 'candidate',
+          nextReviewAt: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+          reviewDeadline: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000),
+          reasonCode: 'source_delete_test',
+          now,
+          enqueueLink: false,
+        }),
+      );
+      assert(!!srcCand.row, `M10：external_source 测试候选未创建：${JSON.stringify(srcCand.action)}`);
+      const srcDelReq = await delMod.requestDeletion(t, u1, { types: ['external_source'], ids: [srcId] });
+      let srcDelRow = null;
+      for (let i = 0; i < 150; i += 1) {
+        srcDelRow = (await db.query(`SELECT status, receipt FROM deletion_jobs WHERE id=$1 AND tenant_id=$2`, [srcDelReq.id, t])).rows[0];
+        if (srcDelRow && ['completed', 'failed'].includes(srcDelRow.status)) break;
+        await sleep(200);
+      }
+      assert(
+        srcDelRow?.status === 'completed',
+        `M10：external_source 删除未完成或残留校验误报：${JSON.stringify(srcDelRow)}`,
+      );
+      assert(
+        Number(srcDelRow.receipt?.counts?.motivationCandidates ?? 0) >= 1,
+        `M10：external_source 删除回执缺少 motivationCandidates：${JSON.stringify(srcDelRow.receipt?.counts)}`,
+      );
+      assert(
+        (await candidatesFor(`AND id=$2`, [srcCand.row.id])).length === 0,
+        'M10：external_source 删除后候选仍残留',
+      );
+      const srcAfterDel = (await db.query(`SELECT source_status, deleted_at FROM external_sources WHERE id=$1 AND tenant_id=$2`, [srcId, t])).rows[0];
+      assert(srcAfterDel?.source_status === 'deleted' && !!srcAfterDel?.deleted_at, `M10：external_source 未软删：${JSON.stringify(srcAfterDel)}`);
 
       // 8) 账户级全量删除清空本人候选，不影响其他用户。
       const gDel = randomUUID();

@@ -18,6 +18,7 @@ export const capabilityTaskTypes = [
   'memory_extraction',
   'summarization',
   'proactive',
+  'knowledge_extract',
 ] as const;
 export type CapabilityTaskType = (typeof capabilityTaskTypes)[number];
 
