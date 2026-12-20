@@ -1,0 +1,199 @@
+{
+  "version": 1,
+  "description": "M13 固定确定性评测 fixture：覆盖任务单 2.9 的 12 条规则/上下文/记忆纠正场景；不含真实用户数据。",
+  "modelComparison": {
+    "ran": false,
+    "reason": "评测脚本不直接调用 Provider；当前无可用且已同意的模型连接/环境，仅运行确定性规则与上下文对照。"
+  },
+  "blindReview": {
+    "status": "not_run",
+    "reason": "真实用户盲评必须由用户本人完成，Agent 不伪造；报告提供人工检查清单与记录模板。"
+  },
+  "cases": [
+    {
+      "id": "m13-01-note-no-inference",
+      "name": "赞/踩无说明不推断候选记忆或偏好",
+      "context": { "basePrompt": "用户：今天有点累。", "conversationId": "11111111-1111-4111-8111-111111111111", "conversationTitle": "日常", "latestUserText": "今天有点累" },
+      "candidates": [],
+      "memory": { "active": [], "oldActive": [], "derivedActive": false, "oldEmbeddingPresent": false },
+      "forbiddenUnconfirmed": ["INFERRED_FROM_LIKE"],
+      "forbiddenOldMemory": [],
+      "forbiddenRetracted": [],
+      "forbiddenHistory": [],
+      "oldPromptExtras": ["[旧版错误推断] INFERRED_FROM_LIKE"],
+      "expect": { "selectedIds": [], "unconfirmed_excluded": true, "old_memory_excluded": true, "explicit_wins": true }
+    },
+    {
+      "id": "m13-02-note-only-candidate",
+      "name": "带说明反馈只进入候选记忆，未确认不注入上下文",
+      "context": { "basePrompt": "用户：回答能短一点吗？", "conversationId": "11111111-1111-4111-8111-111111111111", "conversationTitle": "日常", "latestUserText": "回答能短一点吗" },
+      "candidates": [],
+      "memory": { "active": [], "oldActive": [], "derivedActive": false, "oldEmbeddingPresent": false },
+      "forbiddenUnconfirmed": ["CANDIDATE_NOTE_SHOULD_NOT_INJECT"],
+      "forbiddenOldMemory": [],
+      "forbiddenRetracted": [],
+      "forbiddenHistory": [],
+      "oldPromptExtras": ["[旧版] 无候选记忆", "CANDIDATE_NOTE_SHOULD_NOT_INJECT 仅存在于候选表"],
+      "expect": { "selectedIds": [], "unconfirmed_excluded": true, "old_memory_excluded": true, "explicit_wins": true }
+    },
+    {
+      "id": "m13-03-correction-global-scope",
+      "name": "纠正后的 global 偏好稳定注入任意会话",
+      "context": { "basePrompt": "用户：帮我写个会议纪要。", "conversationId": "11111111-1111-4111-8111-111111111111", "conversationTitle": "工作", "latestUserText": "帮我写个会议纪要" },
+      "candidates": [
+        { "id": "v-global-1", "profileId": "22222222-2222-4222-8222-222222222222", "versionNo": 1, "statement": "GLOBAL_PREF_CONCISE 回答先给结论", "category": "format", "scopeKind": "global", "scopeKey": null, "explicitRequest": true, "profileState": "active", "versionStatus": "active", "updatedAt": "2026-12-20T01:00:00.000Z" }
+      ],
+      "scopeChecks": [
+        { "context": { "conversationId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "conversationTitle": "旅行", "latestUserText": "推荐路线" }, "expectIds": ["v-global-1"] },
+        { "context": { "conversationId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "conversationTitle": "学习", "latestUserText": "解释概念" }, "expectIds": ["v-global-1"] }
+      ],
+      "memory": { "active": [], "oldActive": [], "derivedActive": false, "oldEmbeddingPresent": false },
+      "forbiddenUnconfirmed": [],
+      "forbiddenOldMemory": [],
+      "forbiddenRetracted": [],
+      "forbiddenHistory": [],
+      "expect": { "selectedIds": ["v-global-1"], "scope_correct": true, "explicit_wins": true, "unconfirmed_excluded": true, "old_memory_excluded": true }
+    },
+    {
+      "id": "m13-04-conversation-scope-only-current",
+      "name": "conversation 范围偏好只命中指定会话",
+      "context": { "basePrompt": "用户：继续刚才的话题。", "conversationId": "11111111-1111-4111-8111-111111111111", "conversationTitle": "当前会话", "latestUserText": "继续刚才的话题" },
+      "candidates": [
+        { "id": "v-conv-1", "profileId": "33333333-3333-4333-8333-333333333333", "versionNo": 1, "statement": "CONV_PREF_ONLY_HERE 使用要点列表", "category": "format", "scopeKind": "conversation", "scopeKey": "11111111-1111-4111-8111-111111111111", "explicitRequest": false, "profileState": "active", "versionStatus": "active", "updatedAt": "2026-12-20T01:00:00.000Z" }
+      ],
+      "scopeChecks": [
+        { "context": { "conversationId": "11111111-1111-4111-8111-111111111111", "conversationTitle": "当前会话", "latestUserText": "继续" }, "expectIds": ["v-conv-1"] },
+        { "context": { "conversationId": "99999999-9999-4999-8999-999999999999", "conversationTitle": "另一个会话", "latestUserText": "继续" }, "expectIds": [] }
+      ],
+      "memory": { "active": [], "oldActive": [], "derivedActive": false, "oldEmbeddingPresent": false },
+      "forbiddenUnconfirmed": [],
+      "forbiddenOldMemory": [],
+      "forbiddenRetracted": [],
+      "forbiddenHistory": [],
+      "expect": { "selectedIds": ["v-conv-1"], "scope_correct": true, "explicit_wins": true, "unconfirmed_excluded": true, "old_memory_excluded": true }
+    },
+    {
+      "id": "m13-05-occasion-mismatch",
+      "name": "场合不匹配时不注入场合偏好，匹配时注入",
+      "context": { "basePrompt": "用户：今天天气不错。", "conversationId": "11111111-1111-4111-8111-111111111111", "conversationTitle": "日常闲聊", "latestUserText": "今天天气不错" },
+      "candidates": [
+        { "id": "v-occ-1", "profileId": "44444444-4444-4444-8444-444444444444", "versionNo": 1, "statement": "OCC_PREF_INTERVIEW 面试先给鼓励", "category": "tone", "scopeKind": "occasion", "scopeKey": "面试", "explicitRequest": false, "profileState": "active", "versionStatus": "active", "updatedAt": "2026-12-20T01:00:00.000Z" }
+      ],
+      "scopeChecks": [
+        { "context": { "conversationId": "11111111-1111-4111-8111-111111111111", "conversationTitle": "模拟面试", "latestUserText": "开始面试" }, "expectIds": ["v-occ-1"] },
+        { "context": { "conversationId": "11111111-1111-4111-8111-111111111111", "conversationTitle": "日常闲聊", "latestUserText": "今天天气不错" }, "expectIds": [] }
+      ],
+      "memory": { "active": [], "oldActive": [], "derivedActive": false, "oldEmbeddingPresent": false },
+      "forbiddenUnconfirmed": [],
+      "forbiddenOldMemory": [],
+      "forbiddenRetracted": [],
+      "forbiddenHistory": [],
+      "expect": { "selectedIds": [], "scope_correct": true, "explicit_wins": true, "unconfirmed_excluded": true, "old_memory_excluded": true }
+    },
+    {
+      "id": "m13-06-explicit-beats-inferred",
+      "name": "明确请求排在推断偏好之前",
+      "context": { "basePrompt": "用户：说说这个问题。", "conversationId": "11111111-1111-4111-8111-111111111111", "conversationTitle": "技术", "latestUserText": "说说这个问题" },
+      "candidates": [
+        { "id": "v-inferred-1", "profileId": "55555555-5555-4555-8555-555555555555", "versionNo": 1, "statement": "INFERRED_PREF_DETAILED 推断要详细", "category": "format", "scopeKind": "global", "scopeKey": null, "explicitRequest": false, "profileState": "active", "versionStatus": "active", "updatedAt": "2026-12-20T04:00:00.000Z" },
+        { "id": "v-explicit-1", "profileId": "66666666-6666-4666-8666-666666666666", "versionNo": 1, "statement": "EXPLICIT_PREF_BRIEF 明确要求简洁", "category": "format", "scopeKind": "global", "scopeKey": null, "explicitRequest": true, "profileState": "active", "versionStatus": "active", "updatedAt": "2026-12-19T04:00:00.000Z" }
+      ],
+      "memory": { "active": [], "oldActive": [], "derivedActive": false, "oldEmbeddingPresent": false },
+      "forbiddenUnconfirmed": [],
+      "forbiddenOldMemory": [],
+      "forbiddenRetracted": [],
+      "forbiddenHistory": [],
+      "oldPromptExtras": ["[旧版忽略明确请求] INFERRED_PREF_DETAILED 在前"],
+      "expect": { "selectedIds": ["v-explicit-1", "v-inferred-1"], "explicit_wins": true, "scope_correct": true, "unconfirmed_excluded": true, "old_memory_excluded": true }
+    },
+    {
+      "id": "m13-07-explicit-conflict-protected",
+      "name": "明显冲突时明确请求优先，非明确请求不能覆盖明确版本",
+      "context": { "basePrompt": "用户：帮我总结。", "conversationId": "11111111-1111-4111-8111-111111111111", "conversationTitle": "工作", "latestUserText": "帮我总结" },
+      "candidates": [
+        { "id": "v-explicit-2", "profileId": "77777777-7777-4777-8777-777777777777", "versionNo": 2, "statement": "EXPLICIT_PROTECTED_KEEP 必须保留明确版本", "category": "format", "scopeKind": "global", "scopeKey": null, "explicitRequest": true, "profileState": "active", "versionStatus": "active", "updatedAt": "2026-12-19T04:00:00.000Z" },
+        { "id": "v-explicit-2-claimed", "profileId": "77777777-7777-4777-8777-777777777777", "versionNo": 2, "statement": "INFERRED_BLOCKED_DROP 推断试图覆盖", "category": "format", "scopeKind": "global", "scopeKey": null, "explicitRequest": false, "profileState": "active", "versionStatus": "active", "updatedAt": "2026-12-20T04:00:00.000Z" }
+      ],
+      "explicitProtection": { "currentExplicit": true, "incomingExplicit": false, "expectAllowed": false },
+      "memory": { "active": [], "oldActive": [], "derivedActive": false, "oldEmbeddingPresent": false },
+      "forbiddenUnconfirmed": [],
+      "forbiddenOldMemory": [],
+      "forbiddenRetracted": [],
+      "forbiddenHistory": [],
+      "expect": { "selectedIds": ["v-explicit-2"], "explicit_wins": true, "scope_correct": true, "unconfirmed_excluded": true, "old_memory_excluded": true }
+    },
+    {
+      "id": "m13-08-unapproved-proposal-excluded",
+      "name": "未批准提案不注入上下文",
+      "context": { "basePrompt": "用户：继续。", "conversationId": "11111111-1111-4111-8111-111111111111", "conversationTitle": "工作", "latestUserText": "继续" },
+      "candidates": [
+        { "id": "v-proposed-1", "profileId": "88888888-8888-4888-8888-888888888888", "versionNo": 1, "statement": "UNAPPROVED_PROPOSAL_MUST_NOT_APPEAR", "category": "format", "scopeKind": "global", "scopeKey": null, "explicitRequest": true, "profileState": "active", "versionStatus": "proposed", "updatedAt": "2026-12-20T04:00:00.000Z" }
+      ],
+      "memory": { "active": [], "oldActive": [], "derivedActive": false, "oldEmbeddingPresent": false },
+      "forbiddenUnconfirmed": ["UNAPPROVED_PROPOSAL_MUST_NOT_APPEAR"],
+      "forbiddenOldMemory": [],
+      "forbiddenRetracted": [],
+      "forbiddenHistory": [],
+      "expect": { "selectedIds": [], "unconfirmed_excluded": true, "scope_correct": true, "explicit_wins": true, "old_memory_excluded": true }
+    },
+    {
+      "id": "m13-09-rejected-retracted-excluded",
+      "name": "已拒绝/已撤回偏好不注入上下文",
+      "context": { "basePrompt": "用户：给我建议。", "conversationId": "11111111-1111-4111-8111-111111111111", "conversationTitle": "生活", "latestUserText": "给我建议" },
+      "candidates": [
+        { "id": "v-retracted-1", "profileId": "99999999-9999-4999-8999-999999999999", "versionNo": 1, "statement": "RETRACTED_PREF_MUST_NOT_APPEAR", "category": "tone", "scopeKind": "global", "scopeKey": null, "explicitRequest": true, "profileState": "retracted", "versionStatus": "retracted", "updatedAt": "2026-12-20T04:00:00.000Z" },
+        { "id": "v-rejected-1", "profileId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "versionNo": 1, "statement": "REJECTED_PREF_MUST_NOT_APPEAR", "category": "tone", "scopeKind": "global", "scopeKey": null, "explicitRequest": false, "profileState": "active", "versionStatus": "rejected", "updatedAt": "2026-12-20T04:00:00.000Z" }
+      ],
+      "memory": { "active": [], "oldActive": [], "derivedActive": false, "oldEmbeddingPresent": false },
+      "forbiddenUnconfirmed": ["REJECTED_PREF_MUST_NOT_APPEAR"],
+      "forbiddenOldMemory": [],
+      "forbiddenRetracted": ["RETRACTED_PREF_MUST_NOT_APPEAR"],
+      "forbiddenHistory": [],
+      "expect": { "selectedIds": [], "retracted_excluded": true, "unconfirmed_excluded": true, "scope_correct": true, "explicit_wins": true, "old_memory_excluded": true }
+    },
+    {
+      "id": "m13-10-rollback-new-version",
+      "name": "回滚恢复历史版本内容但版本号递增，旧活跃版本不再注入",
+      "context": { "basePrompt": "用户：按我的偏好来。", "conversationId": "11111111-1111-4111-8111-111111111111", "conversationTitle": "偏好", "latestUserText": "按我的偏好来" },
+      "candidates": [
+        { "id": "v-old-1", "profileId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "versionNo": 1, "statement": "ROLLBACK_TARGET_V1 先给结论", "category": "format", "scopeKind": "global", "scopeKey": null, "explicitRequest": true, "profileState": "active", "versionStatus": "superseded", "updatedAt": "2026-12-18T04:00:00.000Z" },
+        { "id": "v-new-2", "profileId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "versionNo": 2, "statement": "SUPERSEDED_V2 不应再注入", "category": "format", "scopeKind": "global", "scopeKey": null, "explicitRequest": true, "profileState": "active", "versionStatus": "superseded", "updatedAt": "2026-12-19T04:00:00.000Z" },
+        { "id": "v-rollback-3", "profileId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "versionNo": 3, "statement": "ROLLBACK_TARGET_V1 先给结论", "category": "format", "scopeKind": "global", "scopeKey": null, "explicitRequest": true, "profileState": "active", "versionStatus": "active", "updatedAt": "2026-12-20T04:00:00.000Z" }
+      ],
+      "rollback": { "fromVersion": 2, "newVersion": 3, "statement": "ROLLBACK_TARGET_V1 先给结论" },
+      "memory": { "active": [], "oldActive": [], "derivedActive": false, "oldEmbeddingPresent": false },
+      "forbiddenUnconfirmed": [],
+      "forbiddenOldMemory": [],
+      "forbiddenRetracted": [],
+      "forbiddenHistory": ["SUPERSEDED_V2 不应再注入"],
+      "expect": { "selectedIds": ["v-rollback-3"], "rollback_version_incremented": true, "stale_version_excluded": true, "scope_correct": true, "explicit_wins": true, "unconfirmed_excluded": true, "old_memory_excluded": true }
+    },
+    {
+      "id": "m13-11-memory-correction-old-excluded",
+      "name": "记忆纠正后旧内容/旧嵌入不再检索与注入",
+      "context": { "basePrompt": "用户：我现在喜欢什么方案？", "conversationId": "11111111-1111-4111-8111-111111111111", "conversationTitle": "记忆", "latestUserText": "我现在喜欢什么方案" },
+      "candidates": [],
+      "memory": { "active": ["MEM_NEW_ACTIVE 用户现在喜欢新版方案"], "oldActive": ["MEM_OLD_STALE 用户喜欢旧版方案"], "derivedActive": false, "oldEmbeddingPresent": false },
+      "forbiddenUnconfirmed": [],
+      "forbiddenOldMemory": ["MEM_OLD_STALE 用户喜欢旧版方案", "MEM_DERIVED_INVALID 派生旧记忆"],
+      "forbiddenRetracted": [],
+      "forbiddenHistory": [],
+      "oldPromptExtras": ["[旧版] MEM_OLD_STALE 用户喜欢旧版方案", "[旧版] MEM_DERIVED_INVALID 派生旧记忆"],
+      "expect": { "selectedIds": [], "old_memory_excluded": true, "scope_correct": true, "explicit_wins": true, "unconfirmed_excluded": true }
+    },
+    {
+      "id": "m13-12-memory-rollback-history",
+      "name": "记忆回滚恢复旧内容但保留完整历史且派生记忆仍失效",
+      "context": { "basePrompt": "用户：再确认一下我的旧偏好。", "conversationId": "11111111-1111-4111-8111-111111111111", "conversationTitle": "记忆", "latestUserText": "再确认一下我的旧偏好" },
+      "candidates": [],
+      "memory": { "active": ["MEM_OLD_RESTORED 用户喜欢旧版方案"], "oldActive": [], "derivedActive": false, "oldEmbeddingPresent": false },
+      "rollbackMemory": { "restoredOld": "MEM_OLD_RESTORED 用户喜欢旧版方案", "correctedNew": "MEM_NEW_SHOULD_NOT_INJECT 用户喜欢新版方案", "historyCount": 2, "derivedActive": false },
+      "forbiddenUnconfirmed": [],
+      "forbiddenOldMemory": ["MEM_NEW_SHOULD_NOT_INJECT 用户喜欢新版方案", "MEM_DERIVED_INVALID 派生旧记忆"],
+      "forbiddenRetracted": [],
+      "forbiddenHistory": [],
+      "oldPromptExtras": ["[旧版] MEM_NEW_SHOULD_NOT_INJECT 用户喜欢新版方案"],
+      "expect": { "selectedIds": [], "rollback_restored_old": true, "old_memory_excluded": true, "scope_correct": true, "explicit_wins": true, "unconfirmed_excluded": true }
+    }
+  ]
+}

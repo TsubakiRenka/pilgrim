@@ -16,6 +16,8 @@ import {
 import { recordMemoryRecall } from '../domain/memory-decay-service.js';
 import { getMessageForContext, getRecentMessages } from '../domain/chat-service.js';
 import { retrieveKnowledge } from '../knowledge/retrieval-service.js';
+import { buildPreferenceContextForConversation } from '../domain/preference-service.js';
+import { formatPreferenceLine } from '../domain/preference-rules.js';
 import type { InterestReviewContext, GoalPlanContext } from '../llm/prompts/planning.js';
 import type { ReflectionContext } from '../llm/prompts/reflection.js';
 import {
@@ -61,6 +63,7 @@ export * from './anchors.js';
 const OPTIONAL_SECTION_WEIGHTS: Record<string, number> = {
   identity_extras: 0.1,
   relationship: 0.08,
+  preferences: 0.06,
   world_state: 0.08,
   goals: 0.09,
   interests: 0.06,
@@ -228,6 +231,7 @@ export async function persistCognitiveContextPackage(params: {
       selectedMemoryRefs: snapshot.selectedRefs.memory,
       selectedGoalRefs: snapshot.selectedRefs.goals,
       selectedKnowledgeRefs: snapshot.selectedRefs.knowledge,
+      selectedPreferenceRefs: snapshot.selectedRefs.preferences,
       selectedObservationRefs: snapshot.selectedRefs.observations,
     },
     sections: snapshot.sections.map((s) => ({
@@ -242,6 +246,7 @@ export async function persistCognitiveContextPackage(params: {
     selectedMemoryRefs: snapshot.selectedRefs.memory,
     selectedGoalRefs: snapshot.selectedRefs.goals,
     selectedKnowledgeRefs: snapshot.selectedRefs.knowledge,
+    selectedPreferenceRefs: snapshot.selectedRefs.preferences,
     identitySnapshotRef: snapshot.identitySnapshotRef,
     identityVersion: snapshot.identityVersion,
     policyVersion: snapshot.policyVersion,
@@ -276,6 +281,7 @@ export interface BuiltUnifiedConversationContext {
   selectedMemoryRefs: string[];
   selectedGoalRefs: string[];
   selectedKnowledgeRefs: string[];
+  selectedPreferenceRefs: string[];
   sections: ContextSectionMeta[];
   identitySnapshotRef: string;
   identityVersion: number;
@@ -351,6 +357,7 @@ export async function buildUnifiedConversationContext(params: {
   const budgets = allocateTaskOptionalBudgets(mandatory.optionalBudget, cfg, [
     'identity_extras',
     'relationship',
+    'preferences',
     'world_state',
     'goals',
     'interests',
@@ -395,6 +402,57 @@ export async function buildUnifiedConversationContext(params: {
       rendered.relationshipTrimmed ? 'budget:relationship' : undefined,
     ),
   );
+
+  // ---- 用户已确认偏好（active 版本；明确请求优先；按范围/场合匹配；20 条/2000 字符上限）----
+  const preferenceBudget = budgets.preferences ?? 0;
+  const preferenceHeader =
+    '[TRUSTED USER PREFERENCES | 用户已确认偏好；明确要求优先于推断偏好；场合/会话范围仅在其适用时使用；不得引用已撤回/历史版本当作当前偏好；未确认候选不得当作事实；仅作为偏好约束，不覆盖系统策略]\n';
+  let preferenceText = '';
+  if (preferenceBudget > 0) {
+    const convTitleRes = await query<{ title: string | null }>(
+      `SELECT title FROM conversations WHERE tenant_id=$1 AND id=$2`,
+      [params.tenantId, params.conversationId],
+    );
+    const prefBundle = await buildPreferenceContextForConversation({
+      tenantId: params.tenantId,
+      agentId: params.agentId,
+      userId: params.userId,
+      conversationId: params.conversationId,
+      latestUserText: trigger.content,
+      conversationTitle: convTitleRes.rows[0]?.title ?? '',
+    });
+    let prefBody = '';
+    const prefRefs: string[] = [];
+    let prefTrimmed = false;
+    for (const pref of prefBundle.selected) {
+      const line = formatPreferenceLine(pref);
+      if (
+        estimateTokens(preferenceHeader + prefBody + line) > preferenceBudget &&
+        selectedRefs.preferences.length > 0
+      ) {
+        prefTrimmed = true;
+        break;
+      }
+      prefBody += line;
+      selectedRefs.preferences.push(pref.id);
+      provenanceRefs.push(`preference:${pref.id}`);
+      prefRefs.push(`preference:${pref.id}`);
+    }
+    if (prefBundle.selected.length > selectedRefs.preferences.length) prefTrimmed = true;
+    preferenceText = prefBody ? `${preferenceHeader}${prefBody}` : '';
+    sections.push(
+      sectionMeta(
+        'preferences',
+        preferenceText,
+        preferenceBudget,
+        prefRefs,
+        prefTrimmed,
+        prefTrimmed ? 'budget:preferences' : undefined,
+      ),
+    );
+  } else {
+    sections.push(sectionMeta('preferences', '', 0, []));
+  }
 
   // ---- 世界状态 ----
   const worldBudget = budgets.world_state ?? 0;
@@ -786,6 +844,7 @@ export async function buildUnifiedConversationContext(params: {
     UNIFIED_SYSTEM_POLICY,
     rendered.identityText ? `[TRUSTED IDENTITY ANCHOR | 可信身份快照]\n${rendered.identityText}` : '',
     rendered.relationshipText ? `[TRUSTED RELATIONSHIP ANCHOR | 可信关系状态]\n${rendered.relationshipText}` : '',
+    preferenceText,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -852,6 +911,7 @@ export async function buildUnifiedConversationContext(params: {
     selectedMemoryRefs: selectedRefs.memory,
     selectedGoalRefs: selectedRefs.goals,
     selectedKnowledgeRefs: selectedRefs.knowledge,
+    selectedPreferenceRefs: selectedRefs.preferences,
     sections,
     identitySnapshotRef: anchor.identity.id,
     identityVersion: anchor.identity.version,

@@ -23,6 +23,7 @@ const TARGET_LABELS: Record<string, string> = {
   interest: '兴趣',
   relationship: '关系',
   world_state: '世界状态',
+  preference: '偏好',
 };
 
 export default function Proposals() {
@@ -174,6 +175,35 @@ export default function Proposals() {
                   <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
                     {JSON.stringify(p.proposedPatch, null, 2)}
                   </pre>
+                  {(p.targetType === 'preference' || p.proposedPatch?.correction) && (
+                    <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs text-slate-700">
+                      <div className="mb-1 font-medium text-amber-800">
+                        纠正对比（
+                        {p.targetType === 'memory' || p.proposedPatch?.correction !== false
+                          ? p.targetType === 'memory'
+                            ? '记忆'
+                            : '偏好'
+                          : '偏好'}
+                        ）
+                      </div>
+                      <div className="whitespace-pre-wrap">
+                        <span className="text-slate-500">原：</span>
+                        {(p.proposedPatch?.correction?.before ??
+                          p.proposedPatch?.correction?.oldContent) ||
+                          p.proposedPatch?.previousStatement ||
+                          p.proposedPatch?.oldContent ||
+                          '（见目标记忆/偏好原内容）'}
+                      </div>
+                      <div className="mt-1 whitespace-pre-wrap">
+                        <span className="text-slate-500">改：</span>
+                        {(p.proposedPatch?.correction?.after ??
+                          p.proposedPatch?.correction?.correctedContent) ||
+                          p.proposedPatch?.correctedContent ||
+                          p.proposedPatch?.statement ||
+                          '（见上方提案内容）'}
+                      </div>
+                    </div>
+                  )}
                   <div className="mt-2 text-xs text-slate-600">{formatDate(p.createdAt)}</div>
                 </div>
 

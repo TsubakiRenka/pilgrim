@@ -20,6 +20,7 @@ import researchRoutes from './routes-research.js';
 import operationRoutes from './routes-operations.js';
 import channelRoutes from './routes-channels.js';
 import feedbackRoutes from './routes-feedback.js';
+import preferencesRoutes from './routes-preferences.js';
 import autonomyRoutes from './routes-autonomy.js';
 
 export async function buildApp() {
@@ -133,6 +134,7 @@ await api.register(knowledgeRoutes);
   await api.register(operationRoutes);
   await api.register(channelRoutes);
   await api.register(feedbackRoutes);
+      await api.register(preferencesRoutes);
       await api.register(autonomyRoutes);
       await api.register(partnerRoutes);
       await api.register(opsRoutes);

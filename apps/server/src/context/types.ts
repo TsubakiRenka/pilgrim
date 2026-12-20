@@ -83,6 +83,7 @@ export interface SelectedRefs {
   observations: string[];
   memory: string[];
   knowledge: string[];
+  preferences: string[];
   goals: string[];
   interests: string[];
   actions: string[];
@@ -132,6 +133,7 @@ export function emptySelectedRefs(): SelectedRefs {
     observations: [],
     memory: [],
     knowledge: [],
+    preferences: [],
     goals: [],
     interests: [],
     actions: [],

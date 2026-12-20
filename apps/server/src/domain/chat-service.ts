@@ -470,6 +470,8 @@ export async function recordAssistantMessage(input: {
   correlationId?: string;
   /** M12：本轮实际进入统一上下文的最终知识 id（可选，兼容旧调用）。 */
   selectedKnowledgeRefs?: string[];
+  /** M13：本轮实际进入上下文的 active 偏好版本 id（可选，兼容旧调用）。 */
+  selectedPreferenceRefs?: string[];
 }): Promise<{ id: string; duplicate: boolean; citations: ReturnType<typeof loadMessageCitations> extends Promise<Map<string, infer V>> ? V : never }> {
   const { enqueueJob } = await import('../jobs/queue.js');
   return withTransaction(async (client) => {
@@ -506,6 +508,9 @@ export async function recordAssistantMessage(input: {
           model: input.model,
           finishReason: input.finishReason,
           usageEstimated: input.usage.estimated,
+          ...(input.selectedPreferenceRefs?.length
+            ? { selectedPreferenceRefs: input.selectedPreferenceRefs }
+            : {}),
         }),
         input.replyToMessageId,
         originVis,

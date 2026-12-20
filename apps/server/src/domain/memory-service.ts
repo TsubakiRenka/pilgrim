@@ -86,7 +86,35 @@ export async function getMemory(
     [memoryId, tenantId, agentId, userId],
   );
   if (!rows[0]) throw AppError.notFound('记忆不存在');
-  return camelRow(rows[0]);
+  const corrections = await query<{
+    id: string;
+    memory_version_before: number;
+    memory_version_after: number;
+    status: string;
+    created_at: Date | string;
+    rolled_back_at: Date | string | null;
+  }>(
+    `SELECT id, memory_version_before, memory_version_after, status, created_at, rolled_back_at
+     FROM memory_corrections
+     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND memory_id=$4
+     ORDER BY created_at DESC, id DESC`,
+    [tenantId, agentId, userId, memoryId],
+  );
+  return {
+    ...camelRow(rows[0]),
+    corrections: corrections.rows.map((c) => ({
+      id: c.id,
+      versionBefore: Number(c.memory_version_before),
+      versionAfter: Number(c.memory_version_after),
+      status: c.status,
+      createdAt: c.created_at instanceof Date ? c.created_at.toISOString() : new Date(c.created_at).toISOString(),
+      rolledBackAt: c.rolled_back_at
+        ? c.rolled_back_at instanceof Date
+          ? c.rolled_back_at.toISOString()
+          : new Date(c.rolled_back_at).toISOString()
+        : null,
+    })),
+  };
 }
 
 /** 归一化记忆文本用于去重/冲突判定。 */
@@ -299,6 +327,10 @@ export async function tombstoneMemoryInTx(
       `DELETE FROM memory_embeddings WHERE tenant_id=$1 AND memory_id=$2`,
       [tenantId, memoryId],
     );
+    await client.query(
+      `DELETE FROM memory_corrections WHERE tenant_id=$1 AND user_id=$2 AND memory_id=$3`,
+      [tenantId, userId, memoryId],
+    );
   }
   return hit;
 }
@@ -322,6 +354,11 @@ export async function tombstoneAllMemoriesForUserInTx(
     await client.query(
       `DELETE FROM memory_embeddings WHERE tenant_id=$1 AND memory_id = ANY($2::uuid[])`,
       [tenantId, ids],
+    );
+    await client.query(
+      `DELETE FROM memory_corrections
+       WHERE tenant_id=$1 AND user_id=$2 AND memory_id = ANY($3::uuid[])`,
+      [tenantId, userId, ids],
     );
   }
   return ids.length;

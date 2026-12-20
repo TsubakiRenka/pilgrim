@@ -54,8 +54,17 @@ try {
   });
   const response=id();
   await q("insert into messages(id,tenant_id,conversation_id,role,content) values($1,$2,$3,'assistant','合成回复')",[response,t,c]);
-  await check('无备注负反馈保留原意',async()=>{
-    const fb=await submitMessageFeedback(t,{userId:u,agentId:a},response,{signal:'negative'});
+  await check('无备注负反馈不推断候选（M13）',async()=>{
+    const res=await submitMessageFeedback(t,{userId:u,agentId:a},response,{signal:'negative'});
+    const fb=res.feedback;
+    assert.equal(fb.status,'applied');
+    await applyMessageFeedback(t,fb.id,a,u);
+    const row=(await q("select content,status from memory_records where source_refs @> $1::jsonb",[JSON.stringify(['message_feedback:'+fb.id])])).rows[0];
+    assert.ok(!row,'无说明负反馈不应生成候选记忆');
+  });
+  await check('带备注负反馈保留原意',async()=>{
+    const res=await submitMessageFeedback(t,{userId:u,agentId:a},response,{signal:'negative',note:'回复太长了'});
+    const fb=res.feedback;
     await applyMessageFeedback(t,fb.id,a,u);
     const row=(await q("select content,status from memory_records where source_refs @> $1::jsonb",[JSON.stringify(['message_feedback:'+fb.id])])).rows[0];
     assert.ok(row);

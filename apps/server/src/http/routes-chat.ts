@@ -464,6 +464,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           finishReason,
           correlationId: req.correlationId,
           selectedKnowledgeRefs: context.selectedKnowledgeRefs ?? [],
+          selectedPreferenceRefs: context.selectedPreferenceRefs ?? [],
         });
         assistantMessageId = saved.id || null;
         savedDuplicate = saved.duplicate;
@@ -535,6 +536,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       usage,
       finishReason,
       contextPackageId: context.contextPackageId,
+      selectedPreferenceRefs: context.selectedPreferenceRefs ?? [],
       proposals: proposalsOut,
     });
     raw.end();

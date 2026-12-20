@@ -17,6 +17,8 @@ import {
   transitionInterest,
   createInterest,
 } from './goal-relationship-service.js';
+import { applyPreferenceProposalInTx } from './preference-service.js';
+import { applyMemoryCorrectionInTx } from './memory-correction-service.js';
 
 const PROPOSAL_COLUMNS = `id, tenant_id, agent_id, user_id, target_type, operation,
   proposed_patch, evidence_refs, confidence, rationale, state, expected_target_version,
@@ -431,6 +433,9 @@ async function applyMemory(
 ): Promise<string> {
   const operation = String(proposal.operation);
   const patch = (proposal.proposed_patch ?? {}) as Record<string, unknown>;
+  if (operation === 'modify' && patch.correction === true) {
+    return applyMemoryCorrectionInTx(client, tenantId, agentId, userId, proposal, correlationId);
+  }
   const expected = proposal.expected_target_version as number | null | undefined;
   const evidenceRefs = [
     ...(Array.isArray(proposal.evidence_refs) ? (proposal.evidence_refs as string[]) : []),
@@ -950,6 +955,8 @@ async function applyPatch(
       return applyWorldState(client, tenantId, agentId, userId, proposal, correlationId);
     case 'interest':
       return applyInterest(client, tenantId, agentId, userId, proposal, correlationId);
+    case 'preference':
+      return applyPreferenceProposalInTx(client, tenantId, agentId, userId, proposal, correlationId);
     default:
       throw AppError.validation(`不支持的提案目标类型：${String(proposal.target_type)}`);
   }
@@ -1000,6 +1007,15 @@ export async function approveProposal(
       [proposalId, tenantId, resultRef, agentId],
     );
     if ((upd.rowCount ?? 0) === 0) throw AppError.conflict('VERSION_CONFLICT', '提案状态已变化');
+
+    // M13：批准后同步把关联的待确认消息反馈置为 applied，并写入生效结果引用。
+    await client.query(
+      `UPDATE message_feedback
+       SET status='applied', applied_at=COALESCE(applied_at, now()),
+           applied_refs = CASE WHEN applied_refs ? $3::text THEN applied_refs ELSE applied_refs || to_jsonb($3::text) END
+       WHERE tenant_id=$1 AND agent_id=$2 AND proposal_id=$4 AND status='awaiting_confirmation'`,
+      [tenantId, agentId, resultRef, proposalId],
+    );
 
     await appendEvent(client, {
       tenantId,
@@ -1059,6 +1075,13 @@ export async function rejectProposal(
       [proposalId, tenantId, agentId],
     );
     if ((upd.rowCount ?? 0) === 0) throw AppError.conflict('VERSION_CONFLICT', '提案状态已变化');
+    // M13：拒绝提案时同步拒绝关联的待确认反馈（不再保留 awaiting_confirmation）。
+    await client.query(
+      `UPDATE message_feedback
+       SET status='rejected', applied_refs='[]'::jsonb
+       WHERE tenant_id=$1 AND agent_id=$2 AND proposal_id=$3 AND status='awaiting_confirmation'`,
+      [tenantId, agentId, proposalId],
+    );
     const safeReason = (reason ?? '').slice(0, 500);
     // A3：拒绝世界状态提案只回写候选条目状态，不修改已生效的 world_states。
     if (proposal.target_type === 'world_state') {

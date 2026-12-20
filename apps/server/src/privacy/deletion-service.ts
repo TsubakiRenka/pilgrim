@@ -253,6 +253,9 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         worldEntries: number;
         attentionEvaluations: number;
         messageFeedback: number;
+        preferenceProfiles: number;
+        preferenceVersions: number;
+        memoryCorrections: number;
         internalStates: number;
         motivationCandidates: number;
         behaviorCandidates: number;
@@ -282,6 +285,9 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         worldEntries: 0,
         attentionEvaluations: 0,
         messageFeedback: 0,
+        preferenceProfiles: 0,
+        preferenceVersions: 0,
+        memoryCorrections: 0,
         internalStates: 0,
         motivationCandidates: 0,
         behaviorCandidates: 0,
@@ -447,6 +453,19 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
           counts.attentionEvaluations += att.rowCount ?? 0;
           const fbDelete = await client.query(`DELETE FROM message_feedback WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
           counts.messageFeedback += fbDelete.rowCount ?? 0;
+          // M13：伙伴删除同步清理偏好档案/版本/记忆纠正历史。
+          const prefCnt = await client.query<{ p: number; v: number; c: number }>(
+            `SELECT
+               (SELECT count(*)::int FROM preference_profiles WHERE tenant_id=$1 AND agent_id=$2) AS p,
+               (SELECT count(*)::int FROM preference_versions WHERE tenant_id=$1 AND agent_id=$2) AS v,
+               (SELECT count(*)::int FROM memory_corrections WHERE tenant_id=$1 AND agent_id=$2) AS c`,
+            [tenantId, aid],
+          );
+          counts.preferenceProfiles += Number(prefCnt.rows[0]?.p ?? 0);
+          counts.preferenceVersions += Number(prefCnt.rows[0]?.v ?? 0);
+          counts.memoryCorrections += Number(prefCnt.rows[0]?.c ?? 0);
+          await client.query(`DELETE FROM preference_profiles WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
+          await client.query(`DELETE FROM memory_corrections WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
           await client.query(`DELETE FROM external_conversation_refs WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
           await client.query(
             `DELETE FROM channel_delivery_receipts WHERE tenant_id=$1 AND message_id IN (
@@ -556,8 +575,70 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
       // ---- 1) 记忆 ----
       if (types.includes('memory')) {
         if (bulk) {
+          // M13：拒绝受影响的 pending memory 提案（patch 清空），并清理本人全部记忆纠正历史。
+          await client.query(
+            `WITH rejected AS (
+               UPDATE reflection_proposals
+               SET state='rejected', proposed_patch='{}'::jsonb, reviewed_at=now(), updated_at=now()
+               WHERE tenant_id=$1 AND user_id=$2 AND target_type='memory'
+                 AND state IN ('proposed','validating')
+               RETURNING id
+             )
+             UPDATE message_feedback f
+             SET status='rejected', applied_refs='[]'::jsonb
+             FROM rejected r
+             WHERE f.tenant_id=$1 AND f.proposal_id=r.id AND f.status='awaiting_confirmation'`,
+            [tenantId, userId],
+          );
+          await client.query(
+            `UPDATE message_feedback SET status='rejected', applied_refs='[]'::jsonb
+             WHERE tenant_id=$1 AND user_id=$2 AND target_kind='memory' AND status='awaiting_confirmation'`,
+            [tenantId, userId],
+          );
+          const corrDel = await client.query(
+            `DELETE FROM memory_corrections WHERE tenant_id=$1 AND user_id=$2`,
+            [tenantId, userId],
+          );
+          counts.memoryCorrections += corrDel.rowCount ?? 0;
           counts.memories = await tombstoneAllMemoriesForUserInTx(client, tenantId, userId);
         } else {
+          if (ids.length > 0) {
+            await client.query(
+              `WITH rejected AS (
+                 UPDATE reflection_proposals p
+                 SET state='rejected', proposed_patch='{}'::jsonb, reviewed_at=now(), updated_at=now()
+                 WHERE p.tenant_id=$1 AND p.user_id=$2 AND p.target_type='memory'
+                   AND p.state IN ('proposed','validating')
+                   AND (
+                     p.proposed_patch->>'memoryId' = ANY($3::text[])
+                     OR p.id IN (
+                       SELECT proposal_id FROM message_feedback
+                       WHERE tenant_id=$1 AND user_id=$2 AND proposal_id IS NOT NULL
+                         AND target_memory_id = ANY($3::uuid[])
+                     )
+                   )
+                 RETURNING p.id
+               )
+               UPDATE message_feedback f
+               SET status='rejected', applied_refs='[]'::jsonb
+               FROM rejected r
+               WHERE f.tenant_id=$1 AND f.proposal_id=r.id AND f.status='awaiting_confirmation'`,
+              [tenantId, userId, ids],
+            );
+            await client.query(
+              `UPDATE message_feedback SET status='rejected', applied_refs='[]'::jsonb
+               WHERE tenant_id=$1 AND user_id=$2 AND target_memory_id = ANY($3::uuid[])
+                 AND status='awaiting_confirmation'`,
+              [tenantId, userId, ids],
+            );
+            const corrDel = await client.query(
+              `DELETE FROM memory_corrections
+               WHERE tenant_id=$1 AND user_id=$2
+                 AND memory_id IN (SELECT id FROM memory_records WHERE tenant_id=$1 AND user_id=$2 AND id = ANY($3::uuid[]))`,
+              [tenantId, userId, ids],
+            );
+            counts.memoryCorrections += corrDel.rowCount ?? 0;
+          }
           for (const id of ids) {
             if (await tombstoneMemoryInTx(client, tenantId, userId, id)) counts.memories++;
           }
@@ -626,6 +707,25 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             [tenantId, userId, convIds],
           );
           // v0.3 复核：会话删除传播到消息反馈/世界候选/注意力评估，避免残留派生内容。
+          // M13：先拒绝引用待删反馈的 pending 偏好/记忆纠正提案，再删除反馈。
+          await client.query(
+            `UPDATE reflection_proposals p
+             SET state='rejected', proposed_patch='{}'::jsonb, reviewed_at=now(), updated_at=now()
+             WHERE p.tenant_id=$1 AND p.user_id=$2
+               AND p.state IN ('proposed','validating')
+               AND p.target_type IN ('preference','memory')
+               AND (
+                 p.id IN (
+                   SELECT proposal_id FROM message_feedback
+                   WHERE tenant_id=$1 AND conversation_id = ANY($3::uuid[]) AND proposal_id IS NOT NULL
+                 )
+                 OR p.proposed_patch->>'feedbackId' IN (
+                   SELECT id::text FROM message_feedback
+                   WHERE tenant_id=$1 AND conversation_id = ANY($3::uuid[])
+                 )
+               )`,
+            [tenantId, userId, convIds],
+          );
           const fbDel = await client.query(
             `DELETE FROM message_feedback WHERE tenant_id=$1 AND conversation_id = ANY($2::uuid[])`,
             [tenantId, convIds],
@@ -1201,6 +1301,34 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         counts.messageCitations += Number(resUser.rows[0]?.c ?? 0);
         await client.query(`DELETE FROM message_citations WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
         await client.query(`DELETE FROM research_questions WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+        // M13：账户级删除拒绝/清理所有待确认偏好/记忆纠正提案，清空偏好档案/版本/记忆纠正/反馈残留。
+        await client.query(
+          `UPDATE reflection_proposals
+           SET state='rejected', proposed_patch='{}'::jsonb, reviewed_at=now(), updated_at=now()
+           WHERE tenant_id=$1 AND user_id=$2 AND target_type IN ('preference','memory')
+             AND state IN ('proposed','validating')`,
+          [tenantId, userId],
+        );
+        await client.query(
+          `UPDATE message_feedback SET status='rejected', applied_refs='[]'::jsonb
+           WHERE tenant_id=$1 AND user_id=$2 AND status='awaiting_confirmation'`,
+          [tenantId, userId],
+        );
+        const prefCnt = await client.query<{ p: number; v: number; c: number; f: number }>(
+          `SELECT
+             (SELECT count(*)::int FROM preference_profiles WHERE tenant_id=$1 AND user_id=$2) AS p,
+             (SELECT count(*)::int FROM preference_versions WHERE tenant_id=$1 AND user_id=$2) AS v,
+             (SELECT count(*)::int FROM memory_corrections WHERE tenant_id=$1 AND user_id=$2) AS c,
+             (SELECT count(*)::int FROM message_feedback WHERE tenant_id=$1 AND user_id=$2) AS f`,
+          [tenantId, userId],
+        );
+        counts.preferenceProfiles += Number(prefCnt.rows[0]?.p ?? 0);
+        counts.preferenceVersions += Number(prefCnt.rows[0]?.v ?? 0);
+        counts.memoryCorrections += Number(prefCnt.rows[0]?.c ?? 0);
+        counts.messageFeedback += Number(prefCnt.rows[0]?.f ?? 0);
+        await client.query(`DELETE FROM message_feedback WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+        await client.query(`DELETE FROM preference_profiles WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+        await client.query(`DELETE FROM memory_corrections WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
         const internalStateDelete = await client.query(
           `DELETE FROM internal_states WHERE tenant_id=$1 AND user_id=$2`,
           [tenantId, userId],
@@ -1362,6 +1490,23 @@ export async function verifyNoRemaining(
          WHERE q.tenant_id=$1 AND q.agent_id = ANY($2::uuid[])`,
         [tenantId, targetAgentIds],
       );
+      // M13：偏好档案/版本、记忆纠正、消息反馈在目标伙伴范围零残留。
+      await count(
+        `SELECT count(*)::int AS n FROM preference_profiles WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM preference_versions WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM memory_corrections WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM message_feedback WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
     }
   } else if (bulk && CATEGORIES.every((category) => types.includes(category))) {
     await count(
@@ -1397,6 +1542,29 @@ export async function verifyNoRemaining(
       `SELECT count(*)::int AS n FROM research_steps st
        JOIN research_questions q ON q.id=st.question_id AND q.tenant_id=st.tenant_id
        WHERE q.tenant_id=$1 AND q.user_id=$2`,
+      [tenantId, userId],
+    );
+    // M13：账户级删除后偏好、记忆纠正、反馈及其待确认提案均零残留。
+    await count(
+      `SELECT count(*)::int AS n FROM preference_profiles WHERE tenant_id=$1 AND user_id=$2`,
+      [tenantId, userId],
+    );
+    await count(
+      `SELECT count(*)::int AS n FROM preference_versions WHERE tenant_id=$1 AND user_id=$2`,
+      [tenantId, userId],
+    );
+    await count(
+      `SELECT count(*)::int AS n FROM memory_corrections WHERE tenant_id=$1 AND user_id=$2`,
+      [tenantId, userId],
+    );
+    await count(
+      `SELECT count(*)::int AS n FROM message_feedback WHERE tenant_id=$1 AND user_id=$2`,
+      [tenantId, userId],
+    );
+    await count(
+      `SELECT count(*)::int AS n FROM reflection_proposals
+       WHERE tenant_id=$1 AND user_id=$2 AND target_type IN ('preference','memory')
+         AND state IN ('proposed','validating')`,
       [tenantId, userId],
     );
   }
@@ -1600,6 +1768,16 @@ export async function verifyNoRemaining(
          WHERE tenant_id=$1 AND user_id=$2 AND status <> 'tombstoned' AND deleted_at IS NULL`,
         [tenantId, userId],
       );
+      await count(
+        `SELECT count(*)::int AS n FROM memory_corrections WHERE tenant_id=$1 AND user_id=$2`,
+        [tenantId, userId],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM reflection_proposals
+         WHERE tenant_id=$1 AND user_id=$2 AND target_type='memory'
+           AND state IN ('proposed','validating')`,
+        [tenantId, userId],
+      );
     } else {
       await count(
         `SELECT count(*)::int AS n FROM memory_records
@@ -1610,6 +1788,25 @@ export async function verifyNoRemaining(
         `SELECT count(*)::int AS n FROM memory_embeddings e
          JOIN memory_records m ON m.id = e.memory_id
          WHERE m.tenant_id=$1 AND m.user_id=$2 AND m.id = ANY($3::uuid[])`,
+        [tenantId, userId, ids],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM memory_corrections
+         WHERE tenant_id=$1 AND user_id=$2 AND memory_id = ANY($3::uuid[])`,
+        [tenantId, userId, ids],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM reflection_proposals p
+         WHERE p.tenant_id=$1 AND p.user_id=$2 AND p.target_type='memory'
+           AND p.state IN ('proposed','validating')
+           AND (
+             p.proposed_patch->>'memoryId' = ANY($3::text[])
+             OR p.id IN (
+               SELECT proposal_id FROM message_feedback
+               WHERE tenant_id=$1 AND user_id=$2 AND proposal_id IS NOT NULL
+                 AND target_memory_id = ANY($3::uuid[])
+             )
+           )`,
         [tenantId, userId, ids],
       );
     }
@@ -1626,6 +1823,10 @@ export async function verifyNoRemaining(
          WHERE m.tenant_id=$1 AND c.user_id=$2 AND m.deleted_at IS NULL`,
         [tenantId, userId],
       );
+      await count(
+        `SELECT count(*)::int AS n FROM message_feedback WHERE tenant_id=$1 AND user_id=$2`,
+        [tenantId, userId],
+      );
     } else {
       await count(
         `SELECT count(*)::int AS n FROM conversations
@@ -1637,7 +1838,25 @@ export async function verifyNoRemaining(
          WHERE m.tenant_id=$1 AND c.user_id=$2 AND m.conversation_id = ANY($3::uuid[]) AND m.deleted_at IS NULL`,
         [tenantId, userId, ids],
       );
+      await count(
+        `SELECT count(*)::int AS n FROM message_feedback
+         WHERE tenant_id=$1 AND user_id=$2 AND conversation_id = ANY($3::uuid[])`,
+        [tenantId, userId, ids],
+      );
     }
+    // 任何待确认偏好/记忆提案都不能引用已不存在的反馈。
+    await count(
+      `SELECT count(*)::int AS n FROM reflection_proposals p
+       WHERE p.tenant_id=$1 AND p.user_id=$2
+         AND p.target_type IN ('preference','memory')
+         AND p.state IN ('proposed','validating')
+         AND p.proposed_patch->>'feedbackId' IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM message_feedback f
+           WHERE f.tenant_id=p.tenant_id AND f.id::text = p.proposed_patch->>'feedbackId'
+         )`,
+      [tenantId, userId],
+    );
   }
   if (types.includes('observation')) {
     if (bulk) {
