@@ -205,6 +205,165 @@ export function parseActionProposals(text: string): {
   return out;
 }
 
+/** 提案核心（可在调用方事务内复用，不改变 Policy/幂等/确认语义）。 */
+export async function proposeActionInTx(
+  client: TxClient,
+  tenantId: string,
+  agentId: string,
+  actor: Actor,
+  input: {
+    toolName: string;
+    arguments: Record<string, unknown>;
+    rationale?: string;
+    evidenceRefs?: string[];
+    goalId?: string;
+    /** 可选幂等键：同键重试返回既有 ActionRequest，不重复评估/落库。 */
+    idempotencyKey?: string;
+  },
+  now?: Date,
+) {
+  const tool = getTool(input.toolName);
+  if (!tool) {
+    throw new AppError('POLICY_DENIED', `未知或未授权工具：${input.toolName.slice(0, 80)}`);
+  }
+  const parsed = tool.parameters.safeParse(input.arguments);
+  if (!parsed.success) throw AppError.validation('工具参数不合法', parsed.error.issues);
+
+  const argsHash = hashArguments(parsed.data as Record<string, unknown>);
+  const idempotencyKey = (input.idempotencyKey?.trim() || `action:${newId()}`).slice(0, 200);
+
+  // M6：同幂等键直接返回既有请求（Job 重试不重复建 Action）。
+  if (input.idempotencyKey) {
+    const existed = await client.query(
+      `SELECT ${ACTION_COLUMNS} FROM action_requests WHERE tenant_id=$1 AND idempotency_key=$2 LIMIT 1`,
+      [tenantId, idempotencyKey],
+    );
+    if (existed.rows[0]) {
+      let policy: PolicyResult = {
+        decision: 'deny',
+        policyVersion: 'unknown',
+        reasons: [],
+        constraints: {},
+        requiredConfirmations: [],
+      };
+      const decisions = await client.query(
+        `SELECT ${DECISION_COLUMNS} FROM policy_decisions WHERE tenant_id=$1 AND id=$2 LIMIT 1`,
+        [tenantId, existed.rows[0].policy_decision_id],
+      );
+      const d = decisions.rows[0] as Record<string, unknown> | undefined;
+      if (d) {
+        policy = {
+          decision: d.decision as PolicyResult['decision'],
+          policyVersion: String(d.policy_version),
+          reasons: (d.reasons ?? []) as PolicyResult['reasons'],
+          constraints: (d.constraints ?? []) as PolicyResult['constraints'],
+          requiredConfirmations: (d.required_confirmations ?? []) as PolicyResult['requiredConfirmations'],
+        };
+      }
+      return {
+        request: camelRow(existed.rows[0] as Record<string, unknown>),
+        policy,
+        duplicate: true,
+      };
+    }
+  }
+  // M5.6：关联目标必须属于当前租户/Agent，且是该用户的 Goal 或 Agent 级 Goal。
+  let goalId: string | null = null;
+  if (input.goalId) {
+    const g = await client.query(
+      `SELECT id FROM goals
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND deleted_at IS NULL
+         AND (user_id=$4 OR user_id IS NULL)`,
+      [input.goalId, tenantId, agentId, actor.userId],
+    );
+    if (!g.rows[0]) throw AppError.validation('关联目标不存在或无权访问');
+    goalId = input.goalId;
+  }
+  const actionId = newId();
+  const policy = evaluatePolicy({ toolName: input.toolName, arguments: parsed.data });
+  const decisionId = await insertDecision(client, {
+    tenantId,
+    agentId,
+    userId: actor.userId,
+    actionRequestId: actionId,
+    result: policy,
+  });
+
+  const state = stateForDecision(policy.decision);
+  const ttl = policy.requiredConfirmations[0]?.ttlSeconds ?? 600;
+  const anchor = now ?? new Date();
+  const expiresAt =
+    state === 'denied' ? null : new Date(anchor.getTime() + (state === 'proposed' ? ttl : 900) * 1000);
+
+  const { rows } = await client.query(
+    `INSERT INTO action_requests(
+       id, tenant_id, agent_id, user_id, goal_id, tool_name, arguments, args_hash,
+       impact_level, rationale, evidence_refs, policy_decision_id,
+       idempotency_key, state, expires_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+     RETURNING ${ACTION_COLUMNS}`,
+    [
+      actionId,
+      tenantId,
+      agentId,
+      actor.userId,
+      goalId,
+      input.toolName,
+      JSON.stringify(parsed.data),
+      argsHash,
+      tool.impactLevel,
+      input.rationale ?? '',
+      JSON.stringify(input.evidenceRefs ?? []),
+      decisionId,
+      idempotencyKey,
+      state,
+      expiresAt,
+    ],
+  );
+
+  await appendEvent(client, {
+    tenantId,
+    agentId,
+    userId: actor.userId,
+    correlationId: actor.correlationId ?? null,
+    eventType: 'action.requested',
+    aggregateType: 'action_request',
+    aggregateId: actionId,
+    aggregateVersion: 1,
+    idempotencyKey: `action-requested:${actionId}`,
+    payload: { toolName: input.toolName, decision: policy.decision, state },
+  });
+  if (state === 'denied') {
+    await appendEvent(client, {
+      tenantId,
+      agentId,
+      userId: actor.userId,
+      correlationId: actor.correlationId ?? null,
+      eventType: 'action.denied',
+      aggregateType: 'action_request',
+      aggregateId: actionId,
+      aggregateVersion: 1,
+      idempotencyKey: `action-denied:${actionId}`,
+      payload: { toolName: input.toolName, reasonCode: policy.reasons[0]?.code ?? 'POLICY_DENIED' },
+    });
+  }
+  await writeAudit(client, {
+    tenantId,
+    actorType: actor.actorType ?? 'user',
+    actorId: actor.userId,
+    action: 'action.propose',
+    targetType: 'action_request',
+    targetId: actionId,
+    decisionId,
+    outcome: state === 'denied' ? 'denied' : 'success',
+    reasonCode: policy.reasons[0]?.code,
+    correlationId: actor.correlationId ?? null,
+    metadata: { toolName: input.toolName, impact: tool.impactLevel, decision: policy.decision },
+  });
+
+  return { request: camelRow(rows[0] as Record<string, unknown>), policy, duplicate: false };
+}
+
 /** 提案：校验工具/参数 → 评估策略 → 落 ActionRequest 与 PolicyDecision（文档 10.4 / FIX-03）。 */
 export async function proposeAction(
   tenantId: string,
@@ -220,147 +379,7 @@ export async function proposeAction(
     idempotencyKey?: string;
   },
 ) {
-  const tool = getTool(input.toolName);
-  if (!tool) {
-    throw new AppError('POLICY_DENIED', `未知或未授权工具：${input.toolName.slice(0, 80)}`);
-  }
-  const parsed = tool.parameters.safeParse(input.arguments);
-  if (!parsed.success) throw AppError.validation('工具参数不合法', parsed.error.issues);
-
-  const argsHash = hashArguments(parsed.data as Record<string, unknown>);
-  const idempotencyKey = (input.idempotencyKey?.trim() || `action:${newId()}`).slice(0, 200);
-
-  return withTransaction(async (client) => {
-    // M6：同幂等键直接返回既有请求（Job 重试不重复建 Action）。
-    if (input.idempotencyKey) {
-      const existed = await client.query(
-        `SELECT ${ACTION_COLUMNS} FROM action_requests WHERE tenant_id=$1 AND idempotency_key=$2 LIMIT 1`,
-        [tenantId, idempotencyKey],
-      );
-      if (existed.rows[0]) {
-        let policy: PolicyResult = {
-          decision: 'deny',
-          policyVersion: 'unknown',
-          reasons: [],
-          constraints: {},
-          requiredConfirmations: [],
-        };
-        const decisions = await client.query(
-          `SELECT ${DECISION_COLUMNS} FROM policy_decisions WHERE tenant_id=$1 AND id=$2 LIMIT 1`,
-          [tenantId, existed.rows[0].policy_decision_id],
-        );
-        const d = decisions.rows[0] as Record<string, unknown> | undefined;
-        if (d) {
-          policy = {
-            decision: d.decision as PolicyResult['decision'],
-            policyVersion: String(d.policy_version),
-            reasons: (d.reasons ?? []) as PolicyResult['reasons'],
-            constraints: (d.constraints ?? []) as PolicyResult['constraints'],
-            requiredConfirmations: (d.required_confirmations ?? []) as PolicyResult['requiredConfirmations'],
-          };
-        }
-        return {
-          request: camelRow(existed.rows[0] as Record<string, unknown>),
-          policy,
-          duplicate: true,
-        };
-      }
-    }
-    // M5.6：关联目标必须属于当前租户/Agent，且是该用户的 Goal 或 Agent 级 Goal。
-    let goalId: string | null = null;
-    if (input.goalId) {
-      const g = await client.query(
-        `SELECT id FROM goals
-         WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND deleted_at IS NULL
-           AND (user_id=$4 OR user_id IS NULL)`,
-        [input.goalId, tenantId, agentId, actor.userId],
-      );
-      if (!g.rows[0]) throw AppError.validation('关联目标不存在或无权访问');
-      goalId = input.goalId;
-    }
-    const actionId = newId();
-    const policy = evaluatePolicy({ toolName: input.toolName, arguments: parsed.data });
-    const decisionId = await insertDecision(client, {
-      tenantId,
-      agentId,
-      userId: actor.userId,
-      actionRequestId: actionId,
-      result: policy,
-    });
-
-    const state = stateForDecision(policy.decision);
-    const ttl = policy.requiredConfirmations[0]?.ttlSeconds ?? 600;
-    const expiresAt =
-      state === 'denied' ? null : new Date(Date.now() + (state === 'proposed' ? ttl : 900) * 1000);
-
-    const { rows } = await client.query(
-      `INSERT INTO action_requests(
-         id, tenant_id, agent_id, user_id, goal_id, tool_name, arguments, args_hash,
-         impact_level, rationale, evidence_refs, policy_decision_id,
-         idempotency_key, state, expires_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-       RETURNING ${ACTION_COLUMNS}`,
-      [
-        actionId,
-        tenantId,
-        agentId,
-        actor.userId,
-        goalId,
-        input.toolName,
-        JSON.stringify(parsed.data),
-        argsHash,
-        tool.impactLevel,
-        input.rationale ?? '',
-        JSON.stringify(input.evidenceRefs ?? []),
-        decisionId,
-        idempotencyKey,
-        state,
-        expiresAt,
-      ],
-    );
-
-    await appendEvent(client, {
-      tenantId,
-      agentId,
-      userId: actor.userId,
-      correlationId: actor.correlationId ?? null,
-      eventType: 'action.requested',
-      aggregateType: 'action_request',
-      aggregateId: actionId,
-      aggregateVersion: 1,
-      idempotencyKey: `action-requested:${actionId}`,
-      payload: { toolName: input.toolName, decision: policy.decision, state },
-    });
-    if (state === 'denied') {
-      await appendEvent(client, {
-        tenantId,
-        agentId,
-        userId: actor.userId,
-        correlationId: actor.correlationId ?? null,
-        eventType: 'action.denied',
-        aggregateType: 'action_request',
-        aggregateId: actionId,
-        aggregateVersion: 1,
-        idempotencyKey: `action-denied:${actionId}`,
-        payload: { toolName: input.toolName, reasonCode: policy.reasons[0]?.code ?? 'POLICY_DENIED' },
-      });
-    }
-    await writeAudit(client, {
-      tenantId,
-      actorType: actor.actorType ?? 'user',
-      actorId: actor.userId,
-      action: 'action.propose',
-      targetType: 'action_request',
-      targetId: actionId,
-      decisionId,
-      outcome: state === 'denied' ? 'denied' : 'success',
-      reasonCode: policy.reasons[0]?.code,
-      correlationId: actor.correlationId ?? null,
-      metadata: { toolName: input.toolName, impact: tool.impactLevel, decision: policy.decision },
-    });
-
-    return { request: camelRow(rows[0] as Record<string, unknown>), policy, duplicate: false };
-  });
+  return withTransaction((client) => proposeActionInTx(client, tenantId, agentId, actor, input));
 }
 
 async function decorateActions(tenantId: string, actions: Record<string, unknown>[]) {
@@ -1009,6 +1028,20 @@ export async function executeAction(
       idempotencyKey: `action-result:${actionId}:${executingVersion}`,
       payload: { status, errorCode, resultId },
     });
+    if (status === 'unknown_external_outcome') {
+      await appendEvent(client, {
+        tenantId,
+        agentId,
+        userId: actor.userId,
+        correlationId: actor.correlationId ?? null,
+        eventType: 'action.reconcile_required',
+        aggregateType: 'action_request',
+        aggregateId: actionId,
+        aggregateVersion: executingVersion + 1,
+        idempotencyKey: `action-reconcile-required:${actionId}:${executingVersion}`,
+        payload: { status, errorCode, resultId },
+      });
+    }
     await writeAudit(client, {
       tenantId,
       actorType: 'user',
@@ -1114,13 +1147,30 @@ export async function reconcileStaleExecutingActions(
         tenantId,
         agentId: action.agent_id,
         userId: action.user_id,
-        eventType: 'action.failed',
+        eventType: readOnly ? 'action.reauthorized' : 'action.failed',
         aggregateType: 'action_request',
         aggregateId: action.id,
         aggregateVersion: action.version + 1,
-        idempotencyKey: `action-reconcile:${action.id}:${action.version}`,
-        payload: { reconciled: true, newState: nextState, reason: 'executing_timeout' },
+        idempotencyKey: readOnly
+          ? `action-reauthorized:${action.id}:${action.version}`
+          : `action-reconcile:${action.id}:${action.version}`,
+        payload: readOnly
+          ? { reauthorized: true, newState: nextState, reason: 'executing_timeout' }
+          : { reconciled: true, newState: nextState, reason: 'executing_timeout' },
       });
+      if (!readOnly) {
+        await appendEvent(client, {
+          tenantId,
+          agentId: action.agent_id,
+          userId: action.user_id,
+          eventType: 'action.reconcile_required',
+          aggregateType: 'action_request',
+          aggregateId: action.id,
+          aggregateVersion: action.version + 1,
+          idempotencyKey: `action-reconcile-required:${action.id}:${action.version}`,
+          payload: { reconciled: true, status: 'unknown_external_outcome', reason: 'executing_timeout' },
+        });
+      }
       await writeAudit(client, {
         tenantId,
         actorType: 'system',

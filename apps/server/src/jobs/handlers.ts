@@ -47,6 +47,12 @@ import {
   runMotivationEvaluateJob,
   runMotivationLinkJob,
 } from '../domain/motivation-service.js';
+import {
+  BEHAVIOR_DECIDE_JOB,
+  applyBehaviorActionEvent,
+  behaviorActionEventMatches,
+  runBehaviorDecideJob,
+} from '../domain/behavior-service.js';
 
 interface ExtractPayload {
   conversationId?: string;
@@ -420,6 +426,7 @@ registerJobHandler('proactive.message', async (job) => {
   const p = job.payload as unknown as {
     agentId?: string;
     userId?: string;
+    behaviorDecisionId?: string | null;
     correlationId?: string | null;
     observationId?: string | null;
     eventId?: string | null;
@@ -427,17 +434,37 @@ registerJobHandler('proactive.message', async (job) => {
     interestId?: string | null;
   };
   if (!p.agentId || !p.userId) throw new NonRetryableError('proactive.message 缺少 agentId/userId');
+  if (!p.behaviorDecisionId || !isUuid(p.behaviorDecisionId)) {
+    await withTransaction(async (client) => {
+      await writeAudit(client, {
+        tenantId: job.tenant_id,
+        actorType: 'system',
+        actorId: 'worker',
+        action: 'proactive.message.skipped',
+        targetType: 'user',
+        targetId: isUuid(p.userId) ? p.userId : null,
+        outcome: 'denied',
+        reasonCode: 'BEHAVIOR_DECISION_REQUIRED',
+        metadata: { jobId: job.id, agentId: p.agentId, userId: p.userId },
+      });
+    }).catch(() => undefined);
+    throw new NonRetryableError('proactive.message 缺少有效 behaviorDecisionId');
+  }
   const correlationId = typeof p.correlationId === 'string' && isUuid(p.correlationId) ? p.correlationId : null;
   const res = await runProactiveMessage(job.tenant_id, {
     agentId: p.agentId,
     userId: p.userId,
     jobId: job.id,
+    behaviorDecisionId: p.behaviorDecisionId,
     correlationId,
     observationId: p.observationId ?? null,
     eventId: p.eventId ?? null,
     goalId: p.goalId ?? null,
     interestId: p.interestId ?? null,
   });
+  if (res.status === 'skipped' && res.reasonCode === 'BEHAVIOR_EXECUTION_INVALID') {
+    throw new NonRetryableError('proactive.message 行为执行记录无效或归属不匹配');
+  }
   logger.info('主动消息任务完成', {
     jobId: job.id,
     status: res.status,
@@ -658,6 +685,7 @@ registerJobHandler('attention.observation', async (job) => {
     agentId,
     targetId,
     isUuid(p.correlationId) ? String(p.correlationId) : null,
+    clockNow(),
   );
 });
 
@@ -671,14 +699,35 @@ registerJobHandler('exploration.readonly', async (job) => {
   if (!agentId || !userId || !goalId || !url) {
     throw new NonRetryableError('exploration.readonly 缺少 agentId/userId/goalId/url');
   }
-  await runScheduledReadonlyExploration(
+  if (!isUuid(p.behaviorDecisionId)) {
+    await withTransaction(async (client) => {
+      await writeAudit(client, {
+        tenantId: job.tenant_id,
+        actorType: 'system',
+        actorId: 'worker',
+        action: 'exploration.readonly_skipped',
+        targetType: 'goal',
+        targetId: goalId,
+        outcome: 'denied',
+        reasonCode: 'BEHAVIOR_DECISION_REQUIRED',
+        metadata: { jobId: job.id, agentId, userId, goalId },
+      });
+    }).catch(() => undefined);
+    throw new NonRetryableError('exploration.readonly 缺少有效 behaviorDecisionId');
+  }
+  const res = await runScheduledReadonlyExploration(
     job.tenant_id,
     agentId,
     userId,
     goalId,
     url,
     isUuid(p.correlationId) ? String(p.correlationId) : null,
+    String(p.behaviorDecisionId),
+    clockNow(),
   );
+  if (res.skipped && res.reason === 'BEHAVIOR_EXECUTION_INVALID') {
+    throw new NonRetryableError('exploration.readonly 行为执行记录无效或归属不匹配');
+  }
 });
 
 registerEventConsumer(
@@ -796,3 +845,22 @@ registerJobHandler(MOTIVATION_EVALUATE_JOB, async (job) => {
   }
   await runMotivationEvaluateJob(job.tenant_id, payload, clockNow());
 });
+
+// M11：行为选择 Job（纯规则决策 + 预算预留 + 入队执行器；固定时钟 clockNow）。
+registerJobHandler(BEHAVIOR_DECIDE_JOB, async (job) => {
+  const payload = (job.payload ?? {}) as Record<string, unknown>;
+  const candidateId = typeof payload.candidateId === 'string' ? payload.candidateId : '';
+  if (!isUuid(candidateId)) {
+    throw new NonRetryableError('behavior.decide 缺少有效 candidateId');
+  }
+  await runBehaviorDecideJob(job.tenant_id, payload, clockNow());
+});
+
+// M11：behavior-engine 事件消费者（只处理 action 终态/unknown 事件，不消费 behavior.* 自身事件）。
+registerEventConsumer(
+  'behavior-engine',
+  (type) => behaviorActionEventMatches(type),
+  async (client, event: EventRow) => {
+    await applyBehaviorActionEvent(client, event, { now: clockNow() });
+  },
+);

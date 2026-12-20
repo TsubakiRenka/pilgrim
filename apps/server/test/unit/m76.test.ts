@@ -178,10 +178,12 @@ describe('Phase 6 Ops hardening / product shell / vision extras', () => {
 
     const svc = serverSrc('perception/attention-service.ts');
     expect(svc).toContain('attention_evaluated_at IS NULL');
-    expect(svc).toContain('attention_score=$4, attention_reason=$5, attention_evaluated_at=now()');
+    expect(svc).toContain('attention_score=$4, attention_reason=$5, attention_evaluated_at=$6');
     expect(svc).toContain("action: 'observation.attention_evaluated'");
-    expect(svc).toContain("jobType: 'proactive.message'");
-    expect(svc).toContain('attention-proactive:');
+    expect(svc).not.toContain("jobType: 'proactive.message'");
+    expect(svc).not.toContain('attention-proactive:');
+    expect(svc).toContain('intakeBehaviorCandidateInTx');
+    expect(svc).toContain('attentionBehaviorDedupeKey');
     expect(svc).not.toContain('INSERT INTO knowledge_items');
     const handlers = serverSrc('jobs/handlers.ts');
     expect(handlers).toContain("registerJobHandler('attention.observation'");
@@ -229,9 +231,12 @@ describe('Phase 6 Ops hardening / product shell / vision extras', () => {
     expect(svc).not.toContain('fetch(');
     const scheduler = serverSrc('domain/scheduler-service.ts');
     expect(scheduler).toContain('explorationCandidates');
-    expect(scheduler).toContain("jobType: 'exploration.readonly'");
+    expect(scheduler).not.toContain("jobType: 'exploration.readonly'");
+    expect(scheduler).not.toContain("jobType: 'proactive.message'");
+    expect(scheduler).toContain("triggerType: 'exploration_schedule'");
     expect(scheduler).toContain('extractExplorationUrl(g.description)');
     expect(scheduler).toContain("r.status='active'");
+    expect(scheduler).toContain('intakeBehaviorCandidate');
     const handlers = serverSrc('jobs/handlers.ts');
     expect(handlers).toContain("registerJobHandler('exploration.readonly'");
     expect(handlers).toContain('runScheduledReadonlyExploration');
