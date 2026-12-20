@@ -259,12 +259,27 @@ export async function getUsage(tenantId: string, days = 30) {
        COALESCE(sum(input_tokens),0)::bigint AS input_tokens,
        COALESCE(sum(output_tokens),0)::bigint AS output_tokens,
        COALESCE(sum(total_tokens),0)::bigint AS total_tokens,
-       COALESCE(sum(estimated_cost),0)::numeric AS estimated_cost,
+       COALESCE(sum(COALESCE(cost, estimated_cost, 0)),0)::numeric AS estimated_cost,
+       COALESCE(sum(COALESCE(cost, estimated_cost, 0)) FILTER (WHERE usage_estimated=true),0)::numeric AS estimated_cost_only,
+       COALESCE(sum(COALESCE(cost, estimated_cost, 0)) FILTER (WHERE usage_estimated=false),0)::numeric AS provider_actual_cost,
        count(*)::int AS calls,
        date_trunc('day', created_at) AS day
      FROM usage_records
      WHERE tenant_id=$1 AND created_at >= now() - make_interval(days => $2)
      GROUP BY day ORDER BY day`,
+    [tenantId, safeDays],
+  );
+  const breakdownRes = await query(
+    `SELECT capability_key, task_type, correlation_id, usage_estimated,
+            count(*)::int AS calls,
+            COALESCE(sum(input_tokens),0)::bigint AS input_tokens,
+            COALESCE(sum(output_tokens),0)::bigint AS output_tokens,
+            COALESCE(sum(total_tokens),0)::bigint AS total_tokens,
+            COALESCE(sum(COALESCE(cost, estimated_cost, 0)),0)::numeric AS cost
+       FROM usage_records
+      WHERE tenant_id=$1 AND created_at >= now() - make_interval(days => $2)
+      GROUP BY capability_key, task_type, correlation_id, usage_estimated
+      ORDER BY calls DESC LIMIT 200`,
     [tenantId, safeDays],
   );
   const total = rows.reduce(
@@ -274,9 +289,11 @@ export async function getUsage(tenantId: string, days = 30) {
       acc.totalTokens += Number(r.total_tokens);
       acc.calls += Number(r.calls);
       acc.estimatedCost += Number(r.estimated_cost ?? 0);
+      acc.estimatedCostOnly += Number(r.estimated_cost_only ?? 0);
+      acc.providerActualCost += Number(r.provider_actual_cost ?? 0);
       return acc;
     },
-    { inputTokens: 0, outputTokens: 0, totalTokens: 0, calls: 0, estimatedCost: 0 },
+    { inputTokens: 0, outputTokens: 0, totalTokens: 0, calls: 0, estimatedCost: 0, estimatedCostOnly: 0, providerActualCost: 0 },
   );
   return {
     total,
@@ -286,6 +303,17 @@ export async function getUsage(tenantId: string, days = 30) {
       outputTokens: Number(r.output_tokens),
       totalTokens: Number(r.total_tokens),
       calls: Number(r.calls),
+    })),
+    breakdown: breakdownRes.rows.map((r) => ({
+      capabilityKey: r.capability_key ?? 'unknown',
+      taskType: r.task_type ?? 'unknown',
+      correlationId: r.correlation_id ?? null,
+      usageEstimated: r.usage_estimated !== false,
+      calls: Number(r.calls),
+      inputTokens: Number(r.input_tokens),
+      outputTokens: Number(r.output_tokens),
+      totalTokens: Number(r.total_tokens),
+      cost: Number(r.cost ?? 0),
     })),
   };
 }

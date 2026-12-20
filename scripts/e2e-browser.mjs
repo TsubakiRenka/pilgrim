@@ -543,18 +543,29 @@ async function run() {
     JSON.stringify({ noApiCached, hasShell, hasManifest, hasAsset, cached: cached.slice(0, 30), cacheError: pwa.cacheError }),
   );
 
-  // ---------- 3) 全导航路由 + axe（桌面视口） ----------
-  const navPaths = await page.evaluate(() =>
-    [
-      ...new Set(
-        [...document.querySelectorAll('nav[aria-label="主导航"] a[href]')]
-          .map((a) => new URL(a.href).pathname)
-          .filter((p) => p && p !== '/'),
-      ),
-    ],
+  // ---------- 3) 四区导航 + 旧地址深链清单 + axe（桌面视口） ----------
+  const zoneNav = await page.evaluate(() =>
+    [...document.querySelectorAll('nav[aria-label="四区主导航"] a[href]')].map((a) => ({
+      label: (a.textContent || '').replace(/\s+/g, ''),
+      path: new URL(a.href).pathname,
+      zone: a.getAttribute('data-zone') || '',
+    })),
   );
-  check('主导航路由数量符合预期（≥18）', navPaths.length >= 18, `实际 ${navPaths.length}：${navPaths.join(', ')}`);
-  const allRoutes = [...new Set([...navPaths, '/chat', '/partners', '/settings', '/channels'])];
+  const zoneLabels = zoneNav.map((z) => z.label);
+  const zonePaths = zoneNav.map((z) => z.path);
+  // 禁止靠隐藏的 18 个旧链接充数：只断言四个一级入口的名称、顺序与归属。
+  check(
+    '四区主导航为 陪伴/她的世界/共同回忆/设置 且顺序正确',
+    JSON.stringify(zoneLabels) === JSON.stringify(['陪伴', '她的世界', '共同回忆', '设置']) &&
+      JSON.stringify(zonePaths) === JSON.stringify(['/chat', '/growth', '/memories', '/system']),
+    JSON.stringify(zoneNav),
+  );
+  // 独立旧地址深链清单：逐个直接打开，验证保留返回、前进后退与权限入口。
+  const legacyDeepLinks = [
+    '/chat', '/partners', '/settings', '/capabilities', '/channels', '/plugins',
+    '/companion', '/interests', '/goals', '/knowledge', '/proposals', '/relationship',
+    '/memories', '/system', '/growth', '/consents', '/actions', '/privacy', '/audit', '/ops',
+  ];
   const routeErrors = [];
   const axeViolations = [];
   for (const route of allRoutes) {
@@ -575,21 +586,12 @@ async function run() {
       const res = await window.axe.run(document, {
         runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] },
       });
-      return res.violations.map((v) => ({
-        id: v.id,
-        impact: v.impact,
-        nodes: v.nodes.length,
-        targets: v.nodes.slice(0, 3).map((n) => n.target.join(' ')),
-      }));
+      return res.violations.map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.length, targets: v.nodes.slice(0, 3).map((n) => n.target.join(' ')) }));
     });
     if (axe.length > 0) axeViolations.push({ route, violations: axe });
   }
-  check('全部导航/兼容路由正常渲染（含 /settings /channels）', routeErrors.length === 0, routeErrors.join('；'));
-  check(
-    `axe 桌面扫描 ${allRoutes.length} 个路由 0 违规`,
-    axeViolations.length === 0,
-    axeViolations.map((x) => `${x.route}: ${x.violations.map((v) => `${v.id}[${v.impact}]x${v.nodes}(${v.targets.join(',')})`).join(', ')}`).join(' | '),
-  );
+  check('全部四区与旧地址深链路由正常渲染', routeErrors.length === 0, routeErrors.join('；'));
+  check(`axe 桌面扫描 ${allRoutes.length} 个路由 0 违规`, axeViolations.length === 0, axeViolations.map((x) => `${x.route}: ${x.violations.map((v) => `${v.id}[${v.impact}]x${v.nodes}(${v.targets.join(',')})`).join(', ')}`).join(' | '));
 
   // ---------- 4) 真实聊天发送 ----------
   await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
@@ -625,7 +627,7 @@ async function run() {
   await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => undefined);
   await composer.waitFor({ timeout: 15_000 });
   await page.waitForTimeout(300);
-  check('移动端显示 pilgrim', await page.locator('aside').getByText('pilgrim', { exact: true }).isVisible(), '移动端名称不匹配');
+  check('移动端显示伙伴切换与四区底栏', (await page.getByTestId('partner-switcher').first().isVisible()) && (await page.locator('nav[aria-label="移动端四区主导航"] a').count()) === 4, '移动端导航/伙伴入口不匹配');
   const mobile = await page.evaluate(() => {
     const t = document.querySelector('textarea[aria-label="输入消息"]');
     const rect = t ? t.getBoundingClientRect() : null;
@@ -660,6 +662,65 @@ async function run() {
     }));
   });
   check('axe 375px 聊天页 0 违规', mobileAxe.length === 0, JSON.stringify(mobileAxe));
+
+  // ---------- 5.1) M15.1 U1-A 移动端输入区不被退出按钮遮挡、真实触控发送一次 ----------
+  check('U1-A 移动端不再悬浮“退出登录”遮挡输入区', (await page.getByText('退出登录', { exact: true }).count()) === 0, '存在可见/隐藏的悬浮退出按钮');
+  const viewportChecks = [];
+  for (const [w, h] of [[375, 667], [390, 844], [430, 932]]) {
+    await page.setViewportSize({ width: w, height: h });
+    await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+    await waitComposerReady(page);
+    await page.waitForTimeout(250);
+    viewportChecks.push(await page.evaluate(({ w, h }) => {
+      const sendBtn = document.querySelector('[data-testid="send-message"], [data-testid="stop-generation"]');
+      const input = document.querySelector('textarea[aria-label="输入消息"]');
+      const r = sendBtn?.getBoundingClientRect();
+      const ir = input?.getBoundingClientRect();
+      const hit = r ? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) : null;
+      const sendReachable = !!r && r.width >= 44 && r.height >= 44 && r.right <= window.innerWidth + 1 && r.bottom <= window.innerHeight + 1 && (!hit || hit === sendBtn || sendBtn.contains(hit));
+      const inputReachable = !!ir && ir.left >= 0 && ir.right <= window.innerWidth + 1 && ir.top >= 0 && ir.bottom <= window.innerHeight + 1;
+      return { w, h, sendReachable, inputReachable, scrollWidth: document.documentElement.scrollWidth, innerWidth: window.innerWidth };
+    }, { w, h }));
+  }
+  check(
+    'U1-A 375×667/390×844/430×932 输入区与发送按钮不被遮挡且触控≥44px',
+    viewportChecks.every((x) => x.sendReachable && x.inputReachable && x.scrollWidth <= x.innerWidth + 1),
+    JSON.stringify(viewportChecks),
+  );
+  await page.setViewportSize({ width: 375, height: 667 });
+  await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+  await waitComposerReady(page);
+  let mobileSendRequests = 0;
+  let mobileLogoutRequests = 0;
+  const u1aReq = (req) => {
+    try {
+      const u = new URL(req.url());
+      if (req.method() === 'POST' && /^\/api\/agents\/[^/]+\/conversation\/messages$/.test(u.pathname)) mobileSendRequests += 1;
+      if (/logout/i.test(u.pathname)) mobileLogoutRequests += 1;
+    } catch { /* ignore */ }
+  };
+  page.on('request', u1aReq);
+  try {
+    const touchText = `E2E 移动触控发送 ${Date.now()}`;
+    await composer.fill(touchText);
+    const sendBox = await page.getByTestId('send-message').boundingBox();
+    if (!sendBox) throw new Error('发送按钮不可见');
+    await page.mouse.click(sendBox.x + sendBox.width / 2, sendBox.y + sendBox.height / 2);
+    await page.getByText(touchText, { exact: false }).first().waitFor({ timeout: 15_000 });
+    await page.waitForTimeout(600);
+    const composerStillReady = await page.locator('textarea[aria-label="输入消息"]').isEnabled();
+    // 账户菜单内独立退出入口存在，但不影响本次发送。
+    await page.getByTestId('partner-switcher').first().click();
+    const accountLogoutVisible = await page.getByTestId('account-logout').last().isVisible();
+    await page.keyboard.press('Escape');
+    check(
+      'U1-A 触控发送只发出 1 次请求、未触发 logout、会话仍有效且账户菜单可独立退出',
+      mobileSendRequests === 1 && mobileLogoutRequests === 0 && composerStillReady && accountLogoutVisible,
+      JSON.stringify({ mobileSendRequests, mobileLogoutRequests, composerStillReady, accountLogoutVisible }),
+    );
+  } finally {
+    page.off('request', u1aReq);
+  }
 
   // ---------- 6) 离线应用壳（离线导航返回缓存的 index.html，非浏览器错误页） ----------
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -705,7 +766,7 @@ async function run() {
       m15Report.scenarios.push({ name, ok: false, detail: String(err) });
     }
   };
-  const waitComposerReady = async (p) => {
+  async function waitComposerReady(p) {
     const composer = p.locator('textarea[aria-label="输入消息"]');
     await composer.waitFor({ timeout: 20_000 });
     await p.waitForFunction(
@@ -717,6 +778,19 @@ async function run() {
       { timeout: 20_000 },
     );
     return composer;
+  }
+  const openCapturePanel = async (p = page) => {
+    if ((await p.getByTestId('capture-camera').count()) === 0) {
+      await p.getByTestId('chat-add-button').click();
+      await p.getByTestId('chat-open-capture').click();
+      await p.getByTestId('capture-camera').waitFor({ timeout: 10_000 });
+    }
+  };
+  const openSessionPanel = async (p = page) => {
+    if ((await p.getByTestId('media-session-panel').count()) === 0) {
+      await p.getByTestId('toggle-media-session').click();
+      await p.getByTestId('media-session-panel').waitFor({ timeout: 10_000 });
+    }
   };
   const panelLoc = page.getByTestId('media-session-panel');
   const waitPanelState = async (state, epoch = null) => {
@@ -816,6 +890,7 @@ async function run() {
       denyPage.on('pageerror', (err) => pageErrors.push(`[deny] ${String(err?.message || err)}`));
       await denyPage.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
       const dc = await waitComposerReady(denyPage);
+      await openCapturePanel(denyPage);
       await denyPage.getByTestId('capture-camera').click();
       await denyPage.waitForFunction(
         () => (document.querySelector('[data-testid="capture-note"]')?.textContent || '').includes('采集权限被取消或拒绝'),
@@ -870,6 +945,8 @@ async function run() {
     };
     page.on('request', reqListener);
     try {
+      await page.getByTestId('chat-add-button').click();
+      await page.getByTestId('chat-open-capture').click();
       await page.getByTestId('capture-camera').click();
       await page.getByTestId('capture-pending').waitFor({ timeout: 15_000 });
       await page.getByAltText('采集预览').waitFor({ timeout: 5000 });
@@ -901,6 +978,7 @@ async function run() {
     };
     await page.route(/\/api\/media\?/, failHandler);
     try {
+      await openCapturePanel(page);
       await page.getByTestId('capture-camera').click();
       await page.getByTestId('capture-pending').waitFor({ timeout: 15_000 });
       await page.getByTestId('capture-confirm').click();
@@ -942,6 +1020,8 @@ async function run() {
     };
     page.on('request', chunkListener);
     try {
+      await openSessionPanel(page);
+      await waitComposerReady(page);
       const firstChunk = page.waitForRequest(
         (req) => {
           try {
@@ -1153,7 +1233,10 @@ async function run() {
     const timerGoneAfterUnmount = (await page.getByTestId('session-timer').count()) === 0;
     await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
     await waitComposerReady(page);
+    await openSessionPanel(page);
     const timerAbsentAfterRemount = !(await page.getByTestId('session-timer').isVisible().catch(() => false));
+    // 重新隐藏面板会卸载 MediaSessionPanel；卸载时 interval 清理已在组件 cleanup 中断言。
+    await page.getByTestId('toggle-media-session').click();
 
     return {
       ok:
@@ -1244,6 +1327,7 @@ async function run() {
   await recordM15('M15 浏览器：TTS 播放中撤销媒体同意立即停播', async () => {
     await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
     await waitComposerReady(page);
+    await openSessionPanel(page);
     await page.getByTestId('session-start-audio').waitFor({ timeout: 10_000 });
     await page.getByTestId('session-start-audio').click();
     await waitPanelState('active', 1);

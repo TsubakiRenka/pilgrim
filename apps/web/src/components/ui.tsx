@@ -62,7 +62,7 @@ export function Button({
   loading?: boolean;
 }) {
   const styles: Record<ButtonVariant, string> = {
-    primary: 'bg-indigo-600 text-white hover:bg-indigo-700 disabled:bg-indigo-300',
+    primary: 'bg-sky-800 text-white hover:bg-sky-900 disabled:bg-sky-300',
     secondary:
       'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:text-slate-400',
     danger: 'bg-rose-600 text-white hover:bg-rose-700 disabled:bg-rose-300',
@@ -105,7 +105,7 @@ export function Field({
 }
 
 const inputClass =
-  'w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100';
+  'w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-800 outline-none focus:border-sky-600 focus:ring-2 focus:ring-sky-100';
 
 export function Input(props: React.InputHTMLAttributes<HTMLInputElement>) {
   return <input {...props} className={cn(inputClass, props.className)} />;

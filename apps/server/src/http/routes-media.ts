@@ -107,6 +107,7 @@ export default async function mediaRoutes(app: FastifyInstance): Promise<void> {
     const claim = await createMediaClaim(auth.tenantId, auth.agentId, auth.userId, id, {
       text: body.text,
       observationId: body.observationId ?? null,
+      kind: body.kind ?? 'statement',
       correlationId: req.correlationId ?? null,
     });
     reply.status(201);

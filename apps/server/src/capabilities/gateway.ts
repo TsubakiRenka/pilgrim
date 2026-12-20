@@ -13,6 +13,7 @@ import {
   extractPricing,
   type ConnectionRecord,
 } from '../connections/connection-service.js';
+import { getConfig } from '../config.js';
 import { getCapabilityDescriptor, estimateTokensFromText, type TokenUsage } from './registry.js';
 import { getLlm, type ChatMessage, type StreamChunk } from '../llm/gateway.js';
 import type { ResolvedProvider } from '../settings/provider-service.js';
@@ -658,8 +659,8 @@ async function recordCapabilityUsage(args: {
       `INSERT INTO usage_records(
          id, tenant_id, agent_id, user_id, provider_id, connection_id, capability_key,
          model, task_type, input_tokens, output_tokens, total_tokens, latency_ms, usage_estimated,
-         cost, cost_currency, price_version, cost_known
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+         cost, cost_currency, price_version, cost_known, correlation_id
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
       [
         newId(),
         tenantId,
@@ -679,6 +680,7 @@ async function recordCapabilityUsage(args: {
         costInfo.costCurrency,
         costInfo.priceVersion,
         costInfo.costKnown,
+        ctx.correlationId ?? null,
       ],
     );
   } catch {
@@ -704,6 +706,30 @@ function extractUsage(output: unknown): TokenUsage {
  * 统一能力调用：输入 Schema 校验 → 路由解析 → 逐候选连接/声明/数据策略/同意检查 →
  * adapter 调用 → 输出校验 → 绑定连接维度用量记录；仅可重试错误且未输出时回退。
  */
+/**
+ * M15.1 预算门禁：读持久化 usage_records 当日累计（重启不丢），耗尽即停止新增付费调用。
+ * fake 适配器 / 非付费能力仍会经过此检查，但成本为 0 时不触发。
+ */
+async function assertPaidDailyBudget(tenantId: string, capabilityKey: string): Promise<void> {
+  const budget = getConfig().PAID_DAILY_BUDGET_USD;
+  if (!Number.isFinite(budget) || budget <= 0) return;
+  const res = await query<{ spent: number; calls: number }>(
+    `SELECT COALESCE(sum(CASE WHEN cost_known=true AND cost IS NOT NULL THEN cost ELSE 0 END),0)::float8 AS spent,
+            count(*)::int AS calls
+       FROM usage_records
+      WHERE tenant_id=$1 AND created_at >= date_trunc('day', now())`,
+    [tenantId],
+  );
+  const spent = Number(res.rows[0]?.spent ?? 0);
+  if (spent >= budget) {
+    throw new AppError(
+      'BUDGET_EXCEEDED',
+      `今日付费能力预算已用尽（已记录约 $${spent.toFixed(4)} / 预算 $${budget.toFixed(2)}），已停止新的付费调用。`,
+      { details: { capabilityKey, spent, budget } },
+    );
+  }
+}
+
 export async function callCapability<T = unknown>(
   tenantId: string,
   ctx: CapabilityCallContext,
@@ -736,6 +762,7 @@ export async function callCapability<T = unknown>(
     );
   }
   const route = await resolveCapabilityRoute(tenantId, capabilityKey, ctx.taskType, ctx.routeId);
+  await assertPaidDailyBudget(tenantId, capabilityKey);
   const candidates = candidatesFromRoute(route);
   const timeoutMs =
     ctx.timeoutMs ??
@@ -966,6 +993,7 @@ export async function streamChatCapability(
   if (!inputParsed.success) throw new AppError('CAPABILITY_INPUT_INVALID', '对话输入参数不合法');
   const taskType = args.taskType ?? ctx.taskType ?? 'conversation';
   const route = await resolveCapabilityRoute(tenantId, 'llm.chat', taskType, ctx.routeId);
+  await assertPaidDailyBudget(tenantId, 'llm.chat');
   const candidates = candidatesFromRoute(route);
   const timeoutMs =
     args.timeoutMs ??

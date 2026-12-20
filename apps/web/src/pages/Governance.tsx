@@ -396,7 +396,7 @@ export function Actions() {
   return (
     <div>
       <PageHeader
-        title="行动网关"
+        title="操作与授权"
         description="所有外部工具调用先经策略评估；高风险动作需确认参数哈希与版本，执行结果可审计、可幂等回放。"
       />
 

@@ -583,7 +583,7 @@ describe('M8.2 对话统一上下文（可信锚点 + 不可信数据 + 审计�
     expect(searchMemories).not.toHaveBeenCalled();
   });
 
-  it('强制部分超预算时保留全部强制内容、可选预算为 0 并标记 mandatoryOverflow', async () => {
+  it('强制部分超预算时拒绝调用模型（可重试）且持久化 mandatoryOverflow 快照', async () => {
     loadEnv('unified');
     resetConfigCacheForTests();
     loadConfig({
@@ -596,15 +596,15 @@ describe('M8.2 对话统一上下文（可信锚点 + 不可信数据 + 审计�
       CONTEXT_ENGINE: 'unified',
     } as unknown as NodeJS.ProcessEnv);
     setupConversationMocks('很长的当前输入'.repeat(80));
-    const built = await buildConversationContext({
-      tenantId: TENANT,
-      agentId: AGENT,
-      userId: USER,
-      conversationId: CONV,
-      triggerMessageId: MSG_ID,
-    });
-    const last = built.messages[built.messages.length - 1]!;
-    expect(last.content).toContain('很长的当前输入'.repeat(80));
+    await expect(
+      buildConversationContext({
+        tenantId: TENANT,
+        agentId: AGENT,
+        userId: USER,
+        conversationId: CONV,
+        triggerMessageId: MSG_ID,
+      }),
+    ).rejects.toMatchObject({ code: 'RESOURCE_BUDGET_EXCEEDED', retryable: true });
     expect(loadMemoryCardForContext).not.toHaveBeenCalled();
     const pkgMeta = (getPackages()[0]!.pkg.meta) as Record<string, unknown>;
     expect(pkgMeta.mandatoryOverflow).toBe(true);
@@ -717,7 +717,7 @@ describe('M8.2 对话统一上下文（可信锚点 + 不可信数据 + 审计�
     }
   });
 
-  it('身份核心很长时计入强制 token：即使无其他强制文本也会触发 mandatoryOverflow 且核心不被裁剪', async () => {
+  it('身份核心很长时计入强制 token：无其他强制文本也拒绝模型调用，且快照记录核心未被裁掉', async () => {
     loadEnv('unified', 1200);
     const longInvariant = '超长身份核心约束'.repeat(700);
     const longAnchorRow = {
@@ -733,14 +733,15 @@ describe('M8.2 对话统一上下文（可信锚点 + 不可信数据 + 审计�
       return { rows: [], rowCount: 0 };
     });
     setupConversationMocks('短输入');
-    const built = await buildConversationContext({
-      tenantId: TENANT,
-      agentId: AGENT,
-      userId: USER,
-      conversationId: CONV,
-      triggerMessageId: MSG_ID,
-    });
-    const snap = (built as BuiltContext & { snapshot: Parameters<typeof summarizeContextForCompare>[0] }).snapshot;
+    await expect(
+      buildConversationContext({
+        tenantId: TENANT,
+        agentId: AGENT,
+        userId: USER,
+        conversationId: CONV,
+        triggerMessageId: MSG_ID,
+      }),
+    ).rejects.toMatchObject({ code: 'RESOURCE_BUDGET_EXCEEDED', retryable: true });
     const meta = getPackages()[0]!.pkg.meta as Record<string, unknown>;
     expect(meta.mandatoryOverflow).toBe(true);
     expect(meta.trimReasons).toContain('mandatory_overflow');
@@ -750,9 +751,11 @@ describe('M8.2 对话统一上下文（可信锚点 + 不可信数据 + 审计�
     expect(identitySection?.trimReason).toBe('mandatory_overflow:identity_core');
     expect(loadMemoryCardForContext).not.toHaveBeenCalled();
     expect(retrieveKnowledge).not.toHaveBeenCalled();
-    expect(built.messages[0]!.content).toContain(longInvariant);
-    expect(built.messages[built.messages.length - 1]!.content).toContain('短输入');
-    expect(snap.totalTokenEstimate).toBeGreaterThan(1200);
+    const pkg = getPackages()[0]!.pkg as Record<string, unknown>;
+    // 审计快照只保存标识/版本/预算/裁剪原因，不落原始身份正文；identity 分区 token 数证明核心未被截断。
+    expect(JSON.stringify(pkg)).not.toContain(longInvariant);
+    expect(Number(identitySection?.tokenEstimate)).toBeGreaterThan(1200);
+    expect(Number(pkg.totalTokenEstimate)).toBeGreaterThan(1200);
   });
 
   it('CONTEXT_ENGINE=legacy 时对话入口回退旧结构且仍可构造', async () => {

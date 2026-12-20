@@ -8,6 +8,7 @@ import { writeAudit } from '../lib/audit.js';
 import { pageParams, slicePage } from '../lib/pagination.js';
 import {
   computePreferenceProfileKey,
+  detectTemporaryPreferenceOverride,
   normalizePreferenceInput,
   normalizePreferenceText,
   nextPreferenceVersionNo,
@@ -263,7 +264,10 @@ export async function listActivePreferenceVersionsForContext(
   }));
 }
 
-/** 供上下文 builder 使用：读取 active 版本 → 纯函数过滤/排序/裁剪 → 渲染文本与 refs。 */
+/**
+ * 供上下文 builder 使用：读取 active 版本 + 关系卡沟通设置（legacy）→ 纯函数过滤/排序/裁剪 → 渲染文本与 refs。
+ * 普通聊天与主动分享共用同一选择器；关系卡沟通设置不伪装成 M13 审批偏好记录。
+ */
 export async function buildPreferenceContextForConversation(params: {
   tenantId: string;
   agentId: string;
@@ -271,8 +275,18 @@ export async function buildPreferenceContextForConversation(params: {
   conversationId: string;
   latestUserText: string;
   conversationTitle: string;
+  sceneText?: string | null;
+  hasImage?: boolean;
+  scenario?: string;
   maxChars?: number;
-}): Promise<{ selected: PreferenceCandidate[]; refs: string[]; text: string }> {
+}): Promise<{
+  selected: PreferenceCandidate[];
+  refs: string[];
+  text: string;
+  legacyLines: string[];
+  legacyRefs: string[];
+  temporaryOverride: ReturnType<typeof detectTemporaryPreferenceOverride>;
+}> {
   const candidates = await listActivePreferenceVersionsForContext(
     params.tenantId,
     params.agentId,
@@ -287,13 +301,47 @@ export async function buildPreferenceContextForConversation(params: {
       conversationId: params.conversationId,
       conversationTitle: params.conversationTitle,
       latestUserText: params.latestUserText,
+      sceneText: params.sceneText,
+      hasImage: params.hasImage,
+      scenario: params.scenario,
     },
     { maxChars: params.maxChars ?? PREFERENCE_CONTEXT_MAX_CHARS },
   );
+  const legacyLines: string[] = [];
+  const legacyRefs: string[] = [];
+  try {
+    const rel = await query<{ id: string; communication_preferences: Record<string, unknown> | null }>(
+      `SELECT id, communication_preferences FROM relationship_states
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 LIMIT 1`,
+      [params.tenantId, params.agentId, params.userId],
+    );
+    const row = rel.rows[0];
+    if (row?.communication_preferences && typeof row.communication_preferences === 'object') {
+      const entries = Object.entries(row.communication_preferences)
+        .map(([k, v]) => {
+          const value = typeof v === 'string' ? v.trim() : Array.isArray(v) ? v.map(String).join('、') : '';
+          return value ? `${k}: ${value}` : '';
+        })
+        .filter(Boolean)
+        .slice(0, 6);
+      if (entries.length > 0) {
+        legacyRefs.push(`relationship_state:${row.id}:communication_preferences`);
+        legacyLines.push(
+          `[关系卡沟通设置 | 旧版来源，非 M13 审批偏好；仅在未冲突时参考] ${entries.join('；')}`,
+        );
+      }
+    }
+  } catch {
+    // 关系卡沟通设置属可选旧来源，读取失败不阻断 M13 已批准偏好。
+  }
+  const temporaryOverride = detectTemporaryPreferenceOverride(params.latestUserText);
   return {
     selected,
     refs: selected.map((s) => s.id),
     text: renderPreferenceContextText(selected),
+    legacyLines,
+    legacyRefs,
+    temporaryOverride,
   };
 }
 

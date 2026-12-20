@@ -25,11 +25,25 @@ export const mediaSessionTtsRequestSchema = z
   .strict();
 export type MediaSessionTtsRequest = z.infer<typeof mediaSessionTtsRequestSchema>;
 
+export const mediaClaimKinds = ['statement', 'confirmation', 'correction'] as const;
+export type MediaClaimKind = (typeof mediaClaimKinds)[number];
+
 export const createMediaClaimSchema = z.object({
   text: z.string().trim().min(1, '说明不能为空').max(500, '说明最多 500 字'),
   observationId: z.string().uuid().optional(),
+  kind: z.enum(mediaClaimKinds).optional(),
 });
 export type CreateMediaClaimRequest = z.infer<typeof createMediaClaimSchema>;
+
+/** 媒体会话发送本段：requestId 作为幂等键；throughSeq 冻结本轮边界。 */
+export const submitMediaSessionTurnSchema = z
+  .object({
+    requestId: z.string().trim().min(8).max(128).optional(),
+    retryTurnId: z.string().uuid().optional(),
+    throughSeq: z.number().int().min(0).optional(),
+  })
+  .strict();
+export type SubmitMediaSessionTurnRequest = z.infer<typeof submitMediaSessionTurnSchema>;
 
 export const createMediaSessionSchema = z.object({
   mode: z.enum(mediaSessionModes),

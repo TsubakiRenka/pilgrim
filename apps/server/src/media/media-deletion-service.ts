@@ -388,6 +388,23 @@ export async function propagateMediaDependenciesInTx(
     );
     counts.contextPackages += ctxDel.rowCount ?? 0;
   }
+
+  // 7) M15.1：由媒体推断生成的转写/占位消息立即脱敏，避免搜索/历史继续暴露已删媒体正文。
+  const obsRefTokens = [...dep.observationIds, mediaId];
+  for (const token of obsRefTokens) {
+    const redacted = await client.query(
+      `UPDATE messages
+          SET content='[媒体内容已删除]',
+              meta = (COALESCE(meta,'{}'::jsonb) - 'observationRefs' - 'mediaIds' - 'attachments')
+                     || '{"mediaDeleted":true}'::jsonb
+        WHERE tenant_id=$1 AND deleted_at IS NULL
+          AND (meta->>'inputProvenance' IN ('model_inference','system_context') OR meta->>'synthetic'='true')
+          AND (COALESCE(meta,'{}'::jsonb)::text LIKE '%' || $2 || '%' OR content LIKE '%' || $2 || '%')`,
+      [tenantId, token],
+    );
+    counts.observations += 0; // 保持结构兼容（脱敏计数并入受影响观察处理）
+    void redacted;
+  }
   return counts;
 }
 

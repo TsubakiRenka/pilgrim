@@ -347,14 +347,14 @@ describe('M7.4 Phase 4 Knowledge Engine', () => {
     expect(script).not.toContain("memory_records SET status='active'");
   });
 
-  it('UI：导航“知识与来源”位于“模型与能力”之后，界面无 validated 操作入口并解释 supported≠已验证事实', () => {
-    const layout = webSrc('components/Layout.tsx');
-    const iSettings = layout.indexOf("label: '模型与能力'");
-    const iKnowledge = layout.indexOf("label: '知识与来源'");
-    const iPlugins = layout.indexOf("label: '插件管理'");
-    expect(iSettings).toBeGreaterThan(0);
-    expect(iKnowledge).toBeGreaterThan(iSettings);
-    expect(iKnowledge).toBeLessThan(iPlugins);
+  it('UI：四区导航登记表含知识与探索，界面无 validated 操作入口并解释 supported≠已验证事实', () => {
+    const nav = webSrc('navigation.ts');
+    const iZones = nav.indexOf("key: 'world'");
+    const iKnowledge = nav.indexOf("to: '/knowledge'");
+    const iSettings = nav.indexOf("key: 'settings'");
+    expect(iZones).toBeGreaterThan(0);
+    expect(iKnowledge).toBeGreaterThan(iZones);
+    expect(iSettings).toBeGreaterThan(iKnowledge);
     const page = webSrc('pages/KnowledgeBase.tsx');
     expect(page).toContain('supported ≠ 已验证事实');
     expect(page).toContain('不提供“标记为已验证事实”按钮');

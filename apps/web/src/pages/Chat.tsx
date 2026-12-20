@@ -1,55 +1,30 @@
-import { useEffect, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, postSse, uploadFormData, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
-import { Badge, Button, Empty, Spinner, StatusBadge } from '../components/ui';
-import { MediaCapturePanel } from '../components/MediaCapturePanel';
+import { Badge, Spinner, Empty } from '../components/ui';
+import { MediaCapturePanel, type CapturedMedia } from '../components/MediaCapturePanel';
 import { MediaSessionPanel } from '../components/MediaSessionPanel';
+import { MessageBubble, newClientMessageId, type MessageAttachment } from './ChatMessage';
+import { writeProactiveSeen } from '../lib/proactive-seen';
 
 interface Conversation {
   id: string;
   title: string;
   updatedAt?: string;
 }
-interface MessageAttachment {
-  mediaId: string;
-  mimeType: string;
-  kind: string;
-  sizeBytes?: number;
-  url?: string;
-  durationMs?: number;
-}
-interface CitationItem {
-  citationIndex: number;
-  knowledgeId: string;
-  evidenceId: string;
-  sourceId: string;
-  sourceTitle: string | null;
-  sourceType: string;
-  locator: string | null;
-  role: 'support' | 'refute';
-  knowledgeStatus: 'supported' | 'validated' | 'conflicted';
-  statement: string;
-  sourceUrl: string | null;
-}
-interface ProactiveContext {
-  version: number;
-  whyNow: string;
-  source: { type: string; id: string | null; label: string };
-  topicKey: string;
-  topicLabel: string;
-  shareKind?: string;
-}
 interface Message {
   id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
   meta?: Record<string, unknown>;
-  proactiveContext?: ProactiveContext | null;
-  citations?: CitationItem[];
+  proactiveContext?: import('./ChatMessage').ProactiveContext | null;
+  citations?: import('./ChatMessage').CitationItem[];
   citationInvalidated?: boolean;
   createdAt?: string;
+  snippet?: string;
+  unavailable?: boolean;
 }
 interface UploadedMedia {
   mediaId: string;
@@ -62,6 +37,22 @@ interface ConversationPayload {
   conversation: Conversation;
   messages: Message[];
   nextCursor?: string | null;
+  hasMoreOlder?: boolean;
+  mode?: string;
+}
+interface SearchResult {
+  id: string;
+  role: string;
+  content: string;
+  snippet?: string;
+  createdAt?: string;
+  unavailable?: boolean;
+}
+interface LocatePayload {
+  items: Message[];
+  targetMessageId?: string;
+  unavailable?: boolean;
+  message?: string;
 }
 interface ActionProposalNotice {
   actionRequestId?: string;
@@ -75,39 +66,55 @@ interface ActionProposalNotice {
 }
 
 const EXPRESSION_EMOJI: Record<string, string> = {
-  happy: '😊',
-  smile: '🙂',
-  sad: '😢',
-  thinking: '🤔',
-  surprised: '😮',
-  apologetic: '🙇',
-  calm: '😌',
-  excited: '✨',
+  happy: '😊', smile: '🙂', sad: '😢', thinking: '🤔', surprised: '😮', apologetic: '🙇', calm: '😌', excited: '✨',
 };
 const EXPRESSION_LABEL: Record<string, string> = {
-  happy: '开心',
-  smile: '微笑',
-  sad: '难过',
-  thinking: '思考',
-  surprised: '惊讶',
-  apologetic: '抱歉',
-  calm: '平静',
-  excited: '兴奋',
+  happy: '开心', smile: '微笑', sad: '难过', thinking: '思考', surprised: '惊讶', apologetic: '抱歉', calm: '平静', excited: '兴奋',
 };
+const EMPTY_ATTACHED: UploadedMedia[] = [];
 
-function newClientMessageId() {
-  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
-    return crypto.randomUUID();
+function mergeById(...groups: Message[][]): Message[] {
+  const map = new Map<string, Message>();
+  for (const group of groups) {
+    for (const m of group) map.set(m.id, m);
   }
-  return `c-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return Array.from(map.values());
+}
+
+function localTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
+  } catch {
+    return 'Asia/Shanghai';
+  }
+}
+
+function formatLocal(iso: string | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString();
 }
 
 export default function Chat() {
-  const navigate = useNavigate();
   const qc = useQueryClient();
   const { me } = useAuth();
   const agentId = me?.agent?.id ?? null;
-  const [draft, setDraft] = useState('');
+  const userId = me?.user?.id ?? '';
+  const [searchParams] = useSearchParams();
+
+  // U1-B：草稿与附件按 用户+伙伴 隔离保存在当前页面内存；切换伙伴不会把 A 的草稿/附件/幂等键带到 B。
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const draft = agentId ? drafts[agentId] ?? '' : '';
+  const setDraft = useCallback(
+    (value: string) => {
+      if (!agentId) return;
+      setDrafts((cur) => ({ ...cur, [agentId]: value }));
+    },
+    [agentId],
+  );
+  const [attachedByAgent, setAttachedByAgent] = useState<Record<string, UploadedMedia[]>>({});
+  const attached = agentId ? attachedByAgent[agentId] ?? EMPTY_ATTACHED : EMPTY_ATTACHED;
   const [streaming, setStreaming] = useState('');
   const [pendingUser, setPendingUser] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -117,7 +124,47 @@ export default function Chat() {
   const [expressionEffect, setExpressionEffect] = useState<{ id: string; expression: string } | null>(null);
   const [speakingMeta, setSpeakingMeta] = useState<{ sessionId: string; turnId: string; epoch: number } | null>(null);
   const expressionSyncQueueRef = useRef<Promise<void>>(Promise.resolve());
-  // Phase 6：轮询最近成功的 expression.play 动作结果，在 Web UI 显示伙伴表情/状态。
+  const [uploading, setUploading] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const [showAddMenu, setShowAddMenu] = useState(false);
+  const [showCapture, setShowCapture] = useState(false);
+  const [captureSignal, setCaptureSignal] = useState(0);
+  const [showMediaSession, setShowMediaSession] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+
+  // U1-C：最新优先分页、定位/搜索历史。
+  const [older, setOlder] = useState<Message[]>([]);
+  const [olderCursor, setOlderCursor] = useState<string | null>(null);
+  const [hasOlder, setHasOlder] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [locatedItems, setLocatedItems] = useState<Message[] | null>(null);
+  const [locatedTargetId, setLocatedTargetId] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQ, setSearchQ] = useState('');
+  const [searchFrom, setSearchFrom] = useState('');
+  const [searchTo, setSearchTo] = useState('');
+  const [searchKind, setSearchKind] = useState('');
+  const [searchTz, setSearchTz] = useState(localTimeZone);
+  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const [searchCursor, setSearchCursor] = useState<string | null>(null);
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [searchNotice, setSearchNotice] = useState<string | null>(null);
+  const [nearBottom, setNearBottom] = useState(true);
+  const [hasNewBelow, setHasNewBelow] = useState(false);
+  const nearBottomRef = useRef(true);
+  const preserveScrollRef = useRef<{ height: number; top: number } | null>(null);
+  const historyTokenRef = useRef(0);
+  const sendTokenRef = useRef(0);
+  const sendAbortRef = useRef<AbortController | null>(null);
+  const uploadTokenRef = useRef(0);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const agentRef = useRef<string | null>(agentId);
+  const convRef = useRef<string | null>(null);
+  const pendingByScopeRef = useRef<Map<string, { cmid: string; key: string }>>(new Map());
+  const autoLocatedRef = useRef<string | null>(null);
+  agentRef.current = agentId;
+
   const expressionEffects = useQuery({
     queryKey: ['expression-effects', agentId],
     enabled: !!agentId,
@@ -125,11 +172,7 @@ export default function Chat() {
     refetchInterval: 8000,
     queryFn: () =>
       api.get<{
-        items: {
-          id: string;
-          outputSummary?: { expression?: string; summary?: { outputSummary?: { expression?: string } } } | null;
-          output_summary?: { expression?: string; summary?: { outputSummary?: { expression?: string } } } | null;
-        }[];
+        items: { id: string; outputSummary?: { expression?: string; summary?: { outputSummary?: { expression?: string } } } | null; output_summary?: { expression?: string; summary?: { outputSummary?: { expression?: string } } } | null }[];
       }>('/actions/effects/latest?limit=1'),
   });
   const latestEffect = expressionEffects.data?.items?.[expressionEffects.data.items.length - 1];
@@ -145,380 +188,722 @@ export default function Chat() {
     const t = window.setTimeout(() => setExpressionEffect(null), 6000);
     return () => window.clearTimeout(t);
   }, [latestEffect?.id, latestEffectExpr]);
-  const [attached, setAttached] = useState<UploadedMedia[]>([]);
-  const [uploading, setUploading] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const pendingCmidRef = useRef<string | null>(null);
-  const pendingConvRef = useRef<string | null>(null);
-  const pendingContentRef = useRef<string | null>(null);
 
-  useEffect(() => {
-    if (me && !agentId) navigate('/partners?onboarding=1', { replace: true });
-  }, [me, agentId, navigate]);
-
-  // 单伙伴单对话（F-12：使用设计对齐的嵌套路径 /api/agents/:agentId/conversation）。
   const convQuery = useQuery({
-    queryKey: ['conversation', agentId],
-    enabled: !!agentId,
+    // 缓存键含用户 + 伙伴，避免切换账号/伙伴时复用他人/其他伙伴的历史缓存。
+    queryKey: ['conversation', userId, agentId],
+    enabled: !!agentId && !!userId,
     queryFn: () => api.get<ConversationPayload>(`/agents/${agentId}/conversation`),
   });
-
   const conversationId = convQuery.data?.conversation?.id ?? null;
+  convRef.current = conversationId;
+  // 新伙伴激活后，在身份/对话/缓存一致前锁定发送。
+  const switching = !!agentId && !!userId && (!convQuery.isSuccess || (convQuery.isFetching && !convQuery.data));
+
+  useEffect(() => {
+    if (me && !agentId) {
+      // 创建引导由 /partners?onboarding=1 承接（保留原有入口）。
+    }
+  }, [me, agentId]);
 
   useEffect(() => {
     if (convQuery.error instanceof ApiError && convQuery.error.code === 'PARTNER_REQUIRED') {
-      navigate('/partners?onboarding=1', { replace: true });
+      setSendError('请先创建并选择伙伴。');
     }
-  }, [convQuery.error, navigate]);
+  }, [convQuery.error]);
 
+  // U1-B：切换伙伴立即中止旧 SSE/上传/轮询引用，清理旧生成流与界面反馈；草稿/附件保留在各自伙伴内存槽。
   useEffect(() => {
-    if (pendingConvRef.current && pendingConvRef.current !== conversationId) {
-      pendingCmidRef.current = null;
-      pendingConvRef.current = null;
-      pendingContentRef.current = null;
-    }
-  }, [conversationId]);
+    sendAbortRef.current?.abort();
+    sendAbortRef.current = null;
+    uploadAbortRef.current?.abort();
+    uploadAbortRef.current = null;
+    sendTokenRef.current += 1;
+    uploadTokenRef.current += 1;
+    historyTokenRef.current += 1;
+    setStreaming('');
+    setPendingUser(null);
+    setBusy(false);
+    setStopping(false);
+    setUploading(false);
+    setSendError(null);
+    setProposals([]);
+    setSpeakingMeta(null);
+    setExpressionEffect(null);
+    setShowAddMenu(false);
+    setShowCapture(false);
+    setShowMediaSession(false);
+    setProfileOpen(false);
+    setSearchOpen(false);
+    setSearchResults([]);
+    setSearchNotice(null);
+    setLocatedItems(null);
+    setLocatedTargetId(null);
+    setOlder([]);
+    setOlderCursor(null);
+    setHasOlder(false);
+    setHasNewBelow(false);
+    nearBottomRef.current = true;
+    setNearBottom(true);
+    autoLocatedRef.current = null;
+  }, [agentId, userId]);
 
-  const items = convQuery.data?.messages ?? [];
-
+  // 组件卸载（登出/离开）：中止流与上传，释放所有伙伴附件预览 URL。
   useEffect(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
-  }, [items, streaming, pendingUser, proposals]);
+    return () => {
+      sendAbortRef.current?.abort();
+      uploadAbortRef.current?.abort();
+      for (const list of Object.values(attachedByAgentRef.current)) {
+        for (const a of list) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      }
+    };
+  }, []);
+  const attachedByAgentRef = useRef(attachedByAgent);
+  attachedByAgentRef.current = attachedByAgent;
 
+  // 规范对话切换：清空分页状态并回到最新。
   useEffect(() => {
-    if (!convQuery.data) return;
+    historyTokenRef.current += 1;
+    setOlder([]);
+    setOlderCursor(convQuery.data?.nextCursor ?? null);
+    setHasOlder(convQuery.data?.hasMoreOlder ?? !!convQuery.data?.nextCursor);
+    setLocatedItems(null);
+    setLocatedTargetId(null);
+    setHasNewBelow(false);
+    nearBottomRef.current = true;
+    setNearBottom(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversationId, agentId, userId]);
+
+  const items = useMemo(() => {
+    const merged = mergeById(older, convQuery.data?.messages ?? []);
+    return merged;
+  }, [older, convQuery.data?.messages]);
+  const displayItems = locatedItems ?? items;
+
+  // 主动消息已读按 用户+伙伴 隔离写回。
+  useEffect(() => {
+    if (!convQuery.data || !agentId || !userId || switching) return;
     const latestIso = new Date().toISOString();
-    try {
-      window.localStorage.setItem('companion:proactive-seen', latestIso);
-    } catch {
-      /* 忽略隐私模式/配额异常 */
-    }
-    qc.invalidateQueries({ queryKey: ['proactive-latest'] });
-  }, [convQuery.data, conversationId, qc]);
+    writeProactiveSeen(userId, agentId, latestIso);
+    qc.invalidateQueries({ queryKey: ['proactive-latest', agentId] });
+  }, [convQuery.data, conversationId, agentId, userId, switching, qc]);
 
   const refreshConversation = async () => {
-    await qc.invalidateQueries({ queryKey: ['conversation', agentId] });
+    if (!agentId || !userId) return;
+    await qc.invalidateQueries({ queryKey: ['conversation', userId, agentId] });
   };
 
-  // 语音播放与表情/说话状态同步：复用现有 expression.play 动作，不引入角色动画或音素级口型。
   const syncExpressionPlay = (expression: 'happy' | 'calm') => {
     setExpressionEffect({ id: `speaking-${expression}-${Date.now()}`, expression });
     expressionSyncQueueRef.current = expressionSyncQueueRef.current.then(async () => {
       try {
-        const proposed = await api.post<{
-          request: { id: string; state: string; argsHash?: string; version?: number };
-          policy: { decision: string };
-        }>('/actions/proposals', {
-          toolName: 'expression.play',
-          arguments: {
-            expression,
-            intensity: expression === 'happy' ? 0.8 : 0.4,
-            durationMs: 4000,
-          },
-          rationale: '语音播放与表情/说话状态同步',
-        });
+        const proposed = await api.post<{ request: { id: string; state: string; argsHash?: string; version?: number }; policy: { decision: string } }>(
+          '/actions/proposals',
+          { toolName: 'expression.play', arguments: { expression, intensity: expression === 'happy' ? 0.8 : 0.4, durationMs: 4000 }, rationale: '语音播放与表情/说话状态同步' },
+        );
         if (proposed.request.state === 'denied') return;
         let actionId = proposed.request.id;
         if (proposed.request.state === 'proposed') {
-          const confirmed = await api.post<{ request?: { id?: string } }>(`/actions/${actionId}/confirm`, {
-            argsHash: proposed.request.argsHash ?? '',
-            expectedVersion: proposed.request.version ?? 1,
-          });
+          const confirmed = await api.post<{ request?: { id?: string } }>(`/actions/${actionId}/confirm`, { argsHash: proposed.request.argsHash ?? '', expectedVersion: proposed.request.version ?? 1 });
           if (confirmed?.request?.id) actionId = confirmed.request.id;
         }
         await api.post(`/actions/${actionId}/execute`, {}, { 'Idempotency-Key': `expression-${actionId}` });
         await qc.invalidateQueries({ queryKey: ['expression-effects', agentId] });
-      } catch {
-        /* 表情同步失败不阻断语音播放/停播 */
-      }
+      } catch { /* 表情同步失败不阻断语音播放/停播 */ }
     });
   };
-
   const handleVoiceChange = (speaking: boolean, meta?: { sessionId: string; turnId: string; epoch: number }) => {
     setSpeakingMeta(speaking ? meta ?? null : null);
     syncExpressionPlay(speaking ? 'happy' : 'calm');
   };
 
+  // U1-B：上传绑定发起时的伙伴/对话/代次；晚到结果不落到另一伙伴，取消/切换使用 AbortSignal。
   const uploadFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0 || !conversationId) return;
-    const remaining = 4 - attached.length;
+    const targetAgent = agentRef.current;
+    const targetConv = convRef.current;
+    if (!files || files.length === 0 || !targetConv || !targetAgent) return;
+    const currentCount = attachedByAgentRef.current[targetAgent]?.length ?? 0;
+    const remaining = 4 - currentCount;
     if (remaining <= 0) {
       setSendError('一条消息最多携带 4 个附件');
       return;
     }
     const picked = Array.from(files).slice(0, remaining);
     if (files.length > remaining) setSendError(`最多 4 个附件，已忽略多余的 ${files.length - remaining} 个文件`);
+    const token = uploadTokenRef.current + 1;
+    uploadTokenRef.current = token;
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
     setUploading(true);
     try {
       for (const file of picked) {
         const form = new FormData();
         form.append('file', file, file.name);
         const res = await uploadFormData<{ media: { mediaId: string; kind: string; mimeType: string } }>(
-          `/media?retentionClass=session&conversationId=${encodeURIComponent(conversationId)}`,
+          `/media?retentionClass=session&conversationId=${encodeURIComponent(targetConv)}`,
           form,
+          { signal: controller.signal },
         );
+        if (token !== uploadTokenRef.current || agentRef.current !== targetAgent || convRef.current !== targetConv || controller.signal.aborted) {
+          return;
+        }
         const m = res.media;
-        setAttached((cur) => [
-          ...cur,
-          {
-            mediaId: m.mediaId,
-            kind: m.kind,
-            mimeType: m.mimeType,
-            name: file.name,
-            previewUrl: m.kind === 'image' ? URL.createObjectURL(file) : undefined,
-          },
-        ]);
+        setAttachedByAgent((cur) => {
+          const list = cur[targetAgent] ?? [];
+          if (list.length >= 4 || list.some((x) => x.mediaId === m.mediaId)) return cur;
+          return {
+            ...cur,
+            [targetAgent]: [
+              ...list,
+              { mediaId: m.mediaId, kind: m.kind, mimeType: m.mimeType, name: file.name, previewUrl: m.kind === 'image' ? URL.createObjectURL(file) : undefined },
+            ],
+          };
+        });
       }
     } catch (err) {
+      if (controller.signal.aborted || token !== uploadTokenRef.current) return;
+      if (agentRef.current !== targetAgent) return;
       const code = err instanceof ApiError ? err.code : '';
       if (code === 'MEDIA_TOO_LARGE') setSendError('附件超过大小或时长限制（图片≤10MB，音频≤25MB且≤60秒，文件≤20MB）。');
       else if (code === 'MEDIA_UNSUPPORTED') setSendError('不支持的文件类型（仅 jpeg/png/webp/gif、m4a/wav/mp3/ogg、pdf/txt/md/docx）。');
       else setSendError(err instanceof Error ? err.message : '附件上传失败');
     } finally {
-      setUploading(false);
+      if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
+      if (token === uploadTokenRef.current) setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
   const removeAttachment = (mediaId: string) => {
-    setAttached((cur) => {
-      const hit = cur.find((a) => a.mediaId === mediaId);
+    if (!agentId) return;
+    setAttachedByAgent((cur) => {
+      const list = cur[agentId] ?? [];
+      const hit = list.find((a) => a.mediaId === mediaId);
       if (hit?.previewUrl) URL.revokeObjectURL(hit.previewUrl);
-      return cur.filter((a) => a.mediaId !== mediaId);
+      return { ...cur, [agentId]: list.filter((a) => a.mediaId !== mediaId) };
     });
   };
 
   const mediaIdsKey = attached.map((a) => a.mediaId).join(',');
   const send = async () => {
     const content = draft.trim();
-    if ((!content && attached.length === 0) || !conversationId || busy || uploading) return;
+    const targetAgent = agentId;
+    const targetConv = conversationId;
+    const targetAttached = attached;
+    if ((!content && targetAttached.length === 0) || !targetConv || !targetAgent || busy || uploading || switching) return;
+    if (agentRef.current !== targetAgent || convRef.current !== targetConv) return;
+    // 幂等键按 用户+伙伴+规范对话 隔离；A 的待发 retry 键不会带到 B。
+    const scopeKey = `${userId}:${targetAgent}:${targetConv}`;
     const pendingKey = `${content}|${mediaIdsKey}`;
-    if (
-      !pendingCmidRef.current ||
-      pendingConvRef.current !== conversationId ||
-      pendingContentRef.current !== pendingKey
-    ) {
-      pendingCmidRef.current = newClientMessageId();
-      pendingConvRef.current = conversationId;
-      pendingContentRef.current = pendingKey;
-    }
-    const cmid = pendingCmidRef.current;
-    const mediaIds = attached.map((a) => a.mediaId);
+    const existing = pendingByScopeRef.current.get(scopeKey);
+    const cmid =
+      existing && existing.key === pendingKey ? existing.cmid : newClientMessageId();
+    pendingByScopeRef.current.set(scopeKey, { cmid, key: pendingKey });
+
+    const token = sendTokenRef.current + 1;
+    sendTokenRef.current = token;
+    const controller = new AbortController();
+    sendAbortRef.current = controller;
+    const mediaIds = targetAttached.map((a) => a.mediaId);
     setDraft('');
     setSendError(null);
     setProposals([]);
-    setPendingUser(content || (attached.some((a) => a.kind === 'image') ? '发送了图片附件' : '发送了语音/文件附件'));
+    setPendingUser(content || (targetAttached.some((a) => a.kind === 'image') ? '发送了图片附件' : '发送了语音/文件附件'));
     setStreaming('');
     setBusy(true);
+    setHasNewBelow(false);
+    nearBottomRef.current = true;
+    window.setTimeout(() => scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight }), 0);
+    const stillSame = () =>
+      token === sendTokenRef.current && agentRef.current === targetAgent && convRef.current === targetConv && !controller.signal.aborted;
     try {
       const finalData = await postSse(
-        `/agents/${agentId}/conversation/messages`,
+        `/agents/${targetAgent}/conversation/messages`,
         { content, clientMessageId: cmid, ...(mediaIds.length ? { mediaIds } : {}) },
         {
+          signal: controller.signal,
           onEvent: (event, data) => {
-            if (event === 'delta' && data?.text) {
-              setStreaming((s) => s + data.text);
-            } else if (event === 'action_proposal' && data) {
-              setProposals((cur) => [...cur, data as ActionProposalNotice]);
-            } else if (event === 'media_observation' && data?.failures?.length) {
-              setSendError(
-                `部分附件未能理解：${(data.failures as { message?: string }[]).map((f) => f.message).filter(Boolean).join('；')}`,
-              );
+            if (!stillSame()) return;
+            if (event === 'delta' && data?.text) setStreaming((s) => s + data.text);
+            else if (event === 'action_proposal' && data) setProposals((cur) => [...cur, data as ActionProposalNotice]);
+            else if (event === 'media_observation' && data?.failures?.length) {
+              setSendError(`部分附件未能理解：${(data.failures as { message?: string }[]).map((f) => f.message).filter(Boolean).join('；')}`);
             }
           },
         },
       );
+      if (!stillSame()) return;
       const stopped = finalData?.cancelled === true || finalData?.reason === 'user_stopped';
       if (stopped) {
         setSendError('已停止生成，本轮回复未保存；再次发送将重试同一消息。');
-        setDraft(content);
+        setDrafts((cur) => ({ ...cur, [targetAgent]: content }));
       } else {
-        pendingCmidRef.current = null;
-        pendingConvRef.current = null;
-        pendingContentRef.current = null;
-        for (const a of attached) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
-        setAttached([]);
+        pendingByScopeRef.current.delete(scopeKey);
+        for (const a of targetAttached) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+        setAttachedByAgent((cur) => ({ ...cur, [targetAgent]: [] }));
       }
       await refreshConversation();
     } catch (err) {
+      if (!stillSame()) return;
+      if (controller.signal.aborted) return;
       const code = err instanceof ApiError ? err.code : '';
-      if (code === 'CONSENT_REQUIRED') {
-        setSendError('尚未授予模型调用同意，请先到「授权同意」页开启云端/本地模型处理权限。');
-      } else if (code === 'PARTNER_REQUIRED') {
-        navigate('/partners?onboarding=1', { replace: true });
-      } else if (code === 'IDEMPOTENCY_CONFLICT') {
-        pendingCmidRef.current = null;
-        pendingConvRef.current = null;
-        pendingContentRef.current = null;
+      if (code === 'CONSENT_REQUIRED') setSendError('尚未授予模型调用同意，请先到「授权管理」页开启模型处理权限。');
+      else if (code === 'PARTNER_REQUIRED') setSendError('请先创建并选择伙伴。');
+      else if (code === 'IDEMPOTENCY_CONFLICT') {
+        pendingByScopeRef.current.delete(scopeKey);
         setSendError('重复的消息标识冲突，请重新发送。');
-      } else {
-        setSendError(err instanceof Error ? err.message : '发送失败，请重试');
-      }
-      setDraft(content);
+      } else setSendError(err instanceof Error ? err.message : '发送失败，请重试');
+      setDrafts((cur) => ({ ...cur, [targetAgent]: content }));
       await refreshConversation();
     } finally {
-      setBusy(false);
-      setStopping(false);
-      setPendingUser(null);
-      setStreaming('');
+      if (token === sendTokenRef.current) {
+        setBusy(false);
+        setStopping(false);
+        setPendingUser(null);
+        setStreaming('');
+        if (sendAbortRef.current === controller) sendAbortRef.current = null;
+      }
     }
   };
 
   const stop = async () => {
-    if (!conversationId || !busy || stopping) return;
+    const targetAgent = agentRef.current;
+    const targetConv = convRef.current;
+    if (!targetConv || !busy || stopping) return;
     setStopping(true);
     try {
-      await api.post(`/agents/${agentId}/conversation/stop`);
+      await api.post(`/agents/${targetAgent}/conversation/stop`);
     } catch (err) {
       setSendError(err instanceof Error ? err.message : '停止生成失败');
       setStopping(false);
     }
   };
 
+  const loadOlder = async () => {
+    const targetConv = conversationId;
+    const targetAgent = agentId;
+    if (!targetConv || !targetAgent || !olderCursor || loadingOlder || locatedItems) return;
+    const token = historyTokenRef.current;
+    setLoadingOlder(true);
+    try {
+      const res = await api.get<{ items: Message[]; nextCursor?: string | null; hasMoreOlder?: boolean }>(
+        `/conversations/${targetConv}/messages?direction=latest&limit=100&cursor=${encodeURIComponent(olderCursor)}`,
+      );
+      if (token !== historyTokenRef.current || agentRef.current !== targetAgent || convRef.current !== targetConv) return;
+      const el = scrollRef.current;
+      if (el) preserveScrollRef.current = { height: el.scrollHeight, top: el.scrollTop };
+      setOlder((cur) => mergeById(res.items, cur));
+      setOlderCursor(res.nextCursor ?? null);
+      setHasOlder(res.hasMoreOlder ?? !!res.nextCursor);
+    } catch {
+      if (token === historyTokenRef.current) setSendError('更早的消息加载失败，请重试');
+    } finally {
+      if (token === historyTokenRef.current) setLoadingOlder(false);
+    }
+  };
+
+  const runSearch = async (append = false) => {
+    if (!conversationId || !agentId) return;
+    if (!append && !searchQ.trim() && !searchFrom && !searchTo && !searchKind) {
+      setSearchNotice('请输入关键词、日期或选择附件类型中的至少一项。');
+      return;
+    }
+    const targetConv = conversationId;
+    const targetAgent = agentId;
+    const token = historyTokenRef.current;
+    setSearchBusy(true);
+    setSearchNotice(null);
+    try {
+      const p = new URLSearchParams();
+      if (searchQ.trim()) p.set('q', searchQ.trim());
+      if (searchFrom) p.set('from', searchFrom);
+      if (searchTo) p.set('to', searchTo);
+      if (searchKind) p.set('kinds', searchKind);
+      p.set('tz', searchTz || localTimeZone());
+      p.set('limit', '30');
+      if (append && searchCursor) p.set('cursor', searchCursor);
+      const res = await api.get<{ items: SearchResult[]; nextCursor?: string | null }>(
+        `/conversations/${targetConv}/messages/search?${p.toString()}`,
+      );
+      if (token !== historyTokenRef.current || agentRef.current !== targetAgent || convRef.current !== targetConv) return;
+      setSearchResults((cur) => (append ? [...cur, ...res.items] : res.items));
+      setSearchCursor(res.nextCursor ?? null);
+      if (!res.items.length && !append) setSearchNotice('没有找到符合条件的消息（仅搜索当前伙伴可访问的历史）。');
+    } catch (err) {
+      if (token === historyTokenRef.current) setSearchNotice(err instanceof Error ? err.message : '搜索失败，请重试');
+    } finally {
+      if (token === historyTokenRef.current) setSearchBusy(false);
+    }
+  };
+
+  const locateMessage = async (messageId: string, closeSearch = true) => {
+    const targetConv = conversationId;
+    const targetAgent = agentId;
+    if (!targetConv || !targetAgent) return;
+    const token = historyTokenRef.current;
+    setSearchNotice(null);
+    try {
+      const res = await api.get<LocatePayload>(
+        `/conversations/${targetConv}/messages/locate?messageId=${encodeURIComponent(messageId)}&before=20&after=20`,
+      );
+      if (token !== historyTokenRef.current || agentRef.current !== targetAgent || convRef.current !== targetConv) return;
+      if (res.unavailable || !res.items?.length) {
+        setSearchNotice('原消息已不可见或无权访问（已删除/失效的内容不会展示旧摘要或链接）。');
+        return;
+      }
+      setLocatedItems(res.items);
+      setLocatedTargetId(res.targetMessageId ?? messageId);
+      if (closeSearch) setSearchOpen(false);
+    } catch (err) {
+      if (token === historyTokenRef.current) setSearchNotice(err instanceof Error ? err.message : '无法定位到原消息');
+    }
+  };
+
+  // 从共同回忆/深链跳转：/chat?messageId=... 自动定位原消息。
+  useEffect(() => {
+    const target = searchParams.get('messageId');
+    if (!target || !conversationId || switching) return;
+    const key = `${agentId}:${conversationId}:${target}`;
+    if (autoLocatedRef.current === key) return;
+    autoLocatedRef.current = key;
+    void locateMessage(target, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams, conversationId, agentId, switching]);
+
+  useEffect(() => {
+    if (!locatedItems || !locatedTargetId) return;
+    window.setTimeout(() => {
+      document.getElementById(`msg-${locatedTargetId}`)?.scrollIntoView({ block: 'center' });
+    }, 0);
+  }, [locatedItems, locatedTargetId]);
+
+  const scrollToBottom = () => {
+    nearBottomRef.current = true;
+    setNearBottom(true);
+    setHasNewBelow(false);
+    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
+  };
+
+  // 仅当用户接近底部时随流式/新消息滚动；浏览旧内容时不抢滚动位置。
+  const onScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    nearBottomRef.current = bottom;
+    setNearBottom(bottom);
+    if (bottom) setHasNewBelow(false);
+  };
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const saved = preserveScrollRef.current;
+    if (saved) {
+      preserveScrollRef.current = null;
+      el.scrollTop = el.scrollHeight - saved.height + saved.top;
+      return;
+    }
+    if (nearBottomRef.current) el.scrollTop = el.scrollHeight;
+  }, [displayItems, streaming, pendingUser, proposals]);
+
+  useEffect(() => {
+    if (convQuery.dataUpdatedAt && !nearBottomRef.current && !locatedItems) setHasNewBelow(true);
+  }, [convQuery.dataUpdatedAt, locatedItems]);
+
+  const closeMenus = () => {
+    setShowAddMenu(false);
+    setProfileOpen(false);
+  };
+
   if (me && !agentId) {
-    return <Empty text="还没有伙伴，正在前往创建…" />;
+    return (
+      <div className="rounded-2xl border border-slate-200 bg-white p-6">
+        <Empty text="还没有伙伴，请先在「设置 → 伙伴管理」创建伙伴。" />
+      </div>
+    );
   }
 
+  const showAlertImage = showCapture || showMediaSession;
+  const canSend = !!draft.trim() || attached.length > 0;
+
   return (
-    <div className="flex h-[calc(100dvh-8.5rem)] flex-col rounded-xl border border-slate-200 bg-white md:h-[calc(100dvh-5.5rem)]">
-      <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
-        <div className="flex items-center gap-2 text-sm">
-          <span className="font-medium text-slate-700">{me?.agent?.name ?? '对话'}</span>
-          {me?.agent?.tagline && <span className="text-xs text-slate-600">{me.agent.tagline}</span>}
-          <Badge tone="blue">专属单对话</Badge>
-        </div>
-        <div className="flex gap-3 text-xs">
+    <div
+      data-testid="chat-page"
+      className="flex h-[calc(100dvh-124px)] min-h-[420px] flex-col overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm md:h-[calc(100dvh-4.2rem)]"
+    >
+      {/* U2 顶栏：头像/名字/可解释状态 + 搜索 + 语音/视频入口 */}
+      <div className="relative flex shrink-0 items-center justify-between gap-2 border-b border-slate-100 px-3 py-2 md:px-4">
+        <button
+          type="button"
+          data-testid="chat-profile-button"
+          aria-haspopup="menu"
+          aria-expanded={profileOpen}
+          onClick={() => {
+            setProfileOpen((v) => !v);
+            setShowAddMenu(false);
+          }}
+          className="flex min-h-[44px] min-w-0 items-center gap-2 rounded-xl px-1 text-left hover:bg-slate-50"
+        >
+          {me?.agent?.avatarUrl ? (
+            <img src={me.agent.avatarUrl} alt="" className="h-9 w-9 shrink-0 rounded-full object-cover" />
+          ) : (
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-sky-100 text-sm font-semibold text-sky-800">
+              {(me?.agent?.name ?? 'P').slice(0, 1)}
+            </span>
+          )}
+          <span className="min-w-0">
+            <span className="block truncate text-sm font-semibold text-slate-800">{me?.agent?.name ?? '对话'}</span>
+            <span className="block truncate text-[11px] text-slate-500" title="仅表示文字聊天可用；语音/视频需显式开启并授予同意">
+              {busy ? '正在回复…' : switching ? '正在切换伙伴…' : '可以聊天'}
+            </span>
+          </span>
+        </button>
+        <div className="flex items-center gap-1.5 text-xs">
           {speakingMeta && (
-            <span
-              data-testid="speaking-status"
-              aria-live="polite"
-              className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-700"
-              title="语音播放与表情/说话状态同步（expression.play；无角色动画资源，不做音素级口型）"
-            >
+            <span data-testid="speaking-status" aria-live="polite" className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-700" title="语音正在播放（不做未实现的音素级口型）">
               🔊 正在说话
             </span>
           )}
           {expressionEffect && (
-            <span
-              data-testid="expression-status"
-              aria-live="polite"
-              className="rounded-full border border-indigo-100 bg-indigo-50 px-2.5 py-1 text-indigo-700"
-              title="伙伴表情状态（expression.play）"
-            >
+            <span data-testid="expression-status" aria-live="polite" className="hidden rounded-full border border-sky-100 bg-sky-50 px-2.5 py-1 text-sky-700 sm:inline" title="伙伴表情状态">
               {EXPRESSION_EMOJI[expressionEffect.expression] ?? '🙂'} {EXPRESSION_LABEL[expressionEffect.expression] ?? expressionEffect.expression}
             </span>
           )}
-          <Link to="/partners" className="text-indigo-600 hover:underline">
-            人设卡与记忆卡
-          </Link>
+          <button
+            type="button"
+            data-testid="chat-search-toggle"
+            aria-label="搜索聊天历史"
+            aria-expanded={searchOpen}
+            onClick={() => {
+              setSearchOpen((v) => !v);
+              closeMenus();
+            }}
+            className="flex h-11 w-11 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100"
+            title="搜索历史消息"
+          >
+            <span aria-hidden>⌕</span>
+          </button>
+          <button
+            type="button"
+            data-testid="toggle-media-session"
+            aria-label="语音或视频会话"
+            aria-expanded={showMediaSession}
+            onClick={() => {
+              setShowMediaSession((v) => !v);
+              closeMenus();
+            }}
+            className={`flex min-h-[44px] items-center gap-1 rounded-xl border px-2.5 text-slate-600 hover:bg-slate-50 ${showMediaSession ? 'border-sky-200 bg-sky-50 text-sky-800' : 'border-slate-200 bg-white'}`}
+          >
+            <span aria-hidden>◉</span>
+            <span className="hidden sm:inline">语音/视频</span>
+          </button>
         </div>
+        {profileOpen && (
+          <div role="menu" aria-label="伙伴简介" className="absolute left-3 top-[calc(100%+4px)] z-40 w-72 max-w-[calc(100vw-2rem)] rounded-2xl border border-slate-200 bg-white p-2 text-sm shadow-xl">
+            <div className="px-2 py-1.5">
+              <div className="font-semibold text-slate-800">{me?.agent?.name ?? '伙伴'}</div>
+              <p className="mt-0.5 text-xs leading-relaxed text-slate-500">
+                {me?.agent?.tagline || '当前伙伴。可在个人资料查看完整人设、身份与版本记录。'}
+              </p>
+            </div>
+            <a href="/companion" className="flex min-h-[44px] items-center rounded-xl px-2.5 py-2 hover:bg-slate-50">个人资料</a>
+            <a href="/memories" className="flex min-h-[44px] items-center rounded-xl px-2.5 py-2 hover:bg-slate-50">共同回忆</a>
+            <a href="/partners" className="flex min-h-[44px] items-center rounded-xl px-2.5 py-2 hover:bg-slate-50">切换伙伴</a>
+          </div>
+        )}
       </div>
 
-      <div ref={scrollRef} className="flex-1 space-y-4 overflow-y-auto px-4 py-5">
-        {convQuery.isLoading ? (
-          <Spinner text="加载历史消息…" />
+      {/* U1-C 历史搜索/筛选面板（未加载历史全文搜索、日期跳转、图片/语音/文件筛选） */}
+      {searchOpen && (
+        <div data-testid="chat-search-panel" className="shrink-0 border-b border-slate-100 bg-slate-50/80 p-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              aria-label="搜索历史消息内容"
+              placeholder="搜索未加载的历史全文…"
+              value={searchQ}
+              onChange={(e) => setSearchQ(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void runSearch(false);
+              }}
+              className="min-h-[40px] min-w-[160px] flex-1 rounded-xl border border-slate-300 bg-white px-3 text-sm"
+            />
+            <label className="flex items-center gap-1">
+              从 <input type="date" aria-label="起始日期" value={searchFrom} onChange={(e) => setSearchFrom(e.target.value)} className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-2" />
+            </label>
+            <label className="flex items-center gap-1">
+              至 <input type="date" aria-label="结束日期" value={searchTo} onChange={(e) => setSearchTo(e.target.value)} className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-2" />
+            </label>
+            <select aria-label="附件类型筛选" value={searchKind} onChange={(e) => setSearchKind(e.target.value)} className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-2">
+              <option value="">全部类型</option>
+              <option value="image">图片</option>
+              <option value="audio">语音</option>
+              <option value="file">文件</option>
+            </select>
+            <select aria-label="日期时区" value={searchTz} onChange={(e) => setSearchTz(e.target.value)} className="min-h-[40px] max-w-[150px] rounded-xl border border-slate-300 bg-white px-2">
+              <option value={localTimeZone()}>本地时区（{localTimeZone()}）</option>
+              <option value="Asia/Shanghai">Asia/Shanghai</option>
+              <option value="UTC">UTC</option>
+            </select>
+            <button type="button" onClick={() => void runSearch(false)} disabled={searchBusy} className="min-h-[40px] rounded-xl bg-sky-700 px-3 font-medium text-white disabled:opacity-50">
+              {searchBusy ? '搜索中…' : '搜索'}
+            </button>
+            <button type="button" onClick={() => { setSearchOpen(false); setSearchNotice(null); }} className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-slate-600">关闭</button>
+          </div>
+          {searchNotice && <div className="mt-2 text-slate-600" role="status">{searchNotice}</div>}
+          {searchResults.length > 0 && (
+            <div className="mt-2 max-h-56 space-y-1 overflow-y-auto">
+              {searchResults.map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => void locateMessage(r.id)}
+                  className="block w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-left hover:border-sky-200 hover:bg-sky-50/40"
+                >
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                    <span>{r.role === 'user' ? '我' : '伙伴'}</span>
+                    <span>{formatLocal(r.createdAt)}</span>
+                    {r.unavailable && <Badge tone="amber">内容已不可见</Badge>}
+                  </div>
+                  <div className="mt-0.5 break-words text-slate-700">{r.unavailable ? '该内容已不可见或已删除' : r.snippet || r.content.slice(0, 120)}</div>
+                </button>
+              ))}
+              {searchCursor && (
+                <button type="button" onClick={() => void runSearch(true)} disabled={searchBusy} className="min-h-[40px] w-full rounded-xl border border-slate-300 bg-white px-3 text-slate-600">
+                  加载更多搜索结果
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {locatedItems && (
+        <div data-testid="located-banner" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-100 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+          <span>正在查看历史定位结果 · 原消息已高亮</span>
+          <button type="button" data-testid="back-to-latest" onClick={() => { setLocatedItems(null); setLocatedTargetId(null); setHasNewBelow(false); scrollToBottom(); }} className="min-h-[36px] rounded-lg border border-amber-300 bg-white px-3 text-amber-900">
+            回到最新
+          </button>
+        </div>
+      )}
+
+      <div ref={scrollRef} onScroll={onScroll} data-testid="message-scroll" className="relative min-h-0 flex-1 space-y-4 overflow-y-auto px-3 py-4 md:px-4">
+        {convQuery.isLoading || switching ? (
+          <Spinner text="加载当前伙伴的历史消息…" />
         ) : convQuery.isError ? (
           <Empty text="对话加载失败，请刷新重试" />
-        ) : items.length === 0 && !pendingUser && !streaming ? (
+        ) : displayItems.length === 0 && !pendingUser && !streaming ? (
           <Empty text="和你的伙伴开始第一句对话吧" />
         ) : (
           <>
-            {items.map((m) => (
-              <MessageBubble
-                key={m.id}
-                id={m.id}
-                role={m.role}
-                content={m.content}
-                attachments={Array.isArray(m.meta?.attachments) ? (m.meta!.attachments as MessageAttachment[]) : []}
-                hasObservation={Array.isArray(m.meta?.observationRefs) && (m.meta!.observationRefs as unknown[]).length > 0}
-                proactive={m.meta?.proactive === true}
-                proactiveContext={m.proactiveContext ?? null}
-                citations={m.role === 'assistant' ? (m.citations ?? []) : []}
-                citationInvalidated={
-                  m.role === 'assistant' &&
-                  (m.citationInvalidated === true || Boolean(m.meta?.citationInvalidatedAt))
-                }
-                conversationId={conversationId}
-              />
+            {!locatedItems && (
+              <div className="flex justify-center">
+                {hasOlder && olderCursor ? (
+                  <button type="button" data-testid="load-older-messages" disabled={loadingOlder} onClick={() => void loadOlder()} className="min-h-[40px] rounded-full border border-slate-200 bg-white px-4 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-50">
+                    {loadingOlder ? '加载更早消息…' : '加载更早的消息'}
+                  </button>
+                ) : (
+                  <span className="text-[11px] text-slate-400">已到最早的消息</span>
+                )}
+              </div>
+            )}
+            {displayItems.map((m) => (
+              <div key={m.id} id={`msg-${m.id}`} data-message-id={m.id} className={m.id === locatedTargetId ? 'rounded-2xl ring-2 ring-amber-300 ring-offset-2' : undefined}>
+                <MessageBubble
+                  id={m.id}
+                  role={m.role}
+                  content={m.content}
+                  attachments={Array.isArray(m.meta?.attachments) ? (m.meta!.attachments as MessageAttachment[]) : []}
+                  hasObservation={Array.isArray(m.meta?.observationRefs) && (m.meta!.observationRefs as unknown[]).length > 0}
+                  proactive={m.meta?.proactive === true}
+                  proactiveContext={m.proactiveContext ?? null}
+                  citations={m.role === 'assistant' ? (m.citations ?? []) : []}
+                  citationInvalidated={m.role === 'assistant' && (m.citationInvalidated === true || Boolean(m.meta?.citationInvalidatedAt))}
+                  conversationId={conversationId}
+                />
+              </div>
             ))}
             {pendingUser && <MessageBubble role="user" content={pendingUser} />}
             {streaming && <MessageBubble role="assistant" content={streaming} streaming />}
-            {busy && !streaming && <div className="text-xs text-slate-600">伙伴正在思考…</div>}
+            {busy && !streaming && <div className="text-xs text-slate-500">伙伴正在思考…</div>}
             {proposals.length > 0 && (
-              <div className="space-y-2 rounded-xl border border-indigo-100 bg-indigo-50/60 p-3">
-                <div className="text-xs font-medium text-indigo-700">
-                  本轮回复包含行动提案（需在行动网关确认/执行）：
-                </div>
+              <div className="space-y-2 rounded-2xl border border-sky-100 bg-sky-50/60 p-3">
+                <div className="text-xs font-medium text-sky-800">本轮回复包含需要确认的操作（等待确认）：</div>
                 {proposals.map((p, i) => (
                   <div key={i} className="flex flex-wrap items-center gap-2 text-xs">
                     <span className="font-mono text-slate-700">{p.toolName}</span>
                     {p.rejected ? (
-                      <>
-                        <Badge tone="red">已拒绝</Badge>
-                        <span className="text-rose-600">{[p.code, p.message].filter(Boolean).join('：')}</span>
-                      </>
+                      <><Badge tone="red">已拒绝</Badge><span className="text-rose-600">{[p.code, p.message].filter(Boolean).join('：')}</span></>
                     ) : (
-                      <>
-                        {p.state && <StatusBadge status={p.state} />}
-                        {p.decision && <Badge tone="amber">{p.decision}</Badge>}
-                      </>
+                      <>{p.state && <Badge tone="amber">{p.state}</Badge>}{p.decision && <Badge tone="amber">{p.decision}</Badge>}</>
                     )}
-                    <Link to="/actions" className="text-indigo-600 underline">
-                      前往行动网关
-                    </Link>
+                    <a href="/actions" className="text-sky-700 underline">查看操作与授权</a>
                   </div>
                 ))}
               </div>
             )}
           </>
         )}
+        {!nearBottom && (
+          <button
+            type="button"
+            data-testid="jump-to-latest"
+            onClick={scrollToBottom}
+            className="sticky bottom-2 left-1/2 z-10 -translate-x-1/2 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-700 shadow"
+          >
+            {hasNewBelow || streaming ? '有新消息 · 回到最新' : '回到最新'}
+          </button>
+        )}
       </div>
 
       {sendError && (
-        <div className="mx-4 mb-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
+        <div role="alert" className="mx-3 mb-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800 md:mx-4">
           {sendError}
         </div>
       )}
 
-      <div className="border-t border-slate-100 p-3">
-        <MediaCapturePanel
-          conversationId={conversationId}
-          disabled={busy || uploading}
-          onUploaded={(m) => {
-            setAttached((cur) => {
-              if (cur.some((x) => x.mediaId === m.mediaId) || cur.length >= 4) return cur;
-              return [...cur, m];
-            });
-          }}
-        />
-        <MediaSessionPanel conversationId={conversationId} onVoiceChange={handleVoiceChange} />
+      {showAlertImage && (
+        <div className="shrink-0 border-t border-slate-100 bg-slate-50/40 px-3 pt-2 md:px-4">
+          {showCapture && (
+            <MediaCapturePanel
+              conversationId={conversationId}
+              disabled={busy || uploading || switching}
+              autoStartMicSignal={captureSignal}
+              onUploaded={(m: CapturedMedia) => {
+                if (!agentId || agentRef.current !== agentId) return;
+                setAttachedByAgent((cur) => {
+                  const list = cur[agentId] ?? [];
+                  if (list.some((x) => x.mediaId === m.mediaId) || list.length >= 4) return cur;
+                  return { ...cur, [agentId]: [...list, m] };
+                });
+                }}
+            />
+          )}
+          {showMediaSession && <MediaSessionPanel conversationId={conversationId} onVoiceChange={handleVoiceChange} />}
+        </div>
+      )}
+
+      <div className="shrink-0 border-t border-slate-100 p-2.5 md:p-3">
         {attached.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-2">
             {attached.map((a) => (
-              <div key={a.mediaId} className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs">
+              <div key={a.mediaId} className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-2 py-1 text-xs">
                 {a.kind === 'image' && a.previewUrl ? (
-                  <img src={a.previewUrl} alt={a.name} className="h-10 w-10 rounded object-cover" />
+                  <img src={a.previewUrl} alt={a.name} className="h-10 w-10 rounded-lg object-cover" />
                 ) : (
                   <span>{a.kind === 'audio' ? '🎵' : '📎'}</span>
                 )}
-                <span className="max-w-[140px] truncate text-slate-600">{a.name}</span>
-                <button
-                  type="button"
-                  onClick={() => removeAttachment(a.mediaId)}
-                  className="text-slate-600 hover:text-rose-600"
-                  aria-label={`移除附件 ${a.name}`}
-                >
-                  ✕
-                </button>
+                <span className="max-w-[120px] truncate text-slate-600">{a.name}</span>
+                <button type="button" onClick={() => removeAttachment(a.mediaId)} className="flex h-8 w-8 items-center justify-center text-slate-500 hover:text-rose-600" aria-label={`移除附件 ${a.name}`}>✕</button>
               </div>
             ))}
           </div>
         )}
-        <div className="flex items-end gap-2">
+        <div className="relative flex items-end gap-2">
           <input
             ref={fileInputRef}
             type="file"
+            data-testid="chat-file-input"
             className="hidden"
             accept="image/jpeg,image/png,image/webp,image/gif,audio/mpeg,audio/wav,audio/mp4,audio/ogg,.m4a,.mp3,.wav,.ogg,.pdf,.txt,.md,.docx"
             multiple
@@ -526,665 +911,72 @@ export default function Chat() {
           />
           <button
             type="button"
-            className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-lg border border-slate-300 text-lg text-slate-600 hover:bg-slate-50 disabled:opacity-50"
-            title="添加图片 / 语音 / 文件（最多 4 个）"
-            aria-label="添加附件"
-            disabled={!conversationId || busy || uploading || attached.length >= 4}
-            onClick={() => fileInputRef.current?.click()}
+            data-testid="chat-add-button"
+            aria-label="添加文件、图片、拍照、截图或单次录音"
+            aria-haspopup="menu"
+            aria-expanded={showAddMenu}
+            className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl border border-slate-300 text-xl text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+            disabled={!conversationId || switching || busy || uploading || attached.length >= 4}
+            onClick={() => { setShowAddMenu((v) => !v); setProfileOpen(false); }}
           >
-            {uploading ? '…' : '📎'}
+            ＋
+          </button>
+          {showAddMenu && (
+            <div role="menu" aria-label="添加内容" className="absolute bottom-[calc(100%+8px)] left-0 z-30 w-64 rounded-2xl border border-slate-200 bg-white p-1.5 text-sm shadow-xl">
+              <button type="button" role="menuitem" onClick={() => { setShowAddMenu(false); fileInputRef.current?.click(); }} className="flex min-h-[44px] w-full items-center gap-2 rounded-xl px-3 text-left hover:bg-slate-50">📎 文件</button>
+              <button type="button" role="menuitem" onClick={() => { setShowAddMenu(false); fileInputRef.current?.click(); }} className="flex min-h-[44px] w-full items-center gap-2 rounded-xl px-3 text-left hover:bg-slate-50">🖼 图片</button>
+              <button type="button" role="menuitem" data-testid="chat-open-capture" onClick={() => { setShowAddMenu(false); setShowCapture(true); }} className="flex min-h-[44px] w-full items-center gap-2 rounded-xl px-3 text-left hover:bg-slate-50">📷 拍照 / 截图 / 单次录音</button>
+              <div className="px-3 py-1 text-[11px] text-slate-400">采集内容先预览，确认后才上传，取消零上传；单次录音最长 60 秒。</div>
+            </div>
+          )}
+          <button
+            type="button"
+            data-testid="chat-mic-button"
+            aria-label="单次录音（先预览，最长 60 秒）"
+            disabled={!conversationId || switching || busy || uploading || attached.length >= 4}
+            onClick={() => { setShowCapture(true); setCaptureSignal((n) => n + 1); closeMenus(); }}
+            className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl border border-slate-300 text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+          >
+            🎙
           </button>
           <textarea
             aria-label="输入消息"
-            className="max-h-32 min-h-[44px] flex-1 resize-none rounded-lg border border-slate-300 px-3 py-2 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100"
-            placeholder={conversationId ? '输入消息，Enter 发送，Shift+Enter 换行（可附带图片/语音）' : '正在准备对话…'}
+            className="max-h-32 min-h-[44px] flex-1 resize-none rounded-xl border border-slate-300 px-3 py-2.5 text-base outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 md:text-sm"
+            placeholder={switching ? '正在切换伙伴，确认身份与对话后即可发送…' : conversationId ? '输入消息；Enter 发送，Shift+Enter 换行' : '正在准备对话…'}
             value={draft}
-            disabled={!conversationId}
+            disabled={!conversationId || switching}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void send();
-              }
+              if (e.key !== 'Enter' || e.shiftKey) return;
+              // IME 组合输入期间 Enter 只确认候选，不发送消息。
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              e.preventDefault();
+              void send();
             }}
           />
           {busy ? (
-            <Button variant="secondary" onClick={stop} loading={stopping}>
-              停止
-            </Button>
+            <button
+              type="button"
+              data-testid="stop-generation"
+              onClick={() => void stop()}
+              disabled={stopping}
+              className="min-h-[44px] min-w-[56px] shrink-0 rounded-xl border border-slate-300 bg-white px-3 text-sm font-medium text-slate-700 disabled:opacity-50"
+            >
+              {stopping ? '停止中…' : '停止'}
+            </button>
           ) : (
-            <Button onClick={send} disabled={(!draft.trim() && attached.length === 0) || !conversationId || uploading}>
+            <button
+              type="button"
+              data-testid="send-message"
+              onClick={() => void send()}
+              disabled={!canSend || !conversationId || uploading || switching}
+              className="min-h-[44px] min-w-[56px] shrink-0 rounded-xl bg-sky-700 px-4 text-sm font-medium text-white hover:bg-sky-800 disabled:opacity-40"
+            >
               发送
-            </Button>
+            </button>
           )}
         </div>
-      </div>
-    </div>
-  );
-}
-
-function MessageAttachmentView({ attachment }: { attachment: MessageAttachment }) {
-  const [unavailable, setUnavailable] = useState(false);
-  if (unavailable) {
-    return (
-      <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-500">
-        附件已删除或不可访问
-      </div>
-    );
-  }
-  if (attachment.kind === 'image') {
-    return (
-      <a href={`/api/media/${attachment.mediaId}`} target="_blank" rel="noreferrer">
-        <img
-          src={`/api/media/${attachment.mediaId}`}
-          alt="用户上传的图片"
-          className="max-h-56 max-w-full rounded-lg border border-white/20 object-contain"
-          onError={() => setUnavailable(true)}
-        />
-      </a>
-    );
-  }
-  if (attachment.kind === 'audio') {
-    return (
-      <audio
-        controls
-        src={`/api/media/${attachment.mediaId}`}
-        className="max-w-full"
-        onError={() => setUnavailable(true)}
-      />
-    );
-  }
-  return (
-    <a
-      href={`/api/media/${attachment.mediaId}`}
-      target="_blank"
-      rel="noreferrer"
-      className="underline underline-offset-2"
-    >
-      📎 查看附件
-    </a>
-  );
-}
-
-function MessageBubble({
-  id,
-  role,
-  content,
-  streaming,
-  proactive,
-  proactiveContext,
-  attachments,
-  hasObservation,
-  citations,
-  citationInvalidated,
-  conversationId,
-}: {
-  id?: string;
-  role: string;
-  content: string;
-  streaming?: boolean;
-  proactive?: boolean;
-  proactiveContext?: ProactiveContext | null;
-  attachments?: MessageAttachment[];
-  hasObservation?: boolean;
-  citations?: CitationItem[];
-  citationInvalidated?: boolean;
-  conversationId?: string | null;
-}) {
-  const isUser = role === 'user';
-  const [ttsBusy, setTtsBusy] = useState(false);
-  const [audioUrl, setAudioUrl] = useState<string | null>(null);
-  const [ttsError, setTtsError] = useState<string | null>(null);
-  const [feedbackBusy, setFeedbackBusy] = useState(false);
-  const [contactBusy, setContactBusy] = useState<null | 'pause_all' | 'reduce_topic'>(null);
-  const [contactDone, setContactDone] = useState<string | null>(null);
-  const [contactError, setContactError] = useState<string | null>(null);
-  const [feedbackDone, setFeedbackDone] = useState<string | null>(null);
-  const [feedbackError, setFeedbackError] = useState<string | null>(null);
-  const qc = useQueryClient();
-  const [panel, setPanel] = useState<null | 'negative' | 'correction' | 'preference'>(null);
-  const [note, setNote] = useState('');
-  const [prefStatement, setPrefStatement] = useState('');
-  const [prefCategory, setPrefCategory] = useState('tone');
-  const [scopeKind, setScopeKind] = useState<'global' | 'conversation' | 'occasion'>('global');
-  const [scopeKey, setScopeKey] = useState('');
-  const [explicitRequest, setExplicitRequest] = useState(false);
-  const [correctionTarget, setCorrectionTarget] = useState<'memory' | 'preference'>('memory');
-  const [memoryId, setMemoryId] = useState('');
-  const [correctedContent, setCorrectedContent] = useState('');
-  const memoriesQuery = useQuery({
-    queryKey: ['chat-feedback-memories', conversationId ?? 'none'],
-    enabled: panel === 'correction' && correctionTarget === 'memory',
-    queryFn: () => api.get<{ items: { id: string; content: string }[] }>('/memories?limit=20&status=active'),
-  });
-
-  const closePanel = () => {
-    setPanel(null);
-    setFeedbackError(null);
-  };
-
-  const buildPreference = () => {
-    const statement = prefStatement.trim();
-    if (!statement) {
-      setFeedbackError('请填写偏好内容');
-      return null;
-    }
-    const key =
-      scopeKind === 'global'
-        ? undefined
-        : scopeKind === 'conversation'
-          ? scopeKey.trim() || conversationId || ''
-          : scopeKey.trim();
-    if (scopeKind !== 'global' && !key) {
-      setFeedbackError(scopeKind === 'conversation' ? '缺少当前会话范围' : '请填写场合关键词');
-      return null;
-    }
-    return {
-      statement,
-      category: prefCategory,
-      scopeKind,
-      ...(key ? { scopeKey: key } : {}),
-      explicitRequest,
-    };
-  };
-
-  const sendFeedback = async (signal: 'positive' | 'negative' | 'correction' | 'preference') => {
-    if (!id || feedbackBusy) return;
-    setFeedbackError(null);
-    let payload: Record<string, unknown> = { signal };
-    if (signal === 'negative') {
-      const text = note.trim();
-      payload = { signal, ...(text ? { note: text } : {}) };
-    } else if (signal === 'preference') {
-      const preference = buildPreference();
-      if (!preference) return;
-      const text = note.trim();
-      payload = { signal, preference, ...(text ? { note: text } : {}) };
-    } else if (signal === 'correction') {
-      const text = note.trim();
-      if (correctionTarget === 'memory') {
-        if (!memoryId) {
-          setFeedbackError('请选择要纠正的记忆');
-          return;
-        }
-        if (!correctedContent.trim()) {
-          setFeedbackError('请填写纠正后的记忆内容');
-          return;
-        }
-        payload = {
-          signal,
-          correction: { target: 'memory', memoryId, correctedContent: correctedContent.trim() },
-          ...(text ? { note: text } : {}),
-        };
-      } else {
-        const preference = buildPreference();
-        if (!preference) return;
-        payload = {
-          signal,
-          preference,
-          correction: { target: 'preference' },
-          ...(text ? { note: text } : {}),
-        };
-      }
-    }
-    payload.clientRequestId = newClientMessageId();
-    setFeedbackBusy(true);
-    try {
-      const res = await api.post<{
-        feedback?: { status?: string; statusLabel?: string };
-        proposal?: { id: string; state?: string };
-        preview?: { before?: string | null; after?: string };
-      }>(`/messages/${id}/feedback`, payload);
-      setFeedbackDone(signal);
-      closePanel();
-      if (res.proposal) {
-        setFeedbackError(null);
-        setFeedbackDone(`${signal}:proposal`);
-      }
-      qc.invalidateQueries({ queryKey: ['proposals'] });
-      qc.invalidateQueries({ queryKey: ['growth-timeline'] });
-      qc.invalidateQueries({ queryKey: ['preferences'] });
-    } catch (err) {
-      setFeedbackError(err instanceof Error ? err.message : '反馈提交失败');
-    } finally {
-      setFeedbackBusy(false);
-    }
-  };
-
-  const submitContactControl = async (kind: 'pause_all' | 'reduce_topic') => {
-    if (!id || contactBusy) return;
-    setContactError(null);
-    setContactDone(null);
-    setContactBusy(kind);
-    try {
-      const body: Record<string, unknown> = {
-        kind,
-        sourceMessageId: id,
-        clientRequestId: newClientMessageId(),
-      };
-      if (kind === 'reduce_topic') {
-        if (!proactiveContext?.topicKey) {
-          setContactError('这条主动消息缺少可识别的话题类别');
-          return;
-        }
-        body.topicKey = proactiveContext.topicKey;
-      }
-      await api.post('/contact-controls', body);
-      setContactDone(
-        kind === 'pause_all'
-          ? '已暂停主动提醒，可在「成长 → 主动表达与联系节奏」恢复'
-          : `已减少「${proactiveContext?.topicLabel ?? '此类'}」提醒，可在「成长 → 主动表达与联系节奏」恢复`,
-      );
-      qc.invalidateQueries({ queryKey: ['growth-timeline'] });
-      qc.invalidateQueries({ queryKey: ['contact-controls'] });
-    } catch (err) {
-      setContactError(err instanceof Error ? err.message : '联系控制提交失败');
-    } finally {
-      setContactBusy(null);
-    }
-  };
-
-  const speak = async () => {
-    if (!id || ttsBusy) return;
-    setTtsBusy(true);
-    setTtsError(null);
-    try {
-      const proposed = await api.post<{
-        request: { id: string; state: string; argsHash?: string; version?: number };
-        policy: { decision: string };
-      }>(
-        '/actions/proposals',
-        {
-          toolName: 'voice.speak',
-          arguments: { text: content.slice(0, 5000), messageId: id },
-          rationale: '用户明确点击消息气泡的朗读按钮',
-        },
-      );
-      if (proposed.request.state === 'denied') {
-        setTtsError('策略拒绝了朗读请求');
-        return;
-      }
-      let actionId = proposed.request.id;
-      if (proposed.request.state === 'proposed') {
-        const confirmed = await api.post<{ request: { id: string; state: string }; argsHash: string; expectedVersion: number }>(
-          `/actions/${actionId}/confirm`,
-          { argsHash: proposed.request.argsHash ?? '', expectedVersion: proposed.request.version ?? 1 },
-        );
-        if (confirmed?.request?.id) actionId = confirmed.request.id;
-      }
-      const executed = await api.post<{
-        result?: { status?: string; outputSummary?: { summary?: { mediaId?: string }; mediaId?: string }; errorCode?: string };
-      }>(`/actions/${actionId}/execute`, {}, { 'Idempotency-Key': `tts-${id}-${Date.now()}` });
-      const mediaId =
-        executed.result?.outputSummary?.summary?.mediaId ?? executed.result?.outputSummary?.mediaId ?? null;
-      if (executed.result?.status === 'succeeded' && mediaId) {
-        setAudioUrl(`/api/media/${mediaId}`);
-      } else {
-        setTtsError(executed.result?.errorCode ? `语音生成失败（${executed.result.errorCode}）` : '语音生成失败，请检查语音能力连接');
-      }
-    } catch (err) {
-      setTtsError(err instanceof Error ? err.message : '朗读失败');
-    } finally {
-      setTtsBusy(false);
-    }
-  };
-
-  const preferenceFields = (
-    <div className="mt-1.5 space-y-1.5 rounded-lg border border-slate-200 bg-white p-2 text-xs">
-      <textarea
-        aria-label="偏好内容"
-        className="min-h-[52px] w-full rounded border border-slate-300 px-2 py-1 text-slate-800"
-        placeholder="例如：回答尽量简洁，先给结论"
-        maxLength={600}
-        value={prefStatement}
-        onChange={(e) => setPrefStatement(e.target.value)}
-      />
-      <div className="flex flex-wrap gap-1.5">
-        <select
-          aria-label="偏好类别"
-          className="rounded border border-slate-300 px-1.5 py-1"
-          value={prefCategory}
-          onChange={(e) => setPrefCategory(e.target.value)}
-        >
-          <option value="tone">语气</option>
-          <option value="format">格式</option>
-          <option value="timing">时机</option>
-          <option value="topic">话题</option>
-          <option value="boundary">边界</option>
-          <option value="interaction">互动</option>
-          <option value="other">其他</option>
-        </select>
-        <select
-          aria-label="适用范围"
-          className="rounded border border-slate-300 px-1.5 py-1"
-          value={scopeKind}
-          onChange={(e) => setScopeKind(e.target.value as 'global' | 'conversation' | 'occasion')}
-        >
-          <option value="global">全局</option>
-          <option value="conversation">当前会话</option>
-          <option value="occasion">特定场合</option>
-        </select>
-        {scopeKind === 'occasion' && (
-          <input
-            aria-label="场合关键词"
-            className="w-28 rounded border border-slate-300 px-1.5 py-1"
-            placeholder="场合关键词"
-            maxLength={100}
-            value={scopeKey}
-            onChange={(e) => setScopeKey(e.target.value)}
-          />
-        )}
-      </div>
-      <label className="flex items-center gap-1.5 text-slate-700">
-        <input
-          type="checkbox"
-          checked={explicitRequest}
-          onChange={(e) => setExplicitRequest(e.target.checked)}
-        />
-        这是我的明确要求（优先于推断偏好，且不能被普通反馈覆盖）
-      </label>
-    </div>
-  );
-
-  return (
-    <div className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
-      <div
-        className={`max-w-[80%] whitespace-pre-wrap break-words rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
-          isUser
-            ? 'rounded-br-sm bg-indigo-600 text-white'
-            : 'rounded-bl-sm bg-slate-100 text-slate-800'
-        }`}
-      >
-        {proactive && (
-          <div className="mb-1">
-            <Badge tone="violet">主动关心</Badge>
-          </div>
-        )}
-        {hasObservation && (
-          <div className="mb-1">
-            <Badge tone="amber">含模型推断观察（非事实）</Badge>
-          </div>
-        )}
-        {attachments && attachments.length > 0 && (
-          <div className="mb-2 space-y-1.5">
-            {attachments.map((a) => (
-              <div key={a.mediaId}>
-                <MessageAttachmentView attachment={a} />
-              </div>
-            ))}
-          </div>
-        )}
-        {content}
-        {streaming && <span className="ml-0.5 inline-block animate-pulse">▍</span>}
-        {!isUser && role === 'assistant' && citationInvalidated && !streaming && (
-          <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800">
-            参考来源已失效，原引用不再展示，请重新核验相关内容。
-          </div>
-        )}
-        {proactive && !isUser && !streaming && (
-          <div className="mt-2 rounded-lg border border-violet-200 bg-white/70 px-2.5 py-1.5 text-xs text-slate-700">
-            <details>
-              <summary className="cursor-pointer font-medium text-violet-700">为什么现在</summary>
-              <div className="mt-1 space-y-0.5">
-                <div>{proactiveContext?.whyNow ?? '基于当前关系与节奏的主动关心。'}</div>
-                {proactiveContext && (
-                  <div className="text-slate-500">
-                    来源：{proactiveContext.source.label} · 类别：{proactiveContext.topicLabel}
-                  </div>
-                )}
-              </div>
-            </details>
-            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                disabled={contactBusy !== null}
-                onClick={() => void submitContactControl('pause_all')}
-                className="rounded border border-violet-300 px-1.5 py-0.5 text-violet-700 hover:bg-violet-50 disabled:opacity-50"
-              >
-                {contactBusy === 'pause_all' ? '暂停中…' : '暂停主动提醒'}
-              </button>
-              {proactiveContext?.topicKey && (
-                <button
-                  type="button"
-                  disabled={contactBusy !== null}
-                  onClick={() => void submitContactControl('reduce_topic')}
-                  className="rounded border border-violet-300 px-1.5 py-0.5 text-violet-700 hover:bg-violet-50 disabled:opacity-50"
-                >
-                  {contactBusy === 'reduce_topic' ? '提交中…' : '减少这类提醒'}
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={feedbackBusy || contactBusy !== null}
-                onClick={() => {
-                  setCorrectionTarget('memory');
-                  setPanel(panel === 'correction' ? null : 'correction');
-                  setFeedbackError(null);
-                }}
-                className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
-              >
-                纠正记忆
-              </button>
-            </div>
-            {contactDone && <div className="mt-1 text-emerald-700">{contactDone}</div>}
-            {contactError && <div className="mt-1 text-rose-600">{contactError}</div>}
-          </div>
-        )}
-        {!isUser && role === 'assistant' && !citationInvalidated && citations && citations.length > 0 && !streaming && (
-          <details className="mt-2 rounded-lg border border-slate-200 bg-white/70 px-2.5 py-1.5 text-xs text-slate-700">
-            <summary className="cursor-pointer font-medium text-slate-700">参考来源（{citations.length}）</summary>
-            <ol className="mt-1.5 space-y-1.5">
-              {citations.map((c) => {
-                const safeUrl =
-                  c.sourceUrl && /^https?:\/\//i.test(c.sourceUrl) ? c.sourceUrl : null;
-                return (
-                  <li key={`${c.citationIndex}-${c.evidenceId}`} className="leading-snug">
-                    <span className="mr-1 text-slate-500">[{c.citationIndex}]</span>
-                    <Badge tone={c.role === 'support' ? 'green' : 'red'}>
-                      {c.role === 'support' ? '支持' : '反驳'}
-                    </Badge>{' '}
-                    <Badge tone={c.knowledgeStatus === 'conflicted' ? 'amber' : 'blue'}>{c.knowledgeStatus}</Badge>{' '}
-                    {safeUrl ? (
-                      <a href={safeUrl} target="_blank" rel="noreferrer noopener" className="text-indigo-600 underline">
-                        {c.sourceTitle || c.sourceType || '来源'}
-                      </a>
-                    ) : (
-                      <span className="font-medium">{c.sourceTitle || c.sourceType || '来源'}</span>
-                    )}
-                    {c.locator && <span className="ml-1 text-slate-500">（{c.locator}）</span>}
-                    <div className="mt-0.5 text-slate-600">{c.statement}</div>
-                  </li>
-                );
-              })}
-            </ol>
-          </details>
-        )}
-        {!isUser && role === 'assistant' && id && !streaming && content.trim() && (
-          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
-            <button
-              type="button"
-              onClick={() => void speak()}
-              disabled={ttsBusy}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
-            >
-              {ttsBusy ? '生成语音…' : '🔊 朗读'}
-            </button>
-            <button
-              type="button"
-              disabled={feedbackBusy}
-              onClick={() => void sendFeedback('positive')}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
-              title="这条回复有帮助"
-            >
-              👍
-            </button>
-            <button
-              type="button"
-              disabled={feedbackBusy}
-              onClick={() => {
-                setPanel(panel === 'negative' ? null : 'negative');
-                setFeedbackError(null);
-              }}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
-              title="这条回复不满意"
-            >
-              👎
-            </button>
-            <button
-              type="button"
-              disabled={feedbackBusy}
-              onClick={() => {
-                setPanel(panel === 'correction' ? null : 'correction');
-                setFeedbackError(null);
-              }}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
-              title="纠正这条回复或已有记忆/偏好"
-            >
-              ✏️ 纠正
-            </button>
-            <button
-              type="button"
-              disabled={feedbackBusy}
-              onClick={() => {
-                setPanel(panel === 'preference' ? null : 'preference');
-                setFeedbackError(null);
-              }}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
-              title="表达一条偏好"
-            >
-              ⚙ 偏好
-            </button>
-            {feedbackDone && (
-              <span className="text-emerald-700">
-                {feedbackDone.endsWith(':proposal')
-                  ? '已生成待确认提案，请前往提案审批确认后生效'
-                  : feedbackDone === 'positive'
-                    ? '反馈已记录'
-                    : '反馈已提交'}
-              </span>
-            )}
-            {feedbackError && <span className="text-rose-600">{feedbackError}</span>}
-            {ttsError && <span className="text-rose-600">{ttsError}</span>}
-            {audioUrl && <audio controls autoPlay src={audioUrl} className="h-8 max-w-[220px]" />}
-            {panel && (
-              <div className="w-full basis-full text-xs text-slate-700">
-                {panel === 'negative' && (
-                  <div className="mt-1 rounded-lg border border-slate-200 bg-white p-2">
-                    <textarea
-                      aria-label="负反馈说明"
-                      className="min-h-[48px] w-full rounded border border-slate-300 px-2 py-1"
-                      placeholder="可选：说明哪里不满意（最多 300 字；普通赞/踩不会自动变成事实）"
-                      maxLength={300}
-                      value={note}
-                      onChange={(e) => setNote(e.target.value)}
-                    />
-                    <div className="mt-1.5 flex gap-2">
-                      <Button loading={feedbackBusy} onClick={() => void sendFeedback('negative')}>
-                        提交反馈
-                      </Button>
-                      <Button variant="secondary" onClick={closePanel}>
-                        取消
-                      </Button>
-                    </div>
-                  </div>
-                )}
-                {panel === 'preference' && (
-                  <div>
-                    {preferenceFields}
-                    <textarea
-                      aria-label="偏好补充说明"
-                      className="mt-1.5 min-h-[40px] w-full rounded border border-slate-300 px-2 py-1"
-                      placeholder="补充说明（可选，不会覆盖上方偏好内容）"
-                      maxLength={300}
-                      value={note}
-                      onChange={(e) => setNote(e.target.value)}
-                    />
-                    <div className="mt-1.5 flex gap-2">
-                      <Button loading={feedbackBusy} onClick={() => void sendFeedback('preference')}>
-                        提交偏好（待确认）
-                      </Button>
-                      <Button variant="secondary" onClick={closePanel}>
-                        取消
-                      </Button>
-                    </div>
-                  </div>
-                )}
-                {panel === 'correction' && (
-                  <div>
-                    <div className="mt-1 flex flex-wrap gap-1.5">
-                      <select
-                        aria-label="纠正目标"
-                        className="rounded border border-slate-300 px-1.5 py-1"
-                        value={correctionTarget}
-                        onChange={(e) => setCorrectionTarget(e.target.value as 'memory' | 'preference')}
-                      >
-                        <option value="memory">纠正已有记忆</option>
-                        <option value="preference">纠正/更新已有偏好</option>
-                      </select>
-                    </div>
-                    {correctionTarget === 'memory' ? (
-                      <div className="mt-1.5 space-y-1.5 rounded-lg border border-slate-200 bg-white p-2">
-                        <select
-                          aria-label="选择记忆"
-                          className="w-full rounded border border-slate-300 px-1.5 py-1"
-                          value={memoryId}
-                          onChange={(e) => {
-                            setMemoryId(e.target.value);
-                            const chosen = memoriesQuery.data?.items?.find((m) => m.id === e.target.value);
-                            if (chosen) setCorrectedContent(chosen.content);
-                          }}
-                        >
-                          <option value="">{memoriesQuery.isLoading ? '加载记忆中…' : '选择要纠正的记忆'}</option>
-                          {memoriesQuery.data?.items?.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.content.slice(0, 60)}
-                            </option>
-                          ))}
-                        </select>
-                        <textarea
-                          aria-label="纠正后的记忆内容"
-                          className="min-h-[52px] w-full rounded border border-slate-300 px-2 py-1"
-                          placeholder="填写纠正后的记忆内容（最多 4000 字）"
-                          maxLength={4000}
-                          value={correctedContent}
-                          onChange={(e) => setCorrectedContent(e.target.value)}
-                        />
-                        <textarea
-                          aria-label="纠正说明"
-                          className="min-h-[36px] w-full rounded border border-slate-300 px-2 py-1"
-                          placeholder="补充说明（可选）"
-                          maxLength={300}
-                          value={note}
-                          onChange={(e) => setNote(e.target.value)}
-                        />
-                      </div>
-                    ) : (
-                      <>
-                        {preferenceFields}
-                        <textarea
-                          aria-label="偏好纠正说明"
-                          className="mt-1.5 min-h-[36px] w-full rounded border border-slate-300 px-2 py-1"
-                          placeholder="补充说明（可选）"
-                          maxLength={300}
-                          value={note}
-                          onChange={(e) => setNote(e.target.value)}
-                        />
-                      </>
-                    )}
-                    <div className="mt-1.5 flex gap-2">
-                      <Button loading={feedbackBusy} onClick={() => void sendFeedback('correction')}>
-                        提交纠正（待确认）
-                      </Button>
-                      <Button variant="secondary" onClick={closePanel}>
-                        取消
-                      </Button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
+        {uploading && <div className="mt-1.5 text-xs text-slate-500" role="status">附件上传中，完成后会加入当前伙伴的待发送附件…</div>}
       </div>
     </div>
   );

@@ -3,6 +3,7 @@ import {
   createMediaSessionSchema,
   mediaSessionActionSchema,
   mediaSessionTtsRequestSchema,
+  submitMediaSessionTurnSchema,
   uploadChunkQuerySchema,
 } from '@pilgrim/contracts';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
@@ -78,8 +79,17 @@ export default async function mediaSessionRoutes(app: FastifyInstance): Promise<
     const auth = req.auth!;
     if (!auth.agentId) throw new AppError('PARTNER_REQUIRED', '请先创建并选择一个伙伴');
     const { id } = req.params as { id: string };
+    const body = parse(submitMediaSessionTurnSchema, req.body ?? {});
+    const headerKey = req.headers['idempotency-key'];
+    const requestId = body.requestId ?? (typeof headerKey === 'string' && headerKey.trim() ? headerKey.trim() : null);
+    if (requestId && (requestId.length < 8 || requestId.length > 128)) {
+      throw AppError.validation('requestId 长度需为 8–128');
+    }
     return submitMediaSessionTurn(auth.tenantId, auth.agentId, auth.userId, id, {
       correlationId: req.correlationId ?? null,
+      requestId,
+      retryTurnId: body.retryTurnId ?? null,
+      throughSeq: body.throughSeq ?? null,
     });
   });
 

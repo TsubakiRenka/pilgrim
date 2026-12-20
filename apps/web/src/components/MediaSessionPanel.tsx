@@ -45,6 +45,7 @@ interface DetailDto {
   turns: TurnDto[];
   transcripts: { chunkId: string; observationId: string | null }[];
   ttsRequests?: TtsRequestDto[];
+  availableSeq?: number;
 }
 
 interface VoiceStateMeta {
@@ -96,6 +97,24 @@ const STATE_LABEL: Record<string, string> = {
 };
 
 const TIMER_VISIBLE_STATES = ['active', 'paused', 'disconnected'];
+const TERMINAL_STATES = ['ended', 'revoked', 'expired'];
+const POLL_INTERVAL_MS = 1500;
+/** P0-2：失联宽限期可配，且永不超过会话 expiresAt 剩余授权。 */
+const POLL_GRACE_MS = (() => {
+  const raw = Number((import.meta as unknown as { env?: Record<string, string> }).env?.VITE_SESSION_POLL_GRACE_MS ?? 5000);
+  return Number.isFinite(raw) && raw >= 0 ? raw : 5000;
+})();
+const POLL_GRACE_FAILURES = 3;
+
+type ControlAction = 'pause' | 'resume' | 'end' | 'revoke' | 'disconnect' | 'reconnect' | 'interrupt';
+
+interface PendingTurnRequest {
+  sessionId: string;
+  epoch: number;
+  requestId: string;
+  throughSeq?: number;
+  retryTurnId?: string;
+}
 
 function formatElapsed(startedAt: string, nowMs: number): string {
   const startedMs = Date.parse(startedAt);
@@ -110,12 +129,25 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
   const [detail, setDetail] = useState<DetailDto | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [lastReply, setLastReply] = useState<ReplyState | null>(null);
-  const [busy, setBusy] = useState(false);
+  // P0-1：生成/控制分离——生成中的轮次不再锁死暂停/结束/撤权/打断。
+  const [sendingTurn, setSendingTurn] = useState(false);
+  const [acting, setActing] = useState<ControlAction | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [clockNow, setClockNow] = useState(() => Date.now());
+  const [revokePending, setRevokePending] = useState(false);
+  const [retryTurnId, setRetryTurnId] = useState<string | null>(null);
 
   const sessionRef = useRef<SessionDto | null>(null);
   const stateRef = useRef<string | null>(null);
+  const epochRef = useRef(0);
+  const turnTokenRef = useRef(0);
+  const captureTokenRef = useRef(0);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const pollFailuresRef = useRef(0);
+  const graceDeadlineRef = useRef<number | null>(null);
+  const pollingRef = useRef(false);
+  const pendingTurnRef = useRef<PendingTurnRequest | null>(null);
+  const actInFlightRef = useRef(false);
   const seqRef = useRef(0);
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -182,10 +214,16 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
   const updateSession = (s: SessionDto | null) => {
     sessionRef.current = s;
     stateRef.current = s?.state ?? null;
+    if (s) epochRef.current = s.epoch;
     setSession(s);
   };
 
+  /** 统一幂等清理：轨道、定时器、音频节点、待上传、晚到 getMedia 回调、播放与授权预览缓存。 */
   const stopMedia = () => {
+    captureTokenRef.current += 1;
+    uploadAbortRef.current?.abort();
+    uploadAbortRef.current = null;
+    uploadingRef.current = false;
     if (frameTimerRef.current !== null) window.clearInterval(frameTimerRef.current);
     if (flushTimerRef.current !== null) window.clearInterval(flushTimerRef.current);
     frameTimerRef.current = null;
@@ -202,20 +240,46 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
     const ctx = audioCtxRef.current;
     audioCtxRef.current = null;
     if (ctx) void ctx.close().catch(() => undefined);
-    if (videoRef.current) videoRef.current.srcObject = null;
+    if (videoRef.current) {
+      videoRef.current.pause?.();
+      videoRef.current.srcObject = null;
+    }
     setCapturing(false);
   };
 
-  const disconnectNow = () => {
-    const s = sessionRef.current;
-    if (!s || stateRef.current !== 'active') {
-      stopVoice('discarded', 'session_disconnected');
-      stopMedia();
-      return;
+  const localStopAll = (reason: string) => {
+    turnTokenRef.current += 1;
+    stopVoice('discarded', reason);
+    stopMedia();
+  };
+
+  /** 失联宽限期：轮询连续失败达阈值或宽限期到期立即本地停采/停播；上限不超过 expiresAt。 */
+  const recordPollFailure = (s: SessionDto) => {
+    pollFailuresRef.current += 1;
+    const now = Date.now();
+    const expiresMs = Date.parse(s.expiresAt);
+    const remaining = Number.isFinite(expiresMs) ? Math.max(0, expiresMs - now) : POLL_GRACE_MS;
+    const cap = Math.min(POLL_GRACE_MS, remaining);
+    if (graceDeadlineRef.current === null) graceDeadlineRef.current = now + cap;
+    const deadline = graceDeadlineRef.current;
+    const failures = pollFailuresRef.current;
+    if (failures === 1) {
+      setNote('会话连接不稳定：正在核对远端状态，恢复前不会停止本地采集。');
     }
-    stateRef.current = 'disconnected';
+    if ((failures >= POLL_GRACE_FAILURES && now >= deadline - Math.max(0, cap - 150 * POLL_GRACE_FAILURES)) || now >= deadline) {
+      localStopAll('poll_grace_exhausted');
+      stateRef.current = 'disconnected';
+      setNote('连接中断超过宽限期，已在本地停止采集、朗读与上传；恢复连接后请核对会话状态。');
+    }
+  };
+
+  const disconnectNow = () => {
+    turnTokenRef.current += 1;
+    const s = sessionRef.current;
     stopVoice('discarded', 'session_disconnected');
     stopMedia();
+    if (!s || !['active', 'paused'].includes(stateRef.current ?? '')) return;
+    stateRef.current = 'disconnected';
     void api.post(`/media/sessions/${s.id}/actions`, { action: 'disconnect' }).catch(() => undefined);
   };
 
@@ -226,19 +290,65 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
+      // 卸载：清理 interval、播放、轨道、上传与授权预览缓存（不等待下一次轮询）。
+      turnTokenRef.current += 1;
+      captureTokenRef.current += 1;
+      stopMedia();
+      stopVoice('discarded', 'component_unmounted');
       disconnectNow();
     };
   }, []);
 
+  // P0-2：按 expiresAt 设置本地截止计时，到期立即停止，不等下一次轮询；暂停/断开期间同样生效。
+  useEffect(() => {
+    if (!session || TERMINAL_STATES.includes(session.state)) return;
+    const expiresMs = Date.parse(session.expiresAt);
+    if (!Number.isFinite(expiresMs)) return;
+    const delay = Math.max(0, expiresMs - Date.now());
+    const timer = window.setTimeout(() => {
+      const cur = sessionRef.current;
+      if (cur && cur.id === session.id) {
+        stopVoice('discarded', 'session_expired');
+        stopMedia();
+        stateRef.current = 'expired';
+        setSession((prev) => (prev && prev.id === cur.id ? { ...prev, state: 'expired' } : prev));
+        setNote('会话授权已到期，已在本地停止采集与朗读。');
+        void refresh(cur.id);
+      }
+    }, Math.min(delay, 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [session?.id, session?.expiresAt, session?.state]);
+
   const refresh = async (id: string) => {
+    if (pollingRef.current) return;
+    pollingRef.current = true;
     try {
       const d = await api.get<DetailDto>(`/media/sessions/${id}`);
+      const cur = sessionRef.current;
+      if (!cur || cur.id !== id) return;
+      pollFailuresRef.current = 0;
+      graceDeadlineRef.current = null;
       setDetail(d);
       if (d.session) {
         const prev = sessionRef.current;
         const epochChanged = !!prev && prev.id === d.session.id && prev.epoch !== d.session.epoch;
         updateSession(d.session);
-        if (['ended', 'revoked', 'expired'].includes(d.session.state)) stopMedia();
+        // 远端 paused/disconnected/终态或旧代次：立即停止本地采集、播放、上传。
+        if (d.session.state !== 'active') {
+          stopMedia();
+          const activeVoice = ['generating', 'ready', 'playing'].includes(lastReplyRef.current?.ttsStatus ?? '');
+          if (activeVoice) stopVoice('discarded', `session_${d.session.state}`);
+        }
+        if (epochChanged) {
+          turnTokenRef.current += 1;
+          stopMedia();
+          stopVoice('discarded', 'epoch_changed');
+          pendingTurnRef.current = null;
+        }
+        if (d.session.state === 'revoked') {
+          setRevokePending(false);
+          pendingRevokeRef.current = false;
+        }
         const reply = lastReplyRef.current;
         if (reply && reply.sessionId === d.session.id) {
           const latestTurn = d.turns.length > 0 ? d.turns[d.turns.length - 1]!.id : null;
@@ -258,14 +368,23 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
         }
       }
     } catch {
-      /* 轮询失败不打断当前操作 */
+      const cur = sessionRef.current;
+      if (cur && cur.id === id) recordPollFailure(cur);
+    } finally {
+      pollingRef.current = false;
     }
   };
+
+  const pendingRevokeRef = useRef(false);
 
   useEffect(() => {
     if (!session) return;
     const id = session.id;
-    const t = window.setInterval(() => void refresh(id), 1500);
+    const t = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      if (!['active', 'paused', 'disconnected'].includes(stateRef.current ?? '')) return;
+      void refresh(id);
+    }, POLL_INTERVAL_MS);
     return () => window.clearInterval(t);
   }, [session?.id]);
 
@@ -340,8 +459,12 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
 
   const uploadChunk = async (blob: Blob, name: string, kind: 'audio' | 'frame') => {
     const s = sessionRef.current;
+    const token = captureTokenRef.current;
     if (!s || stateRef.current !== 'active' || uploadingRef.current) return;
+    if (epochRef.current !== s.epoch) return;
     uploadingRef.current = true;
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
     try {
       const seq = seqRef.current;
       seqRef.current += 1;
@@ -350,20 +473,24 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
       await uploadFormData(
         `/media/sessions/${s.id}/chunks?epoch=${s.epoch}&seq=${seq}&kind=${kind}`,
         form,
+        { signal: controller.signal },
       );
     } catch (err) {
+      if (controller.signal.aborted || token !== captureTokenRef.current) return;
       const code = err instanceof ApiError ? err.code : '';
       if (code === 'MEDIA_SESSION_OLD_EPOCH' || code === 'MEDIA_SESSION_TERMINAL') {
-        setNote('当前 epoch 已失效，分片被拒绝；请重新开始会话。');
+        setNote('当前会话已失效，分片被拒绝；请在本地停止后重新开始会话。');
+        localStopAll('server_rejected_chunk');
       } else {
         setNote(err instanceof Error ? err.message : '分片上传失败');
       }
     } finally {
-      uploadingRef.current = false;
+      if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
+      if (token === captureTokenRef.current) uploadingRef.current = false;
     }
   };
 
-  const beginAudioPipeline = (stream: MediaStream, s: SessionDto) => {
+  const beginAudioPipeline = (stream: MediaStream, s: SessionDto, token: number) => {
     const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const ctx = new Ctx();
     audioCtxRef.current = ctx;
@@ -372,15 +499,27 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
     const source = ctx.createMediaStreamSource(stream);
     const processor = ctx.createScriptProcessor(4096, 1, 1);
     processor.onaudioprocess = (ev) => {
-      if (stateRef.current !== 'active') return;
-      pendingPcmRef.current.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+      if (token !== captureTokenRef.current || stateRef.current !== 'active') return;
+      if (epochRef.current !== s.epoch) return;
+      // 采集侧静音过滤：连续低于阈值的帧丢弃；保留低声/短句（不把整段低音量静音化）。
+      const frame = ev.inputBuffer.getChannelData(0);
+      let sumSq = 0;
+      let peak = 0;
+      for (let i = 0; i < frame.length; i += 1) {
+        const v = frame[i]!;
+        sumSq += v * v;
+        if (Math.abs(v) > peak) peak = Math.abs(v);
+      }
+      const rms = Math.sqrt(sumSq / Math.max(1, frame.length));
+      if (rms < 0.0015 && peak < 0.01) return;
+      pendingPcmRef.current.push(new Float32Array(frame));
     };
     source.connect(processor);
     processor.connect(ctx.destination);
     processorRef.current = processor;
     seqRef.current = 0;
     flushTimerRef.current = window.setInterval(() => {
-      if (stateRef.current !== 'active' || uploadingRef.current) return;
+      if (token !== captureTokenRef.current || stateRef.current !== 'active' || uploadingRef.current) return;
       const chunks = pendingPcmRef.current;
       if (chunks.length === 0) return;
       pendingPcmRef.current = [];
@@ -391,15 +530,38 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
   };
 
   const startAudioCapture = async (s: SessionDto) => {
+    const token = captureTokenRef.current + 1;
+    captureTokenRef.current = token;
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    // 晚到的 getUserMedia 回调：会话已停/切换/代次变化时立即停止轨道，不建立管道。
+    if (
+      token !== captureTokenRef.current ||
+      stateRef.current !== 'active' ||
+      sessionRef.current?.id !== s.id ||
+      epochRef.current !== s.epoch
+    ) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
     streamRef.current = stream;
-    beginAudioPipeline(stream, s);
+    beginAudioPipeline(stream, s, token);
     setCapturing(true);
-    setNote(`语音会话已开始（epoch ${s.epoch}），每 ~3.5 秒上传一个 WAV 分片。`);
+    setNote(`语音会话进行中（本场授权至 ${new Date(s.expiresAt).toLocaleTimeString()}）。每段录音请点击“发送本段并生成回复”。`);
   };
 
   const startVideoCapture = async (s: SessionDto) => {
+    const token = captureTokenRef.current + 1;
+    captureTokenRef.current = token;
     const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+    if (
+      token !== captureTokenRef.current ||
+      stateRef.current !== 'active' ||
+      sessionRef.current?.id !== s.id ||
+      epochRef.current !== s.epoch
+    ) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
     streamRef.current = stream;
     try {
       if (stream.getAudioTracks().length === 0) throw new Error('视频会话需要麦克风音频轨道');
@@ -407,22 +569,41 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play().catch(() => undefined);
       }
-      beginAudioPipeline(stream, s);
+      if (token !== captureTokenRef.current || stateRef.current !== 'active') {
+        stopMedia();
+        return;
+      }
+      beginAudioPipeline(stream, s, token);
       setCapturing(true);
       let tick = 0;
+      let lastFrameSig = '';
       frameTimerRef.current = window.setInterval(() => {
-        if (stateRef.current !== 'active' || uploadingRef.current || !videoRef.current) return;
-        tick += 1;
+        if (token !== captureTokenRef.current || stateRef.current !== 'active' || uploadingRef.current || !videoRef.current) return;
         const v = videoRef.current;
+        // 近似帧去重：低分辨率采样签名相同的帧跳过上传（保留画面突变）。
+        const sigCanvas = document.createElement('canvas');
+        sigCanvas.width = 16;
+        sigCanvas.height = 16;
+        const sctx = sigCanvas.getContext('2d');
+        if (!sctx) return;
+        sctx.drawImage(v, 0, 0, 16, 16);
+        const sigData = sctx.getImageData(0, 0, 16, 16).data;
+        let sig = '';
+        for (let i = 0; i < sigData.length; i += 32) sig += String(sigData[i]! >> 4);
+        if (sig === lastFrameSig) return;
+        lastFrameSig = sig;
+        tick += 1;
         const canvas = document.createElement('canvas');
         canvas.width = v.videoWidth || 640;
         canvas.height = v.videoHeight || 360;
         canvas.getContext('2d')?.drawImage(v, 0, 0, canvas.width, canvas.height);
         canvas.toBlob((blob) => {
-          if (blob) void uploadChunk(blob, `frame-${tick}.jpg`, 'frame');
+          if (!blob) return;
+          if (token !== captureTokenRef.current || stateRef.current !== 'active') return;
+          void uploadChunk(blob, `frame-${tick}.jpg`, 'frame');
         }, 'image/jpeg', 0.82);
       }, 2200);
-      setNote(`视频会话已开始（epoch ${s.epoch}）：每 ~2.2 秒上传一帧画面、每 ~3.5 秒上传 WAV 音频分片，均标注为模型推断。`);
+      setNote(`视频会话进行中（本场授权至 ${new Date(s.expiresAt).toLocaleTimeString()}）：画面与语音仅作模型推断，不会写成用户事实。`);
     } catch (err) {
       stopMedia();
       throw err;
@@ -435,13 +616,21 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
   };
 
   const startSession = async (mode: 'audio' | 'video') => {
-    if (!conversationId || busy) return;
-    setBusy(true);
+    if (!conversationId || acting || sendingTurn) return;
+    setActing(null);
+    setSendingTurn(true);
     setNote(null);
+    pendingTurnRef.current = null;
+    pendingRevokeRef.current = false;
+    setRevokePending(false);
+    turnTokenRef.current += 1;
     stopVoice('discarded', 'new_session');
+    stopMedia();
     updateLastReply(null);
     setDetail(null);
     seqRef.current = 0;
+    pollFailuresRef.current = 0;
+    graceDeadlineRef.current = null;
     try {
       const res = await api.post<{ session: SessionDto }>('/media/sessions', { mode, conversationId });
       updateSession(res.session);
@@ -462,21 +651,38 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
         await refresh(sid);
       }
     } finally {
-      setBusy(false);
+      setSendingTurn(false);
     }
   };
 
-  const act = async (action: 'pause' | 'resume' | 'end' | 'revoke' | 'disconnect' | 'reconnect' | 'interrupt') => {
+  const act = async (action: ControlAction) => {
     const s = sessionRef.current;
-    if (!s || busy) return;
-    setBusy(true);
-    if (action === 'pause' || action === 'disconnect' || action === 'end' || action === 'revoke') {
-      stopVoice('discarded', action === 'pause' ? 'session_paused' : action === 'revoke' ? 'session_revoked' : action === 'end' ? 'session_ended' : 'session_disconnected');
-      stopMedia();
-    } else if (action === 'interrupt') {
-      stopVoice('stopped', 'interrupted');
-    } else {
+    if (!s || actInFlightRef.current) return;
+    actInFlightRef.current = true;
+    setActing(action);
+    const isStopControl = action === 'pause' || action === 'disconnect' || action === 'end' || action === 'revoke' || action === 'interrupt';
+    if (isStopControl) {
+      // P0-1：本地立即停止展示/朗读/轨道/上传/播放；不等待生成请求返回。
+      turnTokenRef.current += 1;
+      setSendingTurn(false);
+      if (action === 'interrupt') {
+        stopVoice('stopped', 'interrupted');
+      } else {
+        pendingTurnRef.current = null;
+        stopVoice('discarded', action === 'pause' ? 'session_paused' : action === 'revoke' ? 'session_revoked' : action === 'end' ? 'session_ended' : 'session_disconnected');
+        stopMedia();
+      }
+      if (action === 'revoke') {
+        pendingRevokeRef.current = true;
+        setRevokePending(true);
+      }
+      if (action === 'end' || action === 'pause' || action === 'disconnect') {
+        setSession((prev) => (prev && prev.id === s.id && action === 'pause' ? { ...prev, state: 'paused' } : prev));
+        if (action === 'pause') stateRef.current = 'paused';
+      }
+    } else if (action === 'resume' || action === 'reconnect') {
       stopVoice('discarded', 'epoch_changed');
+      stopMedia();
     }
     try {
       const res = await api.post<{ session?: SessionDto; interruptedCount?: number; ttsDiscardedCount?: number }>(
@@ -485,11 +691,14 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
       );
       if (action === 'interrupt') {
         setNote(
-          `已打断 ${res.interruptedCount ?? 0} 个进行中的轮次，并丢弃 ${res.ttsDiscardedCount ?? 0} 条语音结果；迟到回复/语音将被丢弃。`,
+          `已打断 ${res.interruptedCount ?? 0} 个进行中的轮次，并丢弃 ${res.ttsDiscardedCount ?? 0} 条语音结果；迟到的文字回复与语音都不会写入。`,
         );
+      } else if (action === 'revoke') {
+        pendingRevokeRef.current = false;
+        setRevokePending(false);
+        setNote('已在本地停止并确认撤销媒体授权。');
       } else if (res.session) {
         updateSession(res.session);
-        if (action === 'pause' || action === 'disconnect' || action === 'end' || action === 'revoke') stopMedia();
         if (action === 'resume' || action === 'reconnect') {
           seqRef.current = 0;
           try {
@@ -502,21 +711,47 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
             return;
           }
         }
-        setNote(`会话已${STATE_LABEL[res.session.state] ?? res.session.state}（epoch ${res.session.epoch}）。`);
+        setNote(`会话已${STATE_LABEL[res.session.state] ?? res.session.state}。`);
       }
       await refresh(s.id);
     } catch (err) {
-      setNote(err instanceof Error ? err.message : '会话操作失败');
-      await refresh(s.id);
+      if (action === 'revoke') {
+        // 撤权请求断网：本地已停，但必须保留“撤权待确认”，恢复后核对回执。
+        setNote('本地已停，撤权待确认：网络恢复后请点击“核对撤权回执”。');
+      } else {
+        setNote(err instanceof Error ? err.message : '会话操作失败');
+      }
+      if (action !== 'revoke') await refresh(s.id);
     } finally {
-      setBusy(false);
+      actInFlightRef.current = false;
+      setActing(null);
+    }
+  };
+
+  const confirmRevokePending = async () => {
+    const s = sessionRef.current;
+    if (!s || actInFlightRef.current) return;
+    actInFlightRef.current = true;
+    setActing('revoke');
+    try {
+      const res = await api.post<{ session?: SessionDto }>(`/media/sessions/${s.id}/actions`, { action: 'revoke' });
+      if (res.session) updateSession(res.session);
+      pendingRevokeRef.current = false;
+      setRevokePending(false);
+      setNote('已确认服务端撤权回执，媒体同意已撤销。');
+      await refresh(s.id);
+    } catch (err) {
+      setNote(`撤权仍未确认：${err instanceof Error ? err.message : '网络异常'}。本地保持停止采集。`);
+    } finally {
+      actInFlightRef.current = false;
+      setActing(null);
     }
   };
 
   const playReplySpeech = async () => {
     const s = sessionRef.current;
     const reply = lastReplyRef.current;
-    if (!s || !reply || reply.discarded || busy) return;
+    if (!s || !reply || reply.discarded || acting) return;
     if (s.state !== 'active') {
       setNote('会话未处于进行中，无法播放语音。');
       return;
@@ -583,33 +818,79 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
     }
   };
 
-  const sendTurn = async () => {
+  const sendTurn = async (retry?: { turnId?: string; failed?: boolean }) => {
     const s = sessionRef.current;
-    if (!s || busy) return;
-    setBusy(true);
+    if (!s || sendingTurn || acting || stateRef.current !== 'active') return;
+    // P0-3：发送时冻结 throughSeq 边界；同一逻辑请求复用稳定 requestId，失败重试不重复领取新片段。
+    let pending = pendingTurnRef.current;
+    if (retry?.turnId || !pending || pending.sessionId !== s.id || pending.epoch !== s.epoch) {
+      pending = {
+        sessionId: s.id,
+        epoch: s.epoch,
+        requestId:
+          typeof crypto !== 'undefined' && 'randomUUID' in crypto
+            ? crypto.randomUUID()
+            : `turn-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`,
+        throughSeq:
+          typeof detail?.availableSeq === 'number' && detail.availableSeq >= 0
+            ? detail.availableSeq
+            : undefined,
+        ...(retry?.turnId ? { retryTurnId: retry.turnId } : {}),
+      };
+      pendingTurnRef.current = pending;
+    }
+    const request = pending;
+    const token = turnTokenRef.current + 1;
+    turnTokenRef.current = token;
+    setSendingTurn(true);
     setNote(null);
     stopVoice('discarded', 'new_turn');
-    updateLastReply(null);
+    if (!retry?.turnId) updateLastReply(null);
     try {
       const res = await api.post<{
-        turnId: string;
+        turnId?: string | null;
         epoch?: number;
         assistantMessageId?: string | null;
-        discarded: boolean;
-        state: string;
+        discarded?: boolean;
+        empty?: boolean;
+        processing?: boolean;
+        duplicate?: boolean;
+        retried?: boolean;
+        state?: string;
         reason?: string | null;
-        reply: { text: string } | null;
-      }>(`/media/sessions/${s.id}/turns`);
-      if (res.discarded) {
+        reply?: { text: string } | null;
+      }>(`/media/sessions/${s.id}/turns`, {
+        requestId: request.requestId,
+        ...(typeof request.throughSeq === 'number' ? { throughSeq: request.throughSeq } : {}),
+        ...(request.retryTurnId ? { retryTurnId: request.retryTurnId } : {}),
+      });
+      // 迟到响应：暂停/结束/撤权/切会话后返回的结果不写界面，也不影响下一轮。
+      if (
+        token !== turnTokenRef.current ||
+        sessionRef.current?.id !== s.id ||
+        stateRef.current !== 'active' ||
+        sessionRef.current?.epoch !== request.epoch
+      ) {
+        return;
+      }
+      if (res.empty || res.state === 'empty') {
+        pendingTurnRef.current = null;
+        setNote('这段没有新的语音或画面内容，未生成回复、未调用模型、未扣费。');
+      } else if (res.processing) {
+        setNote('上一轮仍在生成中，请先等待或打断后再发送。');
+      } else if (res.discarded) {
+        pendingTurnRef.current = null;
         updateLastReply({
           discarded: true,
-          text: '该轮回复因暂停/结束/撤销/epoch 变化被丢弃，未写入助手消息。',
+          text: '该轮回复因暂停/结束/撤销/会话变化被丢弃，未写入助手消息。',
           reason: res.reason ?? undefined,
           sessionId: s.id,
-          turnId: res.turnId,
+          turnId: res.turnId ?? undefined,
           epoch: res.epoch ?? s.epoch,
         });
-      } else {
+      } else if (res.turnId) {
+        pendingTurnRef.current = null;
+        setRetryTurnId(null);
         updateLastReply({
           discarded: false,
           text: res.reply?.text ?? '',
@@ -624,12 +905,28 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
       }
       await refresh(s.id);
     } catch (err) {
+      if (token !== turnTokenRef.current) return;
       const code = err instanceof ApiError ? err.code : '';
-      if (code === 'MEDIA_SESSION_PROCESSING') setNote('仍有分片在处理中，请稍后重新点击发送本段。');
-      else setNote(err instanceof Error ? err.message : '发送本段失败');
+      const failedTurnId =
+        err instanceof ApiError && err.details && typeof (err.details as { turnId?: unknown }).turnId === 'string'
+          ? String((err.details as { turnId: string }).turnId)
+          : null;
+      if (failedTurnId) setRetryTurnId(failedTurnId);
+      if (code === 'MEDIA_SESSION_PROCESSING') {
+        setNote('边界内仍有片段在处理中，请稍后点击“重试这一轮”；已冻结的请求 ID 不会重复领取片段。');
+      } else if (code === 'IDEMPOTENCY_CONFLICT') {
+        pendingTurnRef.current = null;
+        setNote('请求标识与参数不一致，请重新点击发送本段。');
+      } else if (failedTurnId) {
+        setNote('这一轮生成失败，用户发言与轮次归属已保留；点击“重试这一轮”显式重试原轮次（不会把旧片段混入下一轮）。');
+      } else {
+        setNote(
+          `发送本段失败：${err instanceof Error ? err.message : '网络或模型异常'}。可点击“重试这一轮”显式重试原请求。`,
+        );
+      }
       await refresh(s.id);
     } finally {
-      setBusy(false);
+      if (token === turnTokenRef.current) setSendingTurn(false);
     }
   };
 
@@ -658,8 +955,8 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <span className="font-semibold text-slate-800">实时语音 / 画面会话</span>
-          <span className="ml-2 text-slate-500">分片与转写/视觉结果均标注「模型推断」，不会混充用户事实。</span>
+          <span className="font-semibold text-slate-800">{session?.mode === 'video' ? '视频会话' : '语音会话'}</span>
+          <span className="ml-2 text-slate-500">分片与转写/画面描述均标注「AI 识别结果，仅供参考」，不会混充用户事实。</span>
         </div>
         {(!session || ['ended', 'revoked', 'expired'].includes(session.state)) && (
           <div className="flex gap-2">
@@ -667,7 +964,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
               type="button"
               data-testid="session-start-audio"
               className="rounded-md bg-indigo-600 px-2.5 py-1.5 font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
-              disabled={!conversationId || busy}
+              disabled={!conversationId || acting !== null || sendingTurn}
               onClick={() => void startSession('audio')}
             >
               开始语音会话
@@ -676,7 +973,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
               type="button"
               data-testid="session-start-video"
               className="rounded-md border border-indigo-300 bg-white px-2.5 py-1.5 font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
-              disabled={!conversationId || busy}
+              disabled={!conversationId || acting !== null || sendingTurn}
               onClick={() => void startSession('video')}
             >
               开始视频会话
@@ -692,7 +989,10 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
               {session.mode === 'audio' ? '语音' : '视频'} · {STATE_LABEL[session.state] ?? session.state} · epoch {session.epoch}
             </span>
             {TIMER_VISIBLE_STATES.includes(session.state) && (
-              <span data-testid="session-timer" className="tabular-nums text-slate-600">
+              <span data-testid="session-timer"
+                data-session-state={session.state}
+                className="tabular-nums text-slate-600"
+              >
                 已进行 {formatElapsed(session.startedAt, clockNow)}
               </span>
             )}
@@ -707,7 +1007,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                     type="button"
                     data-testid="session-pause"
                     className="rounded border border-slate-300 bg-white px-2 py-1"
-                    disabled={busy}
+                    disabled={acting !== null}
                     onClick={() => void act('pause')}
                   >
                     暂停
@@ -716,7 +1016,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                     type="button"
                     data-testid="session-interrupt"
                     className="rounded border border-slate-300 bg-white px-2 py-1"
-                    disabled={busy}
+                    disabled={acting !== null}
                     onClick={() => void act('interrupt')}
                   >
                     打断当前回复
@@ -725,7 +1025,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                     type="button"
                     data-testid="session-disconnect"
                     className="rounded border border-slate-300 bg-white px-2 py-1"
-                    disabled={busy}
+                    disabled={acting !== null}
                     onClick={() => void act('disconnect')}
                   >
                     模拟断线
@@ -733,12 +1033,17 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                   <button
                     type="button"
                     data-testid="session-send-turn"
-                    className="rounded bg-indigo-600 px-2 py-1 text-white"
-                    disabled={busy}
+                    className="rounded bg-indigo-600 px-2 py-1 text-white disabled:opacity-50"
+                    disabled={sendingTurn || acting !== null}
                     onClick={() => void sendTurn()}
                   >
-                    发送本段并生成回复
+                    {sendingTurn ? '生成中…' : '发送本段'}
                   </button>
+                  {sendingTurn && (
+                    <span className="self-center text-[11px] text-slate-500" aria-live="polite">
+                      可随时暂停/打断/结束/撤权
+                    </span>
+                  )}
                 </>
               )}
               {session.state === 'paused' && (
@@ -746,7 +1051,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                   type="button"
                   data-testid="session-resume"
                   className="rounded bg-indigo-600 px-2 py-1 text-white"
-                  disabled={busy}
+                  disabled={acting !== null}
                   onClick={() => void act('resume')}
                 >
                   恢复（新 epoch）
@@ -757,7 +1062,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                   type="button"
                   data-testid="session-reconnect"
                   className="rounded bg-indigo-600 px-2 py-1 text-white"
-                  disabled={busy}
+                  disabled={acting !== null}
                   onClick={() => void act('reconnect')}
                 >
                   重连（新 epoch）
@@ -769,7 +1074,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                     type="button"
                     data-testid="session-end"
                     className="rounded border border-rose-300 bg-white px-2 py-1 text-rose-700"
-                    disabled={busy}
+                    disabled={acting !== null}
                     onClick={() => void act('end')}
                   >
                     结束
@@ -778,7 +1083,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                     type="button"
                     data-testid="session-revoke"
                     className="rounded border border-rose-300 bg-white px-2 py-1 text-rose-700"
-                    disabled={busy}
+                    disabled={acting !== null}
                     onClick={() => void act('revoke')}
                   >
                     结束并撤销媒体同意
@@ -820,6 +1125,33 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
       )}
 
       {note && <div className="mt-2 rounded-lg border border-indigo-200 bg-white px-2.5 py-2 text-slate-700">{note}</div>}
+      {revokePending && (
+        <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-amber-900">
+          <span data-testid="revoke-pending">本地已停，撤权待确认（网络恢复后核对服务端回执）。</span>
+          <button
+            type="button"
+            data-testid="session-revoke-confirm"
+            disabled={acting !== null}
+            onClick={() => void confirmRevokePending()}
+            className="min-h-[36px] rounded-lg border border-amber-400 bg-white px-3 py-1 font-medium text-amber-900 disabled:opacity-50"
+          >
+            核对撤权回执
+          </button>
+        </div>
+      )}
+      {session && session.state === 'active' && !sendingTurn && (retryTurnId || (pendingTurnRef.current && note?.includes('重试'))) && (
+        <div className="mt-2">
+          <button
+            type="button"
+            data-testid="session-retry-turn"
+            disabled={acting !== null}
+            onClick={() => void sendTurn(retryTurnId ? { turnId: retryTurnId, failed: true } : undefined)}
+            className="min-h-[36px] rounded-lg border border-indigo-300 bg-white px-3 py-1 font-medium text-indigo-700 disabled:opacity-50"
+          >
+            重试这一轮
+          </button>
+        </div>
+      )}
       {lastReply && (
         <div
           data-testid="session-reply"
@@ -849,7 +1181,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                     data-testid="session-tts-play"
                     title="播放语音"
                     className="rounded border border-emerald-300 bg-white px-2 py-0.5 text-[11px] font-medium text-emerald-700 disabled:opacity-50"
-                    disabled={busy || lastReply.ttsStatus === 'generating' || !isLatestTurn}
+                    disabled={acting !== null || lastReply.ttsStatus === 'generating' || !isLatestTurn}
                     onClick={() => void playReplySpeech()}
                   >
                     {lastReply.ttsStatus === 'generating'
@@ -871,7 +1203,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                 )}
                 {lastReply.ttsStatus === 'playing' && (
                   <span data-testid="session-tts-status" className="font-medium text-indigo-700">
-                    🔊 正在说话（说话/表情状态同步）
+                    🔊 正在说话
                   </span>
                 )}
                 {lastReply.ttsStatus === 'generating' && (

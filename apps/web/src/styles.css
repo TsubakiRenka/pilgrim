@@ -4,6 +4,10 @@
 
 :root {
   color-scheme: light;
+  --pilgrim-bg: #f3f5f9;
+  --pilgrim-surface: #ffffff;
+  --pilgrim-text: #1e293b;
+  --pilgrim-accent: #3f6f8f;
 }
 
 html,
@@ -16,12 +20,32 @@ body {
   margin: 0;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
     'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
-  background: #f6f7f9;
-  color: #1f2430;
+  background: var(--pilgrim-bg);
+  color: var(--pilgrim-text);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 * {
   box-sizing: border-box;
+}
+
+/* 键盘可达：统一可见焦点环，不依赖 hover。 */
+:focus-visible {
+  outline: 2px solid var(--pilgrim-accent);
+  outline-offset: 2px;
+}
+
+/* 默认样式与减少动效：尊重系统偏好，关闭非必要动画/过渡。 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 ::-webkit-scrollbar {
@@ -29,6 +53,9 @@ body {
   height: 8px;
 }
 ::-webkit-scrollbar-thumb {
-  background: #d4d8e0;
+  background: #cbd5e1;
   border-radius: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
 }

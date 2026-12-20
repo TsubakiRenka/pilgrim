@@ -224,7 +224,7 @@ export function Audit() {
 
   return (
     <div>
-      <PageHeader title="审计日志" description="记录认证、授权、提案审批、行动执行与删除等关键操作（仅所有者可见）。" />
+      <PageHeader title="审计日志" description="记录认证、授权、等待确认、操作执行与删除等关键操作（仅所有者可见）。" />
       <div className="mb-4">
         <Input
           className="max-w-xs"
@@ -451,7 +451,7 @@ export function Ops() {
 
   return (
     <div className="space-y-5">
-      <PageHeader title="运维与用量" description="后台任务、死信队列与模型 Token 用量。" />
+      <PageHeader title="运行与用量" description="后台任务、死信队列与模型 Token 用量。" />
       <ErrorText error={error} />
       <OpsHardeningPanel />
 

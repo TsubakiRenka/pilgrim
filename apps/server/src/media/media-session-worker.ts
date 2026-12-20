@@ -360,6 +360,7 @@ export async function processMediaSessionChunk(
     if (['ended', 'revoked', 'expired'].includes(curSession.state)) reason = `session_${curSession.state}`;
     else if (curSession.state !== 'active') reason = `session_${curSession.state}`;
     else if (Number(curSession.epoch) !== Number(curChunk.epoch)) reason = 'old_epoch';
+    else if (new Date(curSession.expires_at).getTime() <= now.getTime()) reason = 'session_expired';
     else if (curChunk.status !== 'processing') reason = `chunk_${curChunk.status}`;
     if (!reason) {
       try {

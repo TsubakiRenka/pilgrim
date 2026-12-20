@@ -384,7 +384,7 @@ describe('M7.5 Phase 5 Operations / Channels / Autonomy', () => {
     const channelsPage = webSrc('pages/Channels.tsx');
     expect(channelsPage).toContain('实验性');
     expect(channelsPage).not.toContain('请先在「插件管理」安装 qq-onebot');
-    const chat = webSrc('pages/Chat.tsx');
+    const chat = webSrc('pages/ChatMessage.tsx');
     expect(chat).toContain('/messages/${id}/feedback');
     expect(chat).toContain("sendFeedback('positive')");
     expect(chat).toContain("sendFeedback('correction')");

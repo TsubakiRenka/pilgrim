@@ -13,3 +13,4 @@ export * from './channels.js';
 export * from './preferences.js';
 export * from './proactive.js';
 export * from './media.js';
+export * from './media-session-guard.js';

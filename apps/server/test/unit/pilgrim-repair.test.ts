@@ -62,7 +62,8 @@ describe('A6 记忆主题匹配不被固定前 16 条高权重挤出', () => {
     const high = Array.from({ length: 16 }, (_, i) => row(`h${i}`, `色卡编号 ${i} 的颜色样本`, 0.95));
     const target = row('target', '用户有一台蓝色背带的相机', 0.1);
     const selected = selectContextMemoryRows([], [...high, target], '蓝色背带的相机', 16);
-    expect(selected.length).toBe(16);
+    // M15.1 C1：查询有命中时仅保留置顶与直接相关项，不再用无关高权重记忆填满预算。
+    expect(selected.length).toBe(1);
     expect(selected.map((x) => x.id)).toContain('target');
     expect(selected[0]?.id).toBe('target');
   });

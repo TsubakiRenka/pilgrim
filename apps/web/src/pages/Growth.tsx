@@ -8,12 +8,117 @@ import { ProactiveSettingsCard } from './System';
 import { MediaManager } from '../components/MediaManager';
 
 const LINKS = [
-  { to: '/memories', title: '记忆卡', desc: '查看/编辑/置顶/遗忘记忆条目，理解来源与可见域。' },
-  { to: '/goals', title: '目标', desc: '目标进度、预算、动机与兴趣关联；可发起只读探索。' },
-  { to: '/interests', title: '兴趣', desc: '兴趣画像、证据与状态转换。' },
-  { to: '/proposals', title: '提案审批', desc: '反思、世界状态、兴趣、反馈带来的偏好/记忆纠正提案，都需要你确认后才生效。' },
-  { to: '/relationship', title: '关系', desc: '关系状态与边界；暂停/结束后停止非必要主动联系。' },
+  { to: '/memories', title: '共同回忆', desc: '按日期、关键词、类型与状态筛选长期记忆，反查原对话与照片。' },
+  { to: '/goals', title: '目标', desc: '目标成功条件、进度、预算与关联兴趣；可发起只读探索。' },
+  { to: '/interests', title: '兴趣', desc: '兴趣画像、证据来源与状态转换。' },
+  { to: '/proposals', title: '等待确认', desc: '反思、新认识、兴趣与反馈带来的变更，都需要你确认后才生效。' },
+  { to: '/relationship', title: '关系与偏好', desc: '关系约定与生效范围；暂停/结束后停止非必要主动联系。' },
 ];
+
+function WorldSummary() {
+  const timeline = useQuery({
+    queryKey: ['world-summary-timeline'],
+    queryFn: () => api.get<{ items: TimelineItem[] }>('/growth/timeline?limit=5'),
+  });
+  const goals = useQuery({
+    queryKey: ['world-summary-goals'],
+    queryFn: () => api.get<{ items: Record<string, any>[] }>('/goals'),
+  });
+  const interests = useQuery({
+    queryKey: ['world-summary-interests'],
+    queryFn: () => api.get<{ items: Record<string, any>[] }>('/interests'),
+  });
+  const world = useQuery({
+    queryKey: ['autonomy-world-entries'],
+    queryFn: () => api.get<{ items: WorldEntry[] }>('/autonomy/world-entries'),
+  });
+  const attention = useQuery({
+    queryKey: ['autonomy-attention'],
+    queryFn: () =>
+      api.get<{ items: { id: string; modality?: string; attention_score?: number; attention_reason?: string; attention_evaluated_at?: string }[] }>(
+        '/autonomy/attention',
+      ),
+  });
+  const proposals = useQuery({
+    queryKey: ['world-summary-proposals'],
+    queryFn: () => api.get<{ items: Record<string, any>[] }>('/proposals?state=pending'),
+  });
+  const memories = useQuery({
+    queryKey: ['world-summary-memories'],
+    queryFn: () => api.get<{ items: Record<string, any>[] }>('/memories?status=candidate&limit=5'),
+  });
+  const activeGoals = (goals.data?.items ?? []).filter((g) => ['active', 'paused', 'blocked'].includes(String(g.state)));
+  const pendingProposals = proposals.data?.items ?? [];
+  const cards: { key: string; title: string; to: string; empty: string; rows: { id: string; text: string; meta: string }[] }[] = [
+    {
+      key: 'recent',
+      title: '近期经历',
+      to: '/growth',
+      empty: '还没有近期经历记录',
+      rows: (timeline.data?.items ?? []).slice(0, 3).map((t) => ({ id: t.id, text: t.title, meta: `${formatDate(t.occurredAt)} · ${t.phase}` })),
+    },
+    {
+      key: 'focus',
+      title: '当前关注',
+      to: '/growth',
+      empty: '暂无最近关注的事',
+      rows: (attention.data?.items ?? []).slice(0, 3).map((a) => ({ id: a.id, text: a.attention_reason ?? '近期互动', meta: formatDate(a.attention_evaluated_at) })),
+    },
+    {
+      key: 'goals',
+      title: '未完成目标',
+      to: '/goals',
+      empty: '暂无进行中的目标',
+      rows: activeGoals.slice(0, 3).map((g) => ({ id: String(g.id), text: String(g.title ?? '目标'), meta: `状态 ${String(g.state ?? '')} · 预算 ${g.resourceBudget ? JSON.stringify(g.resourceBudget).slice(0, 40) : '默认'}` })),
+    },
+    {
+      key: 'knowledge',
+      title: '新知识',
+      to: '/knowledge',
+      empty: '暂无新知识条目',
+      rows: (memories.data?.items ?? []).slice(0, 3).map((m) => ({ id: String(m.id), text: String(m.content ?? ''), meta: `待确认记忆 · ${formatDate(m.updatedAt)}` })),
+    },
+    {
+      key: 'change',
+      title: '变化',
+      to: '/proposals',
+      empty: '暂无新变化',
+      rows: (world.data?.items ?? []).slice(0, 3).map((w) => ({ id: w.id, text: w.statement ?? '新认识', meta: formatDate(w.createdAt ?? w.created_at) })),
+    },
+    {
+      key: 'pending',
+      title: '待确认',
+      to: '/proposals',
+      empty: '没有等待你确认的事项',
+      rows: pendingProposals.slice(0, 3).map((p) => ({ id: String(p.id), text: String(p.summary ?? p.title ?? p.kind ?? '待确认变更'), meta: `状态 ${String(p.state ?? 'pending')}` })),
+    },
+  ];
+  void interests;
+  return (
+    <div data-testid="world-summary" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      {cards.map((c) => (
+        <Card key={c.key} className="flex flex-col">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-sm font-semibold text-slate-800">{c.title}</span>
+            <Link to={c.to} className="text-xs text-sky-700 hover:underline">查看详情</Link>
+          </div>
+          {c.rows.length ? (
+            <ul className="space-y-2 text-xs">
+              {c.rows.map((r) => (
+                <li key={r.id} className="rounded-lg bg-slate-50/80 px-2.5 py-2">
+                  <div className="line-clamp-2 break-words text-slate-700">{r.text}</div>
+                  <div className="mt-0.5 text-[11px] text-slate-400">{r.meta}</div>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="py-3 text-xs text-slate-400">{c.empty}</div>
+          )}
+        </Card>
+      ))}
+    </div>
+  );
+}
 
 interface WorldEntry {
   id: string;
@@ -420,9 +525,10 @@ export default function Growth() {
   return (
     <div className="space-y-5">
       <PageHeader
-        title="记忆与成长"
-        description="把伙伴的记忆、目标、兴趣、反馈偏好、时间线和主动行为集中在一个入口；所有成长变更仍走提案审批与权限边界。"
+        title="她的世界"
+        description="这里只展示真实来源的 4–6 类摘要（近期经历、当前关注、未完成目标、新知识、变化、待确认），每条都可追溯；没有数据时明确显示空状态，不虚构内容。"
       />
+      <WorldSummary />
       {isOwner && (
         <div className="flex flex-wrap gap-2">
           {(
@@ -471,8 +577,8 @@ export default function Growth() {
 
           <Card className="space-y-3">
             <div>
-              <div className="text-base font-semibold text-slate-800">世界模型候选（只读展示）</div>
-              <p className="mt-1 text-xs text-slate-600">从对话中抽取的候选事实先进入提案审批，不会自动覆盖身份或核心事实。</p>
+              <div className="text-base font-semibold text-slate-800">她对世界的新认识 · 待确认</div>
+              <p className="mt-1 text-xs text-slate-600">从对话中抽取的新认识先进入等待确认，不会自动覆盖身份或核心事实。</p>
             </div>
             {world.isLoading ? (
               <Spinner />
@@ -489,14 +595,14 @@ export default function Growth() {
                 ))}
               </ul>
             ) : (
-              <Empty text="暂无候选世界条目" />
+              <Empty text="暂无新认识待确认" />
             )}
           </Card>
 
           <Card className="space-y-3">
             <div>
-              <div className="text-base font-semibold text-slate-800">感知注意力最近评估</div>
-              <p className="mt-1 text-xs text-slate-600">规则分仅用于调度与排序，不当作事实；低分仅留档。</p>
+              <div className="text-base font-semibold text-slate-800">最近关注的事</div>
+              <p className="mt-1 text-xs text-slate-600">这些只是调度与排序依据，不作为事实；低分仅留档。</p>
             </div>
             {attention.isLoading ? (
               <Spinner />
@@ -514,7 +620,7 @@ export default function Growth() {
                 ))}
               </ul>
             ) : (
-              <Empty text="暂无注意力评估记录" />
+              <Empty text="暂无最近关注的事" />
             )}
           </Card>
         </>

@@ -10437,6 +10437,19 @@ async function main() {
       assert(goodTurn.discarded === false && goodTurn.state === 'completed' && goodTurn.reply?.text.includes('正常回复'), `M15：正常轮次未提交：${JSON.stringify(goodTurn)}`);
       const goodMsg = (await db.query(`SELECT content, meta FROM messages WHERE id=$1`, [goodTurn.assistantMessageId])).rows[0];
       assert(goodMsg?.meta?.turnId === goodTurn.turnId && goodMsg.meta.source === 'media_session', `M15：助手消息元数据异常：${JSON.stringify(goodMsg)}`);
+      // M15.1：已消费片段不得被下一轮重复领取；无新片段直接 empty，不插轮、不写消息、不调用模型。
+      let emptyReplyCalls = 0;
+      const emptyTurn = await sessionSvc.submitMediaSessionTurn(t, a.id, u, sid, {
+        replyGenerator: async () => { emptyReplyCalls += 1; return { text: '不应生成', model: 'fake-scripted' }; },
+      });
+      assert(emptyTurn.empty === true && emptyTurn.state === 'empty' && emptyTurn.turnId === null && emptyTurn.reply === null && emptyReplyCalls === 0, `M15.1：无新片段未返回 empty：${JSON.stringify(emptyTurn)} calls=${emptyReplyCalls}`);
+      const chE3b = await sessionSvc.uploadMediaSessionChunk(t, a.id, u, sid, { epoch: 3, seq: 1, kind: 'audio', buffer: makeWav(500) }, null);
+      await poll(
+        () => apiCall('GET', `/media/sessions/${sid}`, undefined, a.AH),
+        (r) => r.ok && r.data.chunks.some((c) => c.epoch === 3 && c.seq === 1 && c.status === 'processed'),
+        'M15.1 epoch3 seq1 分片处理完成',
+        30_000,
+      );
       const interruptTurn = await sessionSvc.submitMediaSessionTurn(t, a.id, u, sid, {
         replyGenerator: async () => ({ text: 'M15 被打断回复', model: 'fake-scripted' }),
         beforeReplyCommit: async () => {
@@ -10631,6 +10644,94 @@ async function main() {
       await runLateTtsRace('end', 'end', 'session_ended');
       await runLateTtsRace('revoke', 'revoke', 'session_revoked');
       await runLateTtsRace('interrupt', 'interrupt', 'interrupted');
+
+      // 3.6) M15.1 轮次冻结/幂等/失败保留原轮次显式重试/十轮语音十段次
+      await insertConsent(t, u, ['media.audio', 'media.image', 'cloud.llm']);
+      const m151Start = await sessionSvc.startMediaSession(t, a.id, u, { mode: 'audio', conversationId: conv.id }, null);
+      const m151Sid = m151Start.id;
+      const m151UploadProcessed = async (seq) => {
+        const up = await sessionSvc.uploadMediaSessionChunk(t, a.id, u, m151Sid, { epoch: 1, seq, kind: 'audio', buffer: makeWav(400) }, null);
+        await poll(
+          () => apiCall('GET', `/media/sessions/${m151Sid}`, undefined, a.AH),
+          (r) => r.ok && r.data.chunks.some((c) => c.epoch === 1 && c.seq === seq && c.status === 'processed' && c.observationId),
+          `M15.1 session seq${seq} 处理完成`,
+          30_000,
+        );
+        return up.chunk.id;
+      };
+      const m151Chunk0 = await m151UploadProcessed(0);
+      const m151Chunk1 = await m151UploadProcessed(1);
+      let m151IdemCalls = 0;
+      const m151IdemGenerator = async () => { m151IdemCalls += 1; return { text: 'M15.1 幂等回复', model: 'fake-scripted' }; };
+      const m151Idem1 = await sessionSvc.submitMediaSessionTurn(t, a.id, u, m151Sid, {
+        requestId: 'm151-idem-request-1', throughSeq: 0, replyGenerator: m151IdemGenerator,
+      });
+      assert(m151Idem1.state === 'completed' && m151Idem1.duplicate === false && m151Idem1.reply?.text === 'M15.1 幂等回复', `M15.1 幂等首轮失败：${JSON.stringify(m151Idem1)}`);
+      const m151ChunkRows1 = (await db.query(`SELECT id, turn_id FROM media_session_chunks WHERE id = ANY($1::uuid[])`, [[m151Chunk0, m151Chunk1]])).rows;
+      const m151TurnOf = (id) => m151ChunkRows1.find((r) => r.id === id)?.turn_id;
+      assert(m151TurnOf(m151Chunk0) === m151Idem1.turnId && m151TurnOf(m151Chunk1) === null, `M15.1 冻结边界串轮：${JSON.stringify(m151ChunkRows1)}`);
+      const m151Idem2 = await sessionSvc.submitMediaSessionTurn(t, a.id, u, m151Sid, {
+        requestId: 'm151-idem-request-1', throughSeq: 0, replyGenerator: m151IdemGenerator,
+      });
+      assert(m151Idem2.duplicate === true && m151Idem2.turnId === m151Idem1.turnId && m151IdemCalls === 1, `M15.1 幂等重放异常：${JSON.stringify(m151Idem2)} calls=${m151IdemCalls}`);
+      let m151ConflictCode = '';
+      try {
+        await sessionSvc.submitMediaSessionTurn(t, a.id, u, m151Sid, {
+          requestId: 'm151-idem-request-1', throughSeq: 1, replyGenerator: m151IdemGenerator,
+        });
+      } catch (err) {
+        m151ConflictCode = err?.code || String(err);
+      }
+      assert(m151ConflictCode === 'IDEMPOTENCY_CONFLICT' && m151IdemCalls === 1, `M15.1 异参幂等未拒绝：${m151ConflictCode}`);
+
+      let m151FailedTurnId = null;
+      let m151FailedCode = '';
+      try {
+        await sessionSvc.submitMediaSessionTurn(t, a.id, u, m151Sid, {
+          requestId: 'm151-fail-request-1', throughSeq: 1,
+          replyGenerator: async () => { throw new Error('M15.1 模拟模型失败'); },
+        });
+      } catch (err) {
+        m151FailedCode = err?.code || '';
+        m151FailedTurnId = err?.details?.turnId || null;
+      }
+      assert(m151FailedCode === 'INTERNAL_ERROR' && m151FailedTurnId, `M15.1 模型失败未返回可重试 turnId：${m151FailedCode}/${m151FailedTurnId}`);
+      const m151FailedRow = (await db.query(`SELECT state, user_message_id, request_id FROM media_session_turns WHERE id=$1`, [m151FailedTurnId])).rows[0];
+      assert(m151FailedRow?.state === 'failed' && !!m151FailedRow.user_message_id, `M15.1 失败轮次/用户消息未保留：${JSON.stringify(m151FailedRow)}`);
+      const m151Chunk1AfterFail = (await db.query(`SELECT turn_id FROM media_session_chunks WHERE id=$1`, [m151Chunk1])).rows[0];
+      assert(m151Chunk1AfterFail?.turn_id === m151FailedTurnId, `M15.1 失败轮次片段归属未保留：${JSON.stringify(m151Chunk1AfterFail)}`);
+      const m151Retry = await sessionSvc.submitMediaSessionTurn(t, a.id, u, m151Sid, {
+        requestId: 'm151-retry-request-1', retryTurnId: m151FailedTurnId,
+        replyGenerator: async () => ({ text: 'M15.1 重试成功回复', model: 'fake-scripted' }),
+      });
+      assert(m151Retry.state === 'completed' && m151Retry.turnId === m151FailedTurnId && m151Retry.reply?.text === 'M15.1 重试成功回复', `M15.1 显式重试原轮次失败：${JSON.stringify(m151Retry)}`);
+      const m151UserMsgCount = Number((await db.query(`SELECT count(*)::int AS n FROM messages WHERE tenant_id=$1 AND conversation_id=$2 AND role='user' AND meta->>'sessionId'=$3`, [t, conv.id, m151Sid])).rows[0].n);
+      assert(m151UserMsgCount === 2, `M15.1 失败重试重复写入用户消息：${m151UserMsgCount}`);
+
+      for (let round = 0; round < 10; round += 1) {
+        const seq = round + 2;
+        const chunkId = await m151UploadProcessed(seq);
+        const res = await sessionSvc.submitMediaSessionTurn(t, a.id, u, m151Sid, {
+          requestId: `m151-round-request-${round}-${seq}`, throughSeq: seq,
+          replyGenerator: async () => ({ text: `M15.1 第${round}轮语音回复`, model: 'fake-scripted' }),
+        });
+        assert(res.state === 'completed' && res.reply?.text === `M15.1 第${round}轮语音回复`, `M15.1 第${round}轮语音未完成：${JSON.stringify(res)}`);
+        const boundRow = (await db.query(`SELECT turn_id FROM media_session_chunks WHERE id=$1`, [chunkId])).rows[0];
+        assert(boundRow?.turn_id === res.turnId, `M15.1 第${round}轮片段未唯一绑定：${JSON.stringify(boundRow)}`);
+      }
+      const m151TurnCounts = (await db.query(
+        `SELECT state, count(*)::int AS n FROM media_session_turns WHERE session_id=$1 GROUP BY state ORDER BY state`, [m151Sid],
+      )).rows;
+      const m151TurnTotal = m151TurnCounts.reduce((acc, r) => acc + Number(r.n), 0);
+      const m151AssistantCount = Number((await db.query(`SELECT count(*)::int AS n FROM messages WHERE tenant_id=$1 AND conversation_id=$2 AND role='assistant' AND meta->>'sessionId'=$3`, [t, conv.id, m151Sid])).rows[0].n);
+      assert(m151TurnTotal === 12 && m151AssistantCount === 12, `M15.1 十轮语音轮次/回复数异常：turns=${JSON.stringify(m151TurnCounts)} total=${m151TurnTotal} assistant=${m151AssistantCount}`);
+      const m151BoundChunks = await db.query(
+        `SELECT count(*)::int AS n, count(DISTINCT turn_id)::int AS turns, count(*) FILTER (WHERE turn_id IS NULL)::int AS unbound
+           FROM media_session_chunks WHERE session_id=$1 AND epoch=1 AND status='processed'`, [m151Sid],
+      );
+      assert(m151BoundChunks.rows[0].n === 12 && m151BoundChunks.rows[0].turns === 12 && m151BoundChunks.rows[0].unbound === 0, `M15.1 十二片段未一一归属：${JSON.stringify(m151BoundChunks.rows[0])}`);
+      const m151End = await sessionSvc.actionMediaSession(t, a.id, u, m151Sid, 'end');
+      assert(m151End.session.state === 'ended', `M15.1 收尾结束会话失败：${JSON.stringify(m151End)}`);
 
       // 控制器时钟扫描：空闲断线 -> 重连宽限过期，分片物理文件删除（独立租户避免影响主租户）
       const tSweep = randomUUID(); const uSweep = randomUUID(); const aSweep = randomUUID(); const cSweep = randomUUID();

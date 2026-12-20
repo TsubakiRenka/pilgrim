@@ -43,3 +43,26 @@ export function slicePage<T>(rows: T[], limit: number, offset: number, totalInPa
     nextCursor: hasMore ? encodeCursor(offset + limit) : null,
   };
 }
+
+/** M15.1 最新优先模式的向前（更旧）不透明游标，编码 created_at + id 键集。 */
+export interface LatestMessageCursor {
+  createdAt: string;
+  id: string;
+}
+
+export function encodeLatestCursor(cursor: LatestMessageCursor): string {
+  return Buffer.from(JSON.stringify({ v: 'latest:1', t: cursor.createdAt, id: cursor.id }), 'utf8').toString('base64url');
+}
+
+export function decodeLatestCursor(raw: string | undefined): LatestMessageCursor | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Record<string, unknown>;
+    if (parsed.v !== 'latest:1' || typeof parsed.t !== 'string' || typeof parsed.id !== 'string') return null;
+    if (!Number.isFinite(Date.parse(parsed.t))) return null;
+    if (!/^[0-9a-f-]{36}$/i.test(parsed.id)) return null;
+    return { createdAt: parsed.t, id: parsed.id };
+  } catch {
+    return null;
+  }
+}

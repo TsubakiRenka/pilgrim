@@ -20,6 +20,8 @@ export interface CapturedMedia {
 interface Props {
   conversationId: string | null;
   disabled?: boolean;
+  /** U2：输入区麦克风短按入口/“＋”单次录音，每次数值递增触发开始录音（仍需预览确认才上传）。 */
+  autoStartMicSignal?: number;
   onUploaded: (media: CapturedMedia) => void;
 }
 
@@ -53,7 +55,7 @@ async function captureVideoFrame(stream: MediaStream): Promise<Blob> {
   return blob;
 }
 
-export function MediaCapturePanel({ conversationId, disabled, onUploaded }: Props) {
+export function MediaCapturePanel({ conversationId, disabled, autoStartMicSignal, onUploaded }: Props) {
   const [busy, setBusy] = useState(false);
   const [recording, setRecording] = useState(false);
   const [recordingMs, setRecordingMs] = useState(0);
@@ -117,6 +119,13 @@ export function MediaCapturePanel({ conversationId, disabled, onUploaded }: Prop
     previewUrlRef.current = p.url;
     setPending(p);
   };
+
+  useEffect(() => {
+    if (!autoStartMicSignal) return;
+    void startMic();
+    // 仅在外部信号递增时触发一次；startMic 内部有 busy/recording 与代次防护。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoStartMicSignal]);
 
   useEffect(() => {
     return () => {

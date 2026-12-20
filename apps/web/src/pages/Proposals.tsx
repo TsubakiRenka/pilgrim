@@ -100,7 +100,7 @@ export default function Proposals() {
   return (
     <div>
       <PageHeader
-        title="提案审批"
+        title="等待确认"
         description="模型生成的记忆、身份与关系变更只能以提案形式存在，经你批准后才会应用。可手动触发一次反思，或开启会话自动反思（默认关闭）。"
         action={
           <Button loading={genBusy} onClick={generateReflection}>

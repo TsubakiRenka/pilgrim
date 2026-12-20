@@ -293,21 +293,21 @@ describe('Phase 6 Ops hardening / product shell / vision extras', () => {
     expect(doc).toContain('expression.play');
   });
 
-  it('产品壳：D-19 导航/成长页/系统页/旧路由兼容/表情展示/保留期面板/PWA/可访问性', () => {
+  it('产品壳：四区导航/她的世界/设置/旧路由兼容/表情展示/保留期面板/PWA/可访问性', () => {
+    const nav = webSrc('navigation.ts');
+    for (const zone of ["label: '陪伴'", "label: '她的世界'", "label: '共同回忆'", "label: '设置'"]) {
+      expect(nav).toContain(zone);
+    }
+    expect(nav.indexOf("label: '陪伴'")).toBeLessThan(nav.indexOf("label: '她的世界'"));
+    expect(nav.indexOf("label: '她的世界'")).toBeLessThan(nav.indexOf("label: '共同回忆'"));
+    expect(nav.indexOf("label: '共同回忆'")).toBeLessThan(nav.indexOf("label: '设置'"));
+    // 旧地址作为别名保留深链兼容；渠道为实验性延后范围，主入口隐藏。
+    expect(nav).toContain("aliases: ['/capabilities']");
+    expect(nav).toContain("aliases: ['/channels']");
     const layout = webSrc('components/Layout.tsx');
-    const iSettings = layout.indexOf("label: '模型与能力'");
-    const iKnowledge = layout.indexOf("label: '知识与来源'");
-    const iPlugins = layout.indexOf("label: '插件管理'");
-    const iChannels = layout.indexOf("label: '渠道与消息'");
-    expect(iSettings).toBeGreaterThan(-1);
-    expect(iKnowledge).toBeGreaterThan(iSettings);
-    expect(iPlugins).toBeGreaterThan(iKnowledge);
-    // 主干收尾：渠道为实验性延后范围，主入口隐藏。
-    expect(iChannels).toBe(-1);
-    expect(layout).toContain("to: '/growth'");
-    expect(layout).toContain("to: '/system'");
-    expect(layout).toContain("to: '/capabilities'");
-    expect(layout).toContain('aria-label="主导航"');
+    expect(layout).toContain('aria-label="四区主导航"');
+    expect(layout).toContain("ZONES.map");
+    expect(layout).not.toContain("label: '渠道与消息'");
     const app = webSrc('App.tsx');
     expect(app).toContain('path="/growth"');
     expect(app).toContain('path="/system"');
@@ -316,7 +316,8 @@ describe('Phase 6 Ops hardening / product shell / vision extras', () => {
     expect(webSrc('pages/Growth.tsx')).toContain('ProactiveSettingsCard');
     expect(webSrc('pages/Growth.tsx')).toContain('/autonomy/world-entries');
     expect(webSrc('pages/Growth.tsx')).toContain('/autonomy/attention');
-    expect(webSrc('pages/SystemHub.tsx')).toContain('系统与账户');
+    expect(webSrc('pages/SystemHub.tsx')).toContain('设置');
+    expect(webSrc('pages/SystemHub.tsx')).toContain('退出登录');
     expect(webSrc('pages/System.tsx')).toContain('OpsHardeningPanel');
     expect(webSrc('pages/System.tsx')).toContain('/ops/retention/run');
     expect(webSrc('pages/System.tsx')).toContain('/ops/health');

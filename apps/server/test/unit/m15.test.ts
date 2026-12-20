@@ -227,14 +227,14 @@ describe('M15 前端采集纯逻辑', () => {
     expect(sessionPanel).toContain('startedAt');
     expect(sessionPanel).toContain('window.setInterval(() => setClockNow(Date.now()), 1000)');
     expect(sessionPanel).toContain('window.clearInterval(timer)');
-    const chatPage = read('apps/web/src/pages/Chat.tsx');
+    const chatPage = read('apps/web/src/pages/ChatMessage.tsx');
     expect(chatPage).toContain('附件已删除或不可访问');
   });
 it('会话按需 TTS：客户端/服务端状态门禁、绑定 session/turn/epoch 且审计不含正文', () => {
     const panel = read('apps/web/src/components/MediaSessionPanel.tsx');
     expect(panel).toContain('/turns/${reply.turnId}/tts');
     expect(panel).toContain('epoch: reply.epoch');
-    expect(panel).toContain('正在说话（说话/表情状态同步）');
+    expect(panel).toContain('正在说话');
     expect(panel).toContain('朗读本条回复');
     expect(panel).toContain('session-tts-audio');
     expect(panel).toContain('stopVoice');

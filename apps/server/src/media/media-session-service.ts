@@ -13,7 +13,7 @@ import { now as clockNow } from '../lib/clock.js';
 import { getConfig } from '../config.js';
 import { findActiveConsent, revokeConsent } from '../privacy/consent-service.js';
 import { sniffMedia, estimateWavDurationMs } from './media-service.js';
-import { addUserMessage } from '../domain/chat-service.js';
+import { addUserMessage, recordAssistantMessageInTx } from '../domain/chat-service.js';
 import { buildConversationContext } from '../context/builder.js';
 import { completeChat } from '../capabilities/gateway.js';
 
@@ -26,7 +26,10 @@ export const MEDIA_SESSION_LIMITS = {
   frameChunkMaxBytes: 2 * 1024 * 1024,
   audioChunkMaxDurationMs: 5500,
   maxChunksPerSession: 200,
+  /** M15.1：明确单代次上限（整场上限仍为 200），暂停/重连后的新代次不重置整场预算。 */
+  maxChunksPerEpoch: 120,
   maxSessionBytes: 30 * 1024 * 1024,
+  maxEpochBytes: 18 * 1024 * 1024,
   frameIntervalMs: 2000,
 } as const;
 
@@ -70,6 +73,7 @@ interface ChunkRow {
   storage_path: string;
   status: string;
   observation_id: string | null;
+  turn_id?: string | null;
   error_code: string | null;
   created_at: Date;
   processed_at: Date | null;
@@ -109,6 +113,7 @@ function chunkDto(row: ChunkRow) {
     sha256: row.sha256,
     status: row.status,
     observationId: row.observation_id,
+    turnId: (row as ChunkRow & { turn_id?: string | null }).turn_id ?? null,
     errorCode: row.error_code,
     createdAt: new Date(row.created_at).toISOString(),
     processedAt: row.processed_at ? new Date(row.processed_at).toISOString() : null,
@@ -679,7 +684,9 @@ export async function getMediaSessionDetail(
     [sessionId],
   );
   const latestEpoch = Number(session.epoch);
-  const processed = chunks.rows.filter((c) => c.status === 'processed' && Number(c.epoch) === latestEpoch);
+  const processed = chunks.rows.filter(
+    (c) => c.status === 'processed' && Number(c.epoch) === latestEpoch && !(c as ChunkRow & { turn_id?: string | null }).turn_id,
+  );
   const transcripts = processed.filter((c) => c.kind === 'audio').map((c) => ({
     chunkId: c.id,
     seq: Number(c.seq),
@@ -688,7 +695,12 @@ export async function getMediaSessionDetail(
   return {
     session: sessionDto(session),
     latestEpoch,
-    entrySeq: processed.length ? Number(processed[processed.length - 1]!.seq) : null,
+    entrySeq: chunks.rows.reduce((max, c) => (Number(c.epoch) === latestEpoch ? Math.max(max, Number(c.seq)) : max), -1) >= 0
+      ? chunks.rows.reduce((max, c) => (Number(c.epoch) === latestEpoch ? Math.max(max, Number(c.seq)) : max), -1)
+      : null,
+    availableSeq: processed.reduce((max, c) => Math.max(max, Number(c.seq)), -1) >= 0
+      ? processed.reduce((max, c) => Math.max(max, Number(c.seq)), -1)
+      : null,
     chunks: chunks.rows.map((r) => chunkDto(r)),
     turns: turns.rows.map((r) => ({
       id: String(r.id),
@@ -780,19 +792,31 @@ export async function uploadMediaSessionChunk(
           throw new AppError('MEDIA_SESSION_LIMIT', '图像帧超过 2MB 限制');
         }
       }
-      const stats = await client.query<{ cnt: number; max_seq: number | null; total: number }>(
-        `SELECT count(*)::int AS cnt, max(seq) AS max_seq, COALESCE(sum(size_bytes),0)::bigint AS total
-         FROM media_session_chunks WHERE session_id=$1 AND epoch=$2`,
+      const stats = await client.query<{ cnt: number; epoch_cnt: number; max_seq: number | null; total: number; epoch_total: number }>(
+        `SELECT count(*)::int AS cnt,
+                count(*) FILTER (WHERE epoch=$2)::int AS epoch_cnt,
+                max(seq) FILTER (WHERE epoch=$2) AS max_seq,
+                COALESCE(sum(size_bytes),0)::bigint AS total,
+                COALESCE(sum(size_bytes) FILTER (WHERE epoch=$2),0)::bigint AS epoch_total
+         FROM media_session_chunks WHERE session_id=$1`,
         [sessionId, input.epoch],
       );
       const cnt = Number(stats.rows[0]?.cnt ?? 0);
+      const epochCnt = Number(stats.rows[0]?.epoch_cnt ?? 0);
       const maxSeq = stats.rows[0]?.max_seq === null || stats.rows[0]?.max_seq === undefined ? -1 : Number(stats.rows[0].max_seq);
       const total = Number(stats.rows[0]?.total ?? 0);
+      const epochTotal = Number(stats.rows[0]?.epoch_total ?? 0);
       if (cnt >= MEDIA_SESSION_LIMITS.maxChunksPerSession) {
-        throw new AppError('MEDIA_SESSION_LIMIT', '会话分片数量达到上限');
+        throw new AppError('MEDIA_SESSION_LIMIT', '整场会话分片数量达到上限');
+      }
+      if (epochCnt >= MEDIA_SESSION_LIMITS.maxChunksPerEpoch) {
+        throw new AppError('MEDIA_SESSION_LIMIT', '当前代次分片数量达到上限');
       }
       if (total + input.buffer.length > MEDIA_SESSION_LIMITS.maxSessionBytes) {
-        throw new AppError('MEDIA_SESSION_LIMIT', '会话存储额度超限');
+        throw new AppError('MEDIA_SESSION_LIMIT', '整场会话存储额度超限');
+      }
+      if (epochTotal + input.buffer.length > MEDIA_SESSION_LIMITS.maxEpochBytes) {
+        throw new AppError('MEDIA_SESSION_LIMIT', '当前代次存储额度超限');
       }
       if (input.seq <= maxSeq) {
         throw new AppError('MEDIA_SESSION_OUT_OF_ORDER', '分片 seq 必须严格递增');
@@ -871,22 +895,162 @@ export interface SubmitTurnDeps {
   beforeReplyCommit?: () => Promise<void>;
 }
 
+async function evaluateTurnGateInTx(
+  client: pg.PoolClient,
+  input: {
+    tenantId: string;
+    agentId: string;
+    userId: string;
+    sessionId: string;
+    turnId: string;
+    expectedEpoch: number;
+    now: Date;
+  },
+): Promise<{ ok: boolean; reason: string | null; session: SessionRow; turnState: string }> {
+  const session = await loadOwnedSession(client, input.tenantId, input.agentId, input.userId, input.sessionId, true);
+  const turnRes = await client.query<{ id: string; state: string; epoch: number }>(
+    `SELECT id, state, epoch FROM media_session_turns WHERE id=$1 AND session_id=$2 FOR UPDATE`,
+    [input.turnId, input.sessionId],
+  );
+  const turn = turnRes.rows[0];
+  if (!turn) {
+    return { ok: false, reason: 'turn_missing', session, turnState: 'missing' };
+  }
+  let reason: string | null = null;
+  if (TERMINAL_STATES.has(session.state)) reason = `session_${session.state}`;
+  else if (session.state !== 'active') reason = `session_${session.state}`;
+  else if (Number(session.epoch) !== Number(turn.epoch) || Number(session.epoch) !== input.expectedEpoch) reason = 'epoch_changed';
+  else if (turn.state !== 'generating') reason = `turn_${turn.state}`;
+  else if (new Date(session.expires_at).getTime() <= input.now.getTime()) {
+    reason = 'session_expired';
+    await markSessionTerminalInTx(client, session, 'expired', 'max_duration', input.now);
+  } else {
+    try {
+      await assertSessionConsents(client, session);
+    } catch {
+      reason = 'consent_revoked';
+      await markSessionTerminalInTx(client, session, 'revoked', 'consent_revoked', input.now);
+    }
+  }
+  if (reason) {
+    if (turn.state === 'pending' || turn.state === 'generating') {
+      await client.query(`UPDATE media_session_turns SET state='discarded' WHERE id=$1`, [input.turnId]);
+    }
+    await appendEvent(client, {
+      tenantId: input.tenantId,
+      agentId: input.agentId,
+      userId: input.userId,
+      eventType: 'media.session_chunk_discarded',
+      aggregateType: 'media_session_turn',
+      aggregateId: input.turnId,
+      aggregateVersion: 1,
+      idempotencyKey: `media-turn-discarded:${input.turnId}`,
+      payload: { sessionId: input.sessionId, turnId: input.turnId, reason },
+    });
+    await writeAudit(client, {
+      tenantId: input.tenantId,
+      actorType: 'system',
+      actorId: 'media-session-worker',
+      action: 'media.session_turn_discarded',
+      targetType: 'media_session_turn',
+      targetId: input.turnId,
+      outcome: 'denied',
+      reasonCode: reason,
+      metadata: { sessionId: input.sessionId, turnId: input.turnId, reason, epoch: input.expectedEpoch },
+    });
+  }
+  return { ok: !reason, reason, session, turnState: String(turn.state) };
+}
+
+function mapExistingTurnResult(args: {
+  turn: {
+    id: string;
+    epoch: number;
+    state: string;
+    user_message_id: string | null;
+    assistant_message_id: string | null;
+    reason_code?: string | null;
+  };
+  reply: { text: string; model: string | null } | null;
+}) {
+  const state = args.turn.state;
+  const processing = state === 'pending' || state === 'generating';
+  const discarded = state === 'interrupted' || state === 'discarded';
+  const completed = state === 'completed' && !!args.reply;
+  return {
+    turnId: args.turn.id,
+    userMessageId: args.turn.user_message_id,
+    assistantMessageId: completed ? args.turn.assistant_message_id : null,
+    state: completed ? ('completed' as const) : discarded ? ('discarded' as const) : state === 'failed' ? ('failed' as const) : processing ? ('pending' as const) : ('discarded' as const),
+    discarded,
+    reason: discarded ? (state === 'interrupted' ? 'turn_interrupted' : 'turn_discarded') : state === 'failed' ? 'turn_failed' : null,
+    reply: completed ? { text: args.reply!.text, model: args.reply!.model, ttsSuppressed: false } : null,
+    epoch: Number(args.turn.epoch),
+    duplicate: true,
+    processing,
+    empty: false,
+  };
+}
+
 export async function submitMediaSessionTurn(
   tenantId: string,
   agentId: string,
   userId: string,
   sessionId: string,
-  deps: SubmitTurnDeps = {},
+  deps: SubmitTurnDeps & {
+    requestId?: string | null;
+    retryTurnId?: string | null;
+    throughSeq?: number | null;
+  } = {},
 ) {
   const now = deps.now ?? clockNow();
-  let turnId = newId();
-  let userMessageId: string | null = null;
-  let epoch = 1;
-  let observations: Array<{ id: string; modality: string; content: string; label: string; mediaId: string }> = [];
-  let transcriptText = '';
+  const requestId = deps.requestId?.trim() || null;
+  const retryTurnId = deps.retryTurnId ?? null;
+  const requestedThroughSeq = deps.throughSeq ?? null;
+  if (requestedThroughSeq !== null && (!Number.isInteger(requestedThroughSeq) || requestedThroughSeq < 0)) {
+    throw AppError.validation('throughSeq 必须是非负整数');
+  }
+  const fingerprint = createHash('sha256')
+    .update(JSON.stringify({ sessionId, retryTurnId: retryTurnId ?? null, throughSeq: requestedThroughSeq }))
+    .digest('hex');
 
-  // 1) 锁会话并校验：有未处理/处理中分片时拒绝基于半截内容回复。
-  const prepared = await withTransaction(async (client) => {
+  type ObservationRef = {
+    id: string;
+    modality: string;
+    content: string;
+    label: string;
+    mediaId: string;
+    chunkId: string;
+    seq: number;
+  };
+
+  type Prepared =
+    | {
+        kind: 'existing';
+        turn: {
+          id: string;
+          epoch: number;
+          state: string;
+          user_message_id: string | null;
+          assistant_message_id: string | null;
+          reason_code: string | null;
+        };
+        conversationId: string;
+      }
+    | { kind: 'empty'; epoch: number; throughSeq: number }
+    | {
+        kind: 'run';
+        session: SessionRow;
+        turnId: string;
+        epoch: number;
+        throughSeq: number;
+        inputKind: 'transcript' | 'image_only';
+        observations: ObservationRef[];
+        transcriptText: string;
+        retried: boolean;
+      };
+
+  const prepared: Prepared = await withTransaction(async (client): Promise<Prepared> => {
     const session = await loadOwnedSession(client, tenantId, agentId, userId, sessionId, true);
     if (TERMINAL_STATES.has(session.state)) throw new AppError('MEDIA_SESSION_TERMINAL', '会话已结束');
     if (session.state !== 'active') throw new AppError('MEDIA_SESSION_INVALID_ACTION', `会话处于 ${session.state}，无法发送本段`);
@@ -895,113 +1059,368 @@ export async function submitMediaSessionTurn(
       await markSessionTerminalInTx(client, session, 'expired', 'max_duration', now);
       throw new AppError('MEDIA_SESSION_TERMINAL', '会话已超过最大时长');
     }
-    epoch = Number(session.epoch);
+    const epoch = Number(session.epoch);
+
+    // 幂等键优先：同键同参直接返回已有轮次（处理中/已完成/失败均不重复调模型）。
+    if (requestId) {
+      const existing = await client.query<{
+        id: string; epoch: number; state: string; user_message_id: string | null;
+        assistant_message_id: string | null; request_fingerprint: string | null; reason_code: string | null;
+      }>(
+        `SELECT id, epoch, state, user_message_id, assistant_message_id, request_fingerprint, reason_code
+           FROM media_session_turns WHERE session_id=$1 AND request_id=$2 LIMIT 1`,
+        [sessionId, requestId],
+      );
+      if (existing.rows[0]) {
+        const row = existing.rows[0];
+        if (row.request_fingerprint && row.request_fingerprint !== fingerprint) {
+          throw AppError.conflict('IDEMPOTENCY_CONFLICT', '同一 requestId 携带了不同参数');
+        }
+        return {
+          kind: 'existing',
+          turn: {
+            id: row.id,
+            epoch: Number(row.epoch),
+            state: row.state,
+            user_message_id: row.user_message_id,
+            assistant_message_id: row.assistant_message_id,
+            reason_code: row.reason_code,
+          },
+          conversationId: session.conversation_id,
+        };
+      }
+    }
+
+    const readChunkObservations = async (chunks: ChunkRow[]): Promise<{ observations: ObservationRef[]; transcriptText: string }> => {
+      const obsIds = chunks.map((c) => c.observation_id).filter((x): x is string => !!x);
+      if (obsIds.length === 0) return { observations: [], transcriptText: '' };
+      const obsRes = await client.query<{
+        id: string; modality: string; observation_type: string; content: Record<string, unknown>;
+      }>(
+        `SELECT id, modality, observation_type, content FROM observations
+          WHERE tenant_id=$1 AND id = ANY($2::uuid[]) AND deleted_at IS NULL`,
+        [tenantId, obsIds],
+      );
+      const obsMap = new Map(obsRes.rows.map((r) => [r.id, r]));
+      const observations: ObservationRef[] = [];
+      const audioTexts: string[] = [];
+      for (const c of chunks) {
+        const o = c.observation_id ? obsMap.get(c.observation_id) : null;
+        if (!o) continue;
+        const text = typeof o.content?.text === 'string' ? o.content.text : '';
+        if (!text.trim()) continue;
+        observations.push({
+          id: o.id,
+          modality: String(o.modality),
+          content: text,
+          label: `[${c.kind === 'audio' ? '语音转写' : '图像理解'}|模型推断|基于 media:${c.id}]`,
+          mediaId: c.id,
+          chunkId: c.id,
+          seq: Number(c.seq),
+        });
+        if (c.kind === 'audio') audioTexts.push(text);
+      }
+      return { observations, transcriptText: audioTexts.join('\n') };
+    };
+
+    // 显式重试原失败轮次：复核授权/代次/原片段仍有效，不重复领取或改写片段归属。
+    if (retryTurnId) {
+      const turnRes = await client.query<{
+        id: string; epoch: number; state: string; from_seq: number | null; to_seq: number | null;
+        request_id: string | null; user_message_id: string | null;
+      }>(
+        `SELECT id, epoch, state, from_seq, to_seq, request_id, user_message_id
+           FROM media_session_turns WHERE id=$1 AND session_id=$2 FOR UPDATE`,
+        [retryTurnId, sessionId],
+      );
+      const turn = turnRes.rows[0];
+      if (!turn) throw new AppError('MEDIA_SESSION_INVALID_ACTION', '要重试的原轮次不存在');
+      if (Number(turn.epoch) !== epoch) throw new AppError('MEDIA_SESSION_OLD_EPOCH', '原轮次属于旧代次，请开始新会话');
+      if (turn.state === 'pending' || turn.state === 'generating') {
+        return {
+          kind: 'existing',
+          turn: {
+            id: turn.id, epoch: Number(turn.epoch), state: turn.state, user_message_id: turn.user_message_id,
+            assistant_message_id: null, reason_code: null,
+          },
+          conversationId: session.conversation_id,
+        };
+      }
+      if (turn.state !== 'failed') {
+        throw new AppError('MEDIA_SESSION_INVALID_ACTION', '只有失败的轮次可以显式重试');
+      }
+      const chunksRes = await client.query<ChunkRow>(
+        `SELECT * FROM media_session_chunks WHERE turn_id=$1 AND session_id=$2 ORDER BY seq ASC FOR UPDATE`,
+        [turn.id, sessionId],
+      );
+      if (chunksRes.rows.length === 0) {
+        throw new AppError('MEDIA_SESSION_INVALID_ACTION', '原轮次片段已失效或已删除，不能重试');
+      }
+      const built = await readChunkObservations(chunksRes.rows);
+      if (built.observations.length === 0) {
+        throw new AppError('MEDIA_SESSION_INVALID_ACTION', '原轮次观察已删除，不能重试');
+      }
+      await client.query(
+        `UPDATE media_session_turns
+            SET state='pending', request_id=COALESCE($2, request_id), request_fingerprint=COALESCE($3, request_fingerprint),
+                through_seq=COALESCE(through_seq, $4), input_kind=$5, observation_refs=$6::jsonb
+          WHERE id=$1`,
+        [
+          turn.id, requestId, requestId ? fingerprint : null, turn.to_seq ?? null,
+          built.transcriptText.trim() ? 'transcript' : 'image_only',
+          JSON.stringify(built.observations.map((o) => ({
+            id: o.id, modality: o.modality, mediaId: o.mediaId, chunkId: o.chunkId, seq: o.seq,
+          }))),
+        ],
+      );
+      await invalidateSessionTtsInTx(client, session, 'turn_retried', now);
+      await writeAudit(client, {
+        tenantId,
+        actorType: 'user',
+        actorId: userId,
+        action: 'media.session_turn_retried',
+        targetType: 'media_session_turn',
+        targetId: turn.id,
+        outcome: 'success',
+        metadata: { sessionId, turnId: turn.id, epoch, requestId },
+      });
+      return {
+        kind: 'run',
+        session,
+        turnId: turn.id,
+        epoch,
+        throughSeq: turn.to_seq ?? requestedThroughSeq ?? 0,
+        inputKind: built.transcriptText.trim() ? 'transcript' : 'image_only',
+        observations: built.observations,
+        transcriptText: built.transcriptText,
+        retried: true,
+      };
+    }
+
+    // 同一会话仅允许一个进行中的轮次，避免并发生成相互覆盖。
+    const inFlight = await client.query<{ id: string }>(
+      `SELECT id FROM media_session_turns WHERE session_id=$1 AND state IN ('pending','generating') LIMIT 1`,
+      [sessionId],
+    );
+    if (inFlight.rows[0]) {
+      throw new AppError('MEDIA_SESSION_PROCESSING', '上一轮仍在生成中，请先等待或打断后再发送', { retryable: true });
+    }
+
+    // 冻结本轮边界：显式 throughSeq 优先；否则以当前请求时已知最大 seq 为界，边界后的新片段留给下一轮。
+    const maxRes = await client.query<{ max_seq: number | null }>(
+      `SELECT max(seq) AS max_seq FROM media_session_chunks WHERE session_id=$1 AND epoch=$2`,
+      [sessionId, epoch],
+    );
+    const throughSeq = requestedThroughSeq ?? (maxRes.rows[0]?.max_seq === null || maxRes.rows[0]?.max_seq === undefined
+      ? -1
+      : Number(maxRes.rows[0].max_seq));
+    if (throughSeq < 0) return { kind: 'empty', epoch, throughSeq: 0 };
+
     const pending = await client.query<{ n: number }>(
       `SELECT count(*)::int AS n FROM media_session_chunks
-       WHERE session_id=$1 AND epoch=$2 AND status IN ('received','processing')`,
-      [sessionId, epoch],
+        WHERE session_id=$1 AND epoch=$2 AND seq <= $3 AND status IN ('received','processing')`,
+      [sessionId, epoch, throughSeq],
     );
     if (Number(pending.rows[0]?.n ?? 0) > 0) {
-      throw new AppError('MEDIA_SESSION_PROCESSING', '仍有分片正在处理，请稍后重试发送本段', { retryable: true });
+      throw new AppError('MEDIA_SESSION_PROCESSING', '边界内仍有分片正在处理，请稍后重试发送本段', { retryable: true });
     }
-    const chunks = await client.query<ChunkRow>(
-      `SELECT * FROM media_session_chunks
-       WHERE session_id=$1 AND epoch=$2 AND status='processed' AND observation_id IS NOT NULL
-       ORDER BY seq ASC`,
-      [sessionId, epoch],
+    const chunksRes = await client.query<ChunkRow>(
+      `SELECT c.* FROM media_session_chunks c
+        JOIN observations o ON o.id = c.observation_id AND o.tenant_id = c.tenant_id AND o.deleted_at IS NULL
+        WHERE c.session_id=$1 AND c.epoch=$2 AND c.seq <= $3
+          AND c.status='processed' AND c.turn_id IS NULL AND c.observation_id IS NOT NULL
+        ORDER BY c.seq ASC FOR UPDATE OF c`,
+      [sessionId, epoch, throughSeq],
     );
-    if (chunks.rows.length === 0) {
-      throw new AppError('MEDIA_SESSION_INVALID_ACTION', '当前 epoch 没有已处理的音频或画面');
+    if (chunksRes.rows.length === 0) {
+      return { kind: 'empty', epoch, throughSeq };
     }
-    const obsIds = chunks.rows.map((c) => c.observation_id).filter((x): x is string => !!x);
-    const obsRes = await client.query<{ id: string; modality: string; observation_type: string; content: Record<string, unknown> }>(
-      `SELECT id, modality, observation_type, content FROM observations
-       WHERE tenant_id=$1 AND tenant_id=$1 AND id = ANY($2::uuid[]) AND deleted_at IS NULL`,
-      [tenantId, obsIds],
-    );
-    const obsMap = new Map(obsRes.rows.map((r) => [r.id, r]));
-    const audioTexts: string[] = [];
-    observations = [];
-    for (const c of chunks.rows) {
-      const o = c.observation_id ? obsMap.get(c.observation_id) : null;
-      if (!o) continue;
-      const text = typeof o.content?.text === 'string' ? o.content.text : '';
-      observations.push({
-        id: o.id,
-        modality: String(o.modality),
-        content: JSON.stringify({ text, mediaId: sessionId, chunkId: c.id }),
-        label: `[${c.kind === 'audio' ? '语音转写' : '图像理解'}|模型推断|based on session:${sessionId}]`,
-        mediaId: c.id,
-      });
-      if (c.kind === 'audio') audioTexts.push(text);
-    }
-    transcriptText = audioTexts.join('\n');
-    // 切换到新轮次：旧轮次尚未完成/尚未播放的 TTS 立即失效，迟到结果不得进入新轮次。
-    await invalidateSessionTtsInTx(client, session, 'new_turn', now);
-    const inserted = await client.query<{ id: string }>(
+    const built = await readChunkObservations(chunksRes.rows);
+    if (built.observations.length === 0) return { kind: 'empty', epoch, throughSeq };
+
+    const turnId = newId();
+    const inputKind = built.transcriptText.trim() ? 'transcript' : 'image_only';
+    const selectedChunks = chunksRes.rows.filter((c) => built.observations.some((o) => o.chunkId === c.id));
+    const fromSeq = Number(selectedChunks[0]!.seq);
+    const toSeq = Number(selectedChunks[selectedChunks.length - 1]!.seq);
+    await client.query(
       `INSERT INTO media_session_turns(
-         id, session_id, tenant_id, agent_id, user_id, epoch, state, from_seq, to_seq
-       ) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8) RETURNING id`,
-      [turnId, sessionId, tenantId, agentId, userId, epoch, Number(chunks.rows[0]!.seq), Number(chunks.rows[chunks.rows.length - 1]!.seq)],
+         id, session_id, tenant_id, agent_id, user_id, epoch, state, from_seq, to_seq,
+         request_id, request_fingerprint, through_seq, input_kind, observation_refs
+       ) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,$9,$10,$11,$12,$13::jsonb)`,
+      [
+        turnId, sessionId, tenantId, agentId, userId, epoch, fromSeq, toSeq,
+        requestId, requestId ? fingerprint : null, throughSeq, inputKind,
+        JSON.stringify(built.observations.map((o) => ({
+          id: o.id, modality: o.modality, mediaId: o.mediaId, chunkId: o.chunkId, seq: o.seq,
+        }))),
+      ],
     );
-    turnId = inserted.rows[0]!.id;
+    const bound = await client.query(
+      `UPDATE media_session_chunks SET turn_id=$2
+        WHERE id = ANY($1::uuid[]) AND turn_id IS NULL`,
+      [selectedChunks.map((c) => c.id), turnId],
+    );
+    if ((bound.rowCount ?? 0) !== selectedChunks.length) {
+      throw new AppError('MEDIA_SESSION_CONFLICT', '片段归属发生竞争，请重试发送', { retryable: true });
+    }
+    await invalidateSessionTtsInTx(client, session, 'new_turn', now);
     await client.query(`UPDATE media_sessions SET last_activity_at=$2, updated_at=$2 WHERE id=$1`, [sessionId, now]);
-    return { session, observationCount: observations.length };
+    return {
+      kind: 'run',
+      session,
+      turnId,
+      epoch,
+      throughSeq,
+      inputKind,
+      observations: built.observations,
+      transcriptText: built.transcriptText,
+      retried: false,
+    };
   });
 
-  const userContent = transcriptText.trim() || '（本段为图像帧，请根据标注为模型推断的画面描述回应）';
+  if (prepared.kind === 'empty') {
+    return {
+      turnId: null,
+      userMessageId: null,
+      assistantMessageId: null,
+      state: 'empty' as const,
+      discarded: false,
+      reason: 'no_new_chunks',
+      reply: null,
+      epoch: prepared.epoch,
+      duplicate: false,
+      processing: false,
+      empty: true,
+    };
+  }
+
+  if (prepared.kind === 'existing') {
+    let reply: { text: string; model: string | null } | null = null;
+    if (prepared.turn.assistant_message_id) {
+      const msg = await query<{ content: string; meta: Record<string, unknown> | null }>(
+        `SELECT content, meta FROM messages WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`,
+        [prepared.turn.assistant_message_id, tenantId],
+      );
+      if (msg.rows[0]) {
+        reply = {
+          text: msg.rows[0].content,
+          model: typeof msg.rows[0].meta?.model === 'string' ? String(msg.rows[0].meta.model) : null,
+        };
+      }
+    }
+    return mapExistingTurnResult({ turn: prepared.turn, reply });
+  }
+
+  const { session, turnId, epoch, inputKind, observations, transcriptText } = prepared;
+  const retried = prepared.retried;
+  const isTranscript = inputKind === 'transcript';
+  const userContent = isTranscript ? transcriptText.trim() : '';
   const userMediaIds = Array.from(new Set(observations.map((o) => o.mediaId)));
+  const observationMeta = observations.map((o) => ({
+    id: o.id,
+    modality: o.modality,
+    observationType: 'session',
+    label: o.label,
+    provenance: 'model_inference',
+    chunkId: o.chunkId,
+    seq: o.seq,
+  }));
+
   const added = await addUserMessage(
     tenantId,
     agentId,
     userId,
-    prepared.session.conversation_id,
+    session.conversation_id,
     {
       content: userContent,
       clientMessageId: `session-turn:${turnId}`,
       mediaIds: userMediaIds,
+      role: isTranscript ? 'user' : 'system',
+      inputProvenance: isTranscript ? 'agent_inference' : 'system_context',
+      skipObservation: true,
       meta: {
         sessionId,
         turnId,
         epoch,
         source: 'media_session',
-        observationRefs: observations.map((o) => ({
-          id: o.id,
-          modality: o.modality,
-          observationType: 'session',
-          label: o.label,
-          provenance: 'model_inference',
-        })),
+        ...(isTranscript ? { speaker: 'user', transcript: true, epistemicStatus: 'inferred' } : { synthetic: true, placeholder: 'image_only' }),
+        observationRefs: observationMeta,
       },
       sourceChannel: 'web',
     },
     deps.correlationId ?? undefined,
   );
-  userMessageId = String(added.message.id);
-  await query(
-    `UPDATE media_session_turns SET user_message_id=$2, state='generating' WHERE id=$1 AND state='pending'`,
-    [turnId, userMessageId],
+  const userMessageId = String(added.message.id);
+  const activated = await query<{ id: string }>(
+    `UPDATE media_session_turns
+        SET user_message_id=$2, state='generating'
+      WHERE id=$1 AND state='pending' AND epoch=$3 RETURNING id`,
+    [turnId, userMessageId, epoch],
   );
+  if (!activated.rows[0]) {
+    return {
+      turnId,
+      userMessageId,
+      assistantMessageId: null,
+      state: 'discarded' as const,
+      discarded: true,
+      reason: 'turn_interrupted',
+      reply: null,
+      epoch,
+      duplicate: false,
+      processing: false,
+      empty: false,
+    };
+  }
 
-  // 若在写消息期间已被打断/过期/撤销，直接按迟到结果丢弃。
-  let context: Awaited<ReturnType<typeof buildConversationContext>> | null = null;
+  // 服务端在调用模型前再次复核归属/授权/有效期/代次/轮次。
+  const preModelGate = await withTransaction((client) =>
+    evaluateTurnGateInTx(client, { tenantId, agentId, userId, sessionId, turnId, expectedEpoch: epoch, now }),
+  );
+  if (!preModelGate.ok) {
+    return {
+      turnId,
+      userMessageId,
+      assistantMessageId: null,
+      state: 'discarded' as const,
+      discarded: true,
+      reason: preModelGate.reason,
+      reply: null,
+      epoch,
+      duplicate: false,
+      processing: false,
+      empty: false,
+    };
+  }
+
+  // 必要上下文失败/预算溢出必须 0 模型调用：不吞错回落通用人格；用户消息保留可重试。
+  let context: Awaited<ReturnType<typeof buildConversationContext>>;
   try {
     context = await buildConversationContext({
       tenantId,
       agentId,
       userId,
-      conversationId: prepared.session.conversation_id,
+      conversationId: session.conversation_id,
       triggerMessageId: userMessageId,
-      currentObservations: observations,
+      currentObservations: observations.map((o) => ({
+        id: o.id,
+        modality: o.modality,
+        content: o.content,
+        label: o.label,
+        mediaId: o.mediaId,
+      })),
       mediaFailures: [],
     });
-  } catch {
-    context = null;
+  } catch (err) {
+    await query(
+      `UPDATE media_session_turns SET state='failed', reason_code=$2
+        WHERE id=$1 AND state='generating'`,
+      [turnId, err instanceof AppError ? err.code.toLowerCase() : 'context_failed'],
+    );
+    throw err;
   }
-  const messages: ChatMessage[] = context?.messages ?? [
-    { role: 'system', content: '你是一个谨慎的陪伴型 AI，请区分用户陈述与模型推断。' },
-    { role: 'user', content: userContent },
-  ];
+  const messages: ChatMessage[] = context.messages;
 
   let replyText = '';
   let replyModel: string | null = null;
@@ -1013,14 +1432,21 @@ export async function submitMediaSessionTurn(
         agentId,
         userId,
         messages,
-        conversationId: prepared.session.conversation_id,
+        conversationId: session.conversation_id,
       });
       replyText = out.text;
       replyModel = out.model ?? null;
     } else {
       const out = await completeChat(
         tenantId,
-        { agentId, userId, taskType: 'conversation', source: 'media.session', correlationId: deps.correlationId ?? null },
+        {
+          agentId,
+          userId,
+          taskType: 'conversation',
+          usageTaskType: 'media_session_reply',
+          source: 'media.session',
+          correlationId: deps.correlationId ?? `media-turn:${turnId}`,
+        },
         { messages, taskType: 'conversation' },
       );
       replyText = out.text;
@@ -1032,85 +1458,84 @@ export async function submitMediaSessionTurn(
   if (deps.beforeReplyCommit) await deps.beforeReplyCommit();
 
   if (generateError) {
-    await query(
-      `UPDATE media_session_turns SET state='failed' WHERE id=$1 AND state='generating'`,
+    const failed = await query<{ state: string }>(
+      `UPDATE media_session_turns SET state='failed', reason_code='model_failed'
+        WHERE id=$1 AND state='generating' RETURNING state`,
       [turnId],
     );
-    throw generateError;
+    if (!failed.rows[0]) {
+      const stateRow = await query<{ state: string; epoch: number; user_message_id: string | null }>(
+        `SELECT state, epoch, user_message_id FROM media_session_turns WHERE id=$1`,
+        [turnId],
+      );
+      const row = stateRow.rows[0];
+      return {
+        turnId,
+        userMessageId: row?.user_message_id ?? userMessageId,
+        assistantMessageId: null,
+        state: 'discarded' as const,
+        discarded: true,
+        reason: row?.state === 'interrupted' ? 'turn_interrupted' : 'turn_discarded',
+        reply: null,
+        epoch,
+        duplicate: false,
+        processing: false,
+        empty: false,
+      };
+    }
+    // 保留失败轮次归属回执：客户端用 details.turnId 显式 retryTurnId 重试原轮次，不重新领取片段。
+    throw new AppError(
+      'INTERNAL_ERROR',
+      generateError instanceof Error ? generateError.message : '媒体会话回复生成失败，可重试原轮次',
+      { retryable: true, details: { turnId, retryable: true, state: 'failed' } },
+    );
   }
 
-  // 2) 提交前事务门禁：会话状态/epoch/同意/turn 状态任一变化，迟到回复丢弃且不写 assistant 消息。
+  // 提交前最终门禁：会话状态/epoch/同意/有效期/turn 状态任一变化，迟到回复不得写入。
+  let assistantMessageId: string | null = null;
   const commit = await withTransaction(async (client) => {
-    const session = await loadOwnedSession(client, tenantId, agentId, userId, sessionId, true);
-    const turnRes = await client.query<{ id: string; state: string; epoch: number }>(
-      `SELECT id, state, epoch FROM media_session_turns WHERE id=$1 AND session_id=$2 FOR UPDATE`,
-      [turnId, sessionId],
-    );
-    const turn = turnRes.rows[0];
-    if (!turn) return { committed: false, reason: 'turn_missing' as const };
-    let reason: string | null = null;
-    if (TERMINAL_STATES.has(session.state)) reason = `session_${session.state}`;
-    else if (session.state !== 'active') reason = `session_${session.state}`;
-    else if (Number(session.epoch) !== Number(turn.epoch) || Number(session.epoch) !== epoch) reason = 'epoch_changed';
-    else if (turn.state !== 'generating') reason = `turn_${turn.state}`;
-    if (!reason) {
-      try {
-        await assertSessionConsents(client, session);
-      } catch {
-        reason = 'consent_revoked';
-      }
-    }
-    if (reason) {
-      const nextState = turn.state === 'interrupted' ? 'interrupted' : 'discarded';
-      if (nextState === 'discarded') {
-        await client.query(`UPDATE media_session_turns SET state='discarded' WHERE id=$1`, [turnId]);
-      }
-      await appendEvent(client, {
-        tenantId,
-        agentId,
-        userId,
-        eventType: 'media.session_chunk_discarded',
-        aggregateType: 'media_session_turn',
-        aggregateId: turnId,
-        aggregateVersion: 1,
-        idempotencyKey: `media-turn-discarded:${turnId}`,
-        payload: { sessionId, turnId, reason },
-      });
-      await writeAudit(client, {
-        tenantId,
-        actorType: 'system',
-        actorId: 'media-session-worker',
-        action: 'media.session_turn_discarded',
-        targetType: 'media_session_turn',
-        targetId: turnId,
-        outcome: 'denied',
-        reasonCode: reason,
-        metadata: { sessionId, turnId, reason, epoch },
-      });
-      return { committed: false, reason: reason as string };
-    }
+    const gate = await evaluateTurnGateInTx(client, {
+      tenantId, agentId, userId, sessionId, turnId, expectedEpoch: epoch, now,
+    });
+    if (!gate.ok) return { committed: false, reason: gate.reason ?? 'gate_failed' };
+    const recorded = await recordAssistantMessageInTx(client, {
+      tenantId,
+      agentId,
+      userId,
+      conversationId: session.conversation_id,
+      replyToMessageId: userMessageId,
+      content: replyText,
+      contextPackageId: context.contextPackageId,
+      provider: replyModel ? 'capability-gateway' : 'media-session-simulator',
+      capabilityKey: 'llm.chat',
+      model: replyModel ?? 'media-session',
+      usage: {
+        inputTokens: Math.ceil(JSON.stringify(messages).length / 4),
+        outputTokens: Math.ceil(replyText.length / 4),
+        totalTokens: Math.ceil((JSON.stringify(messages).length + replyText.length) / 4),
+        estimated: true,
+      },
+      finishReason: 'stop',
+      correlationId: deps.correlationId ?? `media-turn:${turnId}`,
+      selectedKnowledgeRefs: context.selectedKnowledgeRefs,
+      selectedPreferenceRefs: context.selectedPreferenceRefs,
+      extraMeta: {
+        sessionId,
+        turnId,
+        epoch,
+        source: 'media_session',
+        inferenceLabel: '模型回复',
+        observationRefs: observationMeta,
+      },
+      // 纯画面占位没有用户明确陈述，不触发记忆提取，避免把画面占位/模型推断写成用户事实。
+      skipMemoryExtract: !isTranscript,
+    });
+    assistantMessageId = recorded.id;
     await client.query(
-      `UPDATE media_session_turns SET state='completed', completion_at=$2 WHERE id=$1`,
-      [turnId, now],
+      `UPDATE media_session_turns SET state='completed', completion_at=$2, assistant_message_id=$3, reason_code=NULL
+        WHERE id=$1`,
+      [turnId, now, recorded.id],
     );
-    const assistantMessageId = newId();
-    await client.query(
-      `INSERT INTO messages(id, tenant_id, conversation_id, role, content, meta, client_message_id)
-       VALUES ($1,$2,$3,'assistant',$4,$5,NULL)`,
-      [
-        assistantMessageId,
-        tenantId,
-        prepared.session.conversation_id,
-        replyText,
-        JSON.stringify({ sessionId, turnId, epoch, source: 'media_session', model: replyModel, inferenceLabel: '模型回复' }),
-      ],
-    );
-    await client.query(`UPDATE messages SET meta=COALESCE(meta,'{}'::jsonb) WHERE id=$1`, [userMessageId]);
-    await client.query(
-      `UPDATE media_session_turns SET assistant_message_id=$2 WHERE id=$1`,
-      [turnId, assistantMessageId],
-    );
-    await client.query(`UPDATE conversations SET updated_at=now() WHERE id=$1`, [prepared.session.conversation_id]);
     await client.query(`UPDATE media_sessions SET last_activity_at=$2, updated_at=$2 WHERE id=$1`, [sessionId, now]);
     await writeAudit(client, {
       tenantId,
@@ -1120,9 +1545,12 @@ export async function submitMediaSessionTurn(
       targetType: 'media_session_turn',
       targetId: turnId,
       outcome: 'success',
-      metadata: { sessionId, turnId, epoch, observationCount: observations.length },
+      metadata: {
+        sessionId, turnId, epoch, observationCount: observations.length,
+        inputKind, retried, duplicateCommit: recorded.duplicate,
+      },
     });
-    return { committed: true, assistantMessageId, reason: null };
+    return { committed: true, reason: null };
   });
 
   if (!commit.committed) {
@@ -1135,17 +1563,24 @@ export async function submitMediaSessionTurn(
       reason: commit.reason,
       reply: null,
       epoch,
+      duplicate: false,
+      processing: false,
+      empty: false,
     };
   }
   return {
     turnId,
     userMessageId,
-    assistantMessageId: commit.assistantMessageId,
+    assistantMessageId,
     state: 'completed' as const,
     discarded: false,
     reason: null,
     reply: { text: replyText, model: replyModel, ttsSuppressed: false },
     epoch,
+    duplicate: false,
+    processing: false,
+    empty: false,
+    retried,
   };
 }
 

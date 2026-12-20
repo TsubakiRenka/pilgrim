@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type pg from 'pg';
 import { getPool, query, withTransaction } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
@@ -761,6 +762,166 @@ interface FinalizeOutcome {
   citations: ReturnType<typeof citationDto>[];
 }
 
+const NEGATIVE_EVIDENCE_RE = /(不要|别用|避免|错误|误区|反例|无效|不适合|缺点|慎用|不推荐|并不|不是所有|avoid|not recommended|misconception|wrong)/i;
+const CONDITION_RE = /(?:如果|若|仅当|只在|适用于|除非|需要根据|when|only if|applicable)/i;
+const LIMITATION_RE = /(?:但|不过|例外|注意|限制|局限|however|except|limitation)/i;
+
+function canonicalEvidenceHash(text: string): string {
+  return createHash('sha256')
+    .update(text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, ''))
+    .digest('hex');
+}
+
+function pickVerifiableExcerpt(body: string, terms: string[]): { text: string; start: number; end: number } {
+  const sentences = body
+    .split(/(?<=[。！？.!?\n])/)
+    .map((s) => ({ s: s.trim(), raw: s }))
+    .filter((x) => x.s.length > 0);
+  let offset = 0;
+  const located = sentences.map(({ s, raw }) => {
+    const start = body.indexOf(raw, offset);
+    offset = start >= 0 ? start + raw.length : offset;
+    return { s, start: Math.max(0, start), end: Math.max(0, start) + raw.length };
+  });
+  const matches = located.filter((x) => terms.some((t) => x.s.toLowerCase().includes(t.toLowerCase())));
+  const chosen = matches.slice(0, 2).map((x) => x.s).join(' ');
+  if (chosen) {
+    const first = matches[0]!;
+    return { text: chosen.slice(0, 480), start: first.start, end: Math.min(body.length, first.start + chosen.slice(0, 480).length) };
+  }
+  const fallback = body.slice(0, 360);
+  return { text: fallback, start: 0, end: Math.min(body.length, 360) };
+}
+
+/**
+ * M15.1：第 2 步真正补充可验证来源片段（不调用模型、不额外轮询）。
+ * - 只看租户/伙伴/用户可见且 available/未删除的已授权来源；
+ * - 同正文转载按 canonical hash 归入同一 independence_group（独立支持只算一份）；
+ * - 支持/反例/适用条件分别入库；最多到 supported，绝不自行提升 validated。
+ */
+async function extractResearchSourceEvidence(params: {
+  tenantId: string;
+  agentId: string;
+  userId: string;
+  question: string;
+  terms: string[];
+  existingKnowledgeIds: string[];
+}): Promise<{ matchedSources: number; extractedEvidence: number; newKnowledgeIds: string[] }> {
+  if (params.terms.length === 0) return { matchedSources: 0, extractedEvidence: 0, newKnowledgeIds: [] };
+  const patterns = params.terms.map((t) => `%${t}%`);
+  const src = await query<{
+    id: string; title: string | null; summary: string | null; permitted_excerpt: string | null;
+    canonical_url: string | null; content_hash: string | null; visibility_scope: string;
+  }>(
+    `SELECT s.id, s.title, s.summary, s.permitted_excerpt, s.canonical_url, s.content_hash, s.visibility_scope
+       FROM external_sources s
+      WHERE s.tenant_id=$1 AND s.deleted_at IS NULL AND s.source_status='available'
+        AND (s.visibility_scope IN ('public','tenant')
+             OR (s.visibility_scope='agent' AND s.agent_id=$2)
+             OR (s.visibility_scope='user' AND s.owner_user_id=$3))
+        AND (COALESCE(s.title,'') ILIKE ANY($4::text[])
+             OR COALESCE(s.summary,'') ILIKE ANY($4::text[])
+             OR COALESCE(s.permitted_excerpt,'') ILIKE ANY($4::text[]))
+      ORDER BY s.fetched_at DESC, s.id ASC LIMIT 10`,
+    [params.tenantId, params.agentId, params.userId, patterns],
+  );
+  let extractedEvidence = 0;
+  const newKnowledgeIds: string[] = [];
+  let supportKnowledgeId: string | null = params.existingKnowledgeIds[0] ?? null;
+
+  for (const source of src.rows) {
+    const body = [source.permitted_excerpt, source.summary, source.title].filter(Boolean).join('\n').trim();
+    if (!body) continue;
+    const chosen = pickVerifiableExcerpt(body, params.terms);
+    if (!chosen.text) continue;
+    const excerptHash = canonicalEvidenceHash(chosen.text);
+    const independenceGroup = source.content_hash?.trim() || excerptHash;
+    const isNegative = NEGATIVE_EVIDENCE_RE.test(`${source.title ?? ''}\n${chosen.text}`);
+    const role: 'supports' | 'refutes' = isNegative ? 'refutes' : 'supports';
+    const conditions = body.split(/(?<=[。！？.!?\n])/).map((s) => s.trim()).filter((s) => CONDITION_RE.test(s)).slice(0, 3);
+    const limitations = body.split(/(?<=[。！？?\n])/).map((s) => s.trim()).filter((s) => LIMITATION_RE.test(s)).slice(0, 3);
+    const locator = `excerpt:${chosen.start}-${chosen.end};source:${source.id}`;
+    const sourceRef = source.canonical_url ? `${source.canonical_url}#${locator}` : locator;
+    const dedupeKey = role === 'supports' ? `research-snippet:${excerptHash}` : `research-conflict:${excerptHash}`;
+
+    let knowledgeId: string | null = null;
+    if (role === 'supports') {
+      const existing = await query<{ id: string }>(
+        `SELECT id FROM knowledge_items
+          WHERE tenant_id=$1 AND agent_id=$2 AND dedupe_key=$3 AND deleted_at IS NULL LIMIT 1`,
+        [params.tenantId, params.agentId, dedupeKey],
+      );
+      knowledgeId = existing.rows[0]?.id ?? null;
+      if (!knowledgeId) {
+        knowledgeId = newId();
+        await query(
+          `INSERT INTO knowledge_items(
+             id, tenant_id, agent_id, user_id, owner_user_id, knowledge_type, statement, summary,
+             conditions, limitations, epistemic_status, confidence, visibility_scope, retention_class,
+             provenance_source, provenance_processing, dedupe_key, last_validated_at
+           ) VALUES ($1,$2,$3,$4,$4,'concept',$5,$6,$7::jsonb,$8::jsonb,'supported',0.62,$9,'standard',
+                     'external_web','["parsed","research_extracted"]'::jsonb,$10,NULL)`,
+          [
+            knowledgeId, params.tenantId, params.agentId, params.userId, chosen.text.slice(0, 500),
+            source.title ?? params.question, JSON.stringify(conditions), JSON.stringify(limitations),
+            source.visibility_scope === 'public' || source.visibility_scope === 'tenant' ? source.visibility_scope : 'user',
+            dedupeKey,
+          ],
+        );
+        newKnowledgeIds.push(knowledgeId);
+      }
+      supportKnowledgeId = supportKnowledgeId ?? knowledgeId;
+    } else {
+      if (supportKnowledgeId) {
+        knowledgeId = supportKnowledgeId;
+      } else {
+        const existing = await query<{ id: string }>(
+          `SELECT id FROM knowledge_items
+            WHERE tenant_id=$1 AND agent_id=$2 AND dedupe_key=$3 AND deleted_at IS NULL LIMIT 1`,
+          [params.tenantId, params.agentId, dedupeKey],
+        );
+        knowledgeId = existing.rows[0]?.id ?? null;
+        if (!knowledgeId) {
+          knowledgeId = newId();
+          await query(
+            `INSERT INTO knowledge_items(
+               id, tenant_id, agent_id, user_id, owner_user_id, knowledge_type, statement, summary,
+               conditions, limitations, epistemic_status, confidence, visibility_scope, retention_class,
+               provenance_source, provenance_processing, dedupe_key
+             ) VALUES ($1,$2,$3,$4,$4,'concept',$5,$6,$7::jsonb,$8::jsonb,'supported',0.55,$9,'standard',
+                       'external_web','["parsed","research_extracted"]'::jsonb,$10)`,
+            [
+              knowledgeId, params.tenantId, params.agentId, params.userId, `反例/限制：${params.question}`,
+              source.title ?? params.question, JSON.stringify(conditions), JSON.stringify(limitations), source.visibility_scope, dedupeKey,
+            ],
+          );
+          newKnowledgeIds.push(knowledgeId);
+        }
+      }
+    }
+    const ins = await query<{ id: string }>(
+      `INSERT INTO knowledge_evidence(
+         id, tenant_id, knowledge_item_id, external_source_id, evidence_role, excerpt_ref,
+         excerpt_hash, locator, independence_group, source_reliability
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,0.62)
+       ON CONFLICT (knowledge_item_id, external_source_id, evidence_role, COALESCE(excerpt_hash,''), COALESCE(locator,''))
+       DO NOTHING RETURNING id`,
+      [newId(), params.tenantId, knowledgeId, source.id, role, sourceRef, excerptHash, locator, independenceGroup],
+    );
+    if (ins.rows[0]) {
+      extractedEvidence += 1;
+      await query(
+        `UPDATE knowledge_items
+            SET epistemic_status = CASE WHEN epistemic_status='validated' THEN 'validated' ELSE 'supported' END,
+                last_validated_at = NULL, updated_at = now()
+          WHERE id=$1 AND tenant_id=$2`,
+        [knowledgeId, params.tenantId],
+      );
+    }
+  }
+  return { matchedSources: src.rowCount ?? 0, extractedEvidence, newKnowledgeIds };
+}
+
 export async function runResearchJob(
   tenantId: string,
   payload: unknown,
@@ -890,48 +1051,60 @@ async function executeResearchRun(
     independentRefuteCount: 0,
   });
 
-  // Step 2: search_sources（仅已导入、可见、未删、available；参数化 ILIKE，不存片段）
+  // Step 2: search_sources + 有限补证（只读授权来源 → 可验证片段/证据；不调用模型）
   const terms = buildSourceSearchTerms(q.question, 10);
   let matchedSources = 0;
+  let extractedEvidence = 0;
+  let usableItemsNow = usableItems;
+  let candidateCountNow = candidateCount;
   if (terms.length > 0) {
-    const patterns = terms.map((t) => `%${t}%`);
-    const src = await query<{ id: string }>(
-      `SELECT s.id FROM external_sources s
-        WHERE s.tenant_id=$1 AND s.deleted_at IS NULL AND s.source_status='available'
-          AND (s.visibility_scope IN ('public','tenant')
-               OR (s.visibility_scope='agent' AND s.agent_id=$2)
-               OR (s.visibility_scope='user' AND s.owner_user_id=$3))
-          AND (COALESCE(s.title,'') ILIKE ANY($4::text[])
-               OR COALESCE(s.summary,'') ILIKE ANY($4::text[])
-               OR COALESCE(s.permitted_excerpt,'') ILIKE ANY($4::text[]))
-        LIMIT 10`,
-      [tenantId, q.agent_id, q.user_id, patterns],
-    );
-    matchedSources = src.rowCount ?? 0;
+    const extraction = await extractResearchSourceEvidence({
+      tenantId,
+      agentId: q.agent_id,
+      userId: q.user_id,
+      question: q.question,
+      terms,
+      existingKnowledgeIds: usableItems.map((i) => i.id),
+    });
+    matchedSources = extraction.matchedSources;
+    extractedEvidence = extraction.extractedEvidence;
+    if (extractedEvidence > 0) {
+      const refreshed = await retrieveKnowledge({
+        tenantId,
+        agentId: q.agent_id,
+        userId: q.user_id,
+        query: q.question,
+        taskType: 'research',
+        limit: 10,
+        tokenBudget: 5000,
+      });
+      usableItemsNow = refreshed.items.filter((i) => RESEARCH_CITABLE_KNOWLEDGE_STATUSES.has(i.epistemicStatus));
+      candidateCountNow = refreshed.items.filter((i) => i.epistemicStatus === 'candidate').length;
+    }
   }
   steps.push({
     stepNo: 2,
     stepKind: 'search_sources',
     outcome: matchedSources > 0 ? 'found' : 'missing',
-    reasonCode: `matched_sources:${matchedSources}`,
-    evidenceCount: matchedSources,
+    reasonCode: `matched_sources:${matchedSources};extracted_evidence:${extractedEvidence}`,
+    evidenceCount: extractedEvidence,
     independentSupportCount: 0,
     independentRefuteCount: 0,
   });
 
   // Step 3: evaluate_evidence（实时证据校验 + 独立组 + 冲突关系）
-  const live = await resolveLiveCitations(tenantId, q.agent_id, q.user_id, usableItems.map((i) => i.id), {
+  const live = await resolveLiveCitations(tenantId, q.agent_id, q.user_id, usableItemsNow.map((i) => i.id), {
     max: RESEARCH_MAX_QUESTION_CITATIONS,
   });
-  const noUsable = usableItems.length === 0;
-  const effectiveOutcome = noUsable && candidateCount > 0 ? 'no_evidence' : live.outcome;
+  const noUsable = usableItemsNow.length === 0;
+  const effectiveOutcome = noUsable && candidateCountNow > 0 ? 'no_evidence' : live.outcome;
   steps.push({
     stepNo: 3,
     stepKind: 'evaluate_evidence',
     outcome: effectiveOutcome === 'conflict' ? 'conflict' : effectiveOutcome === 'sufficient' ? 'sufficient' : 'no_evidence',
     reasonCode:
       effectiveOutcome === 'no_evidence'
-        ? candidateCount > 0 && live.evidenceRowCount === 0
+        ? candidateCountNow > 0 && live.evidenceRowCount === 0
           ? 'candidate_only'
           : 'no_evidence'
         : null,
@@ -1179,7 +1352,12 @@ async function executeResearchRun(
     const updated = await client.query<QuestionRow>(
       `UPDATE research_questions
           SET state=$2, reason_code=$3, conclusion=$4, missing_evidence=$5,
-              remaining_questions=$6::jsonb, answered_at=$7, version=version+1, updated_at=$8
+              remaining_questions=$6::jsonb, answered_at=$7, version=version+1, updated_at=$8,
+              next_review_at = CASE
+                WHEN $2 IN ('answered','conflicted') THEN $8::timestamptz + interval '7 days'
+                WHEN $2 = 'insufficient' THEN $8::timestamptz + interval '1 day'
+                ELSE NULL
+              END
         WHERE id=$1 RETURNING *`,
       [
         row.id,

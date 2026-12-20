@@ -351,11 +351,11 @@ describe('M12 从疑问到可引用知识（规则 + 契约 + 静态门禁）', 
     expect(exp).toContain('researchCitations');
     expect(exp).not.toContain('permitted_excerpt FROM research');
 
-    const chatUi = read('apps/web/src/pages/Chat.tsx');
+    const chatUi = read('apps/web/src/pages/ChatMessage.tsx');
     expect(chatUi).toContain('参考来源');
     expect(chatUi).toContain('参考来源已失效');
     expect(chatUi).toContain('/^https?:\\/\\//i');
-    expect(chatUi).toContain('citationInvalidatedAt');
+    expect(read('apps/web/src/pages/Chat.tsx')).toContain('citationInvalidatedAt');
     const kbUi = read('apps/web/src/pages/KnowledgeBase.tsx');
     expect(kbUi).toContain('研究问题');
     expect(kbUi).toContain('/research/questions');

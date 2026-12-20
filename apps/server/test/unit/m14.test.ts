@@ -453,8 +453,8 @@ describe('M14 关系节奏与主动表达（规则 + 契约 + 门禁 + 静态门
     expect(deletion).toContain('FROM contact_controls WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])');
     expect(deletion).toContain('FROM contact_controls WHERE tenant_id=$1 AND user_id=$2');
 
-    const chatUi = read('apps/web/src/pages/Chat.tsx');
-    for (const token of ['为什么现在', '暂停主动提醒', '减少这类提醒', '纠正记忆', '/contact-controls', 'source.label']) {
+    const chatUi = read('apps/web/src/pages/ChatMessage.tsx');
+    for (const token of ['为什么现在', '暂停主动提醒', '减少这类提醒', '纠正一条记忆', '/contact-controls', 'source.label']) {
       expect(chatUi).toContain(token);
     }
     expect(chatUi).toContain('contactBusy');

@@ -42,6 +42,34 @@ export interface PreferenceContextInput {
   conversationId?: string | null;
   conversationTitle?: string | null;
   latestUserText?: string | null;
+  /** M15.1：场合/任务/附件等场景信息（不只靠标题词面）。 */
+  sceneText?: string | null;
+  hasImage?: boolean;
+  scenario?: 'chat' | 'proactive_share' | 'photo_review' | 'repair' | 'other' | string;
+}
+
+const OCCASION_ALIAS_GROUPS: string[][] = [
+  ['照片', '图片', '画面', '拍照', '摄影', '点评', '构图', '氛围', '分享', '看图'],
+  ['参数', '设置', '曝光', '光圈', '快门', 'iso', '焦距', '档位'],
+  ['语音', '通话', '实时', '会话'],
+];
+
+const REPAIR_CONTEXT_RE = /(维修|修理|故障|检修|拆解|拆修|换零件|更换零件|不工作|不开机|返修)/;
+const PHOTO_OCCASION_RE = /(照片|图片|画面|拍照|摄影|点评|构图|氛围|看图)/;
+
+/** 本轮临时覆盖：例如“这次只说参数”，仅影响本轮选择，不写入长期偏好。 */
+export function detectTemporaryPreferenceOverride(latestUserText?: string | null): { active: boolean; kind: 'parameter_only' | null } {
+  const text = normalizePreferenceText(latestUserText ?? '');
+  if (!text) return { active: false, kind: null };
+  if (/(这次|这轮|本次|这回).{0,8}(只|仅|先).{0,6}(说|讲|谈|聊|看|要).{0,6}(参数|设置|数值|曝光|光圈|快门)/.test(text)) {
+    return { active: true, kind: 'parameter_only' };
+  }
+  return { active: false, kind: null };
+}
+
+function aliasGroupTokens(text: string): string[][] {
+  const hay = normalizePreferenceText(text);
+  return OCCASION_ALIAS_GROUPS.filter((group) => group.some((tok) => hay.includes(tok)));
 }
 
 export interface PreferencePreview {
@@ -137,19 +165,29 @@ export function computePreferenceProfileKey(input: {
   return sha256Hex(canonical);
 }
 
-/** 发生场合/会话匹配：NFKC/小写/空白折叠后包含完整词或全部 token。 */
+/** 发生场合/会话匹配：NFKC/小写/空白折叠后包含完整词或全部 token，并支持场景/附件/同义组。 */
 export function occasionMatches(
   normalizedOccasion: string,
   conversationTitle?: string | null,
   latestUserText?: string | null,
+  sceneText?: string | null,
 ): boolean {
   const word = normalizePreferenceText(normalizedOccasion);
   if (!word) return false;
-  const haystack = normalizePreferenceText(`${conversationTitle ?? ''} ${latestUserText ?? ''}`);
+  const haystack = normalizePreferenceText(`${conversationTitle ?? ''} ${latestUserText ?? ''} ${sceneText ?? ''}`);
   if (!haystack) return false;
+  // 器材维修等任务不套用照片点评/画面分享类场合偏好，避免“带图=照片点评”。
+  if (REPAIR_CONTEXT_RE.test(haystack) && PHOTO_OCCASION_RE.test(word)) return false;
   if (haystack.includes(word)) return true;
   const tokens = word.split(/[ ,，、/|]+/).filter(Boolean);
-  return tokens.length > 1 && tokens.every((token) => haystack.includes(token));
+  if (tokens.length > 1 && tokens.every((token) => haystack.includes(token))) return true;
+  // 同义组：场合词与场景落在同一语义组时适用（仅中文摄影/画面类，保持既有英文精确匹配）。
+  const wordGroups = aliasGroupTokens(word);
+  if (wordGroups.length > 0) {
+    const hayGroups = aliasGroupTokens(haystack);
+    if (wordGroups.some((g) => hayGroups.includes(g))) return true;
+  }
+  return false;
 }
 
 export function preferenceScopeMatches(
@@ -160,7 +198,7 @@ export function preferenceScopeMatches(
   if (candidate.scopeKind === 'conversation') {
     return !!candidate.scopeKey && !!ctx.conversationId && candidate.scopeKey === ctx.conversationId;
   }
-  return occasionMatches(candidate.scopeKey ?? '', ctx.conversationTitle, ctx.latestUserText);
+  return occasionMatches(candidate.scopeKey ?? '', ctx.conversationTitle, ctx.latestUserText, ctx.sceneText);
 }
 
 function timeValue(value: string): number {
@@ -200,9 +238,12 @@ export function selectPreferencesForContext(
 ): PreferenceCandidate[] {
   const maxItems = Math.max(1, Math.min(PREFERENCE_CONTEXT_MAX_ITEMS, options.maxItems ?? PREFERENCE_CONTEXT_MAX_ITEMS));
   const maxChars = Math.max(1, options.maxChars ?? PREFERENCE_CONTEXT_MAX_CHARS);
+  const temporary = detectTemporaryPreferenceOverride(ctx.latestUserText);
   const filtered = candidates
     .filter((c) => c.profileState === 'active' && c.versionStatus === 'active')
     .filter((c) => preferenceScopeMatches(c, ctx))
+    // “这次只说参数”：仅本轮压制“先谈氛围/少谈参数”类场合偏好，不改长期记录。
+    .filter((c) => !(temporary.active && c.scopeKind === 'occasion' && /(氛围|感受|参数|先谈)/.test(c.statement)))
     .sort(comparePreferenceCandidates);
   const seenProfiles = new Set<string>();
   const out: PreferenceCandidate[] = [];

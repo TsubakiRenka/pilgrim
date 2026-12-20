@@ -139,7 +139,7 @@ describe('M8 复核修复（F-01 ~ F-13）静态与纯函数覆盖', () => {
     const layout = webSrc('components/Layout.tsx');
     expect(layout).toContain('activatePartnerAndRefresh');
     expect(layout).toContain('管理 / 新建伙伴');
-    expect(layout).toContain('role="listbox"');
+    expect(layout).toContain('role="menu"');
     const partners = webSrc('pages/Partners.tsx');
     expect(partners).toContain('readOnly={detailData.isArchived}');
     expect(partners).toContain('if (ok) setEditing(false)');

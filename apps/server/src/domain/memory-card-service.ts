@@ -650,7 +650,10 @@ export function selectContextMemoryRows<T extends ContextMemoryCandidateRow>(
         String(b.r.updated_at).localeCompare(String(a.r.updated_at)),
     );
   for (const x of topicRanked) add(x.r);
-  for (const r of poolRows) add(r);
+  // M15.1：普通无关查询允许 0 命中；仅在无查询文本（空闲上下文）时用高权重池兜底，置顶规则始终保留。
+  if (tokens.length === 0) {
+    for (const r of poolRows) add(r);
+  }
   return selected;
 }
 

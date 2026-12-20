@@ -7,6 +7,9 @@ import {
   listConversations,
   getConversation,
   listMessages,
+  listMessagesLatest,
+  searchConversationMessages,
+  locateConversationMessage,
   ensureCanonicalConversation,
   addUserMessage,
   recordAssistantMessage,
@@ -74,15 +77,24 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     return { latest: await getLatestProactiveMessage(auth.tenantId, auth.agentId ?? null, auth.userId) };
   });
 
-  // 单对话：不存在时按需创建，返回会话与最近消息。
+  // 单对话：不存在时按需创建，返回最新一页消息与更旧游标。
   app.get('/conversation', async (req) => {
     const auth = req.auth!;
     const agentId = agentOf(req);
     const conversation = await ensureCanonicalConversation(auth.tenantId, agentId, auth.userId);
-    const recent = await listMessages(auth.tenantId, agentId, auth.userId, String(conversation.id), {
-      limit: 100,
+    const q = (req.query ?? {}) as { limit?: string; cursor?: string; direction?: string };
+    if (q.direction === 'asc') {
+      const recent = await listMessages(auth.tenantId, agentId, auth.userId, String(conversation.id), {
+        limit: q.limit ? Number(q.limit) : 100,
+        cursor: q.cursor,
+      });
+      return { conversation, messages: recent.items, nextCursor: recent.nextCursor, mode: 'asc' };
+    }
+    const recent = await listMessagesLatest(auth.tenantId, agentId, auth.userId, String(conversation.id), {
+      limit: q.limit ? Number(q.limit) : 100,
+      cursor: q.cursor,
     });
-    return { conversation, messages: recent.items, nextCursor: recent.nextCursor };
+    return { conversation, messages: recent.items, nextCursor: recent.nextCursor, hasMoreOlder: recent.hasMoreOlder, mode: recent.mode };
   });
 
   app.get('/conversations', async (req) => {
@@ -111,10 +123,44 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
   app.get('/conversations/:id/messages', async (req) => {
     const auth = req.auth!;
     const { id } = req.params as { id: string };
-    const q = (req.query ?? {}) as { limit?: string; cursor?: string };
+    const q = (req.query ?? {}) as { limit?: string; cursor?: string; direction?: string };
+    if (q.direction === 'latest') {
+      return listMessagesLatest(auth.tenantId, agentOf(req), auth.userId, id, {
+        limit: q.limit ? Number(q.limit) : 50,
+        cursor: q.cursor,
+      });
+    }
     return listMessages(auth.tenantId, agentOf(req), auth.userId, id, {
       limit: q.limit ? Number(q.limit) : 50,
       cursor: q.cursor,
+    });
+  });
+
+  app.get('/conversations/:id/messages/search', async (req) => {
+    const auth = req.auth!;
+    const { id } = req.params as { id: string };
+    const q = (req.query ?? {}) as Record<string, string | string[] | undefined>;
+    const kindsRaw = Array.isArray(q.kinds) ? q.kinds.join(',') : (q.kinds ?? '');
+    return searchConversationMessages(auth.tenantId, agentOf(req), auth.userId, id, {
+      query: typeof q.q === 'string' ? q.q : undefined,
+      dateFrom: typeof q.from === 'string' ? q.from : undefined,
+      dateTo: typeof q.to === 'string' ? q.to : undefined,
+      timeZone: typeof q.tz === 'string' ? q.tz : undefined,
+      kinds: kindsRaw.split(',').map((s) => s.trim()).filter(Boolean),
+      limit: q.limit ? Number(q.limit) : 30,
+      cursor: typeof q.cursor === 'string' ? q.cursor : undefined,
+      messageId: typeof q.messageId === 'string' ? q.messageId : undefined,
+    });
+  });
+
+  app.get('/conversations/:id/messages/locate', async (req) => {
+    const auth = req.auth!;
+    const { id } = req.params as { id: string };
+    const q = (req.query ?? {}) as { messageId?: string; before?: string; after?: string };
+    if (!q.messageId) throw AppError.validation('缺少 messageId');
+    return locateConversationMessage(auth.tenantId, agentOf(req), auth.userId, id, q.messageId, {
+      before: q.before ? Number(q.before) : undefined,
+      after: q.after ? Number(q.after) : undefined,
     });
   });
 
@@ -146,12 +192,25 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
   // ---- F-12：设计对齐的嵌套路径 /api/agents/:agentId/conversation/*（路径 agentId 优先于 X-Agent-Id）----
   app.get('/agents/:agentId/conversation', async (req) => {
     const auth = req.auth!;
+    const pathAgentId = (req.params as { agentId?: string }).agentId;
+    if (pathAgentId && auth.agentId && pathAgentId !== auth.agentId) {
+      throw new AppError('FORBIDDEN', '路径伙伴与当前伙伴不一致');
+    }
     const agentId = agentOf(req);
     const conversation = await ensureCanonicalConversation(auth.tenantId, agentId, auth.userId);
-    const recent = await listMessages(auth.tenantId, agentId, auth.userId, String(conversation.id), {
-      limit: 100,
+    const q = (req.query ?? {}) as { limit?: string; cursor?: string; direction?: string };
+    if (q.direction === 'asc') {
+      const recent = await listMessages(auth.tenantId, agentId, auth.userId, String(conversation.id), {
+        limit: q.limit ? Number(q.limit) : 100,
+        cursor: q.cursor,
+      });
+      return { conversation, messages: recent.items, nextCursor: recent.nextCursor, mode: 'asc' };
+    }
+    const recent = await listMessagesLatest(auth.tenantId, agentId, auth.userId, String(conversation.id), {
+      limit: q.limit ? Number(q.limit) : 100,
+      cursor: q.cursor,
     });
-    return { conversation, messages: recent.items, nextCursor: recent.nextCursor };
+    return { conversation, messages: recent.items, nextCursor: recent.nextCursor, hasMoreOlder: recent.hasMoreOlder, mode: recent.mode };
   });
 
   app.post('/agents/:agentId/conversation', async (req) => {
@@ -165,10 +224,46 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     const auth = req.auth!;
     const agentId = agentOf(req);
     const conversation = await ensureCanonicalConversation(auth.tenantId, agentId, auth.userId);
-    const q = (req.query ?? {}) as { limit?: string; cursor?: string };
+    const q = (req.query ?? {}) as { limit?: string; cursor?: string; direction?: string };
+    if (q.direction === 'latest') {
+      return listMessagesLatest(auth.tenantId, agentId, auth.userId, String(conversation.id), {
+        limit: q.limit ? Number(q.limit) : 50,
+        cursor: q.cursor,
+      });
+    }
     return listMessages(auth.tenantId, agentId, auth.userId, String(conversation.id), {
       limit: q.limit ? Number(q.limit) : 50,
       cursor: q.cursor,
+    });
+  });
+
+  app.get('/agents/:agentId/conversation/search', async (req) => {
+    const auth = req.auth!;
+    const agentId = agentOf(req);
+    const conversation = await ensureCanonicalConversation(auth.tenantId, agentId, auth.userId);
+    const q = (req.query ?? {}) as Record<string, string | string[] | undefined>;
+    const kindsRaw = Array.isArray(q.kinds) ? q.kinds.join(',') : (q.kinds ?? '');
+    return searchConversationMessages(auth.tenantId, agentId, auth.userId, String(conversation.id), {
+      query: typeof q.q === 'string' ? q.q : undefined,
+      dateFrom: typeof q.from === 'string' ? q.from : undefined,
+      dateTo: typeof q.to === 'string' ? q.to : undefined,
+      timeZone: typeof q.tz === 'string' ? q.tz : undefined,
+      kinds: kindsRaw.split(',').map((s) => s.trim()).filter(Boolean),
+      limit: q.limit ? Number(q.limit) : 30,
+      cursor: typeof q.cursor === 'string' ? q.cursor : undefined,
+      messageId: typeof q.messageId === 'string' ? q.messageId : undefined,
+    });
+  });
+
+  app.get('/agents/:agentId/conversation/locate', async (req) => {
+    const auth = req.auth!;
+    const agentId = agentOf(req);
+    const conversation = await ensureCanonicalConversation(auth.tenantId, agentId, auth.userId);
+    const q = (req.query ?? {}) as { messageId?: string; before?: string; after?: string };
+    if (!q.messageId) throw AppError.validation('缺少 messageId');
+    return locateConversationMessage(auth.tenantId, agentId, auth.userId, String(conversation.id), q.messageId, {
+      before: q.before ? Number(q.before) : undefined,
+      after: q.after ? Number(q.after) : undefined,
     });
   });
 

@@ -467,7 +467,7 @@ describe('M13 反馈修正与偏好版本（规则 + 契约 + 时间线 + 静态
     expect(timeline).not.toContain('proactive_text');
     expect(timeline).not.toContain('note_redacted,');
 
-    const chatUi = read('apps/web/src/pages/Chat.tsx');
+    const chatUi = read('apps/web/src/pages/ChatMessage.tsx');
     expect(chatUi).toContain("sendFeedback('positive')");
     expect(chatUi).toContain('不会自动');
     expect(chatUi).toContain('偏好内容');

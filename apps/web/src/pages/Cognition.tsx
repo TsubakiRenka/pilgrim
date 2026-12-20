@@ -14,6 +14,7 @@ import {
   Empty,
   Spinner,
   ErrorText,
+  Modal,
   formatDate,
 } from '../components/ui';
 
@@ -79,9 +80,12 @@ export function Companion() {
   return (
     <div>
       <PageHeader
-        title="伙伴身份"
-        description="身份核心由所有者设定并版本化，模型提案不能直接修改核心不变量。"
+        title="个人资料"
+        description="身份核心由所有者设定并版本化，模型提案不能直接修改核心不变量。人设卡查看、编辑与版本差异回滚在伙伴管理中完成。"
       />
+      <div className="mb-3 text-xs">
+        <a href="/partners" className="text-sky-700 underline">前往伙伴管理查看人设卡与版本差异</a>
+      </div>
       {identity.isLoading ? (
         <Spinner />
       ) : (
@@ -143,20 +147,51 @@ const MEMORY_TYPES = [
 export function Memories() {
   const [status, setStatus] = useState('');
   const [type, setType] = useState('');
+  const [keyword, setKeyword] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<Record<string, any> | null>(null);
+  const [deleteReceipt, setDeleteReceipt] = useState<string | null>(null);
   const [content, setContent] = useState('');
   const [memoryType, setMemoryType] = useState('semantic');
   const { error, busy, run } = useAction();
   const qc = useQueryClient();
 
   const query = useQuery({
-    queryKey: ['memories', status, type],
+    queryKey: ['memories', status, type, keyword],
     queryFn: () => {
       const p = new URLSearchParams();
       if (status) p.set('status', status);
       if (type) p.set('type', type);
+      if (keyword.trim()) p.set('query', keyword.trim());
+      p.set('limit', '50');
       return api.get<{ items: Record<string, any>[] }>(`/memories?${p.toString()}`);
     },
   });
+  const visibleMemories = (query.data?.items ?? []).filter((m) => {
+    const ts = Date.parse(String(m.updatedAt ?? m.createdAt ?? ''));
+    if (!Number.isFinite(ts)) return true;
+    const day = new Date(ts).toISOString().slice(0, 10);
+    if (dateFrom && day < dateFrom) return false;
+    if (dateTo && day > dateTo) return false;
+    return true;
+  });
+  const requestMemoryDeletion = async () => {
+    if (!deleteTarget) return;
+    try {
+      const res = await api.post<{ id?: string; deletionId?: string; state?: string }>('/privacy/deletions', {
+        types: ['memory'],
+        ids: [deleteTarget.id],
+      });
+      const jobId = res?.id ?? res?.deletionId ?? '';
+      setDeleteReceipt(jobId ? `已提交删除任务（回执 ${jobId.slice(0, 8)}），正在异步清除记忆与向量引用。` : '已提交删除任务，正在异步清除。');
+      setDeleteTarget(null);
+      await qc.invalidateQueries({ queryKey: ['memories'] });
+      await qc.invalidateQueries({ queryKey: ['deletions'] });
+    } catch (err) {
+      setDeleteReceipt(err instanceof Error ? err.message : '删除任务提交失败');
+    }
+  };
 
   const create = async () => {
     if (!content.trim()) return;
@@ -175,7 +210,7 @@ export function Memories() {
 
   return (
     <div>
-      <PageHeader title="记忆" description="候选记忆需经校验/激活；冲突记忆需人工处理；撤回与删除会保留审计并异步清除向量。" />
+      <PageHeader title="共同回忆" description="长期记忆按日期、关键词、类型与状态筛选；失效/删除后的素材不会展示旧摘要或可访问链接。" />
       <Card className="mb-4 space-y-3">
         <ErrorText error={error} />
         <Textarea
@@ -197,7 +232,10 @@ export function Memories() {
         </div>
       </Card>
 
-      <div className="mb-3 flex gap-2">
+      <div className="mb-3 flex flex-wrap gap-2">
+        <Input aria-label="按关键词筛选记忆" placeholder="关键词…" value={keyword} onChange={(e) => setKeyword(e.target.value)} className="w-44" />
+        <Input aria-label="记忆起始日期" type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="w-40" />
+        <Input aria-label="记忆结束日期" type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} className="w-40" />
         <Select aria-label="按状态筛选记忆" value={status} onChange={(e) => setStatus(e.target.value)} className="w-40">
           <option value="">全部状态</option>
           <option value="candidate">候选</option>
@@ -217,11 +255,27 @@ export function Memories() {
         </Select>
       </div>
 
+      {deleteReceipt && (
+        <div role="status" data-testid="delete-receipt" className="mb-3 rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-sm text-sky-800">
+          {deleteReceipt}
+        </div>
+      )}
+      <Modal open={!!deleteTarget} title="确认删除这条记忆？" onClose={() => setDeleteTarget(null)}>
+        <div className="space-y-3 text-sm text-slate-700">
+          <p>删除后将移除记忆、其向量与可访问引用，相关聊天中的来源定位会显示为“内容已不可见”。该操作异步执行并保留最小审计回执。</p>
+          <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-600">{deleteTarget?.content?.slice(0, 200)}</div>
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" onClick={() => setDeleteTarget(null)}>取消</Button>
+            <Button variant="danger" data-testid="confirm-delete-memory" loading={busy} onClick={() => void requestMemoryDeletion()}>确认删除</Button>
+          </div>
+        </div>
+      </Modal>
+
       {query.isLoading ? (
         <Spinner />
-      ) : query.data?.items?.length ? (
+      ) : visibleMemories.length ? (
         <div className="space-y-3">
-          {query.data.items.map((m) => (
+          {visibleMemories.map((m) => (
             <Card key={m.id}>
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
@@ -253,8 +307,19 @@ export function Memories() {
                       撤回
                     </Button>
                   )}
+                  <Button variant="danger" loading={busy} data-testid="delete-memory" onClick={() => { setDeleteReceipt(null); setDeleteTarget(m); }}>
+                    删除
+                  </Button>
                 </div>
               </div>
+              {(m.sourceMessageId || m.sourceConversationId) && (
+                <div className="mt-2 text-xs">
+                  <a href={`/chat${m.sourceMessageId ? `?messageId=${encodeURIComponent(String(m.sourceMessageId))}` : ''}`} className="text-sky-700 underline">
+                    查看原对话
+                  </a>
+                  {m.sourceMessageId && <span className="ml-2 text-slate-400">来源消息 {String(m.sourceMessageId).slice(0, 8)}</span>}
+                </div>
+              )}
             </Card>
           ))}
         </div>

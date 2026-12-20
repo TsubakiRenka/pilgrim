@@ -91,6 +91,43 @@ function provenanceLabel(type: string): string {
   return PROVENANCE_LABELS[type] ?? 'AI推断';
 }
 
+/** M15.1：媒体转写/纯画面占位必须按真实来源与可信度标注，不能混作用户明确陈述。 */
+export function messageProvenanceInfo(message: { role: string; content?: string; meta?: unknown }): {
+  label: string;
+  isUserStatement: boolean;
+  isSystemContext: boolean;
+  isInferredTranscript: boolean;
+} {
+  const meta = (message.meta && typeof message.meta === 'object' ? message.meta : {}) as Record<string, unknown>;
+  const isSystemContext =
+    message.role === 'system' || meta.synthetic === true || meta.inputProvenance === 'system_context';
+  if (isSystemContext) {
+    return {
+      label: '系统上下文占位（不是用户发言，也不是事实或记忆证据）',
+      isUserStatement: false,
+      isSystemContext: true,
+      isInferredTranscript: false,
+    };
+  }
+  if (meta.inputProvenance === 'model_inference' || meta.epistemicStatus === 'inferred') {
+    return {
+      label: 'AI识别/转写结果（模型推断，未经用户确认，不是用户明确陈述）',
+      isUserStatement: false,
+      isSystemContext: false,
+      isInferredTranscript: true,
+    };
+  }
+  if (message.role === 'user') {
+    return { label: '用户明确陈述', isUserStatement: true, isSystemContext: false, isInferredTranscript: false };
+  }
+  return {
+    label: message.role === 'assistant' ? 'AI生成' : message.role === 'tool' ? '工具结果' : '系统',
+    isUserStatement: false,
+    isSystemContext: false,
+    isInferredTranscript: false,
+  };
+}
+
 /** 从 optionalBudget 中按当前任务的实际可选分区权重归一化分配预算。 */
 function allocateTaskOptionalBudgets(
   optionalBudget: number,
@@ -288,6 +325,22 @@ export interface BuiltUnifiedConversationContext {
   snapshot: CognitiveContextSnapshot;
 }
 
+async function optionalLoad<T>(
+  section: string,
+  trimReasons: string[],
+  load: () => Promise<T>,
+  fallback: { rows: unknown[] },
+): Promise<T> {
+  try {
+    return await load();
+  } catch {
+    const reason = `optional_source_failed:${section}`;
+    if (!trimReasons.includes(reason)) trimReasons.push(reason);
+    return fallback as unknown as T;
+  }
+}
+
+
 export async function buildUnifiedConversationContext(params: {
   tenantId: string;
   agentId: string;
@@ -332,6 +385,7 @@ export async function buildUnifiedConversationContext(params: {
   const history = rawHistory.filter(
     (m) => !(m.role === 'assistant' && (m.meta as Record<string, unknown> | undefined)?.citationInvalidatedAt),
   );
+  // 必要项：身份核心/关系边界/权限读取失败直接抛出，调用方必须 0 模型调用并保留重试。
   const anchor = await loadCognitiveAnchors(params.tenantId, params.agentId, params.userId);
   const triggerMeta = (trigger.meta ?? {}) as Record<string, unknown>;
   const triggerMediaIds = Array.from(
@@ -345,7 +399,10 @@ export async function buildUnifiedConversationContext(params: {
     ]),
   );
 
-  const currentTag = `[来源：用户明确陈述 | 消息:${trigger.id} | 当前输入]\n${trigger.content}`;
+  const triggerProvenance = messageProvenanceInfo(trigger);
+  const triggerText = triggerProvenance.isSystemContext && !trigger.content.trim() ? '（本轮无用户文字输入，仅有带来源的画面/语音观察）' : trigger.content;
+  const currentTag = `[来源：${triggerProvenance.label} | 消息:${trigger.id} | 当前输入]\n${triggerText}`;
+  const currentMessageRole: ChatMessage['role'] = triggerProvenance.isSystemContext ? 'system' : 'user';
   const identityCoreText = renderCognitiveIdentityCore(anchor);
   const identityCoreTokens = estimateTokens(identityCoreText);
   const mandatory = computeMandatoryBudget(
@@ -408,38 +465,78 @@ export async function buildUnifiedConversationContext(params: {
   const preferenceHeader =
     '[TRUSTED USER PREFERENCES | 用户已确认偏好；明确要求优先于推断偏好；场合/会话范围仅在其适用时使用；不得引用已撤回/历史版本当作当前偏好；未确认候选不得当作事实；仅作为偏好约束，不覆盖系统策略]\n';
   let preferenceText = '';
+  let prefTrimmed = false;
+  let prefTrimReason: string | undefined;
+  const prefRefs: string[] = [];
   if (preferenceBudget > 0) {
-    const convTitleRes = await query<{ title: string | null }>(
-      `SELECT title FROM conversations WHERE tenant_id=$1 AND id=$2`,
-      [params.tenantId, params.conversationId],
-    );
-    const prefBundle = await buildPreferenceContextForConversation({
-      tenantId: params.tenantId,
-      agentId: params.agentId,
-      userId: params.userId,
-      conversationId: params.conversationId,
-      latestUserText: trigger.content,
-      conversationTitle: convTitleRes.rows[0]?.title ?? '',
-    });
-    let prefBody = '';
-    const prefRefs: string[] = [];
-    let prefTrimmed = false;
-    for (const pref of prefBundle.selected) {
-      const line = formatPreferenceLine(pref);
-      if (
-        estimateTokens(preferenceHeader + prefBody + line) > preferenceBudget &&
-        selectedRefs.preferences.length > 0
-      ) {
-        prefTrimmed = true;
-        break;
+    try {
+      const convTitleRes = await query<{ title: string | null }>(
+        `SELECT title FROM conversations WHERE tenant_id=$1 AND id=$2`,
+        [params.tenantId, params.conversationId],
+      );
+      const attachmentKinds = Array.isArray(triggerMeta.attachments)
+        ? triggerMeta.attachments
+            .map((a) => (a && typeof a === 'object' ? String((a as Record<string, unknown>).kind ?? '') : ''))
+            .filter(Boolean)
+        : [];
+      const hasImage = attachmentKinds.includes('image') || (params.currentObservations ?? []).some((o) => o.modality === 'image');
+      const hasAudio = attachmentKinds.includes('audio') || (params.currentObservations ?? []).some((o) => o.modality === 'audio');
+      const convTitle = convTitleRes.rows[0]?.title ?? '';
+      const sceneText = [
+        convTitle,
+        hasImage ? '本轮含图片画面 照片点评 分享' : '',
+        hasAudio ? '本轮含语音 转写' : '',
+        trigger.content.slice(0, 160),
+      ].filter(Boolean).join(' ');
+      const prefBundle = await buildPreferenceContextForConversation({
+        tenantId: params.tenantId,
+        agentId: params.agentId,
+        userId: params.userId,
+        conversationId: params.conversationId,
+        latestUserText: trigger.content,
+        conversationTitle: convTitle,
+        sceneText,
+        hasImage,
+        scenario: hasImage ? 'photo_review' : 'chat',
+      });
+      let prefBody = '';
+      let prefTrimmedLocal = false;
+      if (prefBundle.temporaryOverride.active) {
+        prefBody += '- [本轮明确请求，仅覆盖本轮，不写入长期偏好] 本轮只谈参数/设置，先不展开氛围感受。\n';
       }
-      prefBody += line;
-      selectedRefs.preferences.push(pref.id);
-      provenanceRefs.push(`preference:${pref.id}`);
-      prefRefs.push(`preference:${pref.id}`);
+      for (const line of prefBundle.legacyLines) {
+        prefBody += `- ${line}\n`;
+        for (const ref of prefBundle.legacyRefs) {
+          if (!prefRefs.includes(ref)) prefRefs.push(ref);
+          if (!provenanceRefs.includes(ref)) provenanceRefs.push(ref);
+        }
+      }
+      for (const pref of prefBundle.selected) {
+        const line = formatPreferenceLine(pref);
+        if (
+          estimateTokens(preferenceHeader + prefBody + line) > preferenceBudget &&
+          selectedRefs.preferences.length > 0
+        ) {
+          prefTrimmed = true;
+          prefTrimmedLocal = true;
+          break;
+        }
+        prefBody += line;
+        selectedRefs.preferences.push(pref.id);
+        provenanceRefs.push(`preference:${pref.id}`);
+        prefRefs.push(`preference:${pref.id}`);
+      }
+      if (prefBundle.selected.length > selectedRefs.preferences.length) {
+        prefTrimmed = true;
+        prefTrimmedLocal = true;
+      }
+      if (prefTrimmedLocal && !prefTrimReason) prefTrimReason = 'budget:preferences';
+      preferenceText = prefBody ? `${preferenceHeader}${prefBody}` : '';
+    } catch {
+      prefTrimmed = true;
+      prefTrimReason = 'optional_source_failed:preferences';
+      trimReasonsExtra.push('optional_source_failed:preferences');
     }
-    if (prefBundle.selected.length > selectedRefs.preferences.length) prefTrimmed = true;
-    preferenceText = prefBody ? `${preferenceHeader}${prefBody}` : '';
     sections.push(
       sectionMeta(
         'preferences',
@@ -447,7 +544,7 @@ export async function buildUnifiedConversationContext(params: {
         preferenceBudget,
         prefRefs,
         prefTrimmed,
-        prefTrimmed ? 'budget:preferences' : undefined,
+        prefTrimReason,
       ),
     );
   } else {
@@ -492,12 +589,18 @@ export async function buildUnifiedConversationContext(params: {
   // ---- 目标 ----
   const goalBudget = budgets.goals ?? 0;
   const goalRes = goalBudget > 0
-    ? await query<{ id: string; title: string; state: string; version: number }>(
-        `SELECT id, title, state, version FROM goals
-         WHERE tenant_id=$1 AND agent_id=$2 AND deleted_at IS NULL
-           AND (user_id=$3 OR user_id IS NULL) AND state IN ('active','paused','blocked')
-         ORDER BY priority DESC, updated_at DESC LIMIT 10`,
-        [params.tenantId, params.agentId, params.userId],
+    ? await optionalLoad(
+        'goals',
+        trimReasonsExtra,
+        () =>
+          query<{ id: string; title: string; state: string; version: number }>(
+            `SELECT id, title, state, version FROM goals
+             WHERE tenant_id=$1 AND agent_id=$2 AND deleted_at IS NULL
+               AND (user_id=$3 OR user_id IS NULL) AND state IN ('active','paused','blocked')
+             ORDER BY priority DESC, updated_at DESC LIMIT 10`,
+            [params.tenantId, params.agentId, params.userId],
+          ),
+        { rows: [] as { id: string; title: string; state: string; version: number }[] },
       )
     : { rows: [] as { id: string; title: string; state: string; version: number }[] };
   const goalTrim = trimSectionLines({
@@ -524,11 +627,17 @@ export async function buildUnifiedConversationContext(params: {
   // ---- 兴趣 ----
   const interestBudget = budgets.interests ?? 0;
   const interestRes = interestBudget > 0
-    ? await query<{ id: string; display_name: string; state: string; affinity: string; version: number }>(
-        `SELECT id, display_name, state, affinity, version FROM interest_profiles
-         WHERE tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL)
-         ORDER BY affinity DESC, updated_at DESC LIMIT 8`,
-        [params.tenantId, params.agentId, params.userId],
+    ? await optionalLoad(
+        'interests',
+        trimReasonsExtra,
+        () =>
+          query<{ id: string; display_name: string; state: string; affinity: string; version: number }>(
+            `SELECT id, display_name, state, affinity, version FROM interest_profiles
+             WHERE tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL)
+             ORDER BY affinity DESC, updated_at DESC LIMIT 8`,
+            [params.tenantId, params.agentId, params.userId],
+          ),
+        { rows: [] as { id: string; display_name: string; state: string; affinity: string; version: number }[] },
       )
     : { rows: [] as { id: string; display_name: string; state: string; affinity: string; version: number }[] };
   const interestTrim = trimSectionLines({
@@ -558,40 +667,47 @@ export async function buildUnifiedConversationContext(params: {
   const memoryBudget = Math.min(MEMORY_CARD_BUDGET_TOKENS, budgets.memories ?? 0);
   let memoryLines: Array<{ id: string; text: string }> = [];
   if (memoryBudget > 0) {
-    const cardMemories = await loadMemoryCardForContext({
-      tenantId: params.tenantId,
-      agentId: params.agentId,
-      userId: params.userId,
-      limit: 16,
-      queryText: trigger.content,
-      audience,
-    });
-    if (cardMemories.length > 0) {
-      memoryLines = cardMemories.map((m) => {
-        const label = provenanceLabel(m.provenanceType);
-        const conflictTag = m.status === 'conflicted' ? ' | ⚠冲突待用户确认' : '';
-        const pinnedTag = m.pinned ? ' | 置顶' : '';
-        return {
-          id: m.id,
-          text: `- ${m.content} [来源：memory:${m.id} | ${label} | ${m.section} | ${m.clarity}${pinnedTag} | 置信度 ${m.confidence.toFixed(2)}${conflictTag}]\n`,
-        };
-      });
-    } else if (audience.scope !== 'group') {
-      const fallback = await searchMemories({
+    try {
+      const cardMemories = await loadMemoryCardForContext({
         tenantId: params.tenantId,
         agentId: params.agentId,
         userId: params.userId,
+        limit: 16,
         queryText: trigger.content,
-        limit: 12,
+        audience,
       });
-      memoryLines = fallback.map((m) => {
-        const label = provenanceLabel(m.provenanceType);
-        const conflictTag = m.status === 'conflicted' ? ' | ⚠冲突待用户确认' : '';
-        return {
-          id: m.id,
-          text: `- ${m.content} [来源：memory:${m.id} | ${label} | ${m.createdAt.slice(0, 10)} | 置信度 ${m.confidence.toFixed(2)}${conflictTag}]\n`,
-        };
-      });
+      if (cardMemories.length > 0) {
+        memoryLines = cardMemories.map((m) => {
+          const label = provenanceLabel(m.provenanceType);
+          const conflictTag = m.status === 'conflicted' ? ' | ⚠冲突待用户确认' : '';
+          const pinnedTag = m.pinned ? ' | 置顶' : '';
+          return {
+            id: m.id,
+            text: `- ${m.content} [来源：memory:${m.id} | ${label} | ${m.section} | ${m.clarity}${pinnedTag} | 置信度 ${m.confidence.toFixed(2)}${conflictTag}]\n`,
+          };
+        });
+      } else if (audience.scope !== 'group' && !trigger.content.trim()) {
+        // 仅空闲/无文字查询时回退旧搜索；普通无关输入（如“晚安”）不得强行注入高权重记忆。
+        const fallback = await searchMemories({
+          tenantId: params.tenantId,
+          agentId: params.agentId,
+          userId: params.userId,
+          queryText: trigger.content,
+          limit: 12,
+        });
+        memoryLines = fallback.map((m) => {
+          const label = provenanceLabel(m.provenanceType);
+          const conflictTag = m.status === 'conflicted' ? ' | ⚠冲突待用户确认' : '';
+          return {
+            id: m.id,
+            text: `- ${m.content} [来源：memory:${m.id} | ${label} | ${m.createdAt.slice(0, 10)} | 置信度 ${m.confidence.toFixed(2)}${conflictTag}]\n`,
+          };
+        });
+      }
+    } catch {
+      memoryLines = [];
+      const reason = 'optional_source_failed:memories';
+      if (!trimReasonsExtra.includes(reason)) trimReasonsExtra.push(reason);
     }
   }
   const memoryTrim = trimSectionLines({
@@ -711,9 +827,15 @@ export async function buildUnifiedConversationContext(params: {
           WHERE tenant_id=$1 AND id = ANY($2::uuid[]) AND user_id=$3
             AND ${buildRecordVisibilitySql('observations', audience, { userIdPlaceholder: '$3' })}`;
       }
-      const obsRes = await query<{ id: string; modality: string; observation_type: string; content: unknown }>(
-        obsSql,
-        obsParams,
+      const obsRes = await optionalLoad(
+        'current_observations',
+        trimReasonsExtra,
+        () =>
+          query<{ id: string; modality: string; observation_type: string; content: unknown }>(
+            obsSql,
+            obsParams,
+          ),
+        { rows: [] as { id: string; modality: string; observation_type: string; content: unknown }[] },
       );
       const byId = new Map(obsRes.rows.map((r) => [r.id, r]));
       obsList = refs.flatMap((r) => {
@@ -797,8 +919,7 @@ export async function buildUnifiedConversationContext(params: {
   for (let i = history.length - 1; i >= 0; i--) {
     if (recentBudget <= 0) break;
     const m = history[i]!;
-    const label =
-      m.role === 'user' ? '用户明确陈述' : m.role === 'assistant' ? 'AI生成' : m.role === 'tool' ? '工具结果' : '系统';
+    const label = messageProvenanceInfo(m).label;
     const tagged = `[来源：${label} | 消息:${m.id}]\n${m.content}`;
     const cost = estimateTokens(tagged) + 4;
     if (recentUsed + cost > recentBudget) {
@@ -870,7 +991,7 @@ export async function buildUnifiedConversationContext(params: {
   const messages: ChatMessage[] = [{ role: 'system', content: trustedSystem }];
   if (untrustedDataMessage) messages.push(untrustedDataMessage);
   messages.push(...picked);
-  messages.push({ role: 'user', content: currentTag });
+  messages.push({ role: currentMessageRole, content: currentTag });
   const total = messages.reduce((a, m) => a + estimateTokens(m.content) + 4, 0);
   const finalBudgetCheck = finalizeTotalBudgetCheck({
     totalBudget: budget,
@@ -902,6 +1023,24 @@ export async function buildUnifiedConversationContext(params: {
     sessionId: params.conversationId,
     snapshot,
   });
+
+  if (mandatoryOverflow) {
+    // M15.1：先裁可选、复核完整请求后仍放不下必要项时，禁止截断边界调用模型。
+    throw new AppError(
+      'RESOURCE_BUDGET_EXCEEDED',
+      '当前输入连同必要身份、关系边界与场合信息超出上下文预算，请分段发送（原输入已保留，可重试）。',
+      {
+        retryable: true,
+        details: {
+          reason: 'mandatory_overflow',
+          retryable: true,
+          trimReasons: snapshot.trimReasons,
+          tokenBudget: budget,
+          totalTokenEstimate: total,
+        },
+      },
+    );
+  }
 
   return {
     contextPackageId: snapshot.contextPackageId,
@@ -1067,12 +1206,14 @@ export async function buildUnifiedProactiveContext(params: {
   const budgets = allocateTaskOptionalBudgets(mandatory.optionalBudget, cfg, [
     'identity_extras',
     'relationship',
+    'preferences',
     'goals',
     'interests',
     'recent_messages',
   ]);
   const identityBudgetProactive = identitySectionBudget(identityCoreTokens, budgets);
   const relationshipBudget = budgets.relationship ?? 0;
+  const preferenceBudget = budgets.preferences ?? 0;
   const goalBudget = budgets.goals ?? 0;
   const interestBudget = budgets.interests ?? 0;
   const recentBudget = budgets.recent_messages ?? 0;
@@ -1089,6 +1230,55 @@ export async function buildUnifiedProactiveContext(params: {
     rendered.identitySnapshotRef,
   ], rendered.identityExtraTrimmed || rendered.identityCoreTokens > budget, identityTrimReason(rendered, budget)));
   sections.push(sectionMeta('relationship', rendered.relationshipText, relationshipBudget, rendered.relationshipSourceRef ? [rendered.relationshipSourceRef] : [], rendered.relationshipTrimmed, rendered.relationshipTrimmed ? 'budget:relationship' : undefined));
+
+  // M15.1：主动分享与普通聊天共用同一有效偏好选择器（含关系卡沟通设置与 M13 审批偏好）。
+  let proactivePreferenceText = '';
+  let proactivePreferenceTrimmed = false;
+  let proactivePreferenceTrimReason: string | undefined;
+  const proactivePrefRefs: string[] = [];
+  if (preferenceBudget > 0) {
+    try {
+      const prefBundle = await buildPreferenceContextForConversation({
+        tenantId: params.tenantId,
+        agentId: params.agentId,
+        userId: params.userId,
+        conversationId: params.conversationId,
+        latestUserText: params.detail ?? '',
+        conversationTitle: '',
+        sceneText: `主动分享 ${params.trigger.kind} ${params.detail ?? ''} 照片 图片 画面 摄影`,
+        scenario: 'proactive_share',
+      });
+      const header = '[TRUSTED USER PREFERENCES | 用户已确认偏好与关系卡沟通设置；主动分享也必须遵守]\n';
+      let body = '';
+      for (const line of prefBundle.legacyLines) {
+        body += `- ${line}\n`;
+        for (const ref of prefBundle.legacyRefs) {
+          if (!proactivePrefRefs.includes(ref)) proactivePrefRefs.push(ref);
+          if (!provenanceRefs.includes(ref)) provenanceRefs.push(ref);
+        }
+      }
+      for (const pref of prefBundle.selected) {
+        const line = formatPreferenceLine(pref);
+        if (estimateTokens(header + body + line) > preferenceBudget && selectedRefs.preferences.length > 0) {
+          proactivePreferenceTrimmed = true;
+          break;
+        }
+        body += line;
+        selectedRefs.preferences.push(pref.id);
+        proactivePrefRefs.push(`preference:${pref.id}`);
+        provenanceRefs.push(`preference:${pref.id}`);
+      }
+      if (prefBundle.selected.length > selectedRefs.preferences.length || (body.length > 0 && estimateTokens(header + body) > preferenceBudget)) {
+        proactivePreferenceTrimmed = true;
+      }
+      proactivePreferenceText = body ? `${header}${body}` : '';
+      if (proactivePreferenceTrimmed) proactivePreferenceTrimReason = 'budget:preferences';
+    } catch {
+      proactivePreferenceTrimmed = true;
+      proactivePreferenceTrimReason = 'optional_source_failed:preferences';
+    }
+  }
+  sections.push(sectionMeta('preferences', proactivePreferenceText, preferenceBudget, proactivePrefRefs, proactivePreferenceTrimmed, proactivePreferenceTrimReason));
 
   const triggerGoalId = params.trigger.kind === 'goal' ? params.trigger.goalId ?? null : null;
   const triggerInterestId = params.trigger.kind === 'interest' ? params.trigger.interestId ?? null : null;
@@ -1201,6 +1391,12 @@ export async function buildUnifiedProactiveContext(params: {
     sessionId: params.conversationId,
     snapshot,
   });
+  if (mandatoryOverflow) {
+    throw new AppError('RESOURCE_BUDGET_EXCEEDED', '主动分享必要上下文超出预算，已保留重试入口。', {
+      retryable: true,
+      details: { reason: 'mandatory_overflow', retryable: true },
+    });
+  }
   return {
     snapshot,
     userName: params.userName,
@@ -1209,7 +1405,7 @@ export async function buildUnifiedProactiveContext(params: {
     recentMessages,
     recentMessageIds: [...recentTrim.selectedIds],
     reason,
-    anchorText: [rendered.identityText, rendered.relationshipText].filter(Boolean).join('\n\n'),
+    anchorText: [rendered.identityText, rendered.relationshipText, proactivePreferenceText].filter(Boolean).join('\n\n'),
   };
 }
 
