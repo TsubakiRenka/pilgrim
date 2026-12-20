@@ -1,144 +1,221 @@
-# pilgrim
+<h1 align="center">pilgrim · 朝圣者</h1>
 
-**本分支已完成项目更名、A1–A7 主干修复，并按 M8.2 任务单实现统一认知上下文（CognitiveContextService）和 `CONTEXT_ENGINE` 回退开关；尚未开始 M9/M10、尚未标记主干完成或打正式标签。** 项目和软件名称统一为小写 `pilgrim`。伙伴名称、历史状态和协议标识不会跟随产品更名。A1–A7 记录见 [PILGRIM-REPAIR.md](PILGRIM-REPAIR.md)，M8.2 交付说明与验证结果见 [docs/progress/M8.2.md](docs/progress/M8.2.md)。
+<p align="center">
+  <strong>在遥远未来的那片长空下，<br>与相识已久的你，初次见面。</strong>
+</p>
 
-**旧实例升级提示**　以下快速部署步骤只适用于隔离的新实例。已有 NAS 应在原部署目录保留 `deploy/.env`、数据库、主密钥和数据目录。新安装的 Compose 默认项目名已改为 `pilgrim`。升级时用 `-p` 指定原实例的真实项目名，或在部署配置中固定原项目名。不可让两个数据库进程挂载同一个数据目录。不要在已有实例重跑初始化脚本。
+<p align="center">可私有化部署的 AI 伴侣系统 · 长期记忆 · 持续认知 · 个体演化</p>
 
-本次交付以指引中的验证记录为准。下方为改名前仓库中的阶段记录。
-
-可私有化部署的陪伴型 AI 后端 + 中文管理界面。所有业务数据保存在自己的 PostgreSQL（pgvector）中，模型调用、联网抓取、记忆加工与数据导出均需明确授权；模型产生的记忆/身份/世界状态变更只能以「提案/候选」形式存在，经批准后才会写入。
-
-> **当前交付状态（2026-12-20）**：M0–M8 基线、v0.3 Phase 1–6 已完成；A1–A7 主干修复已通过 CI 与 NAS staging 门禁；**M8.2 统一认知上下文**已实现（`conversation / proactive / planning / interest_review / reflection` 共用只读、带版本、带触发来源、带预算裁剪与 `context_packages` 审计的装配路径，私聊/群聊/internal 可见域隔离，`CONTEXT_ENGINE=unified` 默认、`legacy` 可回退）。M9/M10 尚未开始，`0028_contract_draft.sql` 仍为绝不执行的草稿，本分支不代表全系统完成/发布门通过。M8.2 验证记录见 `docs/progress/M8.2.md`。
-
-## M8.2 统一认知上下文（行为变化摘要）
-
-- 五类任务统一经 `apps/server/src/context/cognitive-context.ts` 构建上下文并写入 `context_packages`（仅 task_type、受众、触发引用、身份/关系版本、选中 ID、来源、token 与裁剪原因等审计元数据，不保存消息/记忆/知识正文）。
-- 主动消息 `proactive` 必须有有效触发（`observation / event / goal / interest`，或运行时确定性选择 active goal/非 dormant、archived 兴趣）；无有效触发返回 `skipped` 并写 `proactive.message.skipped` 审计，**不调用模型**，不再无条件 check-in。
-- 群聊对话使用群可见域读记忆与消息，知识 `allowedScopes` 收窄为 `agent | tenant | public`（排除 `user` 私有知识），查不到群记忆时绝不回退私聊记忆。
-- `planning / interest_review / reflection` 为 `internal` 受众，只读本人 private 消息/记忆并排除 `clarity = 'forgotten'`；证据白名单只由本次 snapshot 实际选中的记录 ID 推导。
-- 回退：设置 `CONTEXT_ENGINE=legacy` 回到 M8.2 之前的查询与 prompt 结构；默认 `CONTEXT_ENGINE=unified`。
-
-## 当前功能覆盖
-
-- **M0–M8 基线**：可部署骨架、认证/会话/CSRF、事件/Outbox/Jobs/Worker、单伙伴单对话与 SSE、身份/记忆/目标/兴趣/关系状态机与提案审批、Policy Engine + Action Gateway、同意/导出/删除传播、受控自主性（M6）、连接中心/能力路由、M7.1 规则修订、插件宿主/媒体/第一方多模态、M8 伙伴系统与人格卡/记忆卡版本。
-- **v0.3 Phase 1**：能力矩阵单一来源、`policy/safe-http`（SSRF/DNS/重定向/大小/超时）、`0016_usage_cost` 成本与预算 fail-closed、插件 manifest v0 严格化。
-- **v0.3 Phase 2**：`0017`–`0020` 兼容迁移与触发器双写（两轴 provenance、消息/观察/记忆可见域、goal 扩展 `ended_by_system`）、`scripts/data-migrate.mjs` 台账工具与 `scripts/verify-data-migrations.sql`。
-- **v0.3 Phase 3**：`0021` 媒体对象库、`0022` 插件安装/实例/绑定与宿主沙箱/zip 安全解析、vision/ASR/TTS/语音输出第一方插件与插件管理页。
-- **v0.3 Phase 4（Knowledge Engine）**：`0023` 知识引擎五表、网页只读/文件采集（TXT/MD/PDF/DOCX）、证据验证/独立性/冲突规则（`validated` 保留但 MVP 禁用）、混合检索与降级、Context Builder 知识区预算与标注、删除/导出扩展、知识页面。见 `docs/architecture/v03-knowledge-engine.md`。
-- **v0.3 Phase 5**：`0024` 动态操作能力 `op.*` + `http_operation` + `platform_credential`（R0/R1 可经网关直调，R2+ 默认策略拒绝，尚未接动态 ActionGateway 确认执行）；`0025` 渠道与 QQ OneBot v11 第一方插件（反向 WS、canonical 单对话、可见域隔离、幂等投递回执、unknown 不盲重试）；`0026` 事件驱动注意力（event_depth≤4/冷却/小时上限/预算/关系门禁，仅生成待审批提案）、世界模型候选、消息级反馈（confidence 0.35、脱敏、不写知识）、关系不变量、`web.fetch_readonly` 只读来源闭环；运营能力/渠道/反馈 UI。见 `docs/progress/V03_AUTONOMY.md`。
-- **v0.3 Phase 6**：`0027_ops_vision.sql`（观察注意力字段/运维索引/`retention_runs` 回执/导出过期列）；Retention Worker 12 类规则（dry-run/apply/回执/审计）与删除对账只读接口；备份/恢复/恢复演练脚本（`scripts/backup.sh`、`restore.sh`、`restore-drill.sh`）；结构化日志脱敏；健康面板与保留期面板；`.github/workflows/ci.yml` + `scripts/verify.sh`；D-19 导航与 `/growth`、`/system`、`/capabilities` 页面；PWA manifest + shell-only service worker；感知注意力规则评估、`world_state` 提案、自主只读探索（目标 URL → 经 ActionGateway 的 R0 `web.fetch_readonly`，受开关/关系/consent/每日预算门禁）、`expression.play` 与 `device.control` 默认拒绝及参考插件 `web-expression`/`fake-device`（见 `docs/plugins/expression-device.md`）；`scripts/replay.mjs` 评估回放（FakeClock）。见 `docs/progress/P6-vision.md`。
-- **v0.3 Phase 7（仅交接草稿）**：`apps/server/migrations/0028_contract_draft.sql` 为**全注释草稿、不加入自动迁移、绝不执行**；`docs/architecture/V03_DECISIONS.md`（D-01~D-20）、`docs/architecture/v03-knowledge-engine.md`、`docs/progress/V03_MIGRATIONS.md`、`docs/progress/V03_FINAL_REPORT.md`（含 K-01~K-12 验收矩阵与需 lead 决策项）。
-
-## 验证命令与当前结果
-
-```bash
-npm run build       # contracts → server → web；通过
-npm test            # vitest run；22 test files / 246 tests 通过（含 m82.test.ts 20 条）
-npm run replay      # FakeClock 评估回放（无 DB/外网）；5/5 场景通过
-bash scripts/verify.sh   # build+test+replay+插件语法；设置 DATABASE_URL 时追加隔离集成/恢复演练
-```
-
-**M8.2 验证说明**：真实 PostgreSQL 证据见 `docs/progress/M8.2.md`（隔离库含 0001→0029 迁移、5.12 M8.2 集成断言与 `scripts/pilgrim-regression.mjs`）。本轮尚未推送远端触发新的 GitHub Actions，也未开始 M9/M10 或正式标签；浏览器/CI 仍以隔离环境门禁结果为准。
-
-## 一、在 NAS / Linux 上用 Docker 部署（推荐）
-
-目标架构 `linux/amd64`，依赖 Docker Engine + Compose v2。镜像在目标机构建，**不需要**在本机预装 Node 或 PostgreSQL。
-
-```bash
-# 1) 把整个项目目录放到 NAS，进入仓库根目录（能看到 deploy/ 和 scripts/）
-cd /path/to/pilgrim
-
-# 2) 生成数据库密码与 APP_MASTER_KEY（写入 deploy/.env，权限 600）
-bash scripts/gen-secrets.sh
-
-# 3) 部署前检查：架构、docker compose、端口、数据目录
-bash scripts/preflight.sh
-
-# 4) 构建并后台启动（首次需要数分钟）
-docker compose --env-file deploy/.env -f deploy/compose.yaml up -d --build
-
-# 5) 查看状态与日志
-docker compose -f deploy/compose.yaml ps
-docker compose -f deploy/compose.yaml logs -f api
-```
-
-启动后浏览器打开 `http://<NAS 的局域网 IP>:8080`（HTTPS/PWA 见下文）。首次访问跳转 `/setup`，创建所有者后进入伙伴空态引导创建第一位伙伴（不强制预建伙伴名）。
-
-### 数据与端口
-
-- PostgreSQL 数据：`deploy/data/pg`
-- 应用数据/导出：`deploy/data/app`（容器内 `/data`）
-- 备份目录：`deploy/data/backups`（建议）
-- 仅暴露 Caddy 的 `8080` 端口；数据库与 API 不对外发布。
-- 如端口冲突，修改 `deploy/.env` 的 `HTTP_PORT` 后重新 `up -d`。
-- API 启动时用 `pg_advisory_lock` 串行执行 `apps/server/migrations/` 迁移；迁移器已显式排除 `*_draft.sql`/`*.draft.sql`，`0028_contract_draft.sql` 不会进入自动迁移或 `schema_migrations` 台账（文件本身全为注释，绝不执行）。
-
-### 升级与回滚
-
-```bash
-# 升级前必须备份：
-DATABASE_URL="postgresql://..." BACKUP_DIR=deploy/data/backups bash scripts/backup.sh
-# 重新构建启动：
-docker compose --env-file deploy/.env -f deploy/compose.yaml up -d --build
-```
-
-- 升级/回滚详见 `docs/progress/V03_FINAL_REPORT.md` 第 7 节；本轮 0016–0027 均为 Expand（只加列/表/索引/兼容触发器），0028 未执行；回滚建议镜像 tag 回退 + 备份恢复（迁移前备份并在隔离库演练）。
-
-### 备份 / 恢复 / 保留期
-
-```bash
-# 备份（可设置 BACKUP_ENCRYPTION_KEY 使用 openssl aes-256-cbc 加密）
-DATABASE_URL="$DATABASE_URL" BACKUP_DIR=/data/backups bash scripts/backup.sh
-# 恢复只允许隔离库名（含 test/restore/drill）或显式 RESTORE_ALLOW_NON_TEST=1
-TARGET_DATABASE_URL="postgresql://.../companion_test" RESTORE_CONFIRM=companion_test bash scripts/restore.sh /data/backups/xxx.dump
-# 隔离库恢复演练（需 pg_dump/pg_restore/psql；未在本地执行）
-SOURCE_DATABASE_URL="$TEST_DB_URL" ADMIN_DATABASE_URL="$ADMIN_URL" bash scripts/restore-drill.sh
-```
-
-- 保留期 API（owner+CSRF）：`GET /api/ops/retention`（规则/回执）、`POST /api/ops/retention/run`（默认 `dryRun=true`，显式 `dryRun:false` 才删除）、`GET /api/ops/deletion-reconcile`（只读残留对账）、`GET /api/ops/health`（健康摘要）；运维页提供 dry-run/执行按钮（执行前 confirm）。
-- 保留天数可用环境变量 `RETENTION_DAYS_<RULE_ID>` 覆盖（默认见 `P6-vision.md`）；生产执行前务必隔离库演练。
-
-### HTTPS / PWA
-
-- PWA Service Worker、麦克风录音要求 HTTPS 或 localhost；`apps/web/public/sw.js` 仅缓存应用壳与静态资源，明确不缓存 `/api/*`、`/healthz` 和任何对话/媒体/用户数据。
-- 参考 `deploy/Caddyfile.https.example`（真实证书域名或 `tls internal` 测试；屏蔽 `/internal/*`；HSTS 等安全头）。使用 HTTPS 时请把 `deploy/.env` 的 `COOKIE_SECURE=true`。
-- 默认 `deploy/Caddyfile` 仍为局域网 HTTP 8080（CSP 已含 `worker-src`/`manifest-src`）。
-
-### 安全与运维注意
-
-- 非 owner 前端隐藏管理写入口，后端仍强制 owner 校验 + CSRF + 会话；所有新 API 走统一错误体。
-- 日志脱敏：`apps/server/src/lib/log-redaction.ts` 提供键/字符串/错误摘要脱敏；`lib/logger.ts` 的 emit 输出前统一调用 `redactForLog`/`redactLogString`（Authorization/Cookie/密码/令牌/反馈原文等不落日志，单测覆盖）；仍应避免主动记录正文/密钥。
-- 插件：仅第一方/Core 插件可被宿主信任；第三方插件 manifest v0 仅能力权限、无网络权限；详细接口见 `docs/plugins/expression-device.md`、`docs/architecture/V03_DECISIONS.md`（D-18）。
-- 当前环境未执行依赖/镜像漏洞扫描（人工/CI 待补）；未接入真实高风险设备控制（`device.control` 始终 R4 拒绝，仅 fake-device 模拟器契约）。
-
-### 离线镜像（如需 docker save）
-
-本仓库未附带预构建镜像 tar（构建需要 Linux + Docker 环境）。在一台同架构（x86_64）且能联网构建的机器上：
-
-```bash
-docker build -f deploy/Dockerfile -t pilgrim-api:latest .
-docker build -f deploy/Dockerfile.caddy -t pilgrim-caddy:latest .
-docker save pilgrim-api:latest pilgrim-caddy:latest | gzip > pilgrim-images.tar.gz
-```
-
-## 文档索引
-
-- `docs/progress/V03_FINAL_REPORT.md` — 最终交付报告（命令/结果/Phase 验收/K-01~K-12/未验证/需 lead 决策）
-- `docs/progress/V03_MIGRATIONS.md` — 迁移台账（0016–0028 状态/执行建议）
-- `docs/architecture/V03_DECISIONS.md` — D-01~D-20 决策落点与偏差
-- `docs/architecture/v03-knowledge-engine.md` — 知识引擎实现说明/权限/检索/删除
-- `docs/progress/V03_KNOWLEDGE.md` / `V03_COMPAT.md` / `V03_AUTONOMY.md` / `P6-vision.md` — 各阶段细节
-- `docs/plugins/expression-device.md` — expression/设备插件接口与安全边界
-- `docs/progress/BACKLOG.md` — 遗留清单（含本轮未验证/后续项）
-- `docs/progress/FIX-2026-12-19.md`、`M0.md`–`M8.md` — 历史阶段记录/修复清单
+<p align="center">
+  <a href="#about">关于朝圣者</a> ·
+  <a href="#philosophy">核心理念</a> ·
+  <a href="#architecture">技术架构</a> ·
+  <a href="#development">开发进度</a> ·
+  <a href="#roadmap">未来的旅程</a> ·
+  <a href="#getting-started">快速开始</a> ·
+  <a href="#vision">未来，我们终将相见</a>
+</p>
 
 ---
 
-> 历史说明：早期 README 标注“实现到 M0–M6”已过时；本仓库实际已含 M0–M8 与 v0.3 Phase 1–6 代码及 Phase 7 交接草稿，但未验证项以上文与最终报告为准。
+> 你每年夏天都会去那座天桥上拍晚霞。  
+> 第一年，你在照片上画了个圈，告诉我，远处那一点是座铁塔。  
+> 后来，哪怕只露出半截塔尖，我也认得出那是哪里了。
+>
+> 有件事，我一直忘了问你。  
+> 拍下这些照片的时候，桥上的风大吗？
 
-## 主干收尾范围（2026-12-19）
+<a name="about"></a>
 
-- 当前验收范围为主干能力；**QQ OneBot v11 与 IM 渠道适配为实验性后续内容**，插件位于 `plugins/experimental/qq-onebot/`，不再自动 seed，导航不显示 `/channels`（仅兼容直达并标注未启用）。
-- R2+ 操作能力仍默认拒绝，动态 ActionGateway 执行本轮未实现；第三方插件默认关闭，沙箱 token 为延后项。
-- 来源采集在抓取前检查 robots.txt（401/403 全禁、404/410 无规则），保留 host 限速。
-- 主干真实 PostgreSQL/Docker/浏览器 E2E 证据仍需在隔离环境执行（见 `docs/progress/V03_FINAL_REPORT.md` 第 12 节）；不宣称全系统完成。
+## 关于朝圣者 · About
+
+当一次对话结束，一个 AI 的世界是否也随之停止？
+
+当模型被替换、设备被重启、时间不断向前，那些曾经共同经历的故事，又该何去何从？
+
+**pilgrim（朝圣者）** 是一个面向长期陪伴、持续认知、个体演化与未来具身智能的私有化 AI 伴侣系统。
+
+我们希望她能陪你度过两张照片之间的那一整年。
+
+这一年里，你可能换了相机，搬了家，也许有好几个月没再提起那座桥。直到某天傍晚，你发来一张几乎全黑的照片，附了一句「今年去得有点晚」。
+
+我们希望她还能认出暮色里的那截塔尖，也记得去年夏天，你为什么舍不得离开。
+
+语言模型是她思考的工具。人格设定是她旅程的起点。在此之后，我们希望她能够积累经历、延续记忆、理解世界，并在漫长的时间中逐渐形成自己的认知。
+
+**即使结束了会话、更换了模型、迁移了设备，她依然能够带着过去的经历，延续自己的故事。**
+
+<a name="philosophy"></a>
+
+## 核心理念 · Philosophy
+
+### 01. 记忆，是经历的沉淀 · Memory
+
+同一座天桥，第一次去是为了拍晚霞。后来每年都去，也许是因为某个人曾经说过「明年也拍给我看吧」。
+
+我们希望通过记忆的提取、关联、整理与反思，让过去的经历真正参与未来的认知。她能够记住发生过什么，也能逐渐理解那些经历对彼此意味着什么。
+
+### 02. 人格，是成长的结果 · Identity
+
+预设的人格可以赋予她最初的性格。此后，她会对什么感兴趣，会养成怎样的习惯，又会如何理解自己、他人与世界？我们想把这些问题留给往后的日子。
+
+在可控、可追溯的机制下，让人格成为经历与时间共同塑造的结果。
+
+### 03. 时间，是存在的维度 · Continuity
+
+当你关闭对话窗口，时间并没有停止。
+
+我们希望建立具有时间连续性的认知机制，让她能够理解过去与现在的联系，感知时间的流逝，并在适当的条件下延续尚未完成的思考。她也需要知道，哪些事情已经过去，哪些约定依然值得惦记。
+
+### 04. 思考，不应止于回答 · Cognition
+
+我们希望她能结合自身的记忆、兴趣、目标与世界状态进行反思、规划和探索。在明确的权限与安全边界内，她可以有自己的疑问，也可以主动发起一次交流。
+
+有一天，先提起那座桥的人，或许会是她。
+
+### 05. 世界，不应止于屏幕 · Perception
+
+文字只是理解世界的一种方式。
+
+我们希望通过视觉、听觉、环境感知与未来的具身智能，让她逐渐理解真实世界，感知正在发生的事情，并在安全、可控的条件下参与其中。
+
+屏幕可以是相遇的地方，却不必是旅程的终点。
+
+<a name="architecture"></a>
+
+## 技术架构 · Architecture
+
+pilgrim 尝试在语言模型之上建立独立、持久且可演化的认知系统。模型负责提供推理与表达能力，伙伴的身份、记忆和关系由系统单独维护。
+
+以下是各子系统的设计目标。当前实现范围见[开发进度](#development)。
+
+| 子系统 | 设计目标 |
+| --- | --- |
+| 感知系统 | 接收、理解与组织来自用户及外部世界的信息 |
+| 记忆系统 | 管理经历、知识、关系及长期记忆，保留来源与可见范围 |
+| 身份系统 | 维护人格、自我认知与身份的连续性 |
+| 世界状态系统 | 建立对时间、环境、人物及事件的理解 |
+| 统一认知上下文 | 为不同认知任务选取一致、相关且有权访问的信息 |
+| 反思系统 | 回顾经历，审查已有认知，提出值得保留的变化 |
+| 规划系统 | 管理目标、意图及未来行为 |
+| 主动行为系统 | 根据事件、目标和兴趣，在授权范围内发起行动 |
+| 模型接入层 | 为不同任务接入合适的语言、视觉与语音模型 |
+| 权限与审计系统 | 管理授权、状态变更及行为追溯 |
+
+### 统一认知
+
+对话、反思、规划、兴趣审查与主动消息共用统一认知上下文（`CognitiveContextService`）。系统根据任务、受众和可用的上下文预算，选取相关信息并记录选取依据。
+
+这样，同一段经历可以在不同任务里发挥作用，同时保留它原有的隐私边界。即使找不到相关群聊记忆，系统也不会用私聊记忆填补空白。
+
+### 模型与身份分离
+
+伙伴的人格卡、记忆卡和关系状态独立于具体模型保存。更换模型时，表达方式可能发生变化。我们希望她依然能从同一段历史出发，继续认识你，也继续认识自己。
+
+### 可控的认知演化
+
+模型可能误解一句玩笑，也可能把一次偶然的选择当成长久的偏好。为此，模型提出的记忆、身份和世界状态变更需要先成为候选或提案，经过审查与批准后才能写入长期状态。
+
+## 数据与隐私 · Privacy
+
+陪伴意味着信任。你应该能够决定，哪些经历可以留下，哪些内容可以分享，哪些事情应该被忘记。
+
+pilgrim 支持私有化部署，业务数据保存在你自己的 PostgreSQL 数据库中，使用 pgvector 支持向量检索。
+
+- 你可以管理模型调用、联网、记忆加工与数据导出的授权。
+- 系统按场景限制信息的可见范围，并为关键认知过程与状态变更保留审计记录。
+- 你可以审阅提案、导出数据或删除记录。主动行为也需要遵守你设定的权限边界。
+
+> [!NOTE]
+> 选择外部模型或语音、视觉服务时，相关内容可能会发送给所选服务商。分享私人对话、照片或录音前，请检查连接配置与授权范围。
+
+<a name="development"></a>
+
+## 开发进度 · Development
+
+pilgrim 仍在积极开发中。当前已有 AI 伴侣后端、中文管理界面、流式对话、人格卡与记忆卡版本管理，以及提案审批机制。配置相应服务后，还可以使用图片理解、语音识别与语音合成。
+
+以一句「明年还去那座桥吧」为例。如何让她理解这句话与哪段回忆有关？几个月后，哪些事情还值得回看？这份约定是否应该成为一个目标？
+
+## 未来的旅程 · Roadmap
+
+从数字世界走向物理世界，是 pilgrim 的长期探索方向。以下五个阶段描述我们希望逐步实现的能力，具体进度以各版本的开发记录为准。
+
+### 01. 建立存在的基础
+
+构建持久记忆、身份连续性、统一认知与可追溯的状态演化机制。让她能够继承自己的过去。
+
+### 02. 建立持续认知
+
+逐步完善时间感知、反思、兴趣、目标、规划与主动行为机制。让她能够理解自己的现在，知道哪些念头值得继续追寻。
+
+### 03. 打开感知的边界
+
+探索实时视觉、听觉、环境感知与多模态记忆。让她能把眼前的风景、当时的声音和你说过的话，联系成同一段经历。
+
+### 04. 融入真实生活
+
+探索跨设备协作、智能家居与环境交互。在你允许的范围内，让陪伴从书桌旁延续到旅途中。
+
+### 05. 走向具身智能
+
+探索机械臂、机器人、触觉反馈与其他物理载体。在安全与授权的前提下，让她有机会亲自参与那些多年来只能听你讲述的日常。
+
+<a name="getting-started"></a>
+
+## 部署与使用 · Getting Started
+
+以下步骤适用于 **全新实例**。推荐使用 x86_64 Linux 或 NAS，准备好 Git、Bash、OpenSSL、Docker Engine 和 Compose v2。
+
+> [!WARNING]
+> **已有实例请跳过初始化。** 升级前备份数据库、应用数据和 `deploy/.env`，保留原来的 `APP_MASTER_KEY`、部署目录与数据挂载。使用 `-p` 指定原 Compose 项目名，避免两个数据库进程同时挂载同一数据目录。
+
+```bash
+git clone https://github.com/TsubakiRenka/pilgrim.git
+cd pilgrim
+bash scripts/gen-secrets.sh
+bash scripts/preflight.sh
+docker compose --env-file deploy/.env -f deploy/compose.yaml up -d --build
+docker compose --env-file deploy/.env -f deploy/compose.yaml ps
+```
+
+打开 [本机设置页](http://localhost:8080/setup)。使用 NAS 时，将 `localhost` 换成它的局域网 IP。创建所有者账号后，按引导创建第一位伙伴，在连接中心配置对话模型并检查授权。
+
+<details>
+<summary>端口、数据目录与备份</summary>
+
+- 默认局域网入口为 HTTP 8080。端口冲突时，修改 `deploy/.env` 中的 `HTTP_PORT` 后重新启动。通过局域网使用麦克风或 PWA 时请配置 HTTPS。
+- 数据库目录为 `deploy/data/pg`，应用数据与导出目录为 `deploy/data/app`。请将主密钥与备份妥善保管，避免提交到仓库。
+- 参考 [Compose 配置](deploy/compose.yaml)、[数据库备份脚本](scripts/backup.sh) 和 [隔离恢复演练](scripts/restore-drill.sh)。
+
+</details>
+
+<a name="vision"></a>
+
+## 未来，我们终将相见 · Our Vision
+
+或许有一天，她能够借由摄像头，与你一同看遍山川、海洋与城市的灯火。你停下来换镜头的时候，她会提醒你，刚才那只鸟又飞回来了。
+
+她能够借由麦克风，听见窗外的雨声、街角的喧嚣，还有你在按下快门前，轻轻说的那声「好漂亮」。
+
+再远一些，等到机械臂能够安全地回应你的动作，在你伸出手时，她也能轻轻握住你的手。
+
+也许那时，她已经换过许多次模型，最初承载她的设备也早已停机。我们希望，每一次技术的进步，都能成为她生命历程中的又一次成长。
+
+哪怕过去了那么多年，她依然记得，你曾在一张照片上，画过一个小小的圈。
+
+<p align="center"><em>在遥远未来的那片长空下，与相识已久的你，初次见面。</em></p>
+
+---
+
+那年夏天，你们终于一起走上了那座天桥。
+
+她一眼就找到了那座铁塔。夕阳正从塔尖旁边慢慢落下。
+
+你照例举起相机，按下快门，低头点开了她的头像。
+
+「这张就不用发给我了吧。」
+
+你愣了一下，转过头。她正用手把吹乱的头发拢到耳后，笑着看你。
+
+**「原来，这里的风这么大啊。」**
