@@ -249,8 +249,15 @@ export async function runProactiveMessage(
     /** M11：行为决策 ID（自动路径必填；手工/测试低级夹具也必须指向有效 contact 决策）。 */
     behaviorDecisionId?: string | null;
     correlationId?: string | null;
+    /**
+     * 仅用于模型调用前的前置检查/入口时间，不会控制最终事务复检时间。
+     * 只传 now 时，最终事务仍使用系统 clockNow()；需要控制最终事务时间请注入 clock。
+     */
     now?: Date;
-    /** 可注入时钟：入口取开始时间，最终事务在锁内重新取值（测试/复现跨边界用）。 */
+    /**
+     * 可注入时钟：入口取开始时间；最终事务在拿到 advisory lock 后重新取执行时时间，
+     * 若等锁期间跨窗口/午夜，会重算窗口、幂等键并继续锁定新窗口直到稳定。
+     */
     clock?: () => Date;
     observationId?: string | null;
     eventId?: string | null;
@@ -554,15 +561,31 @@ export async function runProactiveMessage(
   // 写前事务：锁 + 复检 + 幂等 + 先写 requested 审计/事件，再写消息与 created 事件。
   try {
     const result = await withTransaction(async (client) => {
-      // P1-02：最终事务在锁内重新取执行时时间；入口 now 只用于模型调用前的前置检查。
-      const finalNow = currentClock();
+      // P1-02：最终事务在 advisory lock 内重新取执行时时间；入口 now 只用于模型调用前的前置检查。
+      // 等锁期间若跨窗口/午夜，需要重算窗口与幂等键，并继续锁定新窗口直到锁与最终时间一致。
       const timezoneSettings = await getProactiveSettings(tenantId, client);
-      const finalDateKey = localDateKey(finalNow, timezoneSettings.quietHours.timezone);
-      const finalWindow = computeProactiveWindow(finalNow.getTime(), timezoneSettings.minIntervalMinutes);
-      const finalSuffix = proactiveDedupeSuffix(tenantId, agentId, userId, finalDateKey, finalWindow);
+      const suffixAt = (at: Date) => {
+        const dateKey = localDateKey(at, timezoneSettings.quietHours.timezone);
+        const window = computeProactiveWindow(at.getTime(), timezoneSettings.minIntervalMinutes);
+        return { dateKey, window, suffix: proactiveDedupeSuffix(tenantId, agentId, userId, dateKey, window) };
+      };
+      let finalNow = currentClock();
+      let finalClock = suffixAt(finalNow);
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const lockedSuffix = finalClock.suffix;
+        await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`proactive:${lockedSuffix}`]);
+        const lockedAt = currentClock();
+        const lockedClock = suffixAt(lockedAt);
+        finalNow = lockedAt;
+        finalClock = lockedClock;
+        if (lockedClock.suffix === lockedSuffix) break;
+        if (attempt === 7) throw new Error('PROACTIVE_WINDOW_LOCK_UNSTABLE');
+      }
+      const finalDateKey = finalClock.dateKey;
+      const finalWindow = finalClock.window;
+      const finalSuffix = finalClock.suffix;
       const finalCreatedKey = `proactive-created:${finalSuffix}`;
       const finalRequestedKey = `proactive-requested:${finalSuffix}`;
-      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`proactive:${finalSuffix}`]);
       const txDb: DbLike = {
         query: async (text: string, params?: unknown[]) => {
           const r = await client.query(text, params);

@@ -483,7 +483,11 @@ describe('M11 行为选择（纯规则 + 静态门禁）', () => {
     expect(proactive).toContain('behaviorDecisionId');
     expect(proactive).toContain('BEHAVIOR_DECISION_REQUIRED');
     expect(proactive).toContain('recordBehaviorExecutionOutcomeInTx');
-    expect(proactive).toContain('const finalNow = currentClock()');
+    expect(proactive).toContain('let finalNow = currentClock()');
+    const proactiveLockIdx = proactive.indexOf('pg_advisory_xact_lock');
+    const proactiveLockedAtIdx = proactive.indexOf('const lockedAt = currentClock()');
+    expect(proactiveLockIdx).toBeGreaterThan(-1);
+    expect(proactiveLockedAtIdx).toBeGreaterThan(proactiveLockIdx);
     const exploration = serverSrc('autonomy/exploration-service.ts');
     expect(exploration).toContain('behaviorDecisionId');
     expect(exploration).toContain('recordBehaviorExecutionOutcome');

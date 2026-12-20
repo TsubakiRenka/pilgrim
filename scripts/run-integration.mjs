@@ -7638,6 +7638,94 @@ async function main() {
           )).rows[0];
           assert(new Date(msgRow.created_at).getTime() === tAdvM.getTime(), `M11 P1-02：跨午夜消息 created_at 非 finalNow：${JSON.stringify(msgRow)}`);
           assert(String(createdEvt?.idempotency_key ?? '').includes('2027-12-16'), `M11 P1-02：跨午夜幂等键未用 finalNow 日期：${JSON.stringify(createdEvt)}`);
+
+          // 5) P1-02 补充：等待 advisory lock 期间跨窗口/午夜，拿锁后必须重新取时、重算幂等键并覆盖新窗口锁。
+          await setProactive({ enabled: true, quietHours: { start: '01:00', end: '02:00', timezone: 'UTC' }, dailyLimit: 50, minIntervalMinutes: 30 });
+          const uClkLock = await newGateUser();
+          const gClkLock = randomUUID();
+          await db.query(
+            `INSERT INTO goals(id,tenant_id,agent_id,user_id,origin,state,title,description,priority)
+             VALUES ($1,$2,$3,$4,'user_request','active','M11 锁等待跨窗口目标','推进 M11 复审锁等待验证',50)`,
+            [gClkLock, t, a1, uClkLock],
+          );
+          const tStartL = new Date('2027-11-16T04:00:00.000Z');
+          const tPreLockL = new Date('2027-11-16T04:01:00.000Z');
+          const tAdvL = new Date('2027-11-16T04:31:00.000Z');
+          const cClkL = await makeCandidate({
+            userId: uClkLock, purpose: 'contact', triggerKind: 'manual', triggerType: 'm11_review_clock_lock',
+            dedupeKey: 'review-clock-lock', expiresAt: new Date(tPreLockL.getTime() + 5 * 60_000), now: tStartL,
+          });
+          const dClkL = await behaviorMod.decideBehaviorCandidate(t, cClkL.id, { now: tStartL });
+          assert(dClkL.decision?.outcome === 'contact', `M11 P1-02 锁等待：联系人决策失败：${JSON.stringify(dClkL.decision)}`);
+          await dropDecisionJobs(dClkL.decision.id);
+          const oldSuffixL = proactiveMod.proactiveDedupeSuffix(
+            t, a1, uClkLock, '2027-11-16', proactiveMod.computeProactiveWindow(tPreLockL.getTime(), 30),
+          );
+          const newSuffixL = proactiveMod.proactiveDedupeSuffix(
+            t, a1, uClkLock, '2027-11-16', proactiveMod.computeProactiveWindow(tAdvL.getTime(), 30),
+          );
+          assert(oldSuffixL !== newSuffixL, `M11 P1-02 锁等待：测试时钟未跨窗口：${oldSuffixL} === ${newSuffixL}`);
+          const { Client: PgLockClient } = await import('pg');
+          const holdOldLock = new PgLockClient({ connectionString: process.env.DATABASE_URL });
+          const holdNewLock = new PgLockClient({ connectionString: process.env.DATABASE_URL });
+          let advancedL = false;
+          let preLockCallsL = 0;
+          let postLockCallsL = 0;
+          let lockOutcomePromise = null;
+          try {
+            await holdOldLock.connect();
+            await holdNewLock.connect();
+            await holdOldLock.query('BEGIN');
+            await holdOldLock.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`proactive:${oldSuffixL}`]);
+            await holdNewLock.query('BEGIN');
+            await holdNewLock.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`proactive:${newSuffixL}`]);
+            lockOutcomePromise = proactiveMod.runProactiveMessage(t, {
+              agentId: a1, userId: uClkLock, jobId: randomUUID(), behaviorDecisionId: dClkL.decision.id, goalId: gClkLock,
+              now: tStartL,
+              clock: () => {
+                if (!advancedL) {
+                  preLockCallsL += 1;
+                  return tPreLockL;
+                }
+                postLockCallsL += 1;
+                return tAdvL;
+              },
+            });
+            await poll(() => preLockCallsL, (v) => v > 0, 'M11 P1-02 锁等待：执行器到达旧窗口锁', 10_000);
+            await sleep(150);
+            advancedL = true;
+            await holdOldLock.query('COMMIT');
+            const earlyL = await Promise.race([
+              lockOutcomePromise.then((value) => ({ settled: true, value })),
+              sleep(800).then(() => ({ settled: false })),
+            ]);
+            assert(
+              !earlyL.settled,
+              `M11 P1-02 锁等待：跨窗口后未先获取新窗口锁即完成：${JSON.stringify(earlyL)}`,
+            );
+            await holdNewLock.query('COMMIT');
+            const outL = await lockOutcomePromise;
+            const lExec = (await db.query(`SELECT * FROM behavior_executions WHERE tenant_id=$1 AND decision_id=$2`, [t, dClkL.decision.id])).rows[0];
+            const lCand = (await candidatesFor(`AND id=$2`, [cClkL.id]))[0];
+            const lRes = (await db.query(`SELECT state FROM behavior_reservations WHERE tenant_id=$1 AND decision_id=$2`, [t, dClkL.decision.id])).rows[0];
+            assert(postLockCallsL > 0, 'M11 P1-02 锁等待：拿锁后未重新取时');
+            assert(outL.status === 'skipped' && outL.reasonCode === 'CANDIDATE_EXPIRED', `M11 P1-02 锁等待：拿锁后仍按旧时间执行：${JSON.stringify(outL)}`);
+            assert(
+              lExec?.state === 'skipped' && lExec?.reason_code === 'CANDIDATE_EXPIRED' &&
+                lCand?.state === 'expired' && lRes?.state === 'released',
+              `M11 P1-02 锁等待：终态/预留异常：${JSON.stringify({ exec: lExec?.state, reason: lExec?.reason_code, cand: lCand?.state, res: lRes?.state })}`,
+            );
+            assert(
+              Number((await db.query(`SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND user_id=$2 AND event_type='proactive.message.created'`, [t, uClkLock])).rows[0].n) === 0,
+              'M11 P1-02 锁等待：跨窗口后仍写入消息事件',
+            );
+          } finally {
+            await holdOldLock.query('ROLLBACK').catch(() => {});
+            await holdNewLock.query('ROLLBACK').catch(() => {});
+            await holdOldLock.end().catch(() => {});
+            await holdNewLock.end().catch(() => {});
+            if (lockOutcomePromise) await lockOutcomePromise.catch(() => {});
+          }
         } finally {
           for (const name of [toolAwaitExpire, toolLate, toolPaused7]) engineMod.unregisterToolForTest(name);
         }
