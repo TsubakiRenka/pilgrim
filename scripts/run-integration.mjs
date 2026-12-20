@@ -685,6 +685,16 @@ async function main() {
         await pool.query(`UPDATE relationship_states SET status='active', updated_at=now() WHERE id=$1`, [relRow.rows[0].id]);
       }
 
+      // M11：contact 候选决策要求用户具备有效 cloud.llm 同意（主动消息经云模型生成）。
+      await pool.query(
+        `INSERT INTO consent_grants(id, tenant_id, user_id, scopes, purpose, data_categories, processing_location, retention_class)
+         SELECT $1,$2,$3,$4::text[],'M6 主动消息集成云模型同意','{}'::text[],'approved_cloud','standard'
+         WHERE NOT EXISTS (
+           SELECT 1 FROM consent_grants WHERE tenant_id=$2 AND user_id=$3 AND revoked_at IS NULL AND 'cloud.llm' = ANY(scopes)
+         )`,
+        [randomUUID(), tenantId, userId, ['cloud.llm']],
+      );
+
       // 1) 设置默认值：proactive 默认关闭；默认预算 20/20000/1.0/300。
       const proDef = await apiCall('GET', '/settings/proactive');
       assert(proDef.ok && proDef.data?.enabled === false, `proactive 默认应关闭：${JSON.stringify(proDef.data)}`);
@@ -750,28 +760,47 @@ async function main() {
 
       const dateKey = scanNow.toISOString().slice(0, 10);
       const pWindow = computeProactiveWindow(scanNow.getTime(), 10080);
-      const proJobKey = `proactive.message:${agentId}:${userId}:${dateKey}:${pWindow}`;
-      const proJob = await poll(
+      // M11：调度器只创建 contact 候选并入队 behavior.decide；真实 Worker 依次完成决策与主动消息执行。
+      const contactCand = await poll(
         async () =>
-          (await pool.query(`SELECT id, status FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [tenantId, proJobKey])).rows[0] ?? null,
-        (r) => !!r,
-        'proactive.message Job 入队',
-        15_000,
+          (
+            await pool.query(
+              `SELECT * FROM behavior_candidates
+               WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND purpose='contact'
+                 AND dedupe_key=$4 ORDER BY created_at DESC LIMIT 1`,
+              [tenantId, agentId, userId, `proactive:${agentId}:${userId}:${dateKey}:${pWindow}`],
+            )
+          ).rows[0] ?? null,
+        (r) => r && r.state === 'closed' && r.reason_code === 'CONTACT_SENT',
+        'contact 行为候选完成',
+        35_000,
       );
-      const proDone = await poll(
-        async () => (await pool.query(`SELECT status FROM jobs WHERE id=$1`, [proJob.id])).rows[0]?.status,
-        (s) => ['succeeded', 'dead', 'failed'].includes(s),
-        'proactive.message Job 完成',
-        30_000,
-      );
-      assert(proDone === 'succeeded', `proactive.message Job 未成功：${proDone}`);
+      const contactDecision = (
+        await pool.query(
+          `SELECT * FROM behavior_decisions WHERE tenant_id=$1 AND candidate_id=$2 ORDER BY decided_at DESC LIMIT 1`,
+          [tenantId, contactCand.id],
+        )
+      ).rows[0];
+      const contactExec = (
+        await pool.query(`SELECT * FROM behavior_executions WHERE tenant_id=$1 AND decision_id=$2`, [tenantId, contactDecision.id])
+      ).rows[0];
+      assert(contactDecision?.outcome === 'contact' && contactDecision?.reason_code === 'CONTACT_SENT', `行为决策 contact 异常：${JSON.stringify(contactDecision)}`);
+      const proJob = { id: contactExec.result_ref?.jobId ?? null }; // 兼容下方日志字段（实际 job 由消息 meta 取）
       const proMsgRes = await pool.query(
         `SELECT id, conversation_id, content, meta FROM messages
-         WHERE tenant_id=$1 AND (meta->>'proactive')='true' AND meta->>'jobId'=$2 LIMIT 1`,
-        [tenantId, proJob.id],
+         WHERE tenant_id=$1 AND id=$2 LIMIT 1`,
+        [tenantId, contactExec.message_id],
       );
       const proMsg = proMsgRes.rows[0];
       assert(proMsg && proMsg.content.length > 0, '主动消息未写入 messages 或内容为空');
+      const proJobRow = (
+        await pool.query(
+          `SELECT id, status FROM jobs WHERE tenant_id=$1 AND job_type='proactive.message' AND payload->>'behaviorDecisionId'=$2 LIMIT 1`,
+          [tenantId, contactDecision.id],
+        )
+      ).rows[0];
+      assert(proJobRow?.status === 'succeeded', `proactive.message Job 未成功：${JSON.stringify(proJobRow)}`);
+      proJob.id = proJobRow.id;
       assert(proMsg.meta?.proactive === true && proMsg.meta?.jobId === proJob.id, `主动消息 meta 不符：${JSON.stringify(proMsg.meta)}`);
       const proEvents = await pool.query(
         `SELECT event_type, aggregate_id, meta FROM (SELECT event_type, aggregate_id, payload AS meta FROM events WHERE tenant_id=$1 AND aggregate_id=$2) x`,
@@ -796,7 +825,7 @@ async function main() {
         '消息列表未返回主动消息 meta.proactive=true',
       );
 
-      // 同窗口重复触发：新增一个不同幂等键的 proactive Job → 不得重复写消息/事件。
+      // 同窗口重复触发：M11 起无 behaviorDecisionId 的 proactive.message Job 必须非重试失败，不得重复写消息/事件。
       const dupProJobId = randomUUID();
       await pool.query(
         `INSERT INTO jobs(id, tenant_id, job_type, aggregate_id, partition_key, idempotency_key, payload, priority, max_attempts, available_at)
@@ -805,24 +834,25 @@ async function main() {
       );
       await poll(
         async () => (await pool.query(`SELECT status FROM jobs WHERE id=$1`, [dupProJobId])).rows[0]?.status,
-        (s) => s === 'succeeded',
-        '重复 proactive.message Job 成功（幂等/频控跳过）',
+        (s) => ['succeeded', 'dead', 'failed'].includes(s),
+        '缺少 behaviorDecisionId 的 proactive.message Job 终态',
         30_000,
       );
+      const dupProJob = (await pool.query(`SELECT status FROM jobs WHERE id=$1`, [dupProJobId])).rows[0];
+      assert(dupProJob?.status === 'dead', `缺少 behaviorDecisionId 的 proactive.message Job 应为 dead：${JSON.stringify(dupProJob)}`);
+      const missingDecisionAudit = await pool.query(
+        `SELECT 1 FROM audit_records
+         WHERE tenant_id=$1 AND action='proactive.message.skipped' AND reason_code='BEHAVIOR_DECISION_REQUIRED' AND target_id=$2`,
+        [tenantId, userId],
+      );
+      assert((missingDecisionAudit.rowCount ?? 0) >= 1, '缺少 behaviorDecisionId 的主动消息未写 skip 审计');
       const proCount = await pool.query(
         `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND event_type='proactive.message.created'`,
         [tenantId, agentId, userId],
       );
       assert(proCount.rows[0].n === 1, `同窗口重复触发写了多条主动消息：${proCount.rows[0].n}`);
 
-      // 3) 执行前复检：静默时段 / 关系结束（直接调用服务，传入模拟时间，验证不调用模型并写 skip 审计）。
-      const quietPro = await apiCall('PUT', '/settings/proactive', {
-        enabled: true,
-        quietHours: { start: '23:00', end: '08:00', timezone: 'Asia/Shanghai' },
-        dailyLimit: 10,
-        minIntervalMinutes: 10080,
-      });
-      assert(quietPro.ok, `更新静默设置失败：${JSON.stringify(quietPro.data)}`);
+      // 3) M11 强契约：手动/旧路径无 behaviorDecisionId 一律跳过并写审计，不调用模型。
       const quietNow = new Date('2026-12-20T16:30:00.000Z'); // 上海 00:30
       const quietRun = await runProactiveMessage(tenantId, {
         agentId,
@@ -830,12 +860,15 @@ async function main() {
         jobId: randomUUID(),
         now: quietNow,
       });
-      assert(quietRun.status === 'skipped' && quietRun.reasonCode === 'QUIET_HOURS', `静默时段应跳过：${JSON.stringify(quietRun)}`);
+      assert(
+        quietRun.status === 'skipped' && quietRun.reasonCode === 'BEHAVIOR_DECISION_REQUIRED',
+        `缺少 behaviorDecisionId 应跳过 BEHAVIOR_DECISION_REQUIRED：${JSON.stringify(quietRun)}`,
+      );
       const quietAudit = await pool.query(
-        `SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='proactive.message.skipped' AND reason_code='QUIET_HOURS'`,
+        `SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='proactive.message.skipped' AND reason_code='BEHAVIOR_DECISION_REQUIRED'`,
         [tenantId],
       );
-      assert((quietAudit.rowCount ?? 0) >= 1, '静默跳过未写审计');
+      assert((quietAudit.rowCount ?? 0) >= 1, '缺少 behaviorDecisionId 跳过未写审计');
       const convCountBefore = await pool.query(
         `SELECT count(*)::int AS n FROM messages WHERE tenant_id=$1 AND (meta->>'proactive')='true'`,
         [tenantId],
@@ -851,12 +884,10 @@ async function main() {
         jobId: randomUUID(),
         now: dayNow,
       });
-      assert(endedRun.status === 'skipped' && endedRun.reasonCode === 'RELATIONSHIP_ENDED', `关系结束应跳过：${JSON.stringify(endedRun)}`);
-      const endedAudit = await pool.query(
-        `SELECT 1 FROM audit_records WHERE tenant_id=$1 AND action='proactive.message.skipped' AND reason_code='RELATIONSHIP_ENDED'`,
-        [tenantId],
+      assert(
+        endedRun.status === 'skipped' && endedRun.reasonCode === 'BEHAVIOR_DECISION_REQUIRED',
+        `关系结束且无 behaviorDecisionId 应跳过：${JSON.stringify(endedRun)}`,
       );
-      assert((endedAudit.rowCount ?? 0) >= 1, '关系结束跳过未写审计');
       await pool.query(
         `UPDATE relationship_states SET status='active', updated_at=now() WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`,
         [tenantId, agentId, userId],
@@ -2406,14 +2437,14 @@ async function main() {
         jobId: randomUUID(),
         now: new Date(),
       });
-      assert(skipped.status === 'skipped' && skipped.reasonCode === 'NO_TRIGGER', `M8.2：主动消息无有效触发应 skip NO_TRIGGER：${JSON.stringify(skipped)}`);
+      assert(skipped.status === 'skipped' && skipped.reasonCode === 'BEHAVIOR_DECISION_REQUIRED', `M11：无 behaviorDecisionId 的主动消息应 skip BEHAVIOR_DECISION_REQUIRED：${JSON.stringify(skipped)}`);
       const skipAudit = (await db.query(
         `SELECT reason_code FROM audit_records
          WHERE tenant_id=$1 AND action='proactive.message.skipped' AND target_id=$2
          ORDER BY created_at DESC LIMIT 1`,
         [t, u2],
       )).rows[0];
-      assert(skipAudit?.reason_code === 'NO_TRIGGER', `M8.2：主动消息 skip 缺少审计：${JSON.stringify(skipAudit)}`);
+      assert(skipAudit?.reason_code === 'BEHAVIOR_DECISION_REQUIRED', `M11：缺 behaviorDecisionId 主动消息 skip 审计异常：${JSON.stringify(skipAudit)}`);
       const noTriggerCreated = (await db.query(
         `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND event_type='proactive.message.created'`,
         [t, a, u2],
@@ -5763,7 +5794,7 @@ async function main() {
     }
   }
 
-  // ---------- 5.15) D 补充修复：0032 全新空库、旧 0031 空值库清晰失败/回滚/补值重跑、无空值旧 0031 升级与幂等 ----------
+  // ---------- 5.14.1) D 补充修复：0032 全新空库、旧 0031 空值库清晰失败/回滚/补值重跑、无空值旧 0031 升级与幂等（兼 0034 升级/回退演练） ----------
   {
     const pgMod = await import('pg');
     const PgClient = pgMod.Client ?? pgMod.default?.Client;
@@ -5820,6 +5851,31 @@ async function main() {
           freshState.cols.every((c) => c.is_nullable === 'NO'),
         `D：全新空库迁移后应记录 0032 且时间列 NOT NULL：${JSON.stringify(freshState)}`,
       );
+      const fresh34 = await withTmp(async (c) => ({
+        ledger: (await c.query(`SELECT version FROM schema_migrations WHERE version LIKE '0034%'`)).rows,
+        draft: (await c.query(`SELECT version FROM schema_migrations WHERE version LIKE '0028%'`)).rows,
+        tables: (
+          await c.query(
+            `SELECT tablename FROM pg_tables WHERE schemaname='public'
+               AND tablename IN ('behavior_candidates','behavior_decisions','behavior_reservations','behavior_executions')
+             ORDER BY tablename`,
+          )
+        ).rows.map((r) => r.tablename),
+        indexes: (await c.query(
+          `SELECT indexname FROM pg_indexes WHERE schemaname='public'
+             AND indexname IN ('behavior_candidates_active_uidx','behavior_candidates_due_idx','behavior_candidates_goal_idx',
+               'behavior_decisions_candidate_idx','behavior_decisions_outcome_idx','behavior_reservations_bucket_idx',
+               'behavior_executions_state_idx','behavior_executions_action_idx')`,
+        )).rows.map((r) => r.indexname),
+      }));
+      assert(fresh34.ledger.length === 1, `M11：全新空库未应用 0034：${JSON.stringify(fresh34.ledger)}`);
+      assert(fresh34.draft.length === 0, `M11：0028 草稿不应被应用：${JSON.stringify(fresh34.draft)}`);
+      assert(
+        fresh34.tables.join(',') ===
+          'behavior_candidates,behavior_decisions,behavior_executions,behavior_reservations',
+        `M11：0034 四表缺失：${JSON.stringify(fresh34.tables)}`,
+      );
+      assert(fresh34.indexes.length === 8, `M11：0034 索引数量异常：${JSON.stringify(fresh34.indexes)}`);
       const nullCandId = randomUUID();
       const nullTenantId = randomUUID();
       const nullUserId = randomUUID();
@@ -5905,12 +5961,1238 @@ async function main() {
           afterUpgrade.cols.every((c) => c.is_nullable === 'NO'),
         `D：旧 0031 无空值库应可直接升级 0032：${upgradeMig.stdout || upgradeMig.stderr} ${JSON.stringify(afterUpgrade)}`,
       );
+      // M11 0034 升级/回退演练：回退只删除四张新增表与台账（不动旧表/旧数据），再应用 0034 应保留 M10 数据。
+      const copyTenant = randomUUID();
+      const copyUser = randomUUID();
+      const copyAgent = randomUUID();
+      const copyGoal = randomUUID();
+      await withTmp(async (c) => {
+        await c.query(
+          `INSERT INTO tenants(id, name) VALUES ($1, 'M10 数据副本（0034 升级演练）')`,
+          [copyTenant],
+        );
+        await c.query(
+          `INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!m11_copy','owner')`,
+          [copyUser, copyTenant, `m11_copy_${copyUser.slice(0, 8)}`],
+        );
+        await c.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M10 副本伙伴')`, [copyAgent, copyTenant]);
+        await c.query(
+          `INSERT INTO goals(id, tenant_id, agent_id, user_id, origin, state, title, priority)
+           VALUES ($1,$2,$3,$4,'user_request','active','M10 副本旧目标',50)`,
+          [copyGoal, copyTenant, copyAgent, copyUser],
+        );
+        await c.query(`DELETE FROM schema_migrations WHERE version LIKE '0034%'`);
+        await c.query(
+          `DROP TABLE IF EXISTS behavior_executions, behavior_reservations, behavior_decisions, behavior_candidates CASCADE`,
+        );
+      });
+      const downgraded = await withTmp(async (c) => ({
+        tables: Number(
+          (await c.query(
+            `SELECT count(*)::int AS n FROM pg_tables WHERE schemaname='public'
+               AND tablename IN ('behavior_candidates','behavior_decisions','behavior_reservations','behavior_executions')`,
+          )).rows[0].n,
+        ),
+        goal: (await c.query(`SELECT title, state FROM goals WHERE id=$1`, [copyGoal])).rows[0],
+      }));
+      assert(downgraded.tables === 0 && downgraded.goal?.state === 'active', `M11：0034 回退应仅移除四表并保留旧数据：${JSON.stringify(downgraded)}`);
+      const upgrade34 = runMig();
+      const afterUpgrade34 = await withTmp(async (c) => ({
+        ledger: (await c.query(`SELECT version FROM schema_migrations WHERE version LIKE '0034%'`)).rows,
+        draft: (await c.query(`SELECT version FROM schema_migrations WHERE version LIKE '0028%'`)).rows,
+        goal: (await c.query(`SELECT title, state FROM goals WHERE id=$1`, [copyGoal])).rows[0],
+        tables: Number(
+          (await c.query(
+            `SELECT count(*)::int AS n FROM pg_tables WHERE schemaname='public'
+               AND tablename IN ('behavior_candidates','behavior_decisions','behavior_reservations','behavior_executions')`,
+          )).rows[0].n,
+        ),
+      }));
+      assert(
+        upgrade34.status === 0 &&
+          afterUpgrade34.ledger.length === 1 &&
+          afterUpgrade34.draft.length === 0 &&
+          afterUpgrade34.tables === 4 &&
+          afterUpgrade34.goal?.title === 'M10 副本旧目标' &&
+          afterUpgrade34.goal?.state === 'active',
+        `M11：M10 数据副本升级 0034 失败或破坏旧数据：${upgrade34.stdout || upgrade34.stderr} ${JSON.stringify(afterUpgrade34)}`,
+      );
+      const rerun34 = runMig();
+      assert(
+        rerun34.status === 0 && /新应用 0 个迁移/.test(rerun34.stdout),
+        `M11：0034 重跑迁移应幂等为 0：${rerun34.stdout || rerun34.stderr}`,
+      );
     } finally {
       await admin
         .query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND pid <> pg_backend_pid()`, [tmpDb])
         .catch(() => undefined);
       await admin.query(`DROP DATABASE IF EXISTS ${tmpDb}`).catch(() => undefined);
       await admin.end();
+    }
+  }
+
+  // ---------- 5.15) M11 行为选择与结果验证（隔离租户，真实 PostgreSQL） ----------
+  {
+    const pgMod = await import('pg');
+    const PgClient = pgMod.Client ?? pgMod.default?.Client;
+    const db = new PgClient({ connectionString: process.env.DATABASE_URL });
+    await db.connect();
+    const load = (rel) => import(pathToFileURL(join(root, 'apps/server/dist', `${rel}.js`)).href);
+    const poolMod = await load('db/pool');
+    const behaviorMod = await load('domain/behavior-service');
+    const rules = await load('domain/behavior-rules');
+    const schedMod = await load('domain/scheduler-service');
+    const attentionMod = await load('perception/attention-service');
+    const exploreMod = await load('autonomy/exploration-service');
+    const proactiveMod = await load('domain/proactive-service');
+    const actionMod = await load('actions/gateway');
+    const engineMod = await load('policy/engine');
+    const errorsMod = await load('lib/errors');
+    const agentMod = await load('domain/agent-service');
+    const delMod = await load('privacy/deletion-service');
+    const exportMod = await load('privacy/export-service');
+    const settingsMod = await load('settings/proactive-service');
+    const { withTransaction } = poolMod;
+    const { readFile } = await import('node:fs/promises');
+    const { AppError } = errorsMod;
+
+    const t = randomUUID();
+    const a1 = randomUUID();
+    const a2 = randomUUID();
+    const u1 = randomUUID();
+    const u2 = randomUUID();
+    const r1 = randomUUID();
+    const r2 = randomUUID();
+    const connectionId = randomUUID();
+    const routeId = randomUUID();
+    const consentCloudId = randomUUID();
+    const consentWebId = randomUUID();
+    const nowReal = new Date();
+
+    const setProactive = async (patch) => {
+      const base = {
+        enabled: true,
+        quietHours: { start: '23:00', end: '08:00', timezone: 'Asia/Shanghai' },
+        dailyLimit: 5,
+        minIntervalMinutes: 0,
+        ...patch,
+      };
+      await db.query(
+        `INSERT INTO app_settings(tenant_id, key, value, updated_at)
+         VALUES ($1,'proactive',$2::jsonb,now())
+         ON CONFLICT (tenant_id, key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`,
+        [t, JSON.stringify(base)],
+      );
+      return base;
+    };
+    const insertEvent = async (type, aggregateId, occurredAt, payload = {}, agentId = a1, userId = u1) => {
+      const eventId = randomUUID();
+      await db.query(
+        `INSERT INTO events(event_id, schema_version, event_type, tenant_id, agent_id, user_id,
+           aggregate_type, aggregate_id, aggregate_version, partition_key, occurred_at, recorded_at, producer, payload)
+         VALUES ($1,1,$2,$3,$4,$5,'m11_test',$6,1,$7,$8,$8,'integration-m11',$9::jsonb)`,
+        [eventId, type, t, agentId, userId, aggregateId, `m11:${aggregateId}`, occurredAt, JSON.stringify(payload)],
+      );
+      return eventId;
+    };
+    const insertObservation = async (id, text, createdAt, userId = u1) => {
+      await db.query(
+        `INSERT INTO observations(id, tenant_id, agent_id, user_id, modality,
+           observation_type, content, provenance_type, observed_at, created_at, privacy_scope)
+         VALUES ($1,$2,$3,$4,'text','m11_observation',$5::jsonb,'user_input',$6,$6,'local_only')`,
+        [id, t, a1, userId, JSON.stringify({ text }), createdAt],
+      );
+    };
+    const newGateUser = async () => {
+      const uid = randomUUID();
+      await db.query(
+        `INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!m11_gate','member')`,
+        [uid, t, `m11_gate_${uid.slice(0, 8)}`],
+      );
+      await db.query(
+        `INSERT INTO consent_grants(id, tenant_id, user_id, scopes, purpose, data_categories, processing_location, retention_class)
+         VALUES ($1,$2,$3,$4::text[],'M11 门禁用户云模型同意','{}'::text[],'approved_cloud','standard')`,
+        [randomUUID(), t, uid, ['cloud.llm']],
+      );
+      await db.query(
+        `INSERT INTO relationship_states(id, tenant_id, agent_id, user_id, status) VALUES ($1,$2,$3,$4,'active')`,
+        [randomUUID(), t, a1, uid],
+      );
+      return uid;
+    };
+    const makeCandidate = async (input) => {
+      const { tenantId: _ignoreTenant, ...rest } = input;
+      const out = await withTransaction(async (client) => {
+        const res = await behaviorMod.intakeBehaviorCandidateInTx(client, {
+          tenantId: t,
+          agentId: a1,
+          userId: u1,
+          visibilityScope: 'private',
+          triggerKind: 'manual',
+          triggerType: 'm11_integration',
+          ...rest,
+        });
+        if (res.jobEnqueued) {
+          await client.query(
+            `DELETE FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`,
+            [t, rules.behaviorDecideJobKey(res.candidate.id, res.candidate.version)],
+          );
+        }
+        return res;
+      });
+      return out.candidate;
+    };
+    const dropDecisionJobs = async (decisionId) => {
+      await db.query(`DELETE FROM jobs WHERE tenant_id=$1 AND payload->>'behaviorDecisionId'=$2`, [t, decisionId]);
+    };
+    const candidatesFor = async (where = '', params = []) =>
+      (await db.query(
+        `SELECT * FROM behavior_candidates WHERE tenant_id=$1 ${where} ORDER BY created_at, id`,
+        [t, ...params],
+      )).rows;
+    const waitDeletion = (jobId, label, timeout = 35_000) =>
+      poll(
+        async () =>
+          (await db.query(`SELECT status, receipt FROM deletion_jobs WHERE id=$1 AND tenant_id=$2`, [jobId, t])).rows[0] ?? null,
+        (r) => r && ['completed', 'failed'].includes(r.status),
+        label,
+        timeout,
+      );
+
+    try {
+      // 迁移与 schema 断言。
+      for (const tbl of ['behavior_candidates', 'behavior_decisions', 'behavior_reservations', 'behavior_executions']) {
+        const reg = (await db.query(`SELECT to_regclass($1) AS name`, [tbl])).rows[0];
+        assert(reg?.name === tbl, `M11：0034 缺表 ${tbl}：${JSON.stringify(reg)}`);
+      }
+      assert(
+        (await db.query(`SELECT 1 FROM schema_migrations WHERE version LIKE '0034%'`)).rows.length === 1,
+        'M11：schema_migrations 未记录 0034',
+      );
+      assert(
+        (await db.query(`SELECT 1 FROM schema_migrations WHERE version LIKE '0028%'`)).rows.length === 0,
+        'M11：0028 草稿不应被应用',
+      );
+      const idxNames = (await db.query(
+        `SELECT indexname FROM pg_indexes WHERE schemaname='public' AND tablename IN
+           ('behavior_candidates','behavior_decisions','behavior_reservations','behavior_executions')`,
+      )).rows.map((r) => r.indexname);
+      for (const idx of [
+        'behavior_candidates_active_uidx',
+        'behavior_candidates_due_idx',
+        'behavior_candidates_lookup_idx',
+        'behavior_candidates_goal_idx',
+        'behavior_decisions_candidate_idx',
+        'behavior_decisions_outcome_idx',
+        'behavior_reservations_bucket_idx',
+        'behavior_executions_state_idx',
+        'behavior_executions_action_idx',
+      ]) {
+        assert(idxNames.includes(idx), `M11：0034 缺少索引 ${idx}：${JSON.stringify(idxNames)}`);
+      }
+
+      await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M11 行为选择定向集成')`, [t]);
+      for (const [uid, role] of [[u1, 'owner'], [u2, 'member']]) {
+        await db.query(
+          `INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!m11_int',$4)`,
+          [uid, t, `m11_${role}_${uid.slice(0, 8)}`, role],
+        );
+      }
+      await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M11 伙伴一')`, [a1, t]);
+      await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M11 伙伴二')`, [a2, t]);
+      await db.query(
+        `INSERT INTO relationship_states(id, tenant_id, agent_id, user_id, status)
+         VALUES ($1,$3,$4,$5,'active'),($2,$3,$4,$6,'active')`,
+        [r1, r2, t, a1, u1, u2],
+      );
+      await db.query(
+        `INSERT INTO consent_grants(id, tenant_id, user_id, scopes, purpose, data_categories, processing_location, retention_class)
+         VALUES ($1,$2,$3,$4::text[],'M11 集成云模型同意','{}'::text[],'approved_cloud','standard'),
+                ($5,$2,$3,$6::text[],'M11 集成只读同意','{}'::text[],'either','standard')`,
+        [consentCloudId, t, u1, ['cloud.llm'], consentWebId, ['web.fetch']],
+      );
+      // fake 连接与默认 llm.chat 路由，供真实 Worker 执行主动消息闭环（不访问外网）。
+      await db.query(
+        `INSERT INTO connections(id, tenant_id, connection_key, display_name, adapter, declared_capabilities, config)
+         VALUES ($1,$2,'m11-fake','M11 Fake Provider','fake','["llm.chat"]'::jsonb,'{}'::jsonb)`,
+        [connectionId, t],
+      );
+      await db.query(
+        `INSERT INTO capability_routes(id, tenant_id, route_name, capability_key, primary_connection_id, primary_model, is_default)
+         VALUES ($1,$2,'m11-llm-default','llm.chat',$3,'fake-deterministic',true)`,
+        [routeId, t, connectionId],
+      );
+
+      const curUtcHour = nowReal.getUTCHours();
+      const realQuiet = {
+        start: `${String((curUtcHour + 6) % 24).padStart(2, '0')}:00`,
+        end: `${String((curUtcHour + 7) % 24).padStart(2, '0')}:00`,
+        timezone: 'UTC',
+      };
+      await setProactive({ enabled: true, quietHours: realQuiet, dailyLimit: 10, minIntervalMinutes: 0 });
+
+      // 0) 调度扫描结构断言：未来时间扫描只创建候选并原子入队 behavior.decide，不直接入队 proactive.message。
+      {
+        const tInspect = randomUUID();
+        const aInspect = randomUUID();
+        const uInspect = randomUUID();
+        await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M11 调度结构检查')`, [tInspect]);
+        await db.query(
+          `INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!m11_ins','owner')`,
+          [uInspect, tInspect, `m11_ins_${uInspect.slice(0, 8)}`],
+        );
+        await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M11 检查伙伴')`, [aInspect, tInspect]);
+        await db.query(
+          `INSERT INTO relationship_states(id, tenant_id, agent_id, user_id, status) VALUES ($1,$2,$3,$4,'active')`,
+          [randomUUID(), tInspect, aInspect, uInspect],
+        );
+        await db.query(
+          `INSERT INTO app_settings(tenant_id, key, value, updated_at)
+           VALUES ($1,'proactive',$2::jsonb,now())`,
+          [tInspect, JSON.stringify({ enabled: true, quietHours: { start: '01:00', end: '02:00', timezone: 'UTC' }, dailyLimit: 5, minIntervalMinutes: 0 })],
+        );
+        const tScanFuture = new Date('2027-09-15T04:00:00.000Z');
+        const scanFuture = await schedMod.scanSchedulesForTenant(db, tInspect, tScanFuture);
+        assert(scanFuture.enqueued >= 1, `M11：调度扫描未创建候选/入队决策：${JSON.stringify(scanFuture)}`);
+        const inspectCand = (await db.query(
+          `SELECT * FROM behavior_candidates WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND purpose='contact'`,
+          [tInspect, aInspect, uInspect],
+        )).rows[0];
+        assert(inspectCand && inspectCand.trigger_type === 'proactive_schedule', `M11：调度器未创建 contact 候选：${JSON.stringify(inspectCand)}`);
+        const directPro = (await db.query(
+          `SELECT count(*)::int AS n FROM jobs WHERE tenant_id=$1 AND job_type='proactive.message'`,
+          [tInspect],
+        )).rows[0].n;
+        assert(directPro === 0, `M11：调度器直接入队 proactive.message：${directPro}`);
+        const decideJobs = (await db.query(
+          `SELECT count(*)::int AS n FROM jobs WHERE tenant_id=$1 AND job_type='behavior.decide' AND aggregate_id=$2`,
+          [tInspect, inspectCand.id],
+        )).rows[0].n;
+        assert(decideJobs === 1, `M11：调度候选未原子入队 behavior.decide：${decideJobs}`);
+      }
+
+      // 1) 定时联系真实闭环：真实入口 scheduler → behavior.decide → proactive.message → 行为结果/消息/事件。
+      {
+        const contactGoal = randomUUID();
+        await db.query(
+          `INSERT INTO goals(id, tenant_id, agent_id, user_id, origin, state, title, description, priority)
+           VALUES ($1,$2,$3,$4,'user_request','active','M11 定时联系触发目标','用于验证定时主动联系的统一触发器',60)`,
+          [contactGoal, t, a1, u1],
+        );
+        const realScanNow = new Date();
+        const scanReal = await schedMod.scanSchedulesForTenant(db, t, realScanNow);
+        assert(scanReal.enqueued >= 1, `M11：实时调度扫描未入队：${JSON.stringify(scanReal)}`);
+        const contactCand = await poll(
+          async () =>
+            (await candidatesFor(`AND agent_id=$2 AND user_id=$3 AND purpose='contact' AND trigger_type='proactive_schedule'`, [a1, u1])).find(
+              (c) => c.state === 'closed' && c.reason_code === 'CONTACT_SENT',
+            ) ?? null,
+          (r) => !!r,
+          'M11 定时联系候选完成',
+          35_000,
+        );
+        const contactDec = (await db.query(
+          `SELECT * FROM behavior_decisions WHERE tenant_id=$1 AND candidate_id=$2 ORDER BY decided_at DESC LIMIT 1`,
+          [t, contactCand.id],
+        )).rows[0];
+        assert(contactDec?.outcome === 'contact' && contactDec?.reason_code === 'CONTACT_SENT', `M11：contact 决策异常：${JSON.stringify(contactDec)}`);
+        const contactExec = (await db.query(
+          `SELECT * FROM behavior_executions WHERE tenant_id=$1 AND decision_id=$2`,
+          [t, contactDec.id],
+        )).rows[0];
+        assert(
+          contactExec?.executor === 'proactive_message' && contactExec?.state === 'succeeded' && contactExec?.reason_code === 'CONTACT_SENT' && !!contactExec?.message_id,
+          `M11：contact 执行结果异常：${JSON.stringify(contactExec)}`,
+        );
+        const contactRes = (await db.query(
+          `SELECT state FROM behavior_reservations WHERE tenant_id=$1 AND decision_id=$2`,
+          [t, contactDec.id],
+        )).rows[0];
+        assert(contactRes?.state === 'consumed', `M11：contact 预留未核销：${JSON.stringify(contactRes)}`);
+        const proMsg = (await db.query(`SELECT * FROM messages WHERE tenant_id=$1 AND id=$2`, [t, contactExec.message_id])).rows[0];
+        assert(proMsg && proMsg.meta?.proactive === true, `M11：contact 未写主动消息：${JSON.stringify(proMsg?.meta)}`);
+        const evTypes = (await db.query(
+          `SELECT event_type FROM events WHERE tenant_id=$1 AND (aggregate_id=$2 OR aggregate_id=$3 OR payload->>'decisionId'=$3::text)`,
+          [t, contactCand.id, contactDec.id],
+        )).rows.map((r) => r.event_type);
+        for (const ev of ['behavior.candidate_created', 'behavior.decided', 'behavior.execution_finished']) {
+          assert(evTypes.includes(ev), `M11：contact 闭环缺少事件 ${ev}：${JSON.stringify(evTypes)}`);
+        }
+        const proCount1 = (await db.query(
+          `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND event_type='proactive.message.created'`,
+          [t, a1, u1],
+        )).rows[0].n;
+        assert(proCount1 === 1, `M11：首次定时联系 proactive.message.created 应为 1，实际 ${proCount1}`);
+        // 同窗口重复扫描：终态同 dedupe 复用，不新增候选/消息。
+        await schedMod.scanSchedulesForTenant(db, t, realScanNow);
+        const candCountAfterRescan = (await candidatesFor(
+          `AND agent_id=$2 AND user_id=$3 AND purpose='contact' AND trigger_type='proactive_schedule'`,
+          [a1, u1],
+        )).length;
+        const proCount2 = (await db.query(
+          `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND event_type='proactive.message.created'`,
+          [t, a1, u1],
+        )).rows[0].n;
+        assert(candCountAfterRescan === 1 && proCount2 === 1, `M11：重复扫描新增候选/消息：${candCountAfterRescan}/${proCount2}`);
+      }
+
+      // 2) 观察注意力真实入口：高分→候选→决策→消息；撤回同意后执行前拒绝；event_depth=5 拒绝。
+      {
+        const uAtt = await newGateUser();
+        const obsPos = randomUUID();
+        await insertObservation(obsPos, '@请记住 M11_ATTENTION_SECRET 正向注意力观察', new Date(), uAtt);
+        const attPos = await attentionMod.evaluateObservationAttention(t, a1, obsPos, null, new Date());
+        assert(attPos.evaluated && (attPos.score ?? 0) >= 0.75, `M11：高分观察未触发候选：${JSON.stringify(attPos)}`);
+        const attCand = await poll(
+          async () => (await candidatesFor(`AND dedupe_key=$2`, [`attention:${obsPos}`]))[0] ?? null,
+          (r) => r && r.state === 'closed' && r.reason_code === 'CONTACT_SENT',
+          'M11 观察注意力候选完成',
+          35_000,
+        );
+        assert(attCand.trigger_kind === 'attention' && attCand.subject_type === 'observation' && attCand.subject_id === obsPos, `M11：注意力候选字段异常：${JSON.stringify(attCand)}`);
+        const attDec = (await db.query(
+          `SELECT * FROM behavior_decisions WHERE tenant_id=$1 AND candidate_id=$2 ORDER BY decided_at DESC LIMIT 1`,
+          [t, attCand.id],
+        )).rows[0];
+        assert(attDec?.outcome === 'contact', `M11：注意力 contact 决策异常：${JSON.stringify(attDec)}`);
+        const attExec = (await db.query(`SELECT * FROM behavior_executions WHERE tenant_id=$1 AND decision_id=$2`, [t, attDec.id])).rows[0];
+        assert(attExec?.state === 'succeeded' && !!attExec?.message_id, `M11：注意力执行未成功：${JSON.stringify(attExec)}`);
+        const attRes = (await db.query(`SELECT state FROM behavior_reservations WHERE tenant_id=$1 AND decision_id=$2`, [t, attDec.id])).rows[0];
+        assert(attRes?.state === 'consumed', `M11：注意力 contact 预留未核销：${JSON.stringify(attRes)}`);
+
+        // 同意撤回：撤销 cloud.llm 同意后新观察候选在决策时被拒绝，不产生消息。
+        await db.query(
+          `UPDATE consent_grants SET revoked_at=now() WHERE tenant_id=$1 AND user_id=$2 AND 'cloud.llm'=ANY(scopes)`,
+          [t, uAtt],
+        );
+        const obsRev = randomUUID();
+        await insertObservation(obsRev, '@请记住 M11 同意撤回后的观察', new Date(), uAtt);
+        const msgBeforeRev = Number((await db.query(
+          `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND event_type='proactive.message.created'`,
+          [t, a1, uAtt],
+        )).rows[0].n);
+        await attentionMod.evaluateObservationAttention(t, a1, obsRev, null, new Date());
+        const revCand = await poll(
+          async () => (await candidatesFor(`AND dedupe_key=$2`, [`attention:${obsRev}`]))[0] ?? null,
+          (r) => r && r.state === 'closed' && r.reason_code === 'CONSENT_REQUIRED',
+          'M11 同意撤回注意力候选拒绝',
+          30_000,
+        );
+        const revDec = (await db.query(
+          `SELECT * FROM behavior_decisions WHERE tenant_id=$1 AND candidate_id=$2 ORDER BY decided_at DESC LIMIT 1`,
+          [t, revCand.id],
+        )).rows[0];
+        assert(revDec?.outcome === 'idle' && revDec?.reason_code === 'CONSENT_REQUIRED', `M11：同意撤回未拒绝：${JSON.stringify(revDec)}`);
+        const msgAfterRev = Number((await db.query(
+          `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND event_type='proactive.message.created'`,
+          [t, a1, uAtt],
+        )).rows[0].n);
+        assert(msgAfterRev === msgBeforeRev, `M11：同意撤回后仍产生消息：${msgBeforeRev} -> ${msgAfterRev}`);
+        const revProJobs = Number((await db.query(
+          `SELECT count(*)::int AS n FROM jobs WHERE tenant_id=$1 AND job_type='proactive.message' AND payload->>'observationId'=$2`,
+          [t, obsRev],
+        )).rows[0].n);
+        assert(revProJobs === 0, `M11：同意撤回候选仍入队 proactive.message：${revProJobs}`);
+        await db.query(
+          `UPDATE consent_grants SET revoked_at=NULL WHERE tenant_id=$1 AND user_id=$2 AND 'cloud.llm'=ANY(scopes)`,
+          [t, uAtt],
+        );
+
+        // event_depth=5：直接构造事件深度边界候选（来自事件触发入口的深度限制），必须 idle/EVENT_DEPTH_EXCEEDED。
+        const depthCand = await makeCandidate({
+          purpose: 'contact',
+          triggerKind: 'event',
+          triggerType: 'event_chain',
+          dedupeKey: 'depth-5-test',
+          eventDepth: 5,
+          expiresAt: new Date(nowReal.getTime() + 3600_000),
+          now: nowReal,
+        });
+        const depthDec = await behaviorMod.decideBehaviorCandidate(t, depthCand.id, { now: nowReal });
+        assert(
+          depthDec.status === 'decided' &&
+            depthDec.decision?.outcome === 'idle' &&
+            depthDec.decision?.reason_code === 'EVENT_DEPTH_EXCEEDED' &&
+            depthDec.candidate?.state === 'closed',
+          `M11：event_depth=5 未拒绝：${JSON.stringify(depthDec.decision)}`,
+        );
+      }
+
+      // 3) 确定性门禁（固定未来时钟，原子删除 decide 作业避免 Worker 抢跑）：静默/每日上限/最小间隔/关系/开关。
+      const T_GATE = new Date('2027-01-15T04:00:00.000Z'); // 上海 12:00 非静默
+      const T_QUIET = new Date('2027-01-15T16:30:00.000Z'); // 上海 00:30 静默
+      const quietHoursSh = { start: '23:00', end: '08:00', timezone: 'Asia/Shanghai' };
+      {
+        await setProactive({ enabled: true, quietHours: quietHoursSh, dailyLimit: 5, minIntervalMinutes: 0 });
+        // 观察到静默时段：evaluateObservationAttention 只建候选，不直接入队 proactive。
+        const obsQuiet = randomUUID();
+        await insertObservation(obsQuiet, '@请记住 M11 静默观察', T_QUIET);
+        await attentionMod.evaluateObservationAttention(t, a1, obsQuiet, null, T_QUIET);
+        const quietCand = (await candidatesFor(`AND dedupe_key=$2`, [`attention:${obsQuiet}`]))[0];
+        assert(quietCand, 'M11：静默观察未创建候选');
+        const proJobsAtAttention = Number((await db.query(
+          `SELECT count(*)::int AS n FROM jobs WHERE tenant_id=$1 AND job_type='proactive.message' AND payload->>'observationId'=$2`,
+          [t, obsQuiet],
+        )).rows[0].n);
+        assert(proJobsAtAttention === 0, `M11：注意力入口直接入队 proactive.message：${proJobsAtAttention}`);
+        await db.query(`DELETE FROM jobs WHERE tenant_id=$1 AND job_type='behavior.decide' AND aggregate_id=$2`, [t, quietCand.id]);
+        const quietDec = await behaviorMod.decideBehaviorCandidate(t, quietCand.id, { now: T_QUIET });
+        assert(
+          quietDec.decision?.outcome === 'defer' &&
+            quietDec.decision?.reason_code === 'QUIET_HOURS' &&
+            quietDec.candidate?.state === 'deferred' &&
+            quietDec.decision?.next_review_at &&
+            new Date(quietDec.decision.next_review_at).getTime() > T_QUIET.getTime() &&
+            new Date(quietDec.decision.next_review_at).getTime() <= new Date(quietCand.expires_at).getTime(),
+          `M11：静默门禁未 defer 或时间错误：${JSON.stringify(quietDec.decision)}`,
+        );
+
+        // dailyLimit=1：插入 1 条当日 proactive.message.created → defer DAILY_LIMIT。
+        await setProactive({ enabled: true, quietHours: quietHoursSh, dailyLimit: 1, minIntervalMinutes: 0 });
+        const guDaily = await newGateUser();
+        await insertEvent('proactive.message.created', randomUUID(), T_GATE, { range: 'daily_limit' }, a1, guDaily);
+        const dailyCand = await makeCandidate({
+          userId: guDaily,
+          purpose: 'contact',
+          triggerKind: 'schedule',
+          triggerType: 'daily_limit_test',
+          dedupeKey: 'daily-limit-test',
+          expiresAt: new Date(T_GATE.getTime() + 2 * 3600_000),
+          now: T_GATE,
+        });
+        const dailyDec = await behaviorMod.decideBehaviorCandidate(t, dailyCand.id, { now: T_GATE });
+        assert(
+          dailyDec.decision?.outcome === 'defer' &&
+            dailyDec.decision?.reason_code === 'DAILY_LIMIT' &&
+            dailyDec.candidate?.state === 'deferred' &&
+            new Date(dailyDec.decision.next_review_at).getTime() > T_GATE.getTime(),
+          `M11：dailyLimit 门禁异常：${JSON.stringify(dailyDec.decision)}`,
+        );
+
+        // minInterval=120：最近联系 10 分钟前 → defer MIN_INTERVAL，next_review 指向间隔结束。
+        await setProactive({ enabled: true, quietHours: quietHoursSh, dailyLimit: 5, minIntervalMinutes: 120 });
+        const guInterval = await newGateUser();
+        await insertEvent('proactive.message.created', randomUUID(), T_GATE, { range: 'min_interval' }, a1, guInterval);
+        const intervalCand = await makeCandidate({
+          userId: guInterval,
+          purpose: 'contact',
+          triggerKind: 'schedule',
+          triggerType: 'min_interval_test',
+          dedupeKey: 'min-interval-test',
+          expiresAt: new Date(T_GATE.getTime() + 4 * 3600_000),
+          now: new Date(T_GATE.getTime() + 600_000),
+        });
+        const intervalDec = await behaviorMod.decideBehaviorCandidate(t, intervalCand.id, { now: new Date(T_GATE.getTime() + 600_000) });
+        assert(
+          intervalDec.decision?.outcome === 'defer' &&
+            intervalDec.decision?.reason_code === 'MIN_INTERVAL' &&
+            intervalDec.candidate?.state === 'deferred' &&
+            new Date(intervalDec.decision.next_review_at).getTime() >= T_GATE.getTime() + 120 * 60_000,
+          `M11：minInterval 门禁异常：${JSON.stringify(intervalDec.decision)}`,
+        );
+
+        // 关系结束：硬门禁 idle RELATIONSHIP_ENDED。
+        await setProactive({ enabled: true, quietHours: quietHoursSh, dailyLimit: 5, minIntervalMinutes: 0 });
+        const guRel = await newGateUser();
+        await db.query(`UPDATE relationship_states SET status='ended_by_user', updated_at=now() WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, [t, a1, guRel]);
+        const relCand = await makeCandidate({
+          userId: guRel,
+          purpose: 'contact',
+          triggerKind: 'manual',
+          triggerType: 'relation_gate_test',
+          dedupeKey: 'relation-ended-test',
+          expiresAt: new Date(T_GATE.getTime() + 3600_000),
+          now: T_GATE,
+        });
+        const relDec = await behaviorMod.decideBehaviorCandidate(t, relCand.id, { now: T_GATE });
+        assert(relDec.decision?.outcome === 'idle' && relDec.decision?.reason_code === 'RELATIONSHIP_ENDED', `M11：关系结束门禁异常：${JSON.stringify(relDec.decision)}`);
+
+        // autonomy disabled：硬门禁 idle AUTONOMY_DISABLED。
+        await setProactive({ enabled: false, quietHours: quietHoursSh, dailyLimit: 5, minIntervalMinutes: 0 });
+        const guOff = await newGateUser();
+        const offCand = await makeCandidate({
+          userId: guOff,
+          purpose: 'contact',
+          triggerKind: 'manual',
+          triggerType: 'autonomy_gate_test',
+          dedupeKey: 'autonomy-off-test',
+          expiresAt: new Date(T_GATE.getTime() + 3600_000),
+          now: T_GATE,
+        });
+        const offDec = await behaviorMod.decideBehaviorCandidate(t, offCand.id, { now: T_GATE });
+        assert(offDec.decision?.outcome === 'idle' && offDec.decision?.reason_code === 'AUTONOMY_DISABLED', `M11：autonomy 关闭门禁异常：${JSON.stringify(offDec.decision)}`);
+        await setProactive({ enabled: true, quietHours: quietHoursSh, dailyLimit: 5, minIntervalMinutes: 0 });
+
+        // 到期扫描/时间推进：not_due → 到期扫到并幂等入队 → 时间推进后只决策一次。
+        const T_DUE = new Date('2027-01-20T04:00:00.000Z');
+        const guDue = await newGateUser();
+        const dueCand = await behaviorMod.intakeBehaviorCandidate({
+          tenantId: t,
+          agentId: a1,
+          userId: guDue,
+          visibilityScope: 'private',
+          purpose: 'contact',
+          triggerKind: 'schedule',
+          triggerType: 'due_test',
+          dedupeKey: 'due-time-advance-test',
+          expiresAt: new Date(T_DUE.getTime() + 8 * 3600_000),
+          nextReviewAt: new Date(T_DUE.getTime() + 2 * 3600_000),
+          now: T_DUE,
+        });
+        await db.query(`DELETE FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [t, rules.behaviorDecideJobKey(dueCand.candidate.id, dueCand.candidate.version)]);
+        const notDue = await behaviorMod.decideBehaviorCandidate(t, dueCand.candidate.id, { now: T_DUE });
+        assert(notDue.status === 'not_due', `M11：未到 next_review_at 应短路：${JSON.stringify(notDue.status)}`);
+        const scanBefore = await behaviorMod.scanBehaviorCandidatesForTenant(db, t, new Date(T_DUE.getTime() + 3600_000));
+        const dueJobBefore = Number((await db.query(
+          `SELECT count(*)::int AS n FROM jobs WHERE tenant_id=$1 AND job_type='behavior.decide' AND aggregate_id=$2`,
+          [t, dueCand.candidate.id],
+        )).rows[0].n);
+        assert(dueJobBefore === 0, `M11：未到 next_review_at 不应入队复审：${scanBefore.due}/${dueJobBefore}`);
+        const scanDue = await behaviorMod.scanBehaviorCandidatesForTenant(db, t, new Date(T_DUE.getTime() + 3 * 3600_000));
+        assert(scanDue.due >= 1 && scanDue.enqueued >= 1, `M11：到期候选未扫描入队：${JSON.stringify(scanDue)}`);
+        const dueJobKey = rules.behaviorDecideJobKey(dueCand.candidate.id, dueCand.candidate.version);
+        const dueJob = (await db.query(`SELECT id FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [t, dueJobKey])).rows[0];
+        assert(!!dueJob, 'M11：到期复审 Job 缺少预期幂等键');
+        await behaviorMod.scanBehaviorCandidatesForTenant(db, t, new Date(T_DUE.getTime() + 3 * 3600_000));
+        const dueJobCount = Number((await db.query(`SELECT count(*)::int AS n FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [t, dueJobKey])).rows[0].n);
+        assert(dueJobCount === 1, `M11：到期复审 Job 重复入队：${dueJobCount}`);
+        await db.query(`DELETE FROM jobs WHERE id=$1`, [dueJob.id]);
+        const dueDec = await behaviorMod.decideBehaviorCandidate(t, dueCand.candidate.id, { now: new Date(T_DUE.getTime() + 3 * 3600_000) });
+        assert(dueDec.status === 'decided' && dueDec.decision?.outcome === 'contact', `M11：到期后时间推进决策未通过：${JSON.stringify(dueDec.decision)}`);
+        await dropDecisionJobs(dueDec.decision.id);
+        const dueReplay = await behaviorMod.decideBehaviorCandidate(t, dueCand.candidate.id, { now: new Date(T_DUE.getTime() + 3 * 3600_000) });
+        assert(dueReplay.status === 'replayed' && dueReplay.decision?.id === dueDec.decision.id, `M11：重复决策应重放同一条：${JSON.stringify(dueReplay.status)}`);
+        const dueDecisionCount = Number((await db.query(
+          `SELECT count(*)::int AS n FROM behavior_decisions WHERE tenant_id=$1 AND candidate_id=$2`,
+          [t, dueCand.candidate.id],
+        )).rows[0].n);
+        assert(dueDecisionCount === 1, `M11：时间推进后重复决策写入了多条：${dueDecisionCount}`);
+
+        // 调度状态 due 计数与 nextDue 口径与扫描过滤器一致（含归档伙伴排除）。
+        const tStatus = randomUUID();
+        const aStatus = randomUUID();
+        const uStatus = randomUUID();
+        const aArch = randomUUID();
+        await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M11 调度状态口径')`, [tStatus]);
+        await db.query(
+          `INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!m11_st','owner')`,
+          [uStatus, tStatus, `m11_st_${uStatus.slice(0, 8)}`],
+        );
+        await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M11 状态伙伴')`, [aStatus, tStatus]);
+        await db.query(
+          `INSERT INTO agents(id, tenant_id, name, archived_at) VALUES ($1,$2,'M11 已归档伙伴', now())`,
+          [aArch, tStatus],
+        );
+        const T_STATUS = new Date('2027-07-15T04:00:00.000Z');
+        const activeStatusCand = await withTransaction(async (client) => {
+          const res = await behaviorMod.intakeBehaviorCandidateInTx(client, {
+            tenantId: tStatus, agentId: aStatus, userId: uStatus, visibilityScope: 'private',
+            purpose: 'contact', triggerKind: 'manual', triggerType: 'status_test', dedupeKey: 'status-active',
+            expiresAt: new Date(T_STATUS.getTime() + 24 * 3600_000),
+            nextReviewAt: new Date(T_STATUS.getTime() + 3600_000),
+            now: T_STATUS,
+          });
+          await client.query(`DELETE FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [tStatus, rules.behaviorDecideJobKey(res.candidate.id, res.candidate.version)]);
+          return res.candidate;
+        });
+        await withTransaction(async (client) => {
+          const res = await behaviorMod.intakeBehaviorCandidateInTx(client, {
+            tenantId: tStatus, agentId: aArch, userId: uStatus, visibilityScope: 'private',
+            purpose: 'contact', triggerKind: 'manual', triggerType: 'status_test', dedupeKey: 'status-archived',
+            expiresAt: new Date(T_STATUS.getTime() + 24 * 3600_000),
+            nextReviewAt: new Date(T_STATUS.getTime() + 30 * 60_000),
+            now: T_STATUS,
+          });
+          await client.query(`DELETE FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [tStatus, rules.behaviorDecideJobKey(res.candidate.id, res.candidate.version)]);
+        });
+        const statusCheckNow = new Date(T_STATUS.getTime() + 2 * 3600_000);
+        const statusScan = await behaviorMod.scanBehaviorCandidatesForTenant(db, tStatus, statusCheckNow);
+        const status = await schedMod.getSchedulerStatus(tStatus, statusCheckNow, db);
+        assert(
+          statusScan.due === 1 &&
+            status.counts.dueBehaviorCandidates === 1 &&
+            status.nextDue &&
+            new Date(status.nextDue).getTime() === new Date(activeStatusCand.next_review_at).getTime(),
+          `M11：调度状态 due/nextDue 与扫描口径不一致：${JSON.stringify({ statusScan, counts: status.counts, nextDue: status.nextDue, expected: activeStatusCand.next_review_at })}`,
+        );
+      }
+
+      // 4) 只读探索：可控替身、成功回执、重复触发幂等、并发额度 1、执行前撤回/暂停/取消、过期释放。
+      const readGoal = randomUUID();
+      const readUrlA = 'https://example.com/m11-read-a';
+      const readUrlB = 'https://example.com/m11-read-b';
+      await db.query(
+        `INSERT INTO goals(id, tenant_id, agent_id, user_id, origin, state, title, description, priority)
+         VALUES ($1,$2,$3,$4,'user_request','active','M11 只读探索目标',$5,50)`,
+        [readGoal, t, a1, u1, `请只读研究 ${readUrlA}`],
+      );
+      const originalFetchTool = engineMod.getTool('web.fetch_readonly');
+      let fetchStubCalls = 0;
+      const fetchStub = {
+        ...originalFetchTool,
+        execute: async (args) => {
+          fetchStubCalls += 1;
+          return { status: 200, url: String(args.url), text: 'M11_STUB_FETCH_BODY' };
+        },
+      };
+      engineMod.registerToolForTest(fetchStub);
+      try {
+        const T_READ = new Date('2027-02-15T04:00:00.000Z');
+        const hashA = rules.urlRefHash(readUrlA);
+        const readCandA = await makeCandidate({
+          purpose: 'read',
+          triggerKind: 'schedule',
+          triggerType: 'exploration_schedule',
+          subjectType: 'goal',
+          subjectId: readGoal,
+          goalId: readGoal,
+          triggerRef: { url_hash: hashA, url_path: '/m11-read-a', goal_id: readGoal },
+          dedupeKey: rules.readBehaviorDedupeKey(readGoal, hashA, '2027-02-15'),
+          expiresAt: new Date(T_READ.getTime() + 2 * 3600_000),
+          now: T_READ,
+        });
+        const readDecA = await behaviorMod.decideBehaviorCandidate(t, readCandA.id, { now: T_READ, triggerInput: { url: readUrlA } });
+        assert(
+          readDecA.status === 'decided' &&
+            readDecA.decision?.outcome === 'read' &&
+            readDecA.decision?.reason_code === 'READ_EXECUTED' &&
+            readDecA.candidate?.state === 'dispatched' &&
+            readDecA.execution?.state === 'queued',
+          `M11：read 决策异常：${JSON.stringify(readDecA.decision)}`,
+        );
+        await dropDecisionJobs(readDecA.decision.id);
+        const readReserved = (await db.query(
+          `SELECT state, units FROM behavior_reservations WHERE tenant_id=$1 AND decision_id=$2`,
+          [t, readDecA.decision.id],
+        )).rows[0];
+        assert(readReserved?.state === 'reserved' && Number(readReserved?.units) === 1, `M11：read 预留异常：${JSON.stringify(readReserved)}`);
+        const readRun = await exploreMod.runScheduledReadonlyExploration(
+          t, a1, u1, readGoal, readUrlA, null, readDecA.decision.id, T_READ,
+        );
+        assert(readRun.execute !== false && readRun.executed === true, `M11：只读探索未执行替身：${JSON.stringify(readRun)}`);
+        assert(fetchStubCalls === 1, `M11：只读替身应只调用 1 次，实际 ${fetchStubCalls}`);
+        const readExecAfter = (await db.query(`SELECT * FROM behavior_executions WHERE tenant_id=$1 AND decision_id=$2`, [t, readDecA.decision.id])).rows[0];
+        const readCandAfter = (await candidatesFor(`AND id=$2`, [readCandA.id]))[0];
+        const readResAfter = (await db.query(`SELECT state FROM behavior_reservations WHERE tenant_id=$1 AND decision_id=$2`, [t, readDecA.decision.id])).rows[0];
+        assert(
+          readExecAfter?.state === 'succeeded' &&
+            readExecAfter?.reason_code === 'READ_EXECUTED' &&
+            readCandAfter?.state === 'closed' &&
+            readCandAfter?.reason_code === 'READ_EXECUTED' &&
+            readResAfter?.state === 'consumed',
+          `M11：read 成功回写异常：${JSON.stringify({ exec: readExecAfter?.state, cand: readCandAfter?.state, reason: readCandAfter?.reason_code, res: readResAfter?.state })}`,
+        );
+        const readActionCount = Number((await db.query(
+          `SELECT count(*)::int AS n FROM action_requests WHERE tenant_id=$1 AND goal_id=$2 AND tool_name='web.fetch_readonly'`,
+          [t, readGoal],
+        )).rows[0].n);
+        assert(readActionCount === 1, `M11：成功只读探索应仅 1 条 action_request，实际 ${readActionCount}`);
+        const readFinishedEvents = Number((await db.query(
+          `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND event_type='behavior.execution_finished' AND aggregate_id=$2`,
+          [t, readExecAfter.id],
+        )).rows[0].n);
+        assert(readFinishedEvents === 1, `M11：read 完成事件数量异常：${readFinishedEvents}`);
+
+        // 重复触发同日同 URL：同幂等键返回既有 action_request，不执行第二次。
+        const readCandDup = await makeCandidate({
+          purpose: 'read',
+          triggerKind: 'schedule',
+          triggerType: 'exploration_schedule',
+          subjectType: 'goal',
+          subjectId: readGoal,
+          goalId: readGoal,
+          triggerRef: { url_hash: hashA, url_path: '/m11-read-a', goal_id: readGoal },
+          dedupeKey: 'read-repeat-same-url-test',
+          expiresAt: new Date(T_READ.getTime() + 2 * 3600_000),
+          now: T_READ,
+        });
+        const readDecDup = await behaviorMod.decideBehaviorCandidate(t, readCandDup.id, { now: T_READ, triggerInput: { url: readUrlA } });
+        assert(readDecDup.decision?.outcome === 'read', `M11：重复读决策应通过门禁：${JSON.stringify(readDecDup.decision)}`);
+        await dropDecisionJobs(readDecDup.decision.id);
+        const readRunDup = await exploreMod.runScheduledReadonlyExploration(
+          t, a1, u1, readGoal, readUrlA, null, readDecDup.decision.id, T_READ,
+        );
+        assert(fetchStubCalls === 1, `M11：同日同 URL 重复触发重复执行了工具：${fetchStubCalls}`);
+        const dupExec = (await db.query(`SELECT * FROM behavior_executions WHERE tenant_id=$1 AND decision_id=$2`, [t, readDecDup.decision.id])).rows[0];
+        const dupCand = (await candidatesFor(`AND id=$2`, [readCandDup.id]))[0];
+        const dupRes = (await db.query(`SELECT state FROM behavior_reservations WHERE tenant_id=$1 AND decision_id=$2`, [t, readDecDup.decision.id])).rows[0];
+        assert(
+          readRunDup.executed !== true &&
+            dupExec?.state === 'skipped' &&
+            dupCand?.state === 'closed' &&
+            dupRes?.state === 'released',
+          `M11：重复读应跳过并释放预留：${JSON.stringify({ run: readRunDup, exec: dupExec?.state, cand: dupCand?.state, res: dupRes?.state })}`,
+        );
+        const readActionCount2 = Number((await db.query(
+          `SELECT count(*)::int AS n FROM action_requests WHERE tenant_id=$1 AND goal_id=$2 AND tool_name='web.fetch_readonly'`,
+          [t, readGoal],
+        )).rows[0].n);
+        assert(readActionCount2 === 1, `M11：重复触发新增 action_request：${readActionCount2}`);
+
+        // 并发额度 1：两个连接/事务竞争同一 read 桶，只有一个预留/执行，另一个 BUDGET_EXHAUSTED defer。
+        const T_CONC = new Date('2027-03-15T04:00:00.000Z');
+        const prevLimit = process.env.EXPLORATION_DAILY_LIMIT;
+        process.env.EXPLORATION_DAILY_LIMIT = '1';
+        try {
+          const concUrlA = 'https://example.com/m11-conc-a';
+          const concUrlB = 'https://example.com/m11-conc-b';
+          const cA = await makeCandidate({
+            purpose: 'read', triggerKind: 'schedule', triggerType: 'exploration_schedule',
+            subjectType: 'goal', subjectId: readGoal, goalId: readGoal,
+            triggerRef: { url_hash: rules.urlRefHash(concUrlA), goal_id: readGoal },
+            dedupeKey: 'conc-read-a', expiresAt: new Date(T_CONC.getTime() + 2 * 3600_000), now: T_CONC,
+          });
+          const cB = await makeCandidate({
+            purpose: 'read', triggerKind: 'schedule', triggerType: 'exploration_schedule',
+            subjectType: 'goal', subjectId: readGoal, goalId: readGoal,
+            triggerRef: { url_hash: rules.urlRefHash(concUrlB), goal_id: readGoal },
+            dedupeKey: 'conc-read-b', expiresAt: new Date(T_CONC.getTime() + 2 * 3600_000), now: T_CONC,
+          });
+          const [dA, dB] = await Promise.all([
+            behaviorMod.decideBehaviorCandidate(t, cA.id, { now: T_CONC, triggerInput: { url: concUrlA } }),
+            behaviorMod.decideBehaviorCandidate(t, cB.id, { now: T_CONC, triggerInput: { url: concUrlB } }),
+          ]);
+          const outcomes = [dA, dB].map((d) => d.decision?.outcome).sort();
+          assert(
+            outcomes[0] === 'defer' && outcomes[1] === 'read',
+            `M11：并发额度 1 应恰好一 read 一 defer：${JSON.stringify([dA.decision, dB.decision])}`,
+          );
+          const winner = dA.decision?.outcome === 'read' ? dA : dB;
+          const loser = dA.decision?.outcome === 'read' ? dB : dA;
+          assert(loser.decision?.reason_code === 'BUDGET_EXHAUSTED', `M11：并发失败理由应为 BUDGET_EXHAUSTED：${JSON.stringify(loser.decision)}`);
+          const reservedRows = (await db.query(
+            `SELECT count(*)::int AS n FROM behavior_reservations WHERE tenant_id=$1 AND decision_id IN ($2,$3) AND state='reserved'`,
+            [t, dA.decision.id, dB.decision.id],
+          )).rows[0].n;
+          assert(reservedRows === 1, `M11：并发额度竞争未保持单一预留：${reservedRows}`);
+          await dropDecisionJobs(winner.decision.id);
+          // 过期释放：时间推进到 expires_at 之后，预留变 released，候选到期清理。
+          const released = await behaviorMod.releaseExpiredBehaviorReservationsForTenant(db, t, new Date(T_CONC.getTime() + 24 * 3600_000));
+          assert(released >= 1, `M11：过期预留未释放：${released}`);
+          const winnerRes = (await db.query(
+            `SELECT state FROM behavior_reservations WHERE tenant_id=$1 AND decision_id=$2`,
+            [t, winner.decision.id],
+          )).rows[0];
+          assert(winnerRes?.state === 'released', `M11：并发胜者预留未过期释放：${JSON.stringify(winnerRes)}`);
+          const expireScan = await behaviorMod.scanBehaviorCandidatesForTenant(db, t, new Date(T_CONC.getTime() + 24 * 3600_000));
+          const winnerCand = (await candidatesFor(`AND id=$2`, [winner.candidate.id]))[0];
+          assert(expireScan.expired >= 1 && winnerCand?.state === 'expired', `M11：过期候选未清理：${JSON.stringify({ expireScan, state: winnerCand?.state })}`);
+        } finally {
+          if (prevLimit === undefined) delete process.env.EXPLORATION_DAILY_LIMIT;
+          else process.env.EXPLORATION_DAILY_LIMIT = prevLimit;
+        }
+
+        const T_REV = new Date('2027-04-15T04:00:00.000Z');
+        const revUrl = 'https://example.com/m11-revoked';
+        const revCand = await makeCandidate({
+          purpose: 'read', triggerKind: 'schedule', triggerType: 'exploration_schedule',
+          subjectType: 'goal', subjectId: readGoal, goalId: readGoal,
+          triggerRef: { url_hash: rules.urlRefHash(revUrl), goal_id: readGoal },
+          dedupeKey: 'read-consent-revoked-test', expiresAt: new Date(T_REV.getTime() + 2 * 3600_000), now: T_REV,
+        });
+        const revDec = await behaviorMod.decideBehaviorCandidate(t, revCand.id, { now: T_REV, triggerInput: { url: revUrl } });
+        assert(revDec.decision?.outcome === 'read', `M11：撤回前 read 决策应通过：${JSON.stringify(revDec.decision)}`);
+        await dropDecisionJobs(revDec.decision.id);
+        await db.query(`UPDATE consent_grants SET revoked_at=now() WHERE id=$1 AND tenant_id=$2`, [consentWebId, t]);
+        const callsBeforeGate = fetchStubCalls;
+        const revRun = await exploreMod.runScheduledReadonlyExploration(t, a1, u1, readGoal, revUrl, null, revDec.decision.id, T_REV);
+        assert(revRun.skipped === true && revRun.reason === 'CONSENT_REQUIRED', `M11：执行前同意撤回应跳过：${JSON.stringify(revRun)}`);
+        assert(fetchStubCalls === callsBeforeGate, 'M11：同意撤回后仍执行了工具');
+        const revExec = (await db.query(`SELECT * FROM behavior_executions WHERE tenant_id=$1 AND decision_id=$2`, [t, revDec.decision.id])).rows[0];
+        const revCandState = (await candidatesFor(`AND id=$2`, [revCand.id]))[0];
+        const revRes = (await db.query(`SELECT state FROM behavior_reservations WHERE tenant_id=$1 AND decision_id=$2`, [t, revDec.decision.id])).rows[0];
+        assert(
+          revExec?.state === 'skipped' && revExec?.reason_code === 'CONSENT_REQUIRED' &&
+            revCandState?.state === 'closed' && revRes?.state === 'released',
+          `M11：同意撤回回写异常：${JSON.stringify({ exec: revExec?.state, reason: revExec?.reason_code, cand: revCandState?.state, res: revRes?.state })}`,
+        );
+        await db.query(`UPDATE consent_grants SET revoked_at=NULL WHERE id=$1 AND tenant_id=$2`, [consentWebId, t]);
+
+        // 关系暂停：执行前复检跳过并释放预留。
+        const T_PAUSE = new Date('2027-04-16T04:00:00.000Z');
+        const pauseUrl = 'https://example.com/m11-paused';
+        const pauseCand = await makeCandidate({
+          purpose: 'read', triggerKind: 'schedule', triggerType: 'exploration_schedule',
+          subjectType: 'goal', subjectId: readGoal, goalId: readGoal,
+          triggerRef: { url_hash: rules.urlRefHash(pauseUrl), goal_id: readGoal },
+          dedupeKey: 'read-relation-paused-test', expiresAt: new Date(T_PAUSE.getTime() + 2 * 3600_000), now: T_PAUSE,
+        });
+        const pauseDec = await behaviorMod.decideBehaviorCandidate(t, pauseCand.id, { now: T_PAUSE, triggerInput: { url: pauseUrl } });
+        assert(pauseDec.decision?.outcome === 'read', `M11：暂停前 read 决策应通过：${JSON.stringify(pauseDec.decision)}`);
+        await dropDecisionJobs(pauseDec.decision.id);
+        await db.query(`UPDATE relationship_states SET status='paused_by_user', updated_at=now() WHERE id=$1`, [r1]);
+        const callsBeforePause = fetchStubCalls;
+        const pauseRun = await exploreMod.runScheduledReadonlyExploration(t, a1, u1, readGoal, pauseUrl, null, pauseDec.decision.id, T_PAUSE);
+        assert(pauseRun.skipped === true && pauseRun.reason === 'RELATIONSHIP_PAUSED', `M11：关系暂停执行前应跳过：${JSON.stringify(pauseRun)}`);
+        assert(fetchStubCalls === callsBeforePause, 'M11：关系暂停后仍执行工具');
+        const pauseRes = (await db.query(`SELECT state FROM behavior_reservations WHERE tenant_id=$1 AND decision_id=$2`, [t, pauseDec.decision.id])).rows[0];
+        assert(pauseRes?.state === 'released', `M11：关系暂停未释放预留：${JSON.stringify(pauseRes)}`);
+        await db.query(`UPDATE relationship_states SET status='active', updated_at=now() WHERE id=$1`, [r1]);
+
+        // 目标取消：执行前复检跳过、0 次工具调用、释放预留；随后恢复 active 供后续删除测试。
+        const T_CANCEL = new Date('2027-04-17T04:00:00.000Z');
+        const cancelUrl = 'https://example.com/m11-cancelled';
+        const cancelCand = await makeCandidate({
+          purpose: 'read', triggerKind: 'schedule', triggerType: 'exploration_schedule',
+          subjectType: 'goal', subjectId: readGoal, goalId: readGoal,
+          triggerRef: { url_hash: rules.urlRefHash(cancelUrl), goal_id: readGoal },
+          dedupeKey: 'read-goal-cancelled-test', expiresAt: new Date(T_CANCEL.getTime() + 2 * 3600_000), now: T_CANCEL,
+        });
+        const cancelDec = await behaviorMod.decideBehaviorCandidate(t, cancelCand.id, { now: T_CANCEL, triggerInput: { url: cancelUrl } });
+        assert(cancelDec.decision?.outcome === 'read', `M11：取消前 read 决策应通过：${JSON.stringify(cancelDec.decision)}`);
+        await dropDecisionJobs(cancelDec.decision.id);
+        await db.query(`UPDATE goals SET state='cancelled', version=version+1, updated_at=now() WHERE id=$1`, [readGoal]);
+        const callsBeforeCancel = fetchStubCalls;
+        const cancelRun = await exploreMod.runScheduledReadonlyExploration(t, a1, u1, readGoal, cancelUrl, null, cancelDec.decision.id, T_CANCEL);
+        assert(cancelRun.skipped === true && cancelRun.reason === 'TARGET_TERMINAL', `M11：目标取消后执行前应跳过：${JSON.stringify(cancelRun)}`);
+        assert(fetchStubCalls === callsBeforeCancel, 'M11：目标取消后仍执行工具');
+        const cancelRes = (await db.query(`SELECT state FROM behavior_reservations WHERE tenant_id=$1 AND decision_id=$2`, [t, cancelDec.decision.id])).rows[0];
+        const cancelCandRow = (await candidatesFor(`AND id=$2`, [cancelCand.id]))[0];
+        assert(cancelRes?.state === 'released' && cancelCandRow?.state === 'closed', `M11：目标取消回写异常：${JSON.stringify({ res: cancelRes, cand: cancelCandRow?.state })}`);
+        await db.query(`UPDATE goals SET state='active', version=version+1, updated_at=now() WHERE id=$1`, [readGoal]);
+
+        // 每日只读额度满（真实当前日 UTC 范围）→ defer DAILY_LIMIT。
+        const readLimitNow = new Date();
+        await setProactive({
+          enabled: true,
+          quietHours: { start: `${String((readLimitNow.getUTCHours() + 6) % 24).padStart(2, '0')}:00`, end: `${String((readLimitNow.getUTCHours() + 7) % 24).padStart(2, '0')}:00`, timezone: 'UTC' },
+          dailyLimit: 5,
+          minIntervalMinutes: 0,
+        });
+        const oldLimit = process.env.EXPLORATION_DAILY_LIMIT;
+        process.env.EXPLORATION_DAILY_LIMIT = '1';
+        try {
+          for (let i = 0; i < 1; i++) {
+            await db.query(
+              `INSERT INTO action_requests(id, tenant_id, agent_id, user_id, tool_name, arguments, args_hash, impact_level,
+                 policy_decision_id, idempotency_key, state, version, created_at)
+               SELECT $1,$2,$3,$4,'web.fetch_readonly','{"url":"https://example.com/limit"}'::jsonb,$5,'read_only',
+                 id,'m11-read-limit-dummy-1','succeeded',1,$6
+               FROM policy_decisions WHERE tenant_id=$2 LIMIT 1`,
+              [randomUUID(), t, a1, u1, `m11-limit-${randomUUID()}`, readLimitNow],
+            );
+          }
+          const limitCand = await makeCandidate({
+            purpose: 'read', triggerKind: 'schedule', triggerType: 'exploration_schedule',
+            subjectType: 'goal', subjectId: readGoal, goalId: readGoal,
+            triggerRef: { url_hash: rules.urlRefHash(readUrlB), goal_id: readGoal },
+            dedupeKey: 'read-daily-limit-test', expiresAt: new Date(readLimitNow.getTime() + 2 * 3600_000), now: readLimitNow,
+          });
+          const limitDec = await behaviorMod.decideBehaviorCandidate(t, limitCand.id, { now: readLimitNow, triggerInput: { url: readUrlB } });
+          assert(
+            limitDec.decision?.outcome === 'defer' && limitDec.decision?.reason_code === 'DAILY_LIMIT' &&
+              limitDec.candidate?.state === 'deferred',
+            `M11：只读每日额度满未 defer DAILY_LIMIT：${JSON.stringify(limitDec.decision)}`,
+          );
+        } finally {
+          if (oldLimit === undefined) delete process.env.EXPLORATION_DAILY_LIMIT;
+          else process.env.EXPLORATION_DAILY_LIMIT = oldLimit;
+        }
+      } finally {
+        if (originalFetchTool) engineMod.registerToolForTest(originalFetchTool);
+      }
+
+      // 5) propose 契约：测试工具（确认/取消/决策后策略变化/确认执行/未知外部结果对账）。
+      const T_PROP = new Date('2027-05-15T04:00:00.000Z');
+      await setProactive({ enabled: true, quietHours: quietHoursSh, dailyLimit: 5, minIntervalMinutes: 0 });
+      const simpleArgs = { safeParse: () => ({ success: true, data: {} }) };
+      const makeExternalTool = (name, execute, impact = 'external_reversible') => ({
+        name, impactLevel: impact, description: 'M11 测试外部动作', parameters: simpleArgs, execute,
+      });
+      const toolDeny = 'm11.test.external_deny';
+      const toolCancel = 'm11.test.external_cancel';
+      const toolOk = 'm11.test.external_ok';
+      const toolUnknown = 'm11.test.external_unknown';
+      try {
+        engineMod.registerToolForTest(makeExternalTool(toolDeny, async () => ({ ok: true })));
+        engineMod.registerToolForTest(makeExternalTool(toolCancel, async () => ({ ok: true })));
+        engineMod.registerToolForTest(makeExternalTool(toolOk, async () => ({ ok: true })));
+        engineMod.registerToolForTest(makeExternalTool(toolUnknown, async () => {
+          throw new AppError('PROVIDER_TIMEOUT', 'M11 未知外部结果替身超时');
+        }));
+
+        // 5.1 决策后策略变化（变为 physical/deny）：确认时被拒绝，不执行。
+        const denyCand = await makeCandidate({
+          purpose: 'external_action', triggerKind: 'event', triggerType: 'proposal_contract',
+          dedupeKey: 'propose-policy-change-test', expiresAt: new Date(T_PROP.getTime() + 3600_000), now: T_PROP,
+          triggerInput: { toolName: toolDeny, arguments: { note: 'M11_SECRET_PROPOSAL_ARG' } },
+        });
+        const denyDec = await behaviorMod.decideBehaviorCandidate(t, denyCand.id, {
+          now: T_PROP, triggerInput: { toolName: toolDeny, arguments: { note: 'M11_SECRET_PROPOSAL_ARG' } },
+        });
+        assert(
+          denyDec.decision?.outcome === 'propose' && denyDec.candidate?.state === 'awaiting_user' &&
+            denyDec.execution?.state === 'awaiting_user' && !!denyDec.execution?.action_request_id,
+          `M11：propose 决策未建 awaiting_user 执行器：${JSON.stringify(denyDec.decision)}`,
+        );
+        const denyReq1 = (await db.query(`SELECT * FROM action_requests WHERE id=$1 AND tenant_id=$2`, [denyDec.execution.action_request_id, t])).rows[0];
+        assert(denyReq1?.state === 'proposed' && denyReq1?.confirmed_by_user_id === null, `M11：propose 未创建 proposed action_request：${JSON.stringify(denyReq1?.state)}`);
+        const denyReplay = await behaviorMod.decideBehaviorCandidate(t, denyCand.id, {
+          now: T_PROP, triggerInput: { toolName: toolDeny, arguments: { note: 'M11_SECRET_PROPOSAL_ARG' } },
+        });
+        assert(denyReplay.status === 'replayed' && denyReplay.decision?.id === denyDec.decision.id, `M11：propose 重复决策应重放：${JSON.stringify(denyReplay.status)}`);
+        const denyReqCount = Number((await db.query(`SELECT count(*)::int AS n FROM action_requests WHERE tenant_id=$1 AND user_id=$2 AND tool_name=$3`, [t, u1, toolDeny])).rows[0].n);
+        assert(denyReqCount === 1, `M11：重复决策创建了多条 action_request：${denyReqCount}`);
+        // 决策后工具策略变化为 physical（deny），确认时策略复核拒绝。
+        engineMod.registerToolForTest(makeExternalTool(toolDeny, async () => ({ ok: true }), 'physical'));
+        let denyConfirmErr = null;
+        try {
+          await actionMod.confirmAction(t, u1, denyReq1.id, denyReq1.args_hash, 1);
+        } catch (err) {
+          denyConfirmErr = err;
+        }
+        assert(denyConfirmErr?.code === 'POLICY_DENIED', `M11：决策后策略变化确认应 POLICY_DENIED：${JSON.stringify(denyConfirmErr?.code)}`);
+        const denyReqAfter = (await db.query(`SELECT state FROM action_requests WHERE id=$1`, [denyReq1.id])).rows[0];
+        assert(denyReqAfter?.state === 'denied', `M11：确认被拒后 action_request 应 denied：${JSON.stringify(denyReqAfter)}`);
+        const denyExec = await poll(
+          async () => (await db.query(`SELECT state, reason_code FROM behavior_executions WHERE tenant_id=$1 AND decision_id=$2`, [t, denyDec.decision.id])).rows[0] ?? null,
+          (r) => r && r.state === 'failed' && r.reason_code === 'POLICY_DENIED',
+          'M11 propose 策略变化事件对账',
+          20_000,
+        );
+        const denyResults = Number((await db.query(`SELECT count(*)::int AS n FROM action_results WHERE action_request_id=$1`, [denyReq1.id])).rows[0].n);
+        assert(denyResults === 0 && denyExec.state === 'failed', `M11：策略变化后仍执行了动作：${denyResults}/${JSON.stringify(denyExec)}`);
+
+        // 5.2 取消：action.cancelled → execution skipped/候选 closed，无执行结果。
+        const cancelPCand = await makeCandidate({
+          purpose: 'external_action', triggerKind: 'event', triggerType: 'proposal_contract',
+          dedupeKey: 'propose-cancel-test', expiresAt: new Date(T_PROP.getTime() + 3600_000), now: T_PROP,
+          triggerInput: { toolName: toolCancel, arguments: { note: 'cancel' } },
+        });
+        const cancelPDec = await behaviorMod.decideBehaviorCandidate(t, cancelPCand.id, {
+          now: T_PROP, triggerInput: { toolName: toolCancel, arguments: { note: 'cancel' } },
+        });
+        const cancelPReq = cancelPDec.execution?.action_request_id;
+        assert(cancelPDec.decision?.outcome === 'propose' && !!cancelPReq, `M11：取消用例提案失败：${JSON.stringify(cancelPDec.decision)}`);
+        await actionMod.cancelAction(t, u1, cancelPReq);
+        const cancelPExec = await poll(
+          async () => (await db.query(`SELECT state, reason_code FROM behavior_executions WHERE tenant_id=$1 AND decision_id=$2`, [t, cancelPDec.decision.id])).rows[0] ?? null,
+          (r) => r && r.state === 'skipped' && r.reason_code === 'EXECUTION_SKIPPED',
+          'M11 propose 取消事件对账',
+          20_000,
+        );
+        const cancelPCandRow = (await candidatesFor(`AND id=$2`, [cancelPCand.id]))[0];
+        assert(cancelPCandRow?.state === 'closed' && cancelPExec.state === 'skipped', `M11：取消后候选/执行未关闭：${JSON.stringify({ cand: cancelPCandRow?.state, exec: cancelPExec })}`);
+
+        // 5.3 确认并执行成功：execution succeeded / PROPOSAL_EXECUTED，候选 closed，事件/审计落库。
+        const okCand = await makeCandidate({
+          purpose: 'external_action', triggerKind: 'event', triggerType: 'proposal_contract',
+          dedupeKey: 'propose-confirm-success-test', expiresAt: new Date(T_PROP.getTime() + 3600_000), now: T_PROP,
+          triggerInput: { toolName: toolOk, arguments: { note: 'M11_SECRET_PROPOSAL_ARG', value: 'ok' } },
+        });
+        const okDec = await behaviorMod.decideBehaviorCandidate(t, okCand.id, {
+          now: T_PROP, triggerInput: { toolName: toolOk, arguments: { note: 'M11_SECRET_PROPOSAL_ARG', value: 'ok' } },
+        });
+        const okReq = (await db.query(`SELECT * FROM action_requests WHERE id=$1`, [okDec.execution.action_request_id])).rows[0];
+        assert(okReq?.state === 'proposed', `M11：成功用例应 proposed：${JSON.stringify(okReq?.state)}`);
+        await actionMod.confirmAction(t, u1, okReq.id, okReq.args_hash, 1);
+        const okExecRun = await actionMod.executeAction(t, a1, { userId: u1, correlationId: randomUUID() }, okReq.id);
+        assert(okExecRun?.result?.status === 'succeeded', `M11：确认后执行未成功：${JSON.stringify(okExecRun?.result?.status)}`);
+        const okExecState = await poll(
+          async () => (await db.query(`SELECT state, reason_code FROM behavior_executions WHERE tenant_id=$1 AND decision_id=$2`, [t, okDec.decision.id])).rows[0] ?? null,
+          (r) => r && r.state === 'succeeded' && r.reason_code === 'PROPOSAL_EXECUTED',
+          'M11 propose 成功事件对账',
+          20_000,
+        );
+        const okCandRow = (await candidatesFor(`AND id=$2`, [okCand.id]))[0];
+        const okResults = Number((await db.query(`SELECT count(*)::int AS n FROM action_results WHERE action_request_id=$1`, [okReq.id])).rows[0].n);
+        assert(okCandRow?.state === 'closed' && okExecState.state === 'succeeded' && okResults === 1, `M11：propose 成功回写异常：${JSON.stringify({ cand: okCandRow?.state, exec: okExecState, results: okResults })}`);
+
+        // 5.4 未知外部结果：执行器超时→unknown_external_outcome + action.reconcile_required → 候选 closed，绝不重试。
+        const unkCand = await makeCandidate({
+          purpose: 'external_action', triggerKind: 'event', triggerType: 'proposal_contract',
+          dedupeKey: 'propose-unknown-test', expiresAt: new Date(T_PROP.getTime() + 3600_000), now: T_PROP,
+          triggerInput: { toolName: toolUnknown, arguments: { note: 'M11_SECRET_PROPOSAL_ARG', action: 'send' } },
+        });
+        const unkDec = await behaviorMod.decideBehaviorCandidate(t, unkCand.id, {
+          now: T_PROP, triggerInput: { toolName: toolUnknown, arguments: { note: 'M11_SECRET_PROPOSAL_ARG', action: 'send' } },
+        });
+        const unkReq = (await db.query(`SELECT * FROM action_requests WHERE id=$1`, [unkDec.execution.action_request_id])).rows[0];
+        await actionMod.confirmAction(t, u1, unkReq.id, unkReq.args_hash, 1);
+        const unkExecRun = await actionMod.executeAction(t, a1, { userId: u1, correlationId: randomUUID() }, unkReq.id);
+        assert(unkExecRun?.result?.status === 'unknown_external_outcome', `M11：未知结果替身应 unknown_external_outcome：${JSON.stringify(unkExecRun?.result?.status)}`);
+        const unkExecState = await poll(
+          async () => (await db.query(`SELECT state, reason_code FROM behavior_executions WHERE tenant_id=$1 AND decision_id=$2`, [t, unkDec.decision.id])).rows[0] ?? null,
+          (r) => r && r.state === 'unknown_external_outcome',
+          'M11 propose 未知结果事对账',
+          20_000,
+        );
+        const unkCandRow = (await candidatesFor(`AND id=$2`, [unkCand.id]))[0];
+        const unkReqAfter = (await db.query(`SELECT state FROM action_requests WHERE id=$1`, [unkReq.id])).rows[0];
+        const unkResults = Number((await db.query(`SELECT count(*)::int AS n FROM action_results WHERE action_request_id=$1`, [unkReq.id])).rows[0].n);
+        const unkEvents = (await db.query(
+          `SELECT event_type FROM events WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type IN ('action.failed','action.reconcile_required')`,
+          [t, unkReq.id],
+        )).rows.map((r) => r.event_type);
+        const unkFinished = Number((await db.query(
+          `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND event_type='behavior.execution_finished' AND aggregate_id=$2`,
+          [t, unkDec.execution.id],
+        )).rows[0].n);
+        assert(
+          unkCandRow?.state === 'closed' && unkExecState.reason_code === 'UNKNOWN_EXTERNAL_OUTCOME' &&
+            unkReqAfter?.state === 'unknown_external_outcome' && unkResults === 1 &&
+            unkEvents.includes('action.reconcile_required') && unkEvents.includes('action.failed') && unkFinished === 1,
+          `M11：未知结果对账异常：${JSON.stringify({ cand: unkCandRow?.state, exec: unkExecState, req: unkReqAfter?.state, results: unkResults, events: unkEvents, finished: unkFinished })}`,
+        );
+      } finally {
+        for (const n of [toolDeny, toolCancel, toolOk, toolUnknown]) engineMod.unregisterToolForTest(n);
+      }
+
+      // 6) 隐私与导出：profile 四表覆盖不含正文/参数/他人数据；单伙伴/goal/账户删除范围与四表零残留。
+      {
+        const expReq = await exportMod.requestExport(t, u1, ['profile']);
+        const expDone = await poll(
+          async () => (await db.query(`SELECT status FROM privacy_exports WHERE id=$1 AND tenant_id=$2`, [expReq.id, t])).rows[0] ?? null,
+          (r) => r?.status === 'succeeded',
+          'M11 profile 导出完成',
+          30_000,
+        );
+        assert(expDone?.status === 'succeeded', `M11：profile 导出失败：${JSON.stringify(expDone)}`);
+        const expFile = await exportMod.getExportFile(t, u1, expReq.id);
+        const expJson = JSON.parse(await readFile(expFile.filePath, 'utf8'));
+        assert(Array.isArray(expJson.behavior) && expJson.behavior.length >= 1, `M11：profile 导出缺少 behavior：${JSON.stringify(expJson.behavior?.length)}`);
+        const recordTypes = new Set(expJson.behavior.map((r) => r.recordType));
+        for (const rt of ['candidate', 'decision', 'reservation', 'execution']) {
+          assert(recordTypes.has(rt), `M11：profile behavior 缺少记录类型 ${rt}：${JSON.stringify([...recordTypes])}`);
+        }
+        assert(
+          expJson.behavior.filter((r) => 'user_id' in r).every((r) => r.user_id === u1),
+          'M11：profile 行为导出混入其他用户',
+        );
+        const expBehaviorRaw = JSON.stringify(expJson.behavior);
+        const expRaw = JSON.stringify(expJson);
+        for (const secret of ['M11_SECRET_PROPOSAL_ARG', 'M11_ATTENTION_SECRET', 'M11_STUB_FETCH_BODY']) {
+          assert(!expBehaviorRaw.includes(secret) && !expRaw.includes(secret), `M11：profile 导出泄露正文/工具参数 ${secret}`);
+        }
+        for (const forbidden of ['arguments', 'content', 'excerpt_ref']) {
+          assert(!expBehaviorRaw.includes(`"${forbidden}"`), `M11：behavior 导出包含正文字段 ${forbidden}`);
+        }
+        const behaviorEventsRaw = (await db.query(
+          `SELECT payload::text AS p FROM events WHERE tenant_id=$1 AND event_type LIKE 'behavior.%'`,
+          [t],
+        )).rows.map((r) => r.p).join('\n');
+        for (const secret of ['M11_SECRET_PROPOSAL_ARG', 'M11_ATTENTION_SECRET']) {
+          assert(!behaviorEventsRaw.includes(secret), `M11：行为事件 payload 泄露正文标记 ${secret}`);
+        }
+
+        // 单伙伴删除：a2/u1 构造 read 候选+决策+执行+预留；删除 a2 只清目标伙伴。
+        const a2Goal = randomUUID();
+        const a2Url = 'https://example.com/m11-agent2';
+        await db.query(
+          `INSERT INTO goals(id, tenant_id, agent_id, user_id, origin, state, title, description, priority)
+           VALUES ($1,$2,$3,$4,'user_request','active','M11 第二伙伴目标',$5,50)`,
+          [a2Goal, t, a2, u1, `请只读研究 ${a2Url}`],
+        );
+        const a2Rel = (await db.query(
+          `SELECT id FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`,
+          [t, a2, u1],
+        )).rows[0];
+        if (!a2Rel) {
+          await db.query(
+            `INSERT INTO relationship_states(id, tenant_id, agent_id, user_id, status) VALUES ($1,$2,$3,$4,'active')`,
+            [randomUUID(), t, a2, u1],
+          );
+        } else {
+          await db.query(`UPDATE relationship_states SET status='active', updated_at=now() WHERE id=$1`, [a2Rel.id]);
+        }
+        const T_AGENT = new Date('2027-08-15T04:00:00.000Z');
+        const a2Cand = await withTransaction(async (client) => {
+          const res = await behaviorMod.intakeBehaviorCandidateInTx(client, {
+            tenantId: t, agentId: a2, userId: u1, visibilityScope: 'private',
+            purpose: 'read', triggerKind: 'schedule', triggerType: 'exploration_schedule',
+            subjectType: 'goal', subjectId: a2Goal, goalId: a2Goal,
+            triggerRef: { url_hash: rules.urlRefHash(a2Url), goal_id: a2Goal },
+            dedupeKey: 'agent-delete-a2-read', expiresAt: new Date(T_AGENT.getTime() + 2 * 3600_000), now: T_AGENT,
+          }).catch(async (err) => {
+            if (String(err?.message ?? '').includes('foreign key')) return null;
+            throw err;
+          });
+          if (!res) return null;
+          await client.query(`DELETE FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [t, rules.behaviorDecideJobKey(res.candidate.id, res.candidate.version)]);
+          return res.candidate;
+        });
+        assert(!!a2Cand, 'M11：第二伙伴候选未创建');
+        const a2Dec = await behaviorMod.decideBehaviorCandidate(t, a2Cand.id, { now: T_AGENT, triggerInput: { url: a2Url } });
+        assert(a2Dec.decision?.outcome === 'read', `M11：第二伙伴 read 决策异常：${JSON.stringify(a2Dec.decision)}`);
+        await db.query(`DELETE FROM jobs WHERE tenant_id=$1 AND payload->>'behaviorDecisionId'=$2`, [t, a2Dec.decision.id]);
+        const a1BeforeDel = Number((await candidatesFor(`AND agent_id=$2`, [a1])).length);
+        const a2BeforeDel = Number((await candidatesFor(`AND agent_id=$2`, [a2])).length);
+        assert(a1BeforeDel >= 1 && a2BeforeDel === 1, `M11：单伙伴删除前计数异常：${a1BeforeDel}/${a2BeforeDel}`);
+        const delAgentReq = await agentMod.deleteAgent(t, u1, a2, { confirmName: 'M11 伙伴二' });
+        const delAgentRow = await waitDeletion(delAgentReq.id, 'M11 单伙伴删除完成');
+        assert(delAgentRow?.status === 'completed', `M11：单伙伴删除未完成：${JSON.stringify(delAgentRow)}`);
+        assert(
+          Number(delAgentRow.receipt?.counts?.behaviorCandidates ?? 0) >= 1 &&
+            Number(delAgentRow.receipt?.counts?.behaviorDecisions ?? 0) >= 1 &&
+            Number(delAgentRow.receipt?.counts?.behaviorReservations ?? 0) >= 1 &&
+            Number(delAgentRow.receipt?.counts?.behaviorExecutions ?? 0) >= 1,
+          `M11：单伙伴删除回执四表计数缺失：${JSON.stringify(delAgentRow.receipt?.counts)}`,
+        );
+        const a2AfterDel = Number((await candidatesFor(`AND agent_id=$2`, [a2])).length);
+        const a1AfterDel = Number((await candidatesFor(`AND agent_id=$2`, [a1])).length);
+        assert(a2AfterDel === 0 && a1AfterDel === a1BeforeDel, `M11：单伙伴删除范围错误：a2=${a2AfterDel},a1=${a1AfterDel}/${a1BeforeDel}`);
+        // 删除后遗留 queued 执行的 Worker 入口：直接调用时安全跳过且不执行工具。
+        const callsBeforeDeletedRun = fetchStubCalls;
+        const deletedRun = await exploreMod.runScheduledReadonlyExploration(
+          t, a2, u1, a2Goal, a2Url, null, a2Dec.decision.id, T_AGENT,
+        );
+        assert(deletedRun.skipped === true && deletedRun.reason === 'BEHAVIOR_EXECUTION_INVALID', `M11：删除后遗留执行未安全跳过：${JSON.stringify(deletedRun)}`);
+        assert(fetchStubCalls === callsBeforeDeletedRun, 'M11：删除后遗留执行仍调用工具');
+
+        // goal 定向删除：清 readGoal 及其子表，保留其他候选。
+        const totalBeforeGoalDel = Number((await candidatesFor()).length);
+        const goalCands = (await candidatesFor(
+          `AND (goal_id=$2 OR trigger_ref->>'goal_id'=$2::text OR subject_id=$2)`,
+          [readGoal],
+        )).length;
+        assert(goalCands >= 1, `M11：goal 定向删除前无目标候选：${goalCands}`);
+        const delGoalReq = await delMod.requestDeletion(t, u1, { types: ['goal'], ids: [readGoal] });
+        const delGoalRow = await waitDeletion(delGoalReq.id, 'M11 goal 定向删除完成');
+        assert(delGoalRow?.status === 'completed', `M11：goal 定向删除未完成：${JSON.stringify(delGoalRow)}`);
+        assert(
+          Number(delGoalRow.receipt?.counts?.behaviorCandidates ?? 0) >= 1 &&
+            Number(delGoalRow.receipt?.counts?.behaviorDecisions ?? 0) >= 1 &&
+            Number(delGoalRow.receipt?.counts?.behaviorExecutions ?? 0) >= 1,
+          `M11：goal 定向删除回执缺四表计数：${JSON.stringify(delGoalRow.receipt?.counts)}`,
+        );
+        const goalCandsAfter = Number((await candidatesFor(
+          `AND (goal_id=$2 OR trigger_ref->>'goal_id'=$2::text OR subject_id=$2)`,
+          [readGoal],
+        )).length);
+        const totalAfterGoalDel = Number((await candidatesFor()).length);
+        assert(goalCandsAfter === 0 && totalAfterGoalDel === totalBeforeGoalDel - goalCands, `M11：goal 定向删除范围错误：${goalCandsAfter},${totalBeforeGoalDel}->${totalAfterGoalDel}`);
+
+        // 账户级删除：u2 候选/决策全部清除，不影响 u1。
+        const u2Cand = await withTransaction(async (client) => {
+          const res = await behaviorMod.intakeBehaviorCandidateInTx(client, {
+            tenantId: t, agentId: a1, userId: u2, visibilityScope: 'private',
+            purpose: 'contact', triggerKind: 'manual', triggerType: 'account_deletion_test', dedupeKey: 'u2-account-delete',
+            expiresAt: new Date(nowReal.getTime() + 3600_000), now: nowReal,
+          });
+          await client.query(`DELETE FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [t, rules.behaviorDecideJobKey(res.candidate.id, res.candidate.version)]);
+          return res.candidate;
+        });
+        await behaviorMod.decideBehaviorCandidate(t, u2Cand.id, { now: nowReal });
+        const u1BeforeAccDel = Number((await candidatesFor(`AND user_id=$2`, [u1])).length);
+        const u2BeforeAccDel = Number((await candidatesFor(`AND user_id=$2`, [u2])).length);
+        assert(u2BeforeAccDel >= 1 && u1BeforeAccDel >= 1, `M11：账户删除前计数异常：${u1BeforeAccDel}/${u2BeforeAccDel}`);
+        const delAccReq = await delMod.requestDeletion(t, u2, { types: ['all'], all: true });
+        const delAccRow = await waitDeletion(delAccReq.id, 'M11 账户级删除完成');
+        assert(delAccRow?.status === 'completed', `M11：账户级删除未完成：${JSON.stringify(delAccRow)}`);
+        assert(Number(delAccRow.receipt?.counts?.behaviorCandidates ?? 0) >= 1, `M11：账户级删除回执缺 behaviorCandidates：${JSON.stringify(delAccRow.receipt?.counts)}`);
+        const u2After = Number((await candidatesFor(`AND user_id=$2`, [u2])).length);
+        const u1After = Number((await candidatesFor(`AND user_id=$2`, [u1])).length);
+        assert(u2After === 0 && u1After === u1BeforeAccDel, `M11：账户级删除范围错误：u2=${u2After},u1=${u1After}/${u1BeforeAccDel}`);
+        const u2RemainChildren = Number((await db.query(
+          `SELECT count(*)::int AS n FROM behavior_decisions d
+           WHERE d.tenant_id=$1 AND NOT EXISTS (SELECT 1 FROM behavior_candidates c WHERE c.id=d.candidate_id)`,
+          [t],
+        )).rows[0].n);
+        assert(u2RemainChildren === 0, `M11：删除后残留孤立行为决策：${u2RemainChildren}`);
+      }
+    } finally {
+      await poolMod.closePool().catch(() => undefined);
+      await db.end();
     }
   }
 

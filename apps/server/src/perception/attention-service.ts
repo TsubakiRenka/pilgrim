@@ -8,7 +8,8 @@ import { query, withTransaction } from '../db/pool.js';
 import { AppError } from '../lib/errors.js';
 import { newId, isUuid } from '../lib/ids.js';
 import { writeAudit } from '../lib/audit.js';
-import { enqueueJob } from '../jobs/queue.js';
+import { attentionBehaviorDedupeKey } from '../domain/behavior-rules.js';
+import { intakeBehaviorCandidateInTx } from '../domain/behavior-service.js';
 
 export interface ObservationLike {
   id?: string;
@@ -112,6 +113,7 @@ export async function evaluateObservationAttention(
   agentId: string,
   messageOrObservationId: string,
   correlationId?: string | null,
+  now: Date = new Date(),
 ): Promise<{ evaluated: boolean; score: number | null; reason: string | null; proactiveQueued: boolean; observationId: string | null }> {
   if (!isUuid(tenantId) || !isUuid(agentId) || !isUuid(messageOrObservationId)) {
     throw AppError.validation('注意力评估缺少合法 tenantId/agentId/observationId');
@@ -163,12 +165,13 @@ export async function evaluateObservationAttention(
 
   let queued = false;
   await withTransaction(async (client) => {
-    await client.query(
+    const upd = await client.query(
       `UPDATE observations
-       SET attention_score=$4, attention_reason=$5, attention_evaluated_at=now()
+       SET attention_score=$4, attention_reason=$5, attention_evaluated_at=$6
        WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND attention_evaluated_at IS NULL`,
-      [obs.id, tenantId, agentId, salience.score, salience.reason],
+      [obs.id, tenantId, agentId, salience.score, salience.reason, now],
     );
+    if ((upd.rowCount ?? 0) === 0) return;
     await writeAudit(client, {
       tenantId,
       actorType: 'system',
@@ -180,22 +183,27 @@ export async function evaluateObservationAttention(
       correlationId: isUuid(correlationId) ? correlationId : null,
       metadata: { score: salience.score, reason: salience.reason, modality: obs.modality, agentId },
     });
-    // 高分观察写入主动消息候选队列（M6 执行时会再次检查开关/关系/频控/预算）。
+    // M11：高分观察只创建 contact 候选（不直接入队 proactive.message）；
+    // 是否联系由 behavior.decide 按设置/关系/静默/同意/频控/预算统一判定。
     if (salience.score >= proactiveThreshold() && obs.user_id && isUuid(obs.user_id)) {
-      queued = await enqueueJob(client, {
+      const intake = await intakeBehaviorCandidateInTx(client, {
         tenantId,
-        jobType: 'proactive.message',
-        idempotencyKey: `attention-proactive:${obs.id}`,
-        payload: {
-          agentId,
-          userId: obs.user_id,
-          correlationId: isUuid(correlationId) ? correlationId : null,
-          trigger: 'observation_attention',
-          observationId: obs.id,
-        },
-        aggregateId: obs.id,
-        partitionKey: `proactive:${obs.user_id}`,
+        agentId,
+        userId: obs.user_id,
+        visibilityScope: 'private',
+        purpose: 'contact',
+        triggerKind: 'attention',
+        triggerType: 'observation_attention',
+        triggerRef: { observation_id: obs.id },
+        subjectType: 'observation',
+        subjectId: obs.id,
+        dedupeKey: attentionBehaviorDedupeKey(obs.id),
+        eventDepth: 0,
+        expiresAt: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        nextReviewAt: null,
+        now,
       });
+      queued = intake.jobEnqueued;
     }
   });
 

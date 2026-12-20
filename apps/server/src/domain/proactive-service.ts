@@ -5,6 +5,7 @@
  */
 import { z } from 'zod';
 import { query, withTransaction } from '../db/pool.js';
+import { logger } from '../lib/logger.js';
 import { now as clockNow } from '../lib/clock.js';
 import { isUuid, newId } from '../lib/ids.js';
 import { writeAudit } from '../lib/audit.js';
@@ -28,6 +29,19 @@ import {
   buildUnifiedProactiveContext,
   resolveProactiveTrigger,
 } from '../context/cognitive-context.js';
+import {
+  loadBehaviorExecutionByDecisionId,
+  recordBehaviorExecutionOutcome,
+  recordBehaviorExecutionOutcomeInTx,
+  type BehaviorCandidateRow,
+  type BehaviorExecutionRow,
+} from './behavior-service.js';
+import {
+  BEHAVIOR_REASONS,
+  capReviewAt,
+  nextQuietEnd,
+} from './behavior-rules.js';
+import { findActiveConsent } from '../privacy/consent-service.js';
 
 export interface ProactiveOutcome {
   status: 'created' | 'skipped' | 'failed' | 'duplicate';
@@ -167,12 +181,74 @@ async function checkGates(
   return { skip: null, settings };
 }
 
+interface BehaviorSkipPlan {
+  reasonCode: string;
+  candidateState: 'deferred' | 'closed' | 'expired';
+  nextReviewAt: Date | null;
+  reservationState: 'released';
+}
+
+async function planBehaviorSkip(
+  db: DbLike,
+  candidate: BehaviorCandidateRow,
+  settings: ProactiveSettings | null,
+  rawReason: string,
+  now: Date,
+): Promise<BehaviorSkipPlan> {
+  const expiresAt = new Date(candidate.expires_at);
+  const reasonCode = rawReason === 'DISABLED' ? BEHAVIOR_REASONS.AUTONOMY_DISABLED : rawReason;
+  if (!settings) {
+    return { reasonCode, candidateState: 'closed', nextReviewAt: null, reservationState: 'released' };
+  }
+  const tz = settings.quietHours.timezone;
+  if (rawReason === 'QUIET_HOURS') {
+    const end = nextQuietEnd(now, tz, settings.quietHours.start, settings.quietHours.end);
+    return {
+      reasonCode,
+      candidateState: 'deferred',
+      nextReviewAt: capReviewAt(now, end, expiresAt),
+      reservationState: 'released',
+    };
+  }
+  if (rawReason === 'MIN_INTERVAL') {
+    const last = await db.query(
+      `SELECT occurred_at FROM events
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
+         AND event_type='proactive.message.created'
+       ORDER BY occurred_at DESC LIMIT 1`,
+      [candidate.tenant_id, candidate.agent_id, candidate.user_id],
+    );
+    const lastAt = last.rows[0]?.occurred_at ? new Date(last.rows[0].occurred_at as string | Date) : null;
+    const next = lastAt
+      ? new Date(lastAt.getTime() + Math.max(1, settings.minIntervalMinutes) * 60_000)
+      : new Date(now.getTime() + Math.max(1, settings.minIntervalMinutes) * 60_000);
+    return {
+      reasonCode,
+      candidateState: 'deferred',
+      nextReviewAt: capReviewAt(now, next, expiresAt),
+      reservationState: 'released',
+    };
+  }
+  if (rawReason === 'DAILY_LIMIT' || rawReason === 'BUDGET_EXHAUSTED') {
+    const range = localDayRangeUtc(now, tz);
+    return {
+      reasonCode,
+      candidateState: 'deferred',
+      nextReviewAt: capReviewAt(now, range.end, expiresAt),
+      reservationState: 'released',
+    };
+  }
+  return { reasonCode, candidateState: 'closed', nextReviewAt: null, reservationState: 'released' };
+}
+
 export async function runProactiveMessage(
   tenantId: string,
   input: {
     agentId: string;
     userId: string;
     jobId: string;
+    /** M11：行为决策 ID（自动路径必填；手工/测试低级夹具也必须指向有效 contact 决策）。 */
+    behaviorDecisionId?: string | null;
     correlationId?: string | null;
     now?: Date;
     observationId?: string | null;
@@ -185,8 +261,61 @@ export async function runProactiveMessage(
   const { agentId, userId, jobId } = input;
   const correlationId = input.correlationId ?? null;
   const db = poolDb();
+  const behaviorDecisionId = input.behaviorDecisionId && isUuid(input.behaviorDecisionId) ? input.behaviorDecisionId : null;
+  let bCandidate: BehaviorCandidateRow | null = null;
+  let bExecution: BehaviorExecutionRow | null = null;
+  let bSettings: ProactiveSettings | null = null;
+
+  const applyBehaviorOutcome = async (
+    args: {
+      state: 'running' | 'succeeded' | 'skipped' | 'failed' | 'unknown_external_outcome';
+      reasonCode: string;
+      candidateState?: 'deferred' | 'closed' | 'expired';
+      nextReviewAt?: Date | null;
+      reservationState?: 'consumed' | 'released' | 'keep';
+      messageId?: string | null;
+    },
+    txClient?: { query: (text: string, params?: unknown[]) => Promise<unknown> },
+  ): Promise<void> => {
+    if (!behaviorDecisionId) return;
+    try {
+      const payload = {
+        tenantId,
+        decisionId: behaviorDecisionId,
+        executor: 'proactive_message' as const,
+        state: args.state,
+        reasonCode: args.reasonCode,
+        candidateState: args.candidateState,
+        nextReviewAt: args.nextReviewAt ?? null,
+        reservationState: args.reservationState,
+        messageId: args.messageId ?? null,
+      };
+      if (txClient) {
+        await recordBehaviorExecutionOutcomeInTx(txClient as never, payload, now);
+      } else {
+        await recordBehaviorExecutionOutcome(payload, now);
+      }
+    } catch (err) {
+      logger.warn('proactive 行为结果回写失败', {
+        tenantId,
+        decisionId: behaviorDecisionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   const skip = async (reasonCode: string, extra?: Record<string, unknown>): Promise<ProactiveOutcome> => {
     await writeSkipAudit(db, tenantId, userId, agentId, jobId, reasonCode, correlationId, extra);
+    if (bCandidate && bExecution) {
+      const plan = await planBehaviorSkip(db, bCandidate, bSettings, reasonCode, now);
+      await applyBehaviorOutcome({
+        state: 'skipped',
+        reasonCode: plan.reasonCode,
+        candidateState: plan.candidateState,
+        nextReviewAt: plan.nextReviewAt,
+        reservationState: plan.reservationState,
+      });
+    }
     return { status: 'skipped', reasonCode };
   };
   const fail = async (reasonCode: string, error: string): Promise<ProactiveOutcome> => {
@@ -202,10 +331,58 @@ export async function runProactiveMessage(
       correlationId,
       metadata: { jobId, agentId, error: error.slice(0, 200) },
     });
+    if (bCandidate && bExecution) {
+      await applyBehaviorOutcome({
+        state: 'failed',
+        reasonCode,
+        candidateState: 'closed',
+        reservationState: 'released',
+      });
+    }
     return { status: 'failed', reasonCode, error };
   };
 
   if (!isUuid(agentId) || !isUuid(userId)) return fail('INVALID_ARGUMENT', 'agentId/userId 非法');
+
+  // M11：没有有效 behaviorDecisionId 的自动执行 Job 不执行、不产生消息。
+  if (!behaviorDecisionId) {
+    await writeSkipAudit(db, tenantId, userId, agentId, jobId, 'BEHAVIOR_DECISION_REQUIRED', correlationId);
+    return { status: 'skipped', reasonCode: 'BEHAVIOR_DECISION_REQUIRED' };
+  }
+  const loaded = await loadBehaviorExecutionByDecisionId(db as never, tenantId, behaviorDecisionId);
+  if (
+    !loaded ||
+    loaded.execution.executor !== 'proactive_message' ||
+    loaded.candidate.agent_id !== agentId ||
+    loaded.candidate.user_id !== userId
+  ) {
+    await writeSkipAudit(db, tenantId, userId, agentId, jobId, 'BEHAVIOR_EXECUTION_INVALID', correlationId);
+    return { status: 'skipped', reasonCode: 'BEHAVIOR_EXECUTION_INVALID' };
+  }
+  bCandidate = loaded.candidate;
+  bExecution = loaded.execution;
+  if (['succeeded', 'skipped', 'failed', 'unknown_external_outcome'].includes(bExecution.state)) {
+    if (bExecution.state === 'succeeded' && bExecution.message_id) {
+      return { status: 'duplicate', messageId: bExecution.message_id };
+    }
+    return { status: 'skipped', reasonCode: bExecution.reason_code ?? 'EXECUTION_FINISHED' };
+  }
+  if (bCandidate.state !== 'dispatched') {
+    const reason = bCandidate.state === 'expired' ? 'CANDIDATE_EXPIRED' : 'BEHAVIOR_EXECUTION_INVALID';
+    await writeSkipAudit(db, tenantId, userId, agentId, jobId, reason, correlationId);
+    return { status: 'skipped', reasonCode: reason };
+  }
+  if (new Date(bCandidate.expires_at).getTime() <= now.getTime()) {
+    await applyBehaviorOutcome({
+      state: 'skipped',
+      reasonCode: BEHAVIOR_REASONS.CANDIDATE_EXPIRED,
+      candidateState: 'expired',
+      reservationState: 'released',
+    });
+    await writeSkipAudit(db, tenantId, userId, agentId, jobId, 'CANDIDATE_EXPIRED', correlationId);
+    return { status: 'skipped', reasonCode: 'CANDIDATE_EXPIRED' };
+  }
+  await applyBehaviorOutcome({ state: 'running', reasonCode: 'CONTACT_RUNNING' });
 
   // 作用域：用户属于租户且 Agent 属于租户且未停用/归档。
   const scope = await query(
@@ -218,8 +395,9 @@ export async function runProactiveMessage(
   if (!scope.rows[0]) return skip('SCOPE_MISMATCH');
   const userName = String(scope.rows[0].username ?? '');
 
-  // 执行前复检（不满足则不调用模型，直接审计 skip）。
+  // 执行前复检（不满足则不调用模型，直接审计 skip + 释放预留）。
   const pre = await checkGates(db, tenantId, agentId, userId, now);
+  bSettings = pre.settings;
   if (pre.skip) return skip(pre.skip);
 
   const dateKey = localDateKey(now, pre.settings.quietHours.timezone);
@@ -231,6 +409,12 @@ export async function runProactiveMessage(
     createdKey,
   ]);
   if (existed.rows[0]) {
+    await applyBehaviorOutcome({
+      state: 'skipped',
+      reasonCode: BEHAVIOR_REASONS.EXECUTION_SKIPPED,
+      candidateState: 'closed',
+      reservationState: 'released',
+    });
     return { status: 'duplicate', messageId: String(existed.rows[0].aggregate_id) };
   }
 
@@ -365,24 +549,114 @@ export async function runProactiveMessage(
   try {
     const result = await withTransaction(async (client) => {
       await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`proactive:${suffix}`]);
-      const already = await client.query(
-        `SELECT aggregate_id FROM events WHERE tenant_id=$1 AND idempotency_key=$2 LIMIT 1`,
-        [tenantId, createdKey],
-      );
-      if (already.rows[0]) {
-        return { kind: 'duplicate' as const, messageId: String(already.rows[0].aggregate_id) };
-      }
       const txDb: DbLike = {
         query: async (text: string, params?: unknown[]) => {
           const r = await client.query(text, params);
           return { rows: r.rows as Record<string, unknown>[], rowCount: r.rowCount };
         },
       };
+      const execLock = await client.query<BehaviorExecutionRow>(
+        `SELECT * FROM behavior_executions WHERE tenant_id=$1 AND decision_id=$2 FOR UPDATE`,
+        [tenantId, behaviorDecisionId],
+      );
+      const candLock = await client.query<BehaviorCandidateRow>(
+        `SELECT * FROM behavior_candidates WHERE tenant_id=$1 AND id=$2 FOR UPDATE`,
+        [tenantId, bCandidate!.id],
+      );
+      const lockedExec = execLock.rows[0];
+      const lockedCand = candLock.rows[0];
+      if (!lockedExec || !lockedCand) {
+        return { kind: 'skipped' as const, reasonCode: 'BEHAVIOR_EXECUTION_INVALID' };
+      }
+      if (['succeeded', 'skipped', 'failed', 'unknown_external_outcome'].includes(lockedExec.state)) {
+        if (lockedExec.state === 'succeeded' && lockedExec.message_id) {
+          return { kind: 'duplicate' as const, messageId: lockedExec.message_id };
+        }
+        return { kind: 'skipped' as const, reasonCode: lockedExec.reason_code ?? 'EXECUTION_FINISHED' };
+      }
+      if (lockedCand.state !== 'dispatched') {
+        const reason = lockedCand.state === 'expired' ? 'CANDIDATE_EXPIRED' : 'BEHAVIOR_EXECUTION_INVALID';
+        return { kind: 'skipped' as const, reasonCode: reason };
+      }
+      if (new Date(lockedCand.expires_at).getTime() <= now.getTime()) {
+        await recordBehaviorExecutionOutcomeInTx(
+          client,
+          {
+            tenantId,
+            decisionId: behaviorDecisionId,
+            executor: 'proactive_message',
+            state: 'skipped',
+            reasonCode: BEHAVIOR_REASONS.CANDIDATE_EXPIRED,
+            candidateState: 'expired',
+            reservationState: 'released',
+          },
+          now,
+        );
+        await writeSkipAudit(txDb, tenantId, userId, agentId, jobId, 'CANDIDATE_EXPIRED', correlationId, {
+          phase: 'final',
+        });
+        return { kind: 'skipped' as const, reasonCode: 'CANDIDATE_EXPIRED' };
+      }
+      const already = await client.query(
+        `SELECT aggregate_id FROM events WHERE tenant_id=$1 AND idempotency_key=$2 LIMIT 1`,
+        [tenantId, createdKey],
+      );
+      if (already.rows[0]) {
+        await recordBehaviorExecutionOutcomeInTx(
+          client,
+          {
+            tenantId,
+            decisionId: behaviorDecisionId,
+            executor: 'proactive_message',
+            state: 'skipped',
+            reasonCode: BEHAVIOR_REASONS.EXECUTION_SKIPPED,
+            candidateState: 'closed',
+            reservationState: 'released',
+          },
+          now,
+        );
+        return { kind: 'duplicate' as const, messageId: String(already.rows[0].aggregate_id) };
+      }
       // 最终复检（模型调用期间开关/关系/频控可能变化）。
       const gate = await checkGates(txDb, tenantId, agentId, userId, now);
       if (gate.skip) {
+        const plan = await planBehaviorSkip(txDb, lockedCand, gate.settings, gate.skip, now);
+        await recordBehaviorExecutionOutcomeInTx(
+          client,
+          {
+            tenantId,
+            decisionId: behaviorDecisionId,
+            executor: 'proactive_message',
+            state: 'skipped',
+            reasonCode: plan.reasonCode,
+            candidateState: plan.candidateState,
+            nextReviewAt: plan.nextReviewAt,
+            reservationState: plan.reservationState,
+          },
+          now,
+        );
         await writeSkipAudit(txDb, tenantId, userId, agentId, jobId, gate.skip, correlationId, { phase: 'final' });
         return { kind: 'skipped' as const, reasonCode: gate.skip };
+      }
+      const consent = await findActiveConsent(tenantId, userId, 'cloud.llm', { cloud: true }, client);
+      if (!consent) {
+        await recordBehaviorExecutionOutcomeInTx(
+          client,
+          {
+            tenantId,
+            decisionId: behaviorDecisionId,
+            executor: 'proactive_message',
+            state: 'skipped',
+            reasonCode: BEHAVIOR_REASONS.CONSENT_REQUIRED,
+            candidateState: 'closed',
+            reservationState: 'released',
+          },
+          now,
+        );
+        await writeSkipAudit(txDb, tenantId, userId, agentId, jobId, 'CONSENT_REQUIRED', correlationId, {
+          phase: 'final',
+        });
+        return { kind: 'skipped' as const, reasonCode: 'CONSENT_REQUIRED' };
       }
       const messageId = newId();
       // 写消息前先写审计与事件 proactive.message.requested。
@@ -439,6 +713,20 @@ export async function runProactiveMessage(
         idempotencyKey: createdKey,
         payload: { messageId, conversationId, goalId, reason, jobId },
       });
+      await recordBehaviorExecutionOutcomeInTx(
+        client,
+        {
+          tenantId,
+          decisionId: behaviorDecisionId,
+          executor: 'proactive_message',
+          state: 'succeeded',
+          reasonCode: BEHAVIOR_REASONS.CONTACT_SENT,
+          candidateState: 'closed',
+          reservationState: 'consumed',
+          messageId,
+        },
+        now,
+      );
       return { kind: 'created' as const, messageId };
     });
     if (result.kind === 'skipped') {

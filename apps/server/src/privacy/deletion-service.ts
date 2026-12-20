@@ -151,6 +151,46 @@ interface Counts {
   settingsKeys: number;
   knowledge: number;
   externalSources: number;
+  behaviorCandidates: number;
+  behaviorDecisions: number;
+  behaviorReservations: number;
+  behaviorExecutions: number;
+}
+
+async function deleteBehaviorCandidatesByWhere(
+  client: pg.PoolClient,
+  tenantId: string,
+  whereSql: string,
+  params: unknown[],
+  counts: {
+    behaviorCandidates: number;
+    behaviorDecisions: number;
+    behaviorReservations: number;
+    behaviorExecutions: number;
+  },
+): Promise<void> {
+  const target = await client.query<{ id: string }>(
+    `SELECT id FROM behavior_candidates WHERE tenant_id=$1 AND (${whereSql})`,
+    [tenantId, ...params],
+  );
+  const ids = target.rows.map((r) => r.id);
+  if (ids.length === 0) return;
+  const cnt = await client.query<{ c: number; d: number; r: number; e: number }>(
+    `SELECT
+       (SELECT count(*)::int FROM behavior_candidates WHERE tenant_id=$1 AND id = ANY($2::uuid[])) AS c,
+       (SELECT count(*)::int FROM behavior_decisions WHERE tenant_id=$1 AND candidate_id = ANY($2::uuid[])) AS d,
+       (SELECT count(*)::int FROM behavior_reservations WHERE tenant_id=$1 AND candidate_id = ANY($2::uuid[])) AS r,
+       (SELECT count(*)::int FROM behavior_executions WHERE tenant_id=$1 AND candidate_id = ANY($2::uuid[])) AS e`,
+    [tenantId, ids],
+  );
+  counts.behaviorCandidates += Number(cnt.rows[0]?.c ?? 0);
+  counts.behaviorDecisions += Number(cnt.rows[0]?.d ?? 0);
+  counts.behaviorReservations += Number(cnt.rows[0]?.r ?? 0);
+  counts.behaviorExecutions += Number(cnt.rows[0]?.e ?? 0);
+  await client.query(
+    `DELETE FROM behavior_candidates WHERE tenant_id=$1 AND id = ANY($2::uuid[])`,
+    [tenantId, ids],
+  );
 }
 
 /**
@@ -214,6 +254,10 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         messageFeedback: number;
         internalStates: number;
         motivationCandidates: number;
+        behaviorCandidates: number;
+        behaviorDecisions: number;
+        behaviorReservations: number;
+        behaviorExecutions: number;
       } = {
         memories: 0,
         observations: 0,
@@ -234,6 +278,10 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         messageFeedback: 0,
         internalStates: 0,
         motivationCandidates: 0,
+        behaviorCandidates: 0,
+        behaviorDecisions: 0,
+        behaviorReservations: 0,
+        behaviorExecutions: 0,
       };
       const exportFiles: string[] = [];
       const nowIso = new Date().toISOString();
@@ -361,6 +409,7 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             [tenantId, aid],
           );
           counts.motivationCandidates += motDel.rowCount ?? 0;
+          await deleteBehaviorCandidatesByWhere(client, tenantId, 'agent_id=$2', [aid], counts);
           // v0.3 复核：世界候选/注意力评估/消息反馈/渠道插件实例数据随伙伴删除。
           const wEnt = await client.query(`DELETE FROM world_entries WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
           counts.worldEntries += wEnt.rowCount ?? 0;
@@ -626,6 +675,23 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             [tenantId, userId],
           );
           counts.motivationCandidates += motGoalDel.rowCount ?? 0;
+          await deleteBehaviorCandidatesByWhere(
+            client,
+            tenantId,
+            `user_id=$2 AND (
+               goal_id IS NOT NULL
+               OR trigger_ref ? 'goal_id'
+               OR trigger_ref::text LIKE '%goal:%'
+               OR EXISTS (
+                 SELECT 1 FROM behavior_decisions d
+                 WHERE d.tenant_id=behavior_candidates.tenant_id
+                   AND d.candidate_id=behavior_candidates.id
+                   AND d.evidence_refs::text LIKE '%goal:%'
+               )
+             )`,
+            [userId],
+            counts,
+          );
         } else if (ids.length > 0) {
           const goalTokens = ids.map((id) => `goal:${id}`);
           const motGoalDel = await client.query(
@@ -635,6 +701,24 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             [tenantId, userId, ids, goalTokens],
           );
           counts.motivationCandidates += motGoalDel.rowCount ?? 0;
+          const goalPatterns = ids.map((id) => `%goal:${id}%`);
+          await deleteBehaviorCandidatesByWhere(
+            client,
+            tenantId,
+            `user_id=$2 AND (
+               goal_id = ANY($3::uuid[])
+               OR trigger_ref->>'goal_id' = ANY($4::text[])
+               OR trigger_ref::text LIKE ANY($6::text[])
+               OR EXISTS (
+                 SELECT 1 FROM behavior_decisions d
+                 WHERE d.tenant_id=behavior_candidates.tenant_id
+                   AND d.candidate_id=behavior_candidates.id
+                   AND (d.evidence_refs ?| $5::text[] OR d.evidence_refs::text LIKE ANY($6::text[]))
+               )
+             )`,
+            [userId, ids, ids, goalTokens, goalPatterns],
+            counts,
+          );
         }
       }
 
@@ -699,6 +783,44 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             [tenantId, userId, knowledgeTokens],
           );
           counts.motivationCandidates += motKnowDel.rowCount ?? 0;
+        }
+        if (bulk) {
+          await deleteBehaviorCandidatesByWhere(
+            client,
+            tenantId,
+            `user_id=$2 AND (
+               trigger_ref ? 'knowledge_id'
+               OR trigger_ref::text LIKE '%knowledge:%'
+               OR EXISTS (
+                 SELECT 1 FROM behavior_decisions d
+                 WHERE d.tenant_id=behavior_candidates.tenant_id
+                   AND d.candidate_id=behavior_candidates.id
+                   AND d.evidence_refs::text LIKE '%knowledge:%'
+               )
+             )`,
+            [userId],
+            counts,
+          );
+        } else if (ids.length > 0) {
+          const knownIds = Array.from(new Set([...ids, ...targetRes.rows.map((r) => r.id)]));
+          const knowledgeTokens = knownIds.map((id) => `knowledge:${id}`);
+          const knowledgePatterns = knowledgeTokens.map((t) => `%${t}%`);
+          await deleteBehaviorCandidatesByWhere(
+            client,
+            tenantId,
+            `user_id=$2 AND (
+               trigger_ref->>'knowledge_id' = ANY($3::text[])
+               OR trigger_ref::text LIKE ANY($5::text[])
+               OR EXISTS (
+                 SELECT 1 FROM behavior_decisions d
+                 WHERE d.tenant_id=behavior_candidates.tenant_id
+                   AND d.candidate_id=behavior_candidates.id
+                   AND (d.evidence_refs ?| $4::text[] OR d.evidence_refs::text LIKE ANY($5::text[]))
+               )
+             )`,
+            [userId, knownIds, knowledgeTokens, knowledgePatterns],
+            counts,
+          );
         }
       }
 
@@ -863,6 +985,29 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             );
             counts.motivationCandidates += motSrcDel.rowCount ?? 0;
           }
+          {
+            const sourceTokens = sourceIds.flatMap((sid) => [`external_source:${sid}`, `source:${sid}`]);
+            const knowledgeTokens = affectedIds.map((kid) => `knowledge:${kid}`);
+            const allTokens = Array.from(new Set([...sourceTokens, ...knowledgeTokens]));
+            const allPatterns = allTokens.map((t) => `%${t}%`);
+            await deleteBehaviorCandidatesByWhere(
+              client,
+              tenantId,
+              `user_id=$2 AND (
+                 trigger_ref->>'source_id' = ANY($3::text[])
+                 OR trigger_ref->>'knowledge_id' = ANY($4::text[])
+                 OR trigger_ref::text LIKE ANY($5::text[])
+                 OR EXISTS (
+                   SELECT 1 FROM behavior_decisions d
+                   WHERE d.tenant_id=behavior_candidates.tenant_id
+                     AND d.candidate_id=behavior_candidates.id
+                     AND (d.evidence_refs ?| $6::text[] OR d.evidence_refs::text LIKE ANY($5::text[]))
+                 )
+               )`,
+              [userId, sourceIds, affectedIds, allPatterns, allTokens],
+              counts,
+            );
+          }
           // 更新探索记忆 source_refs：移除被删来源引用；若已无任何来源则转 retracted。
           const mems = await client.query<{ id: string; version: number; source_refs: unknown }>(
             `SELECT id, version, source_refs FROM memory_records
@@ -987,6 +1132,7 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
           [tenantId, userId],
         );
         counts.motivationCandidates += motDelete.rowCount ?? 0;
+        await deleteBehaviorCandidatesByWhere(client, tenantId, `user_id=$2`, [userId], counts);
       }
 
       // ---- 6) 完成前校验：范围内无遗漏（FIX-06）----
@@ -1103,6 +1249,19 @@ async function verifyNoRemaining(
          WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
         [tenantId, targetAgentIds],
       );
+      await count(
+        `SELECT count(*)::int AS n FROM behavior_candidates
+         WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
+      for (const tbl of ['behavior_decisions', 'behavior_reservations', 'behavior_executions']) {
+        await count(
+          `SELECT count(*)::int AS n FROM ${tbl} x
+           JOIN behavior_candidates c ON c.id=x.candidate_id AND c.tenant_id=x.tenant_id
+           WHERE x.tenant_id=$1 AND c.agent_id = ANY($2::uuid[])`,
+          [tenantId, targetAgentIds],
+        );
+      }
     }
   } else if (bulk && CATEGORIES.every((category) => types.includes(category))) {
     await count(
@@ -1113,6 +1272,18 @@ async function verifyNoRemaining(
       `SELECT count(*)::int AS n FROM motivation_candidates WHERE tenant_id=$1 AND user_id=$2`,
       [tenantId, userId],
     );
+    await count(
+      `SELECT count(*)::int AS n FROM behavior_candidates WHERE tenant_id=$1 AND user_id=$2`,
+      [tenantId, userId],
+    );
+    for (const tbl of ['behavior_decisions', 'behavior_reservations', 'behavior_executions']) {
+      await count(
+        `SELECT count(*)::int AS n FROM ${tbl} x
+         JOIN behavior_candidates c ON c.id=x.candidate_id AND c.tenant_id=x.tenant_id
+         WHERE x.tenant_id=$1 AND c.user_id=$2`,
+        [tenantId, userId],
+      );
+    }
   }
   if (types.includes('goal') && !types.includes('agent') && !(bulk && CATEGORIES.every((category) => types.includes(category)))) {
     if (bulk) {
@@ -1121,12 +1292,42 @@ async function verifyNoRemaining(
          WHERE tenant_id=$1 AND user_id=$2 AND (goal_id IS NOT NULL OR evidence_refs::text LIKE '%"goal:%')`,
         [tenantId, userId],
       );
+      await count(
+        `SELECT count(*)::int AS n FROM behavior_candidates c
+         WHERE c.tenant_id=$1 AND c.user_id=$2 AND (
+           c.goal_id IS NOT NULL
+           OR c.trigger_ref ? 'goal_id'
+           OR c.trigger_ref::text LIKE '%goal:%'
+           OR EXISTS (
+             SELECT 1 FROM behavior_decisions d
+             WHERE d.tenant_id=c.tenant_id AND d.candidate_id=c.id
+               AND d.evidence_refs::text LIKE '%goal:%'
+           )
+         )`,
+        [tenantId, userId],
+      );
     } else if (ids.length > 0) {
+      const goalTokens = ids.map((id) => `goal:${id}`);
+      const goalPatterns = ids.map((id) => `%goal:${id}%`);
       await count(
         `SELECT count(*)::int AS n FROM motivation_candidates
          WHERE tenant_id=$1 AND user_id=$2
            AND (goal_id = ANY($3::uuid[]) OR evidence_refs ?| $4::text[])`,
-        [tenantId, userId, ids, ids.map((id) => `goal:${id}`)],
+        [tenantId, userId, ids, goalTokens],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM behavior_candidates c
+         WHERE c.tenant_id=$1 AND c.user_id=$2 AND (
+           c.goal_id = ANY($3::uuid[])
+           OR c.trigger_ref->>'goal_id' = ANY($4::text[])
+           OR c.trigger_ref::text LIKE ANY($6::text[])
+           OR EXISTS (
+             SELECT 1 FROM behavior_decisions d
+             WHERE d.tenant_id=c.tenant_id AND d.candidate_id=c.id
+               AND (d.evidence_refs ?| $5::text[] OR d.evidence_refs::text LIKE ANY($6::text[]))
+           )
+         )`,
+        [tenantId, userId, ids, ids, goalTokens, goalPatterns],
       );
     }
   }
@@ -1137,11 +1338,39 @@ async function verifyNoRemaining(
          WHERE tenant_id=$1 AND user_id=$2 AND evidence_refs::text LIKE '%"knowledge:%'`,
         [tenantId, userId],
       );
+      await count(
+        `SELECT count(*)::int AS n FROM behavior_candidates c
+         WHERE c.tenant_id=$1 AND c.user_id=$2 AND (
+           c.trigger_ref ? 'knowledge_id'
+           OR c.trigger_ref::text LIKE '%knowledge:%'
+           OR EXISTS (
+             SELECT 1 FROM behavior_decisions d
+             WHERE d.tenant_id=c.tenant_id AND d.candidate_id=c.id
+               AND d.evidence_refs::text LIKE '%knowledge:%'
+           )
+         )`,
+        [tenantId, userId],
+      );
     } else if (ids.length > 0) {
+      const knowledgeTokens = ids.map((id) => `knowledge:${id}`);
+      const knowledgePatterns = knowledgeTokens.map((t) => `%${t}%`);
       await count(
         `SELECT count(*)::int AS n FROM motivation_candidates
          WHERE tenant_id=$1 AND user_id=$2 AND evidence_refs ?| $3::text[]`,
-        [tenantId, userId, ids.map((id) => `knowledge:${id}`)],
+        [tenantId, userId, knowledgeTokens],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM behavior_candidates c
+         WHERE c.tenant_id=$1 AND c.user_id=$2 AND (
+           c.trigger_ref->>'knowledge_id' = ANY($3::text[])
+           OR c.trigger_ref::text LIKE ANY($4::text[])
+           OR EXISTS (
+             SELECT 1 FROM behavior_decisions d
+             WHERE d.tenant_id=c.tenant_id AND d.candidate_id=c.id
+               AND (d.evidence_refs ?| $5::text[] OR d.evidence_refs::text LIKE ANY($4::text[]))
+           )
+         )`,
+        [tenantId, userId, ids, knowledgePatterns, knowledgeTokens],
       );
     }
   }
@@ -1370,6 +1599,50 @@ async function verifyNoRemaining(
         `SELECT count(*)::int AS n FROM motivation_candidates
          WHERE tenant_id=$1 AND user_id=$2 AND evidence_refs ?| $3::text[]`,
         [tenantId, userId, affectedTokens],
+      );
+    }
+    if (bulk) {
+      const affectedKnowledgeTokens = [...externalSourceAffectedKnowledgeIds].map((kid) => `knowledge:${kid}`);
+      await count(
+        `SELECT count(*)::int AS n FROM behavior_candidates c
+         WHERE c.tenant_id=$1 AND c.user_id=$2 AND (
+           c.trigger_ref ? 'source_id'
+           OR c.trigger_ref::text LIKE '%external_source:%'
+           OR EXISTS (
+             SELECT 1 FROM behavior_decisions d
+             WHERE d.tenant_id=c.tenant_id AND d.candidate_id=c.id
+               AND d.evidence_refs::text LIKE '%external_source:%'
+           )
+           OR c.trigger_ref->>'knowledge_id' = ANY($3::text[])
+           OR (cardinality($3::text[]) > 0 AND (
+             c.trigger_ref::text LIKE ANY($4::text[])
+             OR EXISTS (
+               SELECT 1 FROM behavior_decisions d
+               WHERE d.tenant_id=c.tenant_id AND d.candidate_id=c.id
+                 AND d.evidence_refs::text LIKE ANY($4::text[])
+             )
+           ))
+         )`,
+        [tenantId, userId, affectedKnowledgeTokens, affectedKnowledgeTokens.map((t) => `%${t}%`)],
+      );
+    } else if (ids.length > 0) {
+      const sourceTokens = ids.flatMap((sid) => [`external_source:${sid}`, `source:${sid}`]);
+      const knowledgeTokens = [...externalSourceAffectedKnowledgeIds].map((kid) => `knowledge:${kid}`);
+      const allTokens = Array.from(new Set([...sourceTokens, ...knowledgeTokens]));
+      const allPatterns = allTokens.map((t) => `%${t}%`);
+      await count(
+        `SELECT count(*)::int AS n FROM behavior_candidates c
+         WHERE c.tenant_id=$1 AND c.user_id=$2 AND (
+           c.trigger_ref->>'source_id' = ANY($3::text[])
+           OR c.trigger_ref->>'knowledge_id' = ANY($4::text[])
+           OR c.trigger_ref::text LIKE ANY($6::text[])
+           OR EXISTS (
+             SELECT 1 FROM behavior_decisions d
+             WHERE d.tenant_id=c.tenant_id AND d.candidate_id=c.id
+               AND (d.evidence_refs ?| $5::text[] OR d.evidence_refs::text LIKE ANY($6::text[]))
+           )
+         )`,
+        [tenantId, userId, ids, [...externalSourceAffectedKnowledgeIds], allTokens, allPatterns],
       );
     }
   }

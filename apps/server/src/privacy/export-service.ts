@@ -49,6 +49,7 @@ export function selectExportSections(
     out.externalConversationRefs = sections.externalConversationRefs ?? [];
     out.internalStates = sections.internalStates ?? [];
     out.motivationCandidates = sections.motivationCandidates ?? [];
+    out.behavior = sections.behavior ?? [];
   }
   if (want.has('identity')) out.identity = sections.identity ?? [];
   if (want.has('memories')) out.memories = sections.memories ?? [];
@@ -211,6 +212,55 @@ async function collectData(tenantId: string, userId: string, types: ExportType[]
         [tenantId, userId],
       ).then((r) => {
         sections.motivationCandidates = r.rows;
+      }),
+    );
+    tasks.push(
+      Promise.all([
+        query(
+          `SELECT id, agent_id, purpose, trigger_kind, trigger_type, trigger_ref,
+                  subject_type, subject_id, goal_id, dedupe_key, event_depth, state,
+                  reason_code, next_review_at, expires_at, version, created_at, updated_at
+           FROM behavior_candidates
+           WHERE tenant_id=$1 AND user_id=$2 AND visibility_scope='private'
+           ORDER BY created_at ASC, id`,
+          [tenantId, userId],
+        ),
+        query(
+          `SELECT d.id, d.candidate_id, d.decision_key, d.candidate_version, d.outcome,
+                  d.reason_code, d.policy_version, d.evidence_refs, d.constraint_snapshot,
+                  d.budget_bucket, d.budget_units, d.next_review_at, d.expires_at, d.decided_at
+           FROM behavior_decisions d
+           JOIN behavior_candidates c ON c.id=d.candidate_id AND c.tenant_id=d.tenant_id
+           WHERE d.tenant_id=$1 AND c.user_id=$2
+           ORDER BY d.decided_at ASC, d.id`,
+          [tenantId, userId],
+        ),
+        query(
+          `SELECT r.id, r.candidate_id, r.decision_id, r.bucket, r.units, r.state,
+                  r.expires_at, r.created_at, r.updated_at
+           FROM behavior_reservations r
+           JOIN behavior_candidates c ON c.id=r.candidate_id AND c.tenant_id=r.tenant_id
+           WHERE r.tenant_id=$1 AND c.user_id=$2
+           ORDER BY r.created_at ASC, r.id`,
+          [tenantId, userId],
+        ),
+        query(
+          `SELECT e.id, e.candidate_id, e.decision_id, e.executor, e.state, e.reason_code,
+                  e.action_request_id, e.message_id, e.proposal_id, e.result_ref,
+                  e.created_at, e.updated_at
+           FROM behavior_executions e
+           JOIN behavior_candidates c ON c.id=e.candidate_id AND c.tenant_id=e.tenant_id
+           WHERE e.tenant_id=$1 AND c.user_id=$2
+           ORDER BY e.created_at ASC, e.id`,
+          [tenantId, userId],
+        ),
+      ]).then(([candidates, decisions, reservations, executions]) => {
+        sections.behavior = [
+          ...candidates.rows.map((r) => ({ recordType: 'candidate', ...r })),
+          ...decisions.rows.map((r) => ({ recordType: 'decision', ...r })),
+          ...reservations.rows.map((r) => ({ recordType: 'reservation', ...r })),
+          ...executions.rows.map((r) => ({ recordType: 'execution', ...r })),
+        ];
       }),
     );
   }
