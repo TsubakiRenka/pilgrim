@@ -52,6 +52,9 @@ export const BEHAVIOR_REASONS = {
   RELATIONSHIP_PAUSED: 'RELATIONSHIP_PAUSED',
   RELATIONSHIP_NOT_ACTIVE: 'RELATIONSHIP_NOT_ACTIVE',
   RELATIONSHIP_NOT_FOUND: 'RELATIONSHIP_NOT_FOUND',
+  CONTACT_PAUSED: 'CONTACT_PAUSED',
+  TOPIC_REDUCED: 'TOPIC_REDUCED',
+  RESEARCH_SHARE_STALE: 'RESEARCH_SHARE_STALE',
   SCOPE_MISMATCH: 'SCOPE_MISMATCH',
   AUTONOMY_DISABLED: 'AUTONOMY_DISABLED',
   CONSENT_REQUIRED: 'CONSENT_REQUIRED',
@@ -320,6 +323,7 @@ export interface BehaviorGateSnapshot {
   minIntervalMinutes?: number;
   readDayCount?: number;
   readDailyLimit?: number;
+  contactControlBlocked?: 'CONTACT_PAUSED' | 'TOPIC_REDUCED' | null;
 }
 
 export interface BehaviorGateResult {
@@ -413,6 +417,17 @@ export function evaluateBehaviorGates(input: BehaviorGateSnapshot): BehaviorGate
     if (input.policyDecision !== 'require_confirmation') {
       return result('idle', BEHAVIOR_REASONS.POLICY_DENIED, 'closed');
     }
+  }
+
+  // M14：联系控制是 contact 的硬门禁，先于时间/日预算/最小间隔；暂停/减少不消耗预算。
+  if (purpose === 'contact' && input.contactControlBlocked) {
+    return result(
+      'idle',
+      input.contactControlBlocked === 'CONTACT_PAUSED'
+        ? BEHAVIOR_REASONS.CONTACT_PAUSED
+        : BEHAVIOR_REASONS.TOPIC_REDUCED,
+      'closed',
+    );
   }
 
   const isQuiet = isQuietHours(now, input.quietHours);

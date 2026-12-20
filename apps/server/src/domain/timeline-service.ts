@@ -1,6 +1,7 @@
 import type { TimelineItem, TimelineKind, TimelinePhase } from '@pilgrim/contracts';
 import { query } from '../db/pool.js';
 import { AppError } from '../lib/errors.js';
+import { contactTopicLabel, isContactTopicKey } from './contact-rules.js';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
@@ -17,6 +18,7 @@ const ALLOWED_KINDS: readonly TimelineKind[] = [
   'proactive',
   'relationship',
   'motivation',
+  'contact_control',
 ];
 
 function iso(value: Date | string | null | undefined): string {
@@ -519,14 +521,100 @@ export async function listGrowthTimeline(
       const refs: TimelineItem['refs'] = [{ type: 'event', id: r.event_id }];
       if (typeof r.payload?.jobId === 'string') refs.push({ type: 'proactive_job', id: r.payload.jobId });
       if (typeof r.payload?.messageId === 'string') refs.push({ type: 'message', id: r.payload.messageId });
+      const ctx = (r.payload?.proactiveContext && typeof r.payload.proactiveContext === 'object'
+        ? r.payload.proactiveContext
+        : {}) as Record<string, unknown>;
+      const summaryParts = [ctx.topicLabel, ctx.whyNow].filter((x): x is string => typeof x === 'string' && x.length > 0);
       items.push({
         id: `proactive:${r.event_id}`,
         kind: 'proactive',
-        phase: 'attempted',
+        phase: requested ? 'attempted' : 'completed',
         resultCode: requested ? 'requested' : 'created',
-        title: requested ? '主动消息请求已创建（等待发送）' : '主动消息已生成（等待发送）',
+        title: requested ? '主动消息请求已创建（等待发送）' : '主动消息已生成',
+        summary: summaryParts.length > 0 ? summaryParts.join('；') : undefined,
         occurredAt: iso(r.occurred_at),
         refs,
+      });
+    }
+    // M14：skipped/failed 来自审计（proactive.message.skipped / proactive.message outcome=failure），不泄漏正文。
+    const audits = await query<{
+      id: string;
+      action: string;
+      reason_code: string | null;
+      metadata: Record<string, unknown>;
+      created_at: Date | string;
+    }>(
+      `SELECT id, action, reason_code, metadata_redacted AS metadata, created_at
+       FROM audit_records
+       WHERE tenant_id=$1 AND actor_id='proactive' AND target_type='user' AND target_id=$2
+         AND metadata_redacted->>'agentId'=$3
+         AND (action='proactive.message.skipped' OR (action='proactive.message' AND outcome='failure'))
+       ORDER BY created_at DESC LIMIT $4`,
+      [tenantId, userId, agentId, PER_SOURCE_LIMIT],
+    );
+    for (const a of audits.rows) {
+      const skipped = a.action === 'proactive.message.skipped';
+      const meta = a.metadata && typeof a.metadata === 'object' ? a.metadata : {};
+      const refs: TimelineItem['refs'] = [{ type: 'audit_record', id: a.id }];
+      if (typeof meta.jobId === 'string') refs.push({ type: 'proactive_job', id: meta.jobId });
+      const reason = a.reason_code ?? (typeof meta.reasonCode === 'string' ? meta.reasonCode : null);
+      const summaryParts = [
+        reason ? `原因：${reason}` : null,
+        typeof meta.topicLabel === 'string' ? `类别：${meta.topicLabel}` : null,
+        typeof meta.whyNow === 'string' ? `为什么现在：${meta.whyNow}` : null,
+      ].filter((x): x is string => !!x);
+      items.push({
+        id: `proactive_audit:${a.id}`,
+        kind: 'proactive',
+        phase: skipped ? 'skipped' : 'failed',
+        resultCode: skipped ? 'skipped' : 'failed',
+        title: skipped ? '主动消息已跳过' : '主动消息生成失败',
+        summary: summaryParts.length > 0 ? summaryParts.join('；') : undefined,
+        occurredAt: iso(a.created_at),
+        refs,
+      });
+    }
+  }
+
+  if (want('contact_control')) {
+    const res = await query<{
+      event_id: string;
+      event_type: string;
+      aggregate_id: string;
+      occurred_at: Date | string;
+      payload: Record<string, unknown>;
+    }>(
+      `SELECT event_id, event_type, aggregate_id, occurred_at, payload
+       FROM events
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
+         AND event_type IN ('contact_control.created','contact_control.resumed')
+       ORDER BY occurred_at DESC LIMIT $4`,
+      [tenantId, agentId, userId, PER_SOURCE_LIMIT],
+    );
+    for (const r of res.rows) {
+      const created = r.event_type === 'contact_control.created';
+      const kind = typeof r.payload?.kind === 'string' ? r.payload.kind : null;
+      const topicKey = typeof r.payload?.topicKey === 'string' ? r.payload.topicKey : null;
+      const label =
+        topicKey && isContactTopicKey(topicKey)
+          ? contactTopicLabel(topicKey)
+          : null;
+      const kindLabel = kind === 'pause_all' ? '暂停全部主动提醒' : kind === 'reduce_topic' ? '减少此类提醒' : '联系节奏调整';
+      const summary = created
+        ? `${kindLabel}${label ? `：${label}` : ''}`
+        : `已恢复：${kindLabel}${label ? `（${label}）` : ''}`;
+      items.push({
+        id: `contact_control:${r.event_id}`,
+        kind: 'contact_control',
+        phase: 'completed',
+        resultCode: created ? 'created' : 'resumed',
+        title: created ? '已设置联系节奏控制' : '已恢复主动提醒',
+        summary,
+        occurredAt: iso(r.occurred_at),
+        refs: [
+          { type: 'event', id: r.event_id },
+          { type: 'contact_control', id: r.aggregate_id },
+        ],
       });
     }
   }

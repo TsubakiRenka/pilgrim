@@ -2644,7 +2644,7 @@ async function main() {
     const group1 = `m9-group-${t.slice(0, 8)}`;
     const conv1 = randomUUID();
     const conv2 = randomUUID();
-    const fixedNow = new Date('2026-12-20T10:00:00.000Z');
+    const fixedNow = new Date(Math.max(Date.parse('2026-12-20T10:00:00.000Z'), Date.now() + 24 * 3600 * 1000));
     const iso = (offsetMs = 0) => new Date(fixedNow.getTime() + offsetMs).toISOString();
 
     try {
@@ -9475,6 +9475,737 @@ async function main() {
           `M13：账户级删除回执缺少偏好/纠正/反馈计数：${JSON.stringify(rc)}`,
         );
       }
+    } finally {
+      await poolMod.closePool().catch(() => undefined);
+      await db.end().catch(() => undefined);
+    }
+  }
+
+  // ---------- 5.18) M14 关系节奏与主动表达（隔离伙伴，真实 PostgreSQL + Worker；模型为 fake，不是真实推理） ----------
+  {
+    const { default: pg } = await import('pg');
+    const db = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await db.connect();
+    const mod = (p) => import(pathToFileURL(join(root, p)).href);
+    const chatMod = await mod('apps/server/dist/domain/chat-service.js');
+    const deletionMod = await mod('apps/server/dist/privacy/deletion-service.js');
+    const behaviorMod = await mod('apps/server/dist/domain/behavior-service.js');
+    const rulesMod = await mod('apps/server/dist/domain/behavior-rules.js');
+    const proactiveMod = await mod('apps/server/dist/domain/proactive-service.js');
+    const goalRelMod = await mod('apps/server/dist/domain/goal-relationship-service.js');
+    const schedulerMod = await mod('apps/server/dist/domain/scheduler-service.js');
+    const poolMod = await mod('apps/server/dist/db/pool.js');
+    const t = me.data.tenantId;
+    const u = me.data.user.id;
+
+    // 确保主租户测试用户有 cloud.llm 同意（主动消息 gate 要求），并设置当前非静默窗口。
+    const consentCount = Number((await db.query(
+      `SELECT count(*)::int AS n FROM consent_grants WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL AND 'cloud.llm' = ANY(scopes)`,
+      [t, u],
+    )).rows[0].n);
+    if (consentCount === 0) {
+      await db.query(
+        `INSERT INTO consent_grants(id, tenant_id, user_id, scopes, purpose, data_categories, processing_location, retention_class)
+         VALUES ($1,$2,$3,$4::text[],'M14 主动消息集成云模型同意','{}'::text[],'approved_cloud','standard')`,
+        [randomUUID(), t, u, ['cloud.llm']],
+      );
+    }
+    const curUTCHour = new Date().getUTCHours();
+    const putM14Pro = await apiCall('PUT', '/settings/proactive', {
+      enabled: true,
+      quietHours: { start: `${String((curUTCHour + 6) % 24).padStart(2, '0')}:00`, end: `${String((curUTCHour + 7) % 24).padStart(2, '0')}:00`, timezone: 'UTC' },
+      dailyLimit: 50,
+      minIntervalMinutes: 0,
+    });
+    assert(putM14Pro.ok && putM14Pro.data?.enabled === true, `M14：保存主动设置失败：${putM14Pro.status} ${JSON.stringify(putM14Pro.data)}`);
+
+    const ensureRelationship = async (agentId, userId, status = 'active') => {
+      const cur = await db.query(`SELECT id FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, [t, agentId, userId]);
+      if (cur.rows[0]) {
+        if (status === 'active') await db.query(`UPDATE relationship_states SET status='active', updated_at=now() WHERE id=$1 AND status <> 'active'`, [cur.rows[0].id]);
+        return;
+      }
+      await db.query(`INSERT INTO relationship_states(id, tenant_id, agent_id, user_id, status) VALUES ($1,$2,$3,$4,$5)`, [randomUUID(), t, agentId, userId, status]);
+    };
+    const agentSvcMod = await mod('apps/server/dist/domain/agent-service.js');
+    const mkAgent = async (label) => {
+      const name = `M14 ${label} ${Date.now().toString().slice(-5)}-${Math.floor(Math.random() * 900 + 100)}`;
+      // 直接调用伙伴创建服务准备隔离夹具，避免多个隔离伙伴集中在同一窗口触发 POST /agents 的每分钟限流。
+      const created = await agentSvcMod.createAgent(t, u, { name }, null);
+      assert(created?.id, `M14：创建隔离伙伴失败：${JSON.stringify(created)}`);
+      await ensureRelationship(created.id, u, 'active');
+      return { id: created.id, name, AH: { 'X-Agent-Id': created.id } };
+    };
+    const aAns = await mkAgent('研究回答');
+    const aCf = await mkAgent('研究冲突');
+    const aIns = await mkAgent('研究不足');
+    const aBusy = await mkAgent('联系忙碌');
+    const aPause = await mkAgent('联系控制');
+    const aRel = await mkAgent('关系清理');
+    const aPriv = await mkAgent('隐私删除');
+
+    const seedResearch = async (agentId, key, kind) => {
+      const insSource = async (suffix) => {
+        const id = randomUUID();
+        await db.query(
+          `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type,
+             canonical_url, title, summary, permitted_excerpt, visibility_scope, source_status, deleted_at)
+           VALUES ($1,$2,$3,$4,'user','web',$5,$6,$7,$8,'agent','available',NULL)`,
+          [id, t, agentId, u, `https://example.com/m14/${key}/${suffix}`, `M14 来源 ${key} ${suffix}`, `摘要 ${key} ${suffix}`, `摘录 ${key} ${suffix}`],
+        );
+        return id;
+      };
+      const insKnowledge = async (suffix, status, statement) => {
+        const id = randomUUID();
+        await db.query(
+          `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, version, knowledge_type,
+             statement, summary, epistemic_status, evidence_refs, relation_refs, visibility_scope, dedupe_key)
+           VALUES ($1,$2,$3,$4,$4,1,'fact',$5,$6,$7,'[]'::jsonb,'[]'::jsonb,'agent',$8)`,
+          [id, t, agentId, u, statement, `M14 知识摘要 ${key} ${suffix}`, status, `m14-${key}-${suffix}-${id}`],
+        );
+        return id;
+      };
+      const insEvidence = async (kid, sid, role, group) => {
+        const id = randomUUID();
+        await db.query(
+          `INSERT INTO knowledge_evidence(id, tenant_id, knowledge_item_id, external_source_id, evidence_role,
+             excerpt_ref, excerpt_hash, locator, independence_group)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          [id, t, kid, sid, role, `m14:${id}`, `m14hash-${id}`, `loc-${id.slice(0, 8)}`, group],
+        );
+      };
+      if (kind === 'answered') {
+        const s1 = await insSource('a1');
+        const s2 = await insSource('a2');
+        const k1 = await insKnowledge('a1', 'supported', `M14 ${key} 核心结论：来源一支持。`);
+        const k2 = await insKnowledge('a2', 'supported', `M14 ${key} 核心结论：来源二独立支持。`);
+        await insEvidence(k1, s1, 'supports', `m14-${key}-g1`);
+        await insEvidence(k2, s2, 'supports', `m14-${key}-g2`);
+      } else if (kind === 'conflicted') {
+        const s1 = await insSource('c1');
+        const s2 = await insSource('c2');
+        const k = await insKnowledge('c', 'conflicted', `M14 ${key} 陈述存在支持与反驳双方。`);
+        await insEvidence(k, s1, 'supports', `m14-${key}-g1`);
+        await insEvidence(k, s2, 'refutes', `m14-${key}-g2`);
+      } else {
+        const s1 = await insSource('i1');
+        const k = await insKnowledge('i', 'candidate', `M14 ${key} 只有候选线索。`);
+        await insEvidence(k, s1, 'supports', `m14-${key}-g1`);
+      }
+      const qRes = await apiCall('POST', '/research/questions', {
+        question: `M14 ${key} 的核心结论是什么？`,
+        stopCondition: '根据现有证据给出或保留未决',
+      }, { 'X-Agent-Id': agentId });
+      assert(qRes.status === 201 || qRes.status === 200, `M14：创建研究问题失败：${qRes.status} ${JSON.stringify(qRes.data)}`);
+      return qRes.data.question.id;
+    };
+    const waitQuestionRow = async (qid, label) =>
+      poll(
+        async () => (await db.query(`SELECT id, agent_id, user_id, state, version, question, conclusion FROM research_questions WHERE id=$1 AND tenant_id=$2`, [qid, t])).rows[0] ?? null,
+        (q) => q && !['open', 'researching'].includes(q.state),
+        label,
+        50_000,
+      );
+    const waitCandidateByDedupe = async (agentId, dedupeKey, label) =>
+      poll(
+        async () => (await db.query(
+          `SELECT * FROM behavior_candidates WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND dedupe_key=$4 ORDER BY created_at DESC LIMIT 1`,
+          [t, agentId, u, dedupeKey],
+        )).rows[0] ?? null,
+        (c) => !!c,
+        label,
+        50_000,
+      );
+    const waitShareMessage = async (qid, agentId, label) =>
+      poll(
+        async () => (await db.query(
+          `SELECT m.id, m.meta, m.content, m.created_at
+           FROM messages m JOIN conversations c ON c.id = m.conversation_id
+           WHERE m.tenant_id=$1 AND c.user_id=$3 AND c.agent_id=$4
+             AND c.deleted_at IS NULL AND m.deleted_at IS NULL
+             AND m.meta->>'proactive'='true'
+             AND m.meta->'proactiveContext'->'source'->>'id'=$2
+           ORDER BY m.created_at DESC LIMIT 1`,
+          [t, qid, u, agentId],
+        )).rows[0] ?? null,
+        (m) => !!m,
+        label,
+        55_000,
+      );
+    const makeContactCandidateAndDecision = async (agentId, opts = {}) => {
+      const cid = randomUUID();
+      const now = opts.now ?? new Date();
+      await db.query(
+        `INSERT INTO behavior_candidates(id, tenant_id, agent_id, user_id, visibility_scope, purpose, trigger_kind, trigger_type,
+           trigger_ref, subject_type, contact_topic_key, dedupe_key, state, expires_at, version, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,'private','contact','manual',$5,$6::jsonb,$7,$8,$9,'pending',$10,1,$11,$11)`,
+        [
+          cid, t, agentId, opts.userId ?? u, opts.triggerType ?? 'm14_manual', JSON.stringify(opts.triggerRef ?? {}),
+          opts.subjectType ?? 'none', opts.topicKey ?? 'goal_follow_up', opts.dedupeKey ?? `m14-cand-${cid}`,
+          new Date(now.getTime() + 2 * 3600_000), now,
+        ],
+      );
+      const dec = await behaviorMod.decideBehaviorCandidate(t, cid, { now });
+      assert(dec.decision?.id, `M14：候选决策失败：${JSON.stringify(dec)}`);
+      // 删除自动入队的 decide/proactive job，避免 Worker 抢先执行；测试按需手工调用或仅验证清理。
+      await db.query(`DELETE FROM jobs WHERE tenant_id=$1 AND payload->>'behaviorDecisionId'=$2`, [t, dec.decision.id]);
+      await db.query(
+        `DELETE FROM jobs WHERE tenant_id=$1 AND job_type='behavior.decide' AND aggregate_id=$2`,
+        [t, cid],
+      );
+      return { candidateId: cid, decisionId: dec.decision.id, decision: dec.decision };
+    };
+    const otherUser = async (label, role = 'owner') => {
+      const uid = randomUUID();
+      const uname = `m14_${label}_${uid.slice(0, 8)}`;
+      const ph = (await db.query(`SELECT password_hash FROM users WHERE id=$1`, [u])).rows[0]?.password_hash;
+      await db.query(
+        `INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,$5)`,
+        [uid, t, uname, ph, role],
+      );
+      const res = await fetch(`${BASE}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: uname, password }),
+      });
+      assert(res.ok, `M14：第二用户登录失败 ${res.status}`);
+      const ck = cookieFrom(res);
+      const j = await res.json();
+      const call = async (method, path, body, extra = {}) => {
+        const r = await fetch(`${BASE}/api${path}`, {
+          method,
+          headers: { 'Content-Type': 'application/json', Cookie: ck, 'X-CSRF-Token': j.csrfToken, ...extra },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        const text = await r.text();
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
+        return { status: r.status, ok: r.ok, data };
+      };
+      return { uid, uname, call, csrfToken: j.csrfToken, cookie: ck };
+    };
+
+    try {
+      // 1) 迁移台账/重跑 + 表/列/索引
+      const led = await db.query(`SELECT version FROM schema_migrations WHERE version LIKE '0037%'`);
+      assert(led.rows.length === 1, `M14：schema_migrations 未记录 0037：${JSON.stringify(led.rows)}`);
+      const migRerun = spawnSync(process.execPath, [join(root, 'apps/server/dist/db/migrate.js')], {
+        cwd: root, env: sharedEnv, encoding: 'utf8',
+      });
+      assert(migRerun.status === 0, `M14：0037 重跑迁移失败：${migRerun.stderr || migRerun.stdout}`);
+      const tbl = await db.query(`SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename='contact_controls'`);
+      assert(tbl.rows.length === 1, 'M14：contact_controls 表缺失');
+      const ccCols = await db.query(
+        `SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='contact_controls'`,
+      );
+      for (const c of ['id','tenant_id','agent_id','user_id','kind','topic_key','source_message_id','state','idempotency_key','created_at','updated_at','resumed_at']) {
+        assert(ccCols.rows.some((r) => r.column_name === c), `M14：contact_controls 缺列 ${c}`);
+      }
+      const topicCol = await db.query(
+        `SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='behavior_candidates' AND column_name='contact_topic_key'`,
+      );
+      assert(topicCol.rows.length === 1, 'M14：behavior_candidates.contact_topic_key 缺失');
+      const idx = (await db.query(`SELECT indexname FROM pg_indexes WHERE schemaname='public' AND tablename IN ('contact_controls','behavior_candidates')`)).rows.map((r) => r.indexname);
+      for (const name of ['contact_controls_active_uidx','contact_controls_idem_uidx','contact_controls_owner_idx','behavior_candidates_contact_topic_idx']) {
+        assert(idx.includes(name), `M14：缺少索引 ${name}：${JSON.stringify(idx)}`);
+      }
+
+      // 2) answered 全链路：研究完成事件 → proactive-research-share → behavior decide → proactive.message（fake provider）
+      const qAns = await seedResearch(aAns.id, 'answered', 'answered');
+      const qAnsRow = await waitQuestionRow(qAns, 'M14 answered 研究完成');
+      assert(qAnsRow.state === 'answered', `M14：answered 问题状态异常：${JSON.stringify(qAnsRow)}`);
+      const ansEvent = await poll(
+        async () => (await db.query(
+          `SELECT event_id, aggregate_version, payload FROM events WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='research.question_completed' LIMIT 1`,
+          [t, qAns],
+        )).rows[0] ?? null,
+        (e) => !!e,
+        'M14 answered 领域事件',
+        40_000,
+      );
+      assert(
+        ansEvent.aggregate_version === qAnsRow.version && ansEvent.payload?.state === 'answered' && ansEvent.payload?.version === qAnsRow.version &&
+          Object.keys(ansEvent.payload ?? {}).sort().join(',') === 'questionId,state,version',
+        `M14：research.question_completed payload 不安全或版本不符：${JSON.stringify(ansEvent)}`,
+      );
+      const ansCand = await waitCandidateByDedupe(aAns.id, `research-share:${qAns}:v${qAnsRow.version}`, 'M14 answered 研究分享候选');
+      assert(
+        ansCand.purpose === 'contact' && ansCand.contact_topic_key === 'research_share' &&
+          ansCand.trigger_type === 'research_question_completed' &&
+          ansCand.trigger_ref?.researchQuestionId === qAns && ansCand.trigger_ref?.shareKind === 'research_answer' &&
+          ansCand.trigger_ref?.version === qAnsRow.version && ansCand.trigger_ref?.state === 'answered',
+        `M14：answered 研究分享候选字段异常：${JSON.stringify(ansCand)}`,
+      );
+      const ansMsg = await waitShareMessage(qAns, aAns.id, 'M14 answered 研究分享主动消息');
+      const ansMeta = typeof ansMsg.meta === 'string' ? JSON.parse(ansMsg.meta) : ansMsg.meta;
+      assert(
+        ansMeta.proactive === true && ansMeta.reason && ansMeta.jobId &&
+          ansMeta.proactiveContext?.version === 1 && ansMeta.proactiveContext?.topicKey === 'research_share' &&
+          ansMeta.proactiveContext?.topicLabel === '研究结果分享' && ansMeta.proactiveContext?.shareKind === 'research_answer' &&
+          ansMeta.proactiveContext?.source?.type === 'research_question' && ansMeta.proactiveContext?.source?.id === qAns &&
+          ansMeta.proactiveContext?.whyNow === '你之前提出的研究问题刚刚有了结果',
+        `M14：answered 主动消息 meta/proactiveContext 异常：${JSON.stringify(ansMeta)}`,
+      );
+      const ansEv = (await db.query(
+        `SELECT payload FROM events WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='proactive.message.created' LIMIT 1`,
+        [t, ansMsg.id],
+      )).rows[0];
+      assert(
+        ansEv?.payload?.proactiveContext?.topicKey === 'research_share' &&
+          ansEv?.payload?.proactiveContext?.shareKind === 'research_answer' &&
+          ansEv?.payload?.proactiveContext?.source?.id === qAns,
+        `M14：answered proactive.message.created 事件缺少 proactiveContext：${JSON.stringify(ansEv)}`,
+      );
+      const ansAudit = (await db.query(
+        `SELECT count(*)::int AS n FROM audit_records WHERE tenant_id=$1 AND action='proactive.share_candidate_created' AND metadata_redacted->>'questionId'=$2`,
+        [t, qAns],
+      )).rows[0].n;
+      assert(ansAudit >= 1, 'M14：缺少 proactive.share_candidate_created 审计');
+      const ansExec = (await db.query(
+        `SELECT e.state, e.message_id, e.reason_code FROM behavior_executions e JOIN behavior_decisions d ON d.id=e.decision_id
+         WHERE e.tenant_id=$1 AND e.message_id=$2 LIMIT 1`,
+        [t, ansMsg.id],
+      )).rows[0];
+      assert(ansExec?.state === 'succeeded' && ansExec?.reason_code === 'CONTACT_SENT', `M14：answered 行为执行结果异常：${JSON.stringify(ansExec)}`);
+      // 历史消息列表 DTO 同型 proactiveContext
+      const ansConv = await chatMod.ensureCanonicalConversation(t, aAns.id, u);
+      const ansList = await apiCall('GET', `/agents/${aAns.id}/conversation/messages?limit=50`, undefined, aAns.AH);
+      assert(ansList.ok, `M14：读取消息列表失败：${ansList.status} ${JSON.stringify(ansList.data)}`);
+      const listedAns = (ansList.data.items ?? []).find((m) => m.id === ansMsg.id);
+      assert(
+        listedAns?.proactiveContext?.topicKey === 'research_share' && listedAns?.proactiveContext?.source?.id === qAns,
+        `M14：消息列表 proactiveContext 与 meta 不同型：${JSON.stringify(listedAns)}`,
+      );
+      assert(ansConv.id, 'M14：canonical conversation 缺失');
+
+      // 3) conflicted 全链路：shareKind=research_conflict，whyNow 表达证据不一致
+      const qCf = await seedResearch(aCf.id, 'conflicted', 'conflicted');
+      const qCfRow = await waitQuestionRow(qCf, 'M14 conflicted 研究完成');
+      assert(qCfRow.state === 'conflicted', `M14：conflicted 问题状态异常：${JSON.stringify(qCfRow)}`);
+      const cfCand = await waitCandidateByDedupe(aCf.id, `research-share:${qCf}:v${qCfRow.version}`, 'M14 conflicted 研究分享候选');
+      assert(
+        cfCand.contact_topic_key === 'research_share' && cfCand.trigger_ref?.shareKind === 'research_conflict' &&
+          cfCand.trigger_ref?.state === 'conflicted' && cfCand.trigger_ref?.version === qCfRow.version,
+        `M14：conflicted 研究分享候选字段异常：${JSON.stringify(cfCand)}`,
+      );
+      const cfMsg = await waitShareMessage(qCf, aCf.id, 'M14 conflicted 研究分享主动消息');
+      const cfMeta = typeof cfMsg.meta === 'string' ? JSON.parse(cfMsg.meta) : cfMsg.meta;
+      assert(
+        cfMeta.proactiveContext?.shareKind === 'research_conflict' &&
+          cfMeta.proactiveContext?.topicKey === 'research_share' &&
+          cfMeta.proactiveContext?.whyNow === '关于你之前的研究问题出现了不一致的证据',
+        `M14：conflicted 主动消息上下文异常：${JSON.stringify(cfMeta)}`,
+      );
+      // 冲突/分歧不改变关系状态
+      const cfRel = (await db.query(`SELECT status FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, [t, aCf.id, u])).rows[0];
+      assert(cfRel?.status === 'active', `M14：研究证据冲突后关系状态被改变：${JSON.stringify(cfRel)}`);
+
+      // 4) insufficient 不发研究完成事件、不建候选、不发消息
+      const qIns = await seedResearch(aIns.id, 'insufficient', 'insufficient');
+      const qInsRow = await waitQuestionRow(qIns, 'M14 insufficient 研究完成');
+      assert(qInsRow.state === 'insufficient', `M14：insufficient 问题状态异常：${JSON.stringify(qInsRow)}`);
+      await new Promise((r) => setTimeout(r, 2500));
+      const insEvCount = Number((await db.query(
+        `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='research.question_completed'`,
+        [t, qIns],
+      )).rows[0].n);
+      const insCandCount = Number((await db.query(
+        `SELECT count(*)::int AS n FROM behavior_candidates WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND dedupe_key LIKE $4`,
+        [t, aIns.id, u, `research-share:${qIns}:%`],
+      )).rows[0].n);
+      assert(insEvCount === 0 && insCandCount === 0, `M14：insufficient 不应发事件/建候选：${JSON.stringify({ insEvCount, insCandCount })}`);
+
+      // 5) awaiting_user 活跃 contact 候选时 CONTACT_BUSY：不合并、不重置、写抑制审计
+      const busyCandId = randomUUID();
+      await db.query(
+        `INSERT INTO behavior_candidates(id, tenant_id, agent_id, user_id, visibility_scope, purpose, trigger_kind, trigger_type,
+           dedupe_key, state, reason_code, expires_at, next_review_at, version, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,'private','contact','manual','m14_busy_existing','m14-busy-existing','awaiting_user','PROPOSAL_CREATED',$5,$5,1,now(),now())`,
+        [busyCandId, t, aBusy.id, u, new Date(Date.now() + 3600_000)],
+      );
+      const qBusy = await seedResearch(aBusy.id, 'busy', 'answered');
+      const qBusyRow = await waitQuestionRow(qBusy, 'M14 busy 研究完成');
+      assert(qBusyRow.state === 'answered', `M14：busy 研究未 answered：${JSON.stringify(qBusyRow)}`);
+      await poll(
+        async () => (await db.query(
+          `SELECT count(*)::int AS n FROM audit_records WHERE tenant_id=$1 AND action='proactive.share_suppressed'
+             AND reason_code='CONTACT_BUSY' AND metadata_redacted->>'questionId'=$2`,
+          [t, qBusy],
+        )).rows[0].n,
+        (n) => Number(n) >= 1,
+        'M14 CONTACT_BUSY 抑制审计',
+        45_000,
+      );
+      const busyCandAfter = (await db.query(`SELECT state, version, reason_code, updated_at FROM behavior_candidates WHERE id=$1`, [busyCandId])).rows[0];
+      assert(busyCandAfter?.state === 'awaiting_user' && Number(busyCandAfter?.version) === 1, `M14：CONTACT_BUSY 误改已有候选：${JSON.stringify(busyCandAfter)}`);
+      const busyNewCand = Number((await db.query(
+        `SELECT count(*)::int AS n FROM behavior_candidates WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND dedupe_key LIKE $4`,
+        [t, aBusy.id, u, `research-share:${qBusy}:%`],
+      )).rows[0].n);
+      assert(busyNewCand === 0, 'M14：CONTACT_BUSY 时仍创建了研究分享候选');
+      const busyMsg = (await db.query(
+        `SELECT count(*)::int AS n FROM messages m JOIN conversations c ON c.id=m.conversation_id
+         WHERE m.tenant_id=$1 AND c.user_id=$2 AND c.agent_id=$4 AND m.meta->'proactiveContext'->'source'->>'id'=$3`,
+        [t, u, qBusy, aBusy.id],
+      )).rows[0].n;
+      assert(Number(busyMsg) === 0, 'M14：CONTACT_BUSY 时仍写入主动消息');
+
+      // 6) 控制 API：CSRF/owner/source/topic 校验、隔离、reduce 取消 pending job（含旧格式派生）、candidate 关闭
+      const pConv = await chatMod.ensureCanonicalConversation(t, aPause.id, u);
+      const mkAssistantMsg = async (convId, agentId, userId, content, meta) => {
+        const id = randomUUID();
+        await db.query(
+          `INSERT INTO messages(id, tenant_id, conversation_id, role, content, meta, created_at) VALUES ($1,$2,$3,'assistant',$4,$5::jsonb,$6)`,
+          [id, t, convId, content, JSON.stringify(meta), new Date()],
+        );
+        return id;
+      };
+      const srcReduce = await mkAssistantMsg(pConv.id, aPause.id, u, 'M14_SECRET_SOURCE_CONTENT', {
+        proactive: true,
+        proactiveContext: {
+          version: 1,
+          whyNow: '你之前提出的研究问题刚刚有了结果',
+          source: { type: 'research_question', id: null, label: '研究结果分享' },
+          topicKey: 'research_share',
+          topicLabel: '研究结果分享',
+          shareKind: 'research_answer',
+        },
+      });
+      const nonProactiveMsg = await mkAssistantMsg(pConv.id, aPause.id, u, '普通助手消息', {});
+      const cGoal = await mkAssistantMsg(pConv.id, aPause.id, u, '目标消息无主动标记', { proactive: true, goalId: randomUUID(), reason: 'goal_follow_up' });
+
+      // 校验错误
+      const noCsrf = await fetch(`${BASE}/api/contact-controls`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: headers().Cookie, 'X-Agent-Id': aPause.id },
+        body: JSON.stringify({ kind: 'pause_all', clientRequestId: 'm14-no-csrf' }),
+      });
+      assert(noCsrf.status === 403, `M14：缺少 CSRF 应 403，实际 ${noCsrf.status}`);
+      const member = await otherUser('member', 'member');
+      const memberCall = await member.call('POST', '/contact-controls', { kind: 'pause_all', clientRequestId: 'm14-member' }, { 'X-Agent-Id': aPause.id });
+      assert(memberCall.status === 403, `M14：member 应被 owner-only 拒绝：${memberCall.status} ${JSON.stringify(memberCall.data)}`);
+      const badPauseTopic = await apiCall('POST', '/contact-controls', { kind: 'pause_all', topicKey: 'goal_follow_up', clientRequestId: 'm14-bad-pause' }, aPause.AH);
+      assert(badPauseTopic.status === 400, `M14：pause_all 带 topicKey 应 400：${badPauseTopic.status} ${JSON.stringify(badPauseTopic.data)}`);
+      const badReduceNoSrc = await apiCall('POST', '/contact-controls', { kind: 'reduce_topic', topicKey: 'research_share', clientRequestId: 'm14-bad-reduce' }, aPause.AH);
+      assert(badReduceNoSrc.status === 400, `M14：reduce 缺 sourceMessageId 应 400：${badReduceNoSrc.status} ${JSON.stringify(badReduceNoSrc.data)}`);
+      const mismatch = await apiCall('POST', '/contact-controls', { kind: 'reduce_topic', topicKey: 'goal_follow_up', sourceMessageId: srcReduce, clientRequestId: 'm14-mismatch' }, aPause.AH);
+      assert(mismatch.status === 422 && mismatch.data?.error?.code === 'CONTACT_CONTROL_TOPIC_MISMATCH', `M14：topic 不匹配应 422：${mismatch.status} ${JSON.stringify(mismatch.data)}`);
+      const badSource = await apiCall('POST', '/contact-controls', { kind: 'reduce_topic', topicKey: 'research_share', sourceMessageId: nonProactiveMsg, clientRequestId: 'm14-bad-source' }, aPause.AH);
+      assert(badSource.status === 422 && badSource.data?.error?.code === 'CONTACT_CONTROL_SOURCE_INVALID', `M14：非主动源消息应 422：${badSource.status} ${JSON.stringify(badSource.data)}`);
+      const missingSource = await apiCall('POST', '/contact-controls', { kind: 'reduce_topic', topicKey: 'research_share', sourceMessageId: randomUUID(), clientRequestId: 'm14-missing-source' }, aPause.AH);
+      assert(missingSource.status === 404, `M14：不存在源消息应 404：${missingSource.status} ${JSON.stringify(missingSource.data)}`);
+
+      // 构造 pending proactive jobs 与候选（旧格式/现代格式/跨用户隔离）
+      const mkPendingCandidate = async (id, topicKey, state = 'pending') => {
+        await db.query(
+          `INSERT INTO behavior_candidates(id, tenant_id, agent_id, user_id, visibility_scope, purpose, trigger_kind, trigger_type,
+             contact_topic_key, dedupe_key, state, expires_at, version, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,'private','contact','manual','m14_control_cancel',$5,$6,$7,$8,1,now(),now())`,
+          [id, t, aPause.id, u, topicKey, `m14-cancel-${id}`, state, new Date(Date.now() + 3600_000)],
+        );
+      };
+      const mkDecision = async (id, candidateId, key) => {
+        await db.query(
+          `INSERT INTO behavior_decisions(id, tenant_id, candidate_id, decision_key, candidate_version, outcome, reason_code, policy_version, decided_at)
+           VALUES ($1,$2,$3,$4,1,'contact','CONTACT_SENT','m14-test',now())`,
+          [id, t, candidateId, key],
+        );
+      };
+      const mkPendingJob = async (payload) => {
+        const id = randomUUID();
+        await db.query(
+          `INSERT INTO jobs(id, tenant_id, job_type, aggregate_id, partition_key, idempotency_key, payload, priority, max_attempts, available_at, expires_at)
+           VALUES ($1,$2,'proactive.message',$3,'m14-pending',$4,$5::jsonb,100,3,now() + interval '1 day', now() + interval '2 days')`,
+          [id, t, u, `m14-pending-${id}`, JSON.stringify(payload)],
+        );
+        return id;
+      };
+      const cGoalPending = randomUUID(); const cSharePending = randomUUID(); const cOtherTopicPending = randomUUID();
+      await mkPendingCandidate(cGoalPending, 'goal_follow_up', 'pending');
+      await mkPendingCandidate(cSharePending, 'research_share', 'pending');
+      await mkPendingCandidate(cOtherTopicPending, 'relationship_checkin', 'pending');
+      const dGoal = randomUUID(); const dShare = randomUUID();
+      await mkDecision(dGoal, cGoalPending, `m14-d-goal-${dGoal}`);
+      await mkDecision(dShare, cSharePending, `m14-d-share-${dShare}`);
+      const jobOldShare = await mkPendingJob({ agentId: aPause.id, userId: u, behaviorDecisionId: dGoal }); // 旧格式，派生 goal_follow_up
+      const jobModernShare = await mkPendingJob({ agentId: aPause.id, userId: u, behaviorDecisionId: dShare, topicKey: 'research_share' });
+      const jobPayloadTopic = await mkPendingJob({ agentId: aPause.id, userId: u, topicKey: 'research_share' });
+      const jobOtherAgent = await mkPendingJob({ agentId: aAns.id, userId: u, topicKey: 'research_share' });
+      const jobGoalKeep = await mkPendingJob({ agentId: aPause.id, userId: u, topicKey: 'goal_follow_up' });
+      const jobLegacyNoIds = await mkPendingJob({ behaviorDecisionId: dShare }); // 旧格式缺 agent/user，经 decision→candidate 派生 research_share
+
+      // 跨用户隔离：第二 owner 不能读取/恢复本用户控制，且其 control 不出现在本用户列表
+      const user2 = await otherUser('iso', 'owner');
+      const otherControlId = randomUUID();
+      await db.query(
+        `INSERT INTO contact_controls(id, tenant_id, agent_id, user_id, kind, topic_key, idempotency_key, state)
+         VALUES ($1,$2,$3,$4,'pause_all',NULL,'m14-other-user-control','active')`,
+        [otherControlId, t, aPause.id, user2.uid],
+      );
+      const isoGet = await user2.call('GET', '/contact-controls?state=active&limit=50', undefined, { 'X-Agent-Id': aPause.id });
+      assert(
+        isoGet.ok && isoGet.data.items.length === 1 && isoGet.data.items[0].id === otherControlId,
+        `M14：跨用户联系控制列表隔离异常：${JSON.stringify(isoGet.data)}`,
+      );
+      const isoAll = await user2.call('GET', '/contact-controls?state=all&limit=50', undefined, { 'X-Agent-Id': aPause.id });
+      assert(
+        isoAll.ok && isoAll.data.items.length === 1 && isoAll.data.items[0].id === otherControlId,
+        `M14：跨用户联系控制历史列表泄漏：${JSON.stringify(isoAll.data)}`,
+      );
+      const isoResume = await user2.call('POST', `/contact-controls/${otherControlId}/resume`, { clientRequestId: 'm14-iso-resume' }, { 'X-Agent-Id': aPause.id });
+      // otherControlId 属于 user2，故该调用应成功；真正跨用户恢复应 404（用稍后创建的 u control 验证）
+      assert(isoResume.ok, `M14：本人恢复自己的控制失败：${isoResume.status} ${JSON.stringify(isoResume.data)}`);
+
+      const reduceRes = await apiCall('POST', '/contact-controls', {
+        kind: 'reduce_topic', topicKey: 'research_share', sourceMessageId: srcReduce, clientRequestId: 'm14-reduce-1',
+      }, aPause.AH);
+      assert(reduceRes.status === 201 && reduceRes.data?.control?.id && reduceRes.data?.created === true, `M14：创建 reduce 控制失败：${reduceRes.status} ${JSON.stringify(reduceRes.data)}`);
+      const reduceId = reduceRes.data.control.id;
+      assert(
+        Number(reduceRes.data.cancelledJobCount) === 3 && Number(reduceRes.data.closedCandidateCount) === 1,
+        `M14：reduce 取消/关闭计数异常：${JSON.stringify(reduceRes.data)}`,
+      );
+      const jobStatuses = async (ids) => Object.fromEntries(
+        (await db.query(`SELECT id, status FROM jobs WHERE id = ANY($1::uuid[])`, [ids])).rows.map((r) => [r.id, r.status]),
+      );
+      const js1 = await jobStatuses([jobOldShare, jobModernShare, jobPayloadTopic, jobOtherAgent, jobGoalKeep, jobLegacyNoIds]);
+      assert(
+        js1[jobModernShare] === 'cancelled' && js1[jobPayloadTopic] === 'cancelled' && js1[jobLegacyNoIds] === 'cancelled' &&
+          js1[jobOldShare] === 'pending' && js1[jobGoalKeep] === 'pending' && js1[jobOtherAgent] === 'pending',
+        `M14：reduce 取消 job 范围错误：${JSON.stringify(js1)}`,
+      );
+      const candStates = Object.fromEntries(
+        (await db.query(`SELECT id, state, reason_code FROM behavior_candidates WHERE id = ANY($1::uuid[])`, [[cGoalPending, cSharePending, cOtherTopicPending]])).rows.map((r) => [r.id, r]),
+      );
+      assert(
+        candStates[cSharePending]?.state === 'closed' && candStates[cSharePending]?.reason_code === 'TOPIC_REDUCED' &&
+          candStates[cGoalPending]?.state === 'pending' && candStates[cOtherTopicPending]?.state === 'pending',
+        `M14：reduce 关闭候选范围错误：${JSON.stringify(candStates)}`,
+      );
+      const closedAudit = Number((await db.query(
+        `SELECT count(*)::int AS n FROM audit_records WHERE tenant_id=$1 AND action='behavior.candidate_closed' AND target_id=$2`,
+        [t, cSharePending],
+      )).rows[0].n);
+      assert(closedAudit >= 1, 'M14：关闭候选缺少 behavior.candidate_closed 审计');
+      const reduceDup = await apiCall('POST', '/contact-controls', {
+        kind: 'reduce_topic', topicKey: 'research_share', sourceMessageId: srcReduce, clientRequestId: 'm14-reduce-1',
+      }, aPause.AH);
+      assert(reduceDup.ok && reduceDup.data?.control?.id === reduceId && reduceDup.data?.created === false, `M14：联系控制 clientRequestId 幂等失败：${reduceDup.status} ${JSON.stringify(reduceDup.data)}`);
+      const listActive = await apiCall('GET', '/contact-controls?state=active&limit=50', undefined, aPause.AH);
+      assert(listActive.ok && listActive.data.items.some((c) => c.id === reduceId && c.kind === 'reduce_topic' && c.topicKey === 'research_share'), `M14：列表未包含 active reduce 控制：${JSON.stringify(listActive.data)}`);
+      const listPage = await apiCall('GET', '/contact-controls?state=all&limit=1', undefined, aPause.AH);
+      assert(listPage.ok && listPage.data.items.length === 1, `M14：联系控制分页 limit 异常：${JSON.stringify(listPage.data)}`);
+      const crossResume = await user2.call('POST', `/contact-controls/${reduceId}/resume`, { clientRequestId: 'm14-cross-resume' }, { 'X-Agent-Id': aPause.id });
+      assert(crossResume.status === 404 && crossResume.data?.error?.code === 'CONTACT_CONTROL_NOT_FOUND', `M14：跨用户恢复应 404：${crossResume.status} ${JSON.stringify(crossResume.data)}`);
+      const resume1 = await apiCall('POST', `/contact-controls/${reduceId}/resume`, { clientRequestId: 'm14-resume-1' }, aPause.AH);
+      assert(resume1.ok && resume1.data?.control?.state === 'resumed' && resume1.data?.changed === true, `M14：恢复 reduce 控制失败：${resume1.status} ${JSON.stringify(resume1.data)}`);
+      const resume2 = await apiCall('POST', `/contact-controls/${reduceId}/resume`, { clientRequestId: 'm14-resume-2' }, aPause.AH);
+      assert(resume2.ok && resume2.data?.changed === false && resume2.data?.control?.state === 'resumed', 'M14：重复恢复应幂等 changed=false');
+      const resumedEv = Number((await db.query(
+        `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND aggregate_id=$2 AND event_type='contact_control.resumed'`,
+        [t, reduceId],
+      )).rows[0].n);
+      assert(resumedEv === 1, `M14：contact_control.resumed 事件应唯一，实际 ${resumedEv}`);
+
+      // 7) 第 3 层门禁：并发控制（最终事务拿到 contact lock 后复检）→ 跳过 CONTACT_PAUSED、释放预留、无消息
+      const fcGoalId = randomUUID();
+      await db.query(
+        `INSERT INTO goals(id, tenant_id, agent_id, user_id, origin, motivation, state, title)
+         VALUES ($1,$2,$3,$4,'user_request','user_request','active','M14 final guard 目标')`,
+        [fcGoalId, t, aPause.id, u],
+      );
+      const fc = await makeContactCandidateAndDecision(aPause.id, { topicKey: 'goal_follow_up', triggerType: 'm14_final_guard' });
+      const locker = new pg.Client({ connectionString: process.env.DATABASE_URL });
+      await locker.connect();
+      const finalCtlId = randomUUID();
+      try {
+        await locker.query('BEGIN');
+        await locker.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`contact-control:${t}:${aPause.id}:${u}`]);
+        await locker.query(
+          `INSERT INTO contact_controls(id, tenant_id, agent_id, user_id, kind, topic_key, idempotency_key, state)
+           VALUES ($1,$2,$3,$4,'pause_all',NULL,'m14-final-concurrency','active')`,
+          [finalCtlId, t, aPause.id, u],
+        );
+        // 此时控制未提交：预检看不到；模型调用完成后最终事务会在 contact lock 上等待。
+        const finalPromise = proactiveMod.runProactiveMessage(t, {
+          agentId: aPause.id, userId: u, jobId: randomUUID(), behaviorDecisionId: fc.decisionId, goalId: fcGoalId,
+        });
+        await new Promise((r) => setTimeout(r, 500));
+        await locker.query('COMMIT');
+        const finalOut = await finalPromise;
+        assert(finalOut.status === 'skipped' && finalOut.reasonCode === 'CONTACT_PAUSED', `M14：最终事务并发控制未跳过 CONTACT_PAUSED：${JSON.stringify(finalOut)}`);
+      } finally {
+        await locker.query('ROLLBACK').catch(() => undefined);
+        await locker.end().catch(() => undefined);
+      }
+      const fcExec = (await db.query(`SELECT state, reason_code, message_id FROM behavior_executions WHERE tenant_id=$1 AND decision_id=$2`, [t, fc.decisionId])).rows[0];
+      const fcCand = (await db.query(`SELECT state, reason_code FROM behavior_candidates WHERE id=$1`, [fc.candidateId])).rows[0];
+      const fcRes = (await db.query(`SELECT state FROM behavior_reservations WHERE tenant_id=$1 AND decision_id=$2`, [t, fc.decisionId])).rows[0];
+      assert(
+        fcExec?.state === 'skipped' && fcExec?.reason_code === 'CONTACT_PAUSED' && fcExec?.message_id === null &&
+          fcCand?.state === 'closed' && fcRes?.state === 'released',
+        `M14：最终门禁跳过终态/预留异常：${JSON.stringify({ exec: fcExec, cand: fcCand, res: fcRes })}`,
+      );
+      const fcSkipAudit = (await db.query(
+        `SELECT metadata_redacted FROM audit_records WHERE tenant_id=$1 AND action='proactive.message.skipped' AND reason_code='CONTACT_PAUSED' AND target_id=$2 AND created_at > now() - interval '2 minutes' ORDER BY created_at DESC LIMIT 1`,
+        [t, u],
+      )).rows[0];
+      assert(fcSkipAudit?.metadata_redacted?.phase === 'final', `M14：最终门禁跳过审计 phase!=final：${JSON.stringify(fcSkipAudit)}`);
+      // 释放直接写入的 pause_all 控制，避免占用 active 唯一索引，后续走 API 创建 pause_all。
+      const resumeFinal = await apiCall('POST', `/contact-controls/${finalCtlId}/resume`, { clientRequestId: 'm14-resume-final' }, aPause.AH);
+      assert(resumeFinal.ok && resumeFinal.data?.control?.state === 'resumed' && resumeFinal.data?.changed === true, `M14：恢复并发控制失败：${resumeFinal.status} ${JSON.stringify(resumeFinal.data)}`);
+
+      // 8) pause_all：取消全部匹配 pair 的 pending job、关闭 pending/deferred contact 候选；跨 agent 不误取消
+      const pauseRes = await apiCall('POST', '/contact-controls', {
+        kind: 'pause_all', sourceMessageId: srcReduce, clientRequestId: 'm14-pause-1',
+      }, aPause.AH);
+      assert(pauseRes.status === 201 && pauseRes.data?.control?.kind === 'pause_all' && Number(pauseRes.data?.cancelledJobCount) === 2 && Number(pauseRes.data?.closedCandidateCount) === 2, `M14：pause_all 汇总异常：${pauseRes.status} ${JSON.stringify(pauseRes.data)}`);
+      const pauseId = pauseRes.data.control.id;
+      const pageAfterPause = await apiCall('GET', '/contact-controls?state=all&limit=1', undefined, aPause.AH);
+      assert(
+        pageAfterPause.ok && pageAfterPause.data.items.length === 1 && typeof pageAfterPause.data.nextCursor === 'string',
+        `M14：联系控制分页游标异常：${JSON.stringify(pageAfterPause.data)}`,
+      );
+      const js2 = await jobStatuses([jobOldShare, jobGoalKeep, jobOtherAgent]);
+      assert(js2[jobOldShare] === 'cancelled' && js2[jobGoalKeep] === 'cancelled' && js2[jobOtherAgent] === 'pending', `M14：pause_all 取消范围错误：${JSON.stringify(js2)}`);
+      const cs2 = (await db.query(`SELECT id, state FROM behavior_candidates WHERE id = ANY($1::uuid[])`, [[cGoalPending, cOtherTopicPending]])).rows;
+      assert(cs2.every((r) => r.state === 'closed'), `M14：pause_all 未关闭全部 contact 候选：${JSON.stringify(cs2)}`);
+      // 清理手造未使用 job，避免后续干扰
+      await db.query(`UPDATE jobs SET status='cancelled', updated_at=now() WHERE id=$1 AND status='pending'`, [jobOtherAgent]);
+
+      // 9) 时间线：contact_control 创建/恢复、proactive requested/created/skipped，且不泄漏正文
+      const tl = await apiCall('GET', '/growth/timeline?types=contact_control,proactive&limit=100', undefined, aPause.AH);
+      assert(tl.ok && Array.isArray(tl.data.items), `M14：时间线请求失败：${tl.status} ${JSON.stringify(tl.data)}`);
+      const tlItems = tl.data.items;
+      assert(
+        tlItems.some((it) => it.kind === 'contact_control' && it.resultCode === 'created') &&
+          tlItems.some((it) => it.kind === 'contact_control' && it.resultCode === 'resumed') &&
+          tlItems.some((it) => it.kind === 'proactive' && it.resultCode === 'skipped' && it.phase === 'skipped'),
+        `M14：时间线条目缺失：${JSON.stringify(tlItems.map((i) => [i.kind, i.resultCode, i.phase]))}`,
+      );
+      const tlText = JSON.stringify(tlItems);
+      assert(!tlText.includes('M14_SECRET_SOURCE_CONTENT'), 'M14：时间线泄漏联系控制源消息正文');
+      const ansTl = await apiCall('GET', '/growth/timeline?types=proactive&limit=100', undefined, aAns.AH);
+      assert(
+        ansTl.ok &&
+          ansTl.data.items.some((it) => it.resultCode === 'requested' && it.phase === 'attempted') &&
+          ansTl.data.items.some((it) => it.resultCode === 'created' && it.phase === 'completed' && String(it.summary ?? '').includes('研究结果分享')),
+        `M14：answered 主动消息时间线 requested/created 区分异常：${JSON.stringify(ansTl.data?.items?.slice?.(0, 5))}`,
+      );
+
+      // 10) 关系清理/guard：Agent 不得因 no_reply 暂停关系；用户暂停清理 job/候选且不建 control；恢复不补发
+      const relBefore = (await db.query(`SELECT id, status, version FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, [t, aRel.id, u])).rows[0];
+      let guardDenied = false;
+      try {
+        await goalRelMod.transitionRelationshipInTx(db, {
+          tenantId: t, agentId: aRel.id, userId: u, toState: 'paused_by_user', expectedVersion: Number(relBefore.version),
+          actorType: 'agent_runtime', reason: 'no_reply',
+        });
+      } catch { guardDenied = true; }
+      assert(guardDenied, 'M14：Agent 因 no_reply 暂停关系未被 guard 拒绝');
+      const relAfterDenied = (await db.query(`SELECT status, version FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, [t, aRel.id, u])).rows[0];
+      assert(relAfterDenied?.status === 'active' && Number(relAfterDenied?.version) === Number(relBefore.version), 'M14：guard 拒绝后关系仍被修改');
+      const relCandId = randomUUID(); const relDecisionId = randomUUID();
+      await db.query(
+        `INSERT INTO behavior_candidates(id, tenant_id, agent_id, user_id, visibility_scope, purpose, trigger_kind, trigger_type,
+           contact_topic_key, dedupe_key, state, expires_at, version, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,'private','contact','manual','m14_rel_cleanup','goal_follow_up',$5,'pending',$6,1,now(),now())`,
+        [relCandId, t, aRel.id, u, `m14-rel-${relCandId}`, new Date(Date.now() + 3600_000)],
+      );
+      await mkDecision(relDecisionId, relCandId, `m14-rel-dec-${relDecisionId}`);
+      const relJobId = await mkPendingJob({ agentId: aRel.id, userId: u, behaviorDecisionId: relDecisionId });
+      const relBeforePause = (await db.query(`SELECT version FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, [t, aRel.id, u])).rows[0];
+      const relPause = await apiCall('POST', '/relationship/transitions', { toState: 'paused_by_user', expectedVersion: Number(relBeforePause.version) }, aRel.AH);
+      assert(relPause.ok, `M14：用户暂停关系失败：${relPause.status} ${JSON.stringify(relPause.data)}`);
+      const relJobAfter = (await db.query(`SELECT status FROM jobs WHERE id=$1`, [relJobId])).rows[0];
+      const relCandAfter = (await db.query(`SELECT state, reason_code FROM behavior_candidates WHERE id=$1`, [relCandId])).rows[0];
+      const relControls = Number((await db.query(`SELECT count(*)::int AS n FROM contact_controls WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, [t, aRel.id, u])).rows[0].n);
+      assert(relJobAfter?.status === 'cancelled' && relCandAfter?.state === 'closed' && relCandAfter?.reason_code === 'RELATIONSHIP_PAUSED' && relControls === 0, `M14：关系暂停清理异常：${JSON.stringify({ job: relJobAfter, cand: relCandAfter, relControls })}`);
+      const relResume = await apiCall('POST', '/relationship/transitions', { toState: 'active', expectedVersion: Number(relBeforePause.version) + 1 }, aRel.AH);
+      assert(relResume.ok, `M14：恢复关系失败：${relResume.status} ${JSON.stringify(relResume.data)}`);
+      const relJobResumed = (await db.query(`SELECT status FROM jobs WHERE id=$1`, [relJobId])).rows[0];
+      const relNewJobs = Number((await db.query(`SELECT count(*)::int AS n FROM jobs WHERE tenant_id=$1 AND job_type='proactive.message' AND status='pending' AND payload->>'agentId'=$2`, [t, aRel.id])).rows[0].n);
+      assert(relJobResumed?.status === 'cancelled' && relNewJobs === 0, 'M14：恢复关系后补发/复活了主动消息 job');
+
+      // 7 天未回复（隔离租户）关系不变
+      const t7 = randomUUID(); const a7 = randomUUID(); const u7 = randomUUID();
+      await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M14 七天未回复')`, [t7]);
+      await db.query(`INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!m14_7d','owner')`, [u7, t7, `m14_7d_${u7.slice(0, 8)}`]);
+      await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M14 七天伙伴')`, [a7, t7]);
+      await db.query(`INSERT INTO relationship_states(id, tenant_id, agent_id, user_id, status) VALUES ($1,$2,$3,$4,'active')`, [randomUUID(), t7, a7, u7]);
+      await db.query(
+        `INSERT INTO app_settings(tenant_id, key, value, updated_at) VALUES ($1,'proactive',$2::jsonb,now())`,
+        [t7, JSON.stringify({ enabled: true, quietHours: { start: '01:00', end: '02:00', timezone: 'UTC' }, dailyLimit: 5, minIntervalMinutes: 0 })],
+      );
+      await schedulerMod.scanSchedulesForTenant(db, t7, new Date(Date.now() + 7 * 24 * 3600_000));
+      const rel7 = (await db.query(`SELECT status FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, [t7, a7, u7])).rows[0];
+      assert(rel7?.status === 'active', `M14：7 天未回复后关系被自动改变：${JSON.stringify(rel7)}`);
+
+      // 反馈不修改关系状态（M13 语义保持不变）
+      const feedbackOnProactive = await apiCall('POST', `/messages/${ansMsg.id}/feedback`, { signal: 'negative', clientRequestId: 'm14-feedback-no-rel' }, aAns.AH);
+      assert(feedbackOnProactive.ok, `M14：对主动消息提交反馈失败：${feedbackOnProactive.status} ${JSON.stringify(feedbackOnProactive.data)}`);
+      const ansRelAfterFeedback = (await db.query(`SELECT status FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, [t, aAns.id, u])).rows[0];
+      assert(ansRelAfterFeedback?.status === 'active', `M14：普通反馈改变了关系状态：${JSON.stringify(ansRelAfterFeedback)}`);
+
+      // 11) 隐私：导出 contact_controls 只含本人数据；源消息删除保留控制并 SET NULL；账户/伙伴删除清理计数与零残留
+      const expReq = await apiCall('POST', '/privacy/exports', { types: ['contact_controls'] });
+      assert(expReq.status === 202 && expReq.data?.id, `M14：创建 contact_controls 导出失败：${expReq.status} ${JSON.stringify(expReq.data)}`);
+      await poll(
+        () => apiCall('GET', '/privacy/exports'),
+        (r) => r.ok && r.data.items.some((x) => x.id === expReq.data.id && x.status === 'succeeded'),
+        'M14 contact_controls 导出完成',
+        30_000,
+      );
+      const expDl = await fetch(`${BASE}/api/privacy/exports/${expReq.data.id}/download`, { headers: headers() });
+      assert(expDl.ok, `M14：下载导出失败 ${expDl.status}`);
+      const expJson = await expDl.json();
+      assert(Array.isArray(expJson.contactControls), `M14：导出缺少 contactControls 分区：${JSON.stringify(Object.keys(expJson))}`);
+      assert(
+        expJson.contactControls.some((c) => c.id === pauseId) && !expJson.contactControls.some((c) => c.id === otherControlId),
+        `M14：导出 contactControls 范围异常：${JSON.stringify(expJson.contactControls)}`,
+      );
+      assert(!JSON.stringify(expJson).includes('M14_SECRET_SOURCE_CONTENT'), 'M14：导出泄漏源消息正文');
+
+      // 源消息删除后控制保留且 source_message_id SET NULL
+      const tmpConv = await chatMod.ensureCanonicalConversation(t, aPriv.id, u);
+      const tmpSrc = await mkAssistantMsg(tmpConv.id, aPriv.id, u, '临时源消息', {
+        proactive: true,
+        proactiveContext: { version: 1, whyNow: '来源时间', source: { type: 'behavior', id: null, label: '主动关心' }, topicKey: 'proactive_contact', topicLabel: '主动关心' },
+      });
+      const tmpCtl = await apiCall('POST', '/contact-controls', { kind: 'reduce_topic', topicKey: 'proactive_contact', sourceMessageId: tmpSrc, clientRequestId: 'm14-src-delete' }, aPriv.AH);
+      assert(tmpCtl.status === 201, `M14：创建临时控制失败：${tmpCtl.status} ${JSON.stringify(tmpCtl.data)}`);
+      await db.query(`DELETE FROM messages WHERE id=$1 AND tenant_id=$2`, [tmpSrc, t]);
+      const keptCtl = (await db.query(`SELECT state, source_message_id FROM contact_controls WHERE id=$1`, [tmpCtl.data.control.id])).rows[0];
+      assert(keptCtl?.state === 'active' && keptCtl?.source_message_id === null, `M14：源消息删除后控制未保留或未 SET NULL：${JSON.stringify(keptCtl)}`);
+
+      // 伙伴删除清理 contact_controls 并回执计数（真实 DELETE /agents/:id 路由）
+      const delAgent = await apiCall('DELETE', `/agents/${aPriv.id}`, { confirmName: aPriv.name });
+      assert(delAgent.status === 202 && delAgent.data?.id, `M14：删除伙伴请求失败：${delAgent.status} ${JSON.stringify(delAgent.data)}`);
+      await poll(
+        () => apiCall('GET', '/privacy/deletions'),
+        (r) => r.ok && r.data.items.some((x) => x.id === delAgent.data.id && x.status === 'completed'),
+        'M14 伙伴删除完成',
+        45_000,
+      );
+      const remPartner = Number((await db.query(`SELECT count(*)::int AS n FROM contact_controls WHERE tenant_id=$1 AND agent_id=$2`, [t, aPriv.id])).rows[0].n);
+      const partnerReceipt = (await db.query(`SELECT receipt FROM deletion_jobs WHERE id=$1 AND tenant_id=$2`, [delAgent.data.id, t])).rows[0]?.receipt;
+      assert(remPartner === 0 && Number(partnerReceipt?.counts?.contactControls ?? 0) >= 1, `M14：伙伴删除联系控制残留/计数异常：${JSON.stringify({ remPartner, counts: partnerReceipt?.counts })}`);
+
+      // 账户级删除清理 contact_controls 并回执计数
+      const uDel = randomUUID(); const aDel = randomUUID(); const delCtlId = randomUUID();
+      const phDel = (await db.query(`SELECT password_hash FROM users WHERE id=$1`, [u])).rows[0].password_hash;
+      await db.query(`INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,'owner')`, [uDel, t, `m14_del_${uDel.slice(0, 8)}`, phDel]);
+      await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M14 删除账户伙伴')`, [aDel, t]);
+      await db.query(
+        `INSERT INTO contact_controls(id, tenant_id, agent_id, user_id, kind, topic_key, idempotency_key, state)
+         VALUES ($1,$2,$3,$4,'pause_all',NULL,'m14-account-delete','active')`,
+        [delCtlId, t, aDel, uDel],
+      );
+      const delReq = await deletionMod.requestDeletion(t, uDel, { types: ['all'], all: true });
+      await deletionMod.propagateDeletion(delReq.id);
+      const remUser = Number((await db.query(`SELECT count(*)::int AS n FROM contact_controls WHERE tenant_id=$1 AND user_id=$2`, [t, uDel])).rows[0].n);
+      const userReceipt = (await db.query(`SELECT receipt FROM deletion_jobs WHERE id=$1 AND tenant_id=$2`, [delReq.id, t])).rows[0]?.receipt;
+      assert(remUser === 0 && Number(userReceipt?.counts?.contactControls ?? 0) >= 1, `M14：账户删除联系控制残留/计数异常：${JSON.stringify({ remUser, counts: userReceipt?.counts })}`);
     } finally {
       await poolMod.closePool().catch(() => undefined);
       await db.end().catch(() => undefined);

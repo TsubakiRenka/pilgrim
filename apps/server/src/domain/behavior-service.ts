@@ -15,6 +15,8 @@ import { findActiveConsent } from '../privacy/consent-service.js';
 import { getProactiveSettings } from '../settings/proactive-service.js';
 import { evaluatePolicy, getTool } from '../policy/engine.js';
 import { proposeActionInTx } from '../actions/gateway.js';
+import { getActiveContactControlBlock, lockContactControl } from './contact-control-service.js';
+import { deriveContactTopicDecision, deriveContactTopicKey, isContactTopicKey } from './contact-rules.js';
 import type { EventRow } from '../jobs/worker.js';
 import {
   BEHAVIOR_POLICY_VERSION,
@@ -75,6 +77,7 @@ export interface BehaviorCandidateRow {
   subject_type: string | null;
   subject_id: string | null;
   goal_id: string | null;
+  contact_topic_key: string | null;
   dedupe_key: string;
   event_depth: number;
   state: BehaviorCandidateState;
@@ -123,7 +126,7 @@ export interface BehaviorExecutionRow {
 
 const CANDIDATE_COLUMNS = `id, tenant_id, agent_id, user_id, visibility_scope, group_id, purpose,
   trigger_kind, trigger_type, trigger_event_id, trigger_ref, subject_type, subject_id, goal_id,
-  dedupe_key, event_depth, state, reason_code, next_review_at, expires_at, version, created_at, updated_at`;
+  contact_topic_key, dedupe_key, event_depth, state, reason_code, next_review_at, expires_at, version, created_at, updated_at`;
 
 const DECISION_COLUMNS = `id, tenant_id, candidate_id, decision_key, candidate_version, outcome,
   reason_code, policy_version, evidence_refs, constraint_snapshot, budget_bucket, budget_units,
@@ -164,6 +167,7 @@ export interface IntakeBehaviorCandidateInput {
   subjectType?: 'goal' | 'interest' | 'knowledge' | 'relationship' | 'observation' | 'none' | null;
   subjectId?: string | null;
   goalId?: string | null;
+  contactTopicKey?: string | null;
   dedupeKey: string;
   eventDepth?: number;
   expiresAt: Date;
@@ -173,11 +177,13 @@ export interface IntakeBehaviorCandidateInput {
 }
 
 export interface IntakeBehaviorCandidateResult {
-  candidate: BehaviorCandidateRow;
+  candidate: BehaviorCandidateRow | null;
   created: boolean;
   merged: boolean;
   reused: boolean;
   jobEnqueued: boolean;
+  suppressed?: boolean;
+  reasonCode?: string;
 }
 
 async function lockIntake(
@@ -199,6 +205,7 @@ async function lockIntake(
       userId: input.userId,
     });
     await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [contactKey]);
+    await lockContactControl(client, input.tenantId, input.agentId, input.userId);
   }
 }
 
@@ -222,14 +229,71 @@ export async function intakeBehaviorCandidateInTx(
   }
   await lockIntake(client, input);
 
-  const mergeTriggerRef = input.triggerRef && typeof input.triggerRef === 'object' ? input.triggerRef : {};
+  const triggerRefObj = input.triggerRef && typeof input.triggerRef === 'object' ? input.triggerRef : {};
+  const effectiveTopicKey =
+    input.purpose === 'contact'
+      ? isContactTopicKey(input.contactTopicKey)
+        ? input.contactTopicKey
+        : deriveContactTopicKey({
+            triggerKind: input.triggerKind,
+            triggerType: input.triggerType,
+            subjectType: input.subjectType,
+            goalId: input.goalId ?? (typeof triggerRefObj.goal_id === 'string' ? triggerRefObj.goal_id : null),
+            interestId: typeof triggerRefObj.interest_id === 'string' ? triggerRefObj.interest_id : null,
+            observationId: typeof triggerRefObj.observation_id === 'string' ? triggerRefObj.observation_id : null,
+            researchQuestionId:
+              typeof triggerRefObj.researchQuestionId === 'string' ? triggerRefObj.researchQuestionId : null,
+            shareKind: typeof triggerRefObj.shareKind === 'string' ? triggerRefObj.shareKind : null,
+          })
+      : null;
+
+  // M14 第 1 层门禁：contact 候选在 intake 即检查 active 联系控制；被抑制时不创建/合并候选、不入队 decide。
+  if (input.purpose === 'contact' && input.userId) {
+    const blocked = await getActiveContactControlBlock(
+      client,
+      input.tenantId,
+      input.agentId,
+      input.userId,
+      effectiveTopicKey,
+    );
+    if (blocked) {
+      await writeAudit(client as never, {
+        tenantId: input.tenantId,
+        actorType: 'system',
+        actorId: 'behavior.intake',
+        action: 'proactive.contact_suppressed',
+        targetType: 'user',
+        targetId: input.userId,
+        outcome: 'denied',
+        reasonCode: blocked,
+        metadata: {
+          purpose: 'contact',
+          triggerType: input.triggerType,
+          topicKey: effectiveTopicKey,
+          phase: 'intake',
+        },
+      });
+      return {
+        candidate: null,
+        created: false,
+        merged: false,
+        reused: false,
+        jobEnqueued: false,
+        suppressed: true,
+        reasonCode: blocked,
+      };
+    }
+  }
+
+  const mergeTriggerRef = triggerRefObj;
   const mergeExisting = async (row: BehaviorCandidateRow, merged: boolean): Promise<IntakeBehaviorCandidateResult> => {
     if (merged) {
       await client.query(
         `UPDATE behavior_candidates
-         SET trigger_ref = trigger_ref || $3::jsonb, updated_at=$4
+         SET trigger_ref = trigger_ref || $3::jsonb, updated_at=$4,
+             contact_topic_key = COALESCE(contact_topic_key, $5)
          WHERE id=$1 AND tenant_id=$2`,
-        [row.id, input.tenantId, JSON.stringify(mergeTriggerRef), now],
+        [row.id, input.tenantId, JSON.stringify(mergeTriggerRef), now, effectiveTopicKey],
       );
       await writeAudit(client as never, {
         tenantId: input.tenantId,
@@ -292,8 +356,8 @@ export async function intakeBehaviorCandidateInTx(
     `INSERT INTO behavior_candidates(
        id, tenant_id, agent_id, user_id, visibility_scope, group_id, purpose,
        trigger_kind, trigger_type, trigger_event_id, trigger_ref, subject_type, subject_id,
-       goal_id, dedupe_key, event_depth, state, next_review_at, expires_at, version, created_at, updated_at
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'pending',$17,$18,1,$19,$19)
+       goal_id, contact_topic_key, dedupe_key, event_depth, state, next_review_at, expires_at, version, created_at, updated_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,'pending',$18,$19,1,$20,$20)
      RETURNING ${CANDIDATE_COLUMNS}`,
     [
       id,
@@ -310,6 +374,7 @@ export async function intakeBehaviorCandidateInTx(
       input.subjectType ?? null,
       isUuid(input.subjectId ?? null) ? input.subjectId : null,
       isUuid(input.goalId ?? null) ? input.goalId : null,
+      effectiveTopicKey,
       input.dedupeKey,
       Math.max(0, Math.min(16, Math.trunc(input.eventDepth ?? 0))),
       input.nextReviewAt ?? null,
@@ -373,6 +438,21 @@ export async function intakeBehaviorCandidate(
   input: IntakeBehaviorCandidateInput,
 ): Promise<IntakeBehaviorCandidateResult> {
   return withTransaction((client) => intakeBehaviorCandidateInTx(client, input));
+}
+
+function candidateTopicKeyFromRow(c: BehaviorCandidateRow): string {
+  if (isContactTopicKey(c.contact_topic_key)) return c.contact_topic_key;
+  const ref = (c.trigger_ref && typeof c.trigger_ref === 'object' ? c.trigger_ref : {}) as Record<string, unknown>;
+  return deriveContactTopicDecision({
+    triggerKind: c.trigger_kind,
+    triggerType: c.trigger_type,
+    subjectType: c.subject_type,
+    goalId: c.goal_id,
+    interestId: typeof ref.interest_id === 'string' ? ref.interest_id : null,
+    observationId: typeof ref.observation_id === 'string' ? ref.observation_id : null,
+    researchQuestionId: typeof ref.researchQuestionId === 'string' ? ref.researchQuestionId : null,
+    shareKind: typeof ref.shareKind === 'string' ? ref.shareKind : null,
+  }).topicKey;
 }
 
 function fieldValue(triggerRef: Record<string, unknown>, key: string): string | null {
@@ -580,6 +660,8 @@ function constraintSnapshot(input: {
   minIntervalMinutes?: number;
   readDayCount?: number;
   readDailyLimit?: number;
+  contactTopicKey?: string | null;
+  contactControlBlocked?: 'CONTACT_PAUSED' | 'TOPIC_REDUCED' | null;
   policyDecision?: string;
   policyVersion?: string;
 }): Record<string, unknown> {
@@ -594,6 +676,8 @@ function constraintSnapshot(input: {
     min_interval_minutes: input.minIntervalMinutes ?? null,
     read_day_count: input.readDayCount ?? null,
     read_daily_limit: input.readDailyLimit ?? null,
+    contact_topic_key: input.contactTopicKey ?? null,
+    contact_control_blocked: input.contactControlBlocked ?? null,
     policy_decision: input.policyDecision ?? null,
     policy_version: input.policyVersion ?? BEHAVIOR_POLICY_VERSION,
   };
@@ -617,6 +701,14 @@ export async function decideBehaviorCandidate(
       : {};
 
   return withTransaction(async (client) => {
+    // M14：contact 候选先取与创建/最终发送一致的联系控制锁，再锁候选行（避免与暂停控制创建互锁）。
+    const preCand = await client.query<{ agent_id: string; user_id: string | null; purpose: string }>(
+      `SELECT agent_id, user_id, purpose FROM behavior_candidates WHERE id=$1 AND tenant_id=$2`,
+      [candidateId, tenantId],
+    );
+    if (preCand.rows[0]?.purpose === 'contact' && preCand.rows[0].user_id) {
+      await lockContactControl(client, tenantId, preCand.rows[0].agent_id, preCand.rows[0].user_id);
+    }
     const candRes = await client.query<BehaviorCandidateRow>(
       `SELECT ${CANDIDATE_COLUMNS} FROM behavior_candidates
        WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
@@ -947,9 +1039,19 @@ export async function decideBehaviorCandidate(
     let contactDayCount = 0;
     let contactLastAt: Date | null = null;
     let readDayCount = 0;
+    let contactTopicKey: string | null = null;
+    let contactControlBlocked: 'CONTACT_PAUSED' | 'TOPIC_REDUCED' | null = null;
 
     if (candidate.purpose === 'contact') {
       if (candidate.user_id) {
+        contactTopicKey = candidateTopicKeyFromRow(candidate);
+        contactControlBlocked = await getActiveContactControlBlock(
+          client,
+          tenantId,
+          candidate.agent_id,
+          candidate.user_id,
+          contactTopicKey,
+        );
         const consent = await findActiveConsent(tenantId, candidate.user_id, 'cloud.llm', { cloud: true }, client);
         consentOk = !!consent;
         const cnt = await client.query<{ n: number; last_at: Date | null }>(
@@ -1038,6 +1140,7 @@ export async function decideBehaviorCandidate(
 
     const autonomyEnabled = settings.enabled;
     const gate = evaluateBehaviorGates({
+      contactControlBlocked,
       now,
       purpose: candidate.purpose,
       visibilityScope: candidate.visibility_scope,
@@ -1077,9 +1180,16 @@ export async function decideBehaviorCandidate(
       minIntervalMinutes: candidate.purpose === 'contact' ? settings.minIntervalMinutes : undefined,
       readDayCount: candidate.purpose === 'read' ? readDayCount : undefined,
       readDailyLimit: candidate.purpose === 'read' ? readDailyLimit() : undefined,
+      contactTopicKey: candidate.purpose === 'contact' ? contactTopicKey : undefined,
+      contactControlBlocked: candidate.purpose === 'contact' ? contactControlBlocked : undefined,
       policyDecision,
       policyVersion,
     });
+
+    if (contactControlBlocked) {
+      // M14 第 2 层门禁：联系控制命中 -> closed/idle，不预留预算、不入队、不调用模型；释放既有 reserved 预留。
+      await releaseReservedBehaviorReservationsForCandidateInTx(client, tenantId, candidate.id, now);
+    }
 
     if (gate.outcome === 'contact' || gate.outcome === 'read') {
       const limit = gate.outcome === 'contact' ? settings.dailyLimit : readDailyLimit();
@@ -1104,6 +1214,7 @@ export async function decideBehaviorCandidate(
                   agentId: candidate.agent_id,
                   userId: candidate.user_id,
                   correlationId,
+                  topicKey: contactTopicKey,
                   ...(candidate.subject_type === 'observation' && candidate.subject_id
                     ? { observationId: candidate.subject_id }
                     : {}),

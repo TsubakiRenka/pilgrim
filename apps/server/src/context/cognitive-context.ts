@@ -954,8 +954,8 @@ export async function resolveProactiveTrigger(params: {
 }): Promise<ProactiveTriggerResolution> {
   const { tenantId, agentId, userId } = params;
   const validateEventRef = async (eventId: string): Promise<ProactiveTriggerResolution | null> => {
-    const res = await query<{ id: string }>(
-      `SELECT id FROM events WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4 LIMIT 1`,
+    const res = await query<{ event_id: string }>(
+      `SELECT event_id FROM events WHERE event_id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4 LIMIT 1`,
       [eventId, tenantId, agentId, userId],
     );
     if (!res.rows[0]) {

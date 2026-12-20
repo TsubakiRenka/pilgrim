@@ -54,6 +54,7 @@ import {
   runBehaviorDecideJob,
 } from '../domain/behavior-service.js';
 import { RESEARCH_RUN_JOB, runResearchJob } from '../knowledge/research-service.js';
+import { handleResearchQuestionCompletedInTx } from '../domain/proactive-share-service.js';
 import { isValidResearchJobPayload } from '../domain/research-rules.js';
 
 interface ExtractPayload {
@@ -877,5 +878,14 @@ registerEventConsumer(
   (type) => behaviorActionEventMatches(type),
   async (client, event: EventRow) => {
     await applyBehaviorActionEvent(client, event, { now: clockNow() });
+  },
+);
+
+// M14：研究完成事件消费者（只走 behavior intake/decide，不直接写消息/不入队 proactive.message）。
+registerEventConsumer(
+  'proactive-research-share',
+  (type) => type === 'research.question_completed',
+  async (client, event: EventRow) => {
+    await handleResearchQuestionCompletedInTx(client, event);
   },
 );

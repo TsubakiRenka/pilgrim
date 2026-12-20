@@ -22,8 +22,14 @@ import { preflightCapability, completeChat } from '../capabilities/gateway.js';
 import { AppError } from '../lib/errors.js';
 import { ensureCanonicalConversation } from './chat-service.js';
 import { buildProactiveMessages } from '../llm/prompts/proactive.js';
-import type { ProactiveSettings } from '@pilgrim/contracts';
+import type { ProactiveContextDTO, ProactiveSettings } from '@pilgrim/contracts';
 import { getConfig } from '../config.js';
+import { getActiveContactControlBlock, lockContactControl } from './contact-control-service.js';
+import {
+  deriveContactTopicDecision,
+  isContactTopicKey,
+} from './contact-rules.js';
+import { loadProactiveContextPlan, type ProactiveContextPlan } from './proactive-context.js';
 import {
   buildUnifiedProactiveContext,
   resolveProactiveTrigger,
@@ -64,6 +70,23 @@ export function proactiveDedupeSuffix(
   window: number,
 ): string {
   return `${tenantId}:${agentId}:${userId}:${dateKey}:${window}`;
+}
+
+function resolveCandidateTopicKey(candidate: BehaviorCandidateRow): string {
+  if (isContactTopicKey(candidate.contact_topic_key)) return candidate.contact_topic_key;
+  const ref = (candidate.trigger_ref && typeof candidate.trigger_ref === 'object'
+    ? candidate.trigger_ref
+    : {}) as Record<string, unknown>;
+  return deriveContactTopicDecision({
+    triggerKind: candidate.trigger_kind,
+    triggerType: candidate.trigger_type,
+    subjectType: candidate.subject_type,
+    goalId: candidate.goal_id,
+    interestId: typeof ref.interest_id === 'string' ? ref.interest_id : null,
+    observationId: typeof ref.observation_id === 'string' ? ref.observation_id : null,
+    researchQuestionId: typeof ref.researchQuestionId === 'string' ? ref.researchQuestionId : null,
+    shareKind: typeof ref.shareKind === 'string' ? ref.shareKind : null,
+  }).topicKey;
 }
 
 export function mapRelationshipSkip(status: string): string | null {
@@ -137,6 +160,7 @@ async function checkGates(
   agentId: string,
   userId: string,
   now: Date,
+  topicKey?: string | null,
 ): Promise<GateResult> {
   // 事务内调用时 db 是事务 client，保证与写入同一可见性快照。
   const settingsRow = await db.query(
@@ -145,6 +169,17 @@ async function checkGates(
   );
   const settings = normalizeProactiveSettings(settingsRow.rows[0]?.value);
   if (!settings.enabled) return { skip: 'DISABLED', settings };
+  // M14：联系控制优先级高于静默/日预算/最小间隔；暂停/减少不消耗频率计数。
+  if (topicKey !== undefined) {
+    const blocked = await getActiveContactControlBlock(
+      db as never,
+      tenantId,
+      agentId,
+      userId,
+      topicKey,
+    );
+    if (blocked) return { skip: blocked, settings };
+  }
   if (isQuietHours(now, settings.quietHours)) return { skip: 'QUIET_HOURS', settings };
   const rel = await db.query(
     `SELECT status FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 LIMIT 1`,
@@ -273,6 +308,8 @@ export async function runProactiveMessage(
   const behaviorDecisionId = input.behaviorDecisionId && isUuid(input.behaviorDecisionId) ? input.behaviorDecisionId : null;
   let bCandidate: BehaviorCandidateRow | null = null;
   let bExecution: BehaviorExecutionRow | null = null;
+  let contactTopicKey: string | null = null;
+  let contextPlan: ProactiveContextPlan | null = null;
   let bSettings: ProactiveSettings | null = null;
 
   const applyBehaviorOutcome = async (
@@ -367,6 +404,7 @@ export async function runProactiveMessage(
   }
   bCandidate = loaded.candidate;
   bExecution = loaded.execution;
+  contactTopicKey = resolveCandidateTopicKey(bCandidate);
   if (['succeeded', 'skipped', 'failed', 'unknown_external_outcome'].includes(bExecution.state)) {
     if (bExecution.state === 'succeeded' && bExecution.message_id) {
       return { status: 'duplicate', messageId: bExecution.message_id };
@@ -409,9 +447,19 @@ export async function runProactiveMessage(
   const userName = String(scope.rows[0].username ?? '');
 
   // 执行前复检（不满足则不调用模型，直接审计 skip + 释放预留）。
-  const pre = await checkGates(db, tenantId, agentId, userId, now);
+  const pre = await checkGates(db, tenantId, agentId, userId, now, contactTopicKey);
   bSettings = pre.settings;
   if (pre.skip) return skip(pre.skip);
+  // M14：研究分享候选在调用模型前先校验问题终端状态/版本/归属/private，已陈旧则直接跳过。
+  contextPlan = await loadProactiveContextPlan(db, {
+    tenantId,
+    agentId,
+    userId,
+    candidate: bCandidate,
+  });
+  if (contextPlan.stale) {
+    return skip(contextPlan.reasonCode ?? 'RESEARCH_SHARE_STALE');
+  }
 
   const dateKey = localDateKey(now, pre.settings.quietHours.timezone);
   const window = computeProactiveWindow(now.getTime(), pre.settings.minIntervalMinutes);
@@ -499,6 +547,7 @@ export async function runProactiveMessage(
       recentMessages: ctx.recentMessages,
       reason: ctx.reason,
       anchorText: ctx.anchorText,
+      ...(contextPlan?.share ? { shareData: contextPlan.share } : {}),
     });
   } else {
     // legacy：保留 M8.2 之前的查询与 prompt 结构。
@@ -532,7 +581,14 @@ export async function runProactiveMessage(
       .map((m) => ({ role: m.role, content: m.content.slice(0, 300) }));
     goalId = goals[0]?.id ?? null;
     reason = goalId ? 'goal_followup' : interests[0] ? 'interest_review' : 'check_in';
-    messages = buildProactiveMessages({ userName, goals, interests, recentMessages, reason });
+    messages = buildProactiveMessages({
+      userName,
+      goals,
+      interests,
+      recentMessages,
+      reason,
+      ...(contextPlan?.share ? { shareData: contextPlan.share } : {}),
+    });
   }
   const started = Date.now();
   let res;
@@ -561,6 +617,9 @@ export async function runProactiveMessage(
   // 写前事务：锁 + 复检 + 幂等 + 先写 requested 审计/事件，再写消息与 created 事件。
   try {
     const result = await withTransaction(async (client) => {
+      // M14：锁顺序统一为 contact-control 用户锁 → 频率窗口锁 → execution/candidate 行锁。
+      // 联系控制创建/恢复也先取该用户锁，保证最终复检看到的控制状态在写入期间稳定。
+      await lockContactControl(client, tenantId, agentId, userId);
       // P1-02：最终事务在 advisory lock 内重新取执行时时间；入口 now 只用于模型调用前的前置检查。
       // 等锁期间若跨窗口/午夜，需要重算窗口与幂等键，并继续锁定新窗口直到锁与最终时间一致。
       const timezoneSettings = await getProactiveSettings(tenantId, client);
@@ -668,8 +727,8 @@ export async function runProactiveMessage(
         );
         return { kind: 'duplicate' as const, messageId: String(already.rows[0].aggregate_id) };
       }
-      // 最终复检（模型调用期间开关/关系/频控可能变化）；统一使用 finalNow。
-      const gate = await checkGates(txDb, tenantId, agentId, userId, finalNow);
+      // 最终复检（模型调用期间开关/关系/联系控制/频控可能变化）；统一使用 finalNow。
+      const gate = await checkGates(txDb, tenantId, agentId, userId, finalNow, contactTopicKey);
       if (gate.skip) {
         const plan = await planBehaviorSkip(txDb, lockedCand, gate.settings, gate.skip, finalNow);
         await recordBehaviorExecutionOutcomeInTx(
@@ -709,6 +768,41 @@ export async function runProactiveMessage(
         });
         return { kind: 'skipped' as const, reasonCode: 'CONSENT_REQUIRED' };
       }
+      const finalPlan = await loadProactiveContextPlan(txDb, {
+        tenantId,
+        agentId,
+        userId,
+        candidate: lockedCand,
+      });
+      if (finalPlan.stale) {
+        const staleReason = finalPlan.reasonCode ?? BEHAVIOR_REASONS.RESEARCH_SHARE_STALE;
+        await recordBehaviorExecutionOutcomeInTx(
+          client,
+          {
+            tenantId,
+            decisionId: behaviorDecisionId,
+            executor: 'proactive_message',
+            state: 'skipped',
+            reasonCode: staleReason,
+            candidateState: 'closed',
+            reservationState: 'released',
+          },
+          finalNow,
+        );
+        await writeSkipAudit(txDb, tenantId, userId, agentId, jobId, staleReason, correlationId, {
+          phase: 'final',
+          topicKey: contactTopicKey,
+        });
+        return { kind: 'skipped' as const, reasonCode: staleReason };
+      }
+      const finalContext: ProactiveContextDTO = finalPlan.context;
+      const contextMeta = {
+        topicKey: finalContext.topicKey,
+        topicLabel: finalContext.topicLabel,
+        whyNow: finalContext.whyNow,
+        source: finalContext.source,
+        ...(finalContext.shareKind ? { shareKind: finalContext.shareKind } : {}),
+      };
       const messageId = newId();
       // 写消息前先写审计与事件 proactive.message.requested。
       await writeAudit(client, {
@@ -720,7 +814,15 @@ export async function runProactiveMessage(
         targetId: conversationId,
         outcome: 'success',
         correlationId,
-        metadata: { jobId, agentId, userId, goalId, reason, contentLength: content.length },
+        metadata: {
+          jobId,
+          agentId,
+          userId,
+          goalId,
+          reason,
+          contentLength: content.length,
+          ...contextMeta,
+        },
       });
       await appendEvent(client, {
         tenantId,
@@ -732,7 +834,7 @@ export async function runProactiveMessage(
         aggregateId: messageId,
         aggregateVersion: 1,
         idempotencyKey: finalRequestedKey,
-        payload: { messageId, conversationId, goalId, reason, jobId },
+        payload: { messageId, conversationId, goalId, reason, jobId, proactiveContext: finalContext },
       });
       await client.query(
         `INSERT INTO messages(
@@ -743,7 +845,7 @@ export async function runProactiveMessage(
           tenantId,
           conversationId,
           content,
-          JSON.stringify({ proactive: true, goalId, reason, jobId }),
+          JSON.stringify({ proactive: true, goalId, reason, jobId, proactiveContext: finalContext }),
           finalNow,
         ],
       );
@@ -762,7 +864,7 @@ export async function runProactiveMessage(
         aggregateId: messageId,
         aggregateVersion: 1,
         idempotencyKey: finalCreatedKey,
-        payload: { messageId, conversationId, goalId, reason, jobId },
+        payload: { messageId, conversationId, goalId, reason, jobId, proactiveContext: finalContext },
       });
       await recordBehaviorExecutionOutcomeInTx(
         client,

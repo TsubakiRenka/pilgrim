@@ -22,6 +22,7 @@ export const EXPORT_TYPES = [
   'research',
   'feedback',
   'preferences',
+  'contact_controls',
 ] as const;
 export type ExportType = (typeof EXPORT_TYPES)[number];
 
@@ -83,6 +84,9 @@ export function selectExportSections(
     out.preferenceProfiles = sections.preferenceProfiles ?? [];
     out.preferenceVersions = sections.preferenceVersions ?? [];
     out.memoryCorrections = sections.memoryCorrections ?? [];
+  }
+  if (want.has('contact_controls')) {
+    out.contactControls = sections.contactControls ?? [];
   }
   return out;
 }
@@ -368,6 +372,18 @@ async function collectData(tenantId: string, userId: string, types: ExportType[]
         sections.preferenceProfiles = profiles.rows;
         sections.preferenceVersions = versions.rows;
         sections.memoryCorrections = corrections.rows;
+      }),
+    );
+  }
+  if (want.has('contact_controls')) {
+    tasks.push(
+      query(
+        `SELECT id, agent_id, kind, topic_key, source_message_id, state, created_at, updated_at, resumed_at
+         FROM contact_controls
+         WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at, id`,
+        [tenantId, userId],
+      ).then((r) => {
+        sections.contactControls = r.rows;
       }),
     );
   }

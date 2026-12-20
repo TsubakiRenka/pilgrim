@@ -11,3 +11,4 @@ export * from './research.js';
 export * from './operations.js';
 export * from './channels.js';
 export * from './preferences.js';
+export * from './proactive.js';

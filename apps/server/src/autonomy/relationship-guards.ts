@@ -20,12 +20,23 @@ export function assertRelationshipTransition(
   reason?: string,
 ): string | null {
   if (to === 'ended_by_system' && actor !== 'system') return 'ended_by_system 仅系统可置';
+  if (actor === 'agent' && (to === 'paused_by_user' || to === 'ended_by_user' || to === 'ended_by_system' || to === 'archived')) {
+    return 'Agent 不得自行暂停、结束或归档关系';
+  }
   if (
     (to === 'ended_by_user' || to === 'ended_by_system' || to === 'archived') &&
     reason &&
     (ORDINARY_REASONS as readonly string[]).includes(reason)
   ) {
     return `普通分歧/未回复（${reason}）不得结束关系`;
+  }
+  if (
+    actor === 'agent' &&
+    to === 'paused_by_user' &&
+    reason &&
+    (ORDINARY_REASONS as readonly string[]).includes(reason)
+  ) {
+    return `普通分歧/未回复（${reason}）不得暂停关系`;
   }
   if (from === 'ended_by_user' && actor !== 'user' && actor !== 'system') {
     return '用户已结束关系，Agent 不得自行恢复';
