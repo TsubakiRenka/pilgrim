@@ -10056,10 +10056,16 @@ async function main() {
       assert(resumeFinal.ok && resumeFinal.data?.control?.state === 'resumed' && resumeFinal.data?.changed === true, `M14：恢复并发控制失败：${resumeFinal.status} ${JSON.stringify(resumeFinal.data)}`);
 
       // 8) pause_all：取消全部匹配 pair 的 pending job、关闭 pending/deferred contact 候选；跨 agent 不误取消
+      const pendingContactBeforePause = Number((await db.query(
+        `SELECT count(*)::int AS n FROM behavior_candidates
+         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND purpose='contact' AND state IN ('pending','deferred')`,
+        [t, aPause.id, u],
+      )).rows[0].n);
+      assert(pendingContactBeforePause >= 2, `M14：pause_all 前待关闭候选不足：${pendingContactBeforePause}`);
       const pauseRes = await apiCall('POST', '/contact-controls', {
         kind: 'pause_all', sourceMessageId: srcReduce, clientRequestId: 'm14-pause-1',
       }, aPause.AH);
-      assert(pauseRes.status === 201 && pauseRes.data?.control?.kind === 'pause_all' && Number(pauseRes.data?.cancelledJobCount) === 2 && Number(pauseRes.data?.closedCandidateCount) === 2, `M14：pause_all 汇总异常：${pauseRes.status} ${JSON.stringify(pauseRes.data)}`);
+      assert(pauseRes.status === 201 && pauseRes.data?.control?.kind === 'pause_all' && Number(pauseRes.data?.cancelledJobCount) === 2 && Number(pauseRes.data?.closedCandidateCount) === pendingContactBeforePause, `M14：pause_all 汇总异常：${pauseRes.status} ${JSON.stringify({ pendingContactBeforePause, data: pauseRes.data })}`);
       const pauseId = pauseRes.data.control.id;
       const pageAfterPause = await apiCall('GET', '/contact-controls?state=all&limit=1', undefined, aPause.AH);
       assert(
@@ -10206,6 +10212,499 @@ async function main() {
       const remUser = Number((await db.query(`SELECT count(*)::int AS n FROM contact_controls WHERE tenant_id=$1 AND user_id=$2`, [t, uDel])).rows[0].n);
       const userReceipt = (await db.query(`SELECT receipt FROM deletion_jobs WHERE id=$1 AND tenant_id=$2`, [delReq.id, t])).rows[0]?.receipt;
       assert(remUser === 0 && Number(userReceipt?.counts?.contactControls ?? 0) >= 1, `M14：账户删除联系控制残留/计数异常：${JSON.stringify({ remUser, counts: userReceipt?.counts })}`);
+    } finally {
+      await poolMod.closePool().catch(() => undefined);
+      await db.end().catch(() => undefined);
+    }
+  }
+
+
+  // ---------- 5.19) M15 单次采集/声明/实时会话/迟到丢弃/设备模拟器/删除传播（真实 PostgreSQL + Worker；fake 多模态能力，非真实推理） ----------
+  {
+    const { default: pg } = await import('pg');
+    const db = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await db.connect();
+    const mod = (p) => import(pathToFileURL(join(root, p)).href);
+    const chatMod = await mod('apps/server/dist/domain/chat-service.js');
+    const agentSvc = await mod('apps/server/dist/domain/agent-service.js');
+    const deletionMod = await mod('apps/server/dist/privacy/deletion-service.js');
+    const mediaSvc = await mod('apps/server/dist/media/media-service.js');
+    const claimsSvc = await mod('apps/server/dist/media/media-claims-service.js');
+    const sessionSvc = await mod('apps/server/dist/media/media-session-service.js');
+    const sessionWorker = await mod('apps/server/dist/media/media-session-worker.js');
+    const simSvc = await mod('apps/server/dist/device/device-simulator-service.js');
+    const poolMod = await mod('apps/server/dist/db/pool.js');
+    const fsMod = await import('node:fs');
+    const t = me.data.tenantId;
+    const u = me.data.user.id;
+
+    const makeWav = (ms = 1000, sr = 8000) => {
+      const samples = Math.floor((sr * ms) / 1000);
+      const buf = Buffer.alloc(44 + samples * 2);
+      buf.write('RIFF', 0); buf.writeUInt32LE(36 + samples * 2, 4); buf.write('WAVE', 8);
+      buf.write('fmt ', 12); buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
+      buf.writeUInt32LE(sr, 24); buf.writeUInt32LE(sr * 2, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34);
+      buf.write('data', 36); buf.writeUInt32LE(samples * 2, 40);
+      return buf;
+    };
+    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x11), Buffer.from([0xff, 0xd9])]);
+    const mkAgent = async (label) => {
+      const name = `M15 ${label} ${Date.now().toString().slice(-5)}-${Math.floor(Math.random() * 900 + 100)}`;
+      const created = await agentSvc.createAgent(t, u, { name }, null);
+      return { id: created.id, name, AH: { 'X-Agent-Id': created.id } };
+    };
+    const a = await mkAgent('感知主');
+    const aOther = await mkAgent('越权对照');
+    const conv = await chatMod.ensureCanonicalConversation(t, a.id, u);
+    const uploadMultipart = async (path, buf, filename, extraHeaders = {}) => {
+      const form = new FormData();
+      form.append('file', new Blob([buf]), filename);
+      const res = await fetch(`${BASE}/api${path}`, {
+        method: 'POST',
+        headers: {
+          ...(cookie ? { Cookie: cookie } : {}),
+          ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
+          ...extraHeaders,
+        },
+        body: form,
+      });
+      const text = await res.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
+      return { status: res.status, ok: res.ok, data };
+    };
+    const insertConsent = async (tenantId, userId, scopes) => {
+      const cid = randomUUID();
+      await db.query(
+        `INSERT INTO consent_grants(id, tenant_id, user_id, scopes, purpose, data_categories, processing_location, retention_class)
+         VALUES ($1,$2,$3,$4::text[],'M15 媒体集成同意','{}'::text[],'approved_cloud','standard')`,
+        [cid, tenantId, userId, scopes],
+      );
+      return cid;
+    };
+
+    // M15 fake 多模态能力路由（仅集成测试 fake 连接，不代表真实视觉/语音推理 provider）
+    const m15FakeConn = randomUUID();
+    await db.query(
+      `INSERT INTO connections(id, tenant_id, connection_key, display_name, adapter, declared_capabilities, config)
+       VALUES ($1,$2,'m15-fake-multimodal','M15 Fake 多模态连接','fake','["vision.analyze","audio.transcribe"]'::jsonb,'{}'::jsonb)`,
+      [m15FakeConn, t],
+    );
+    for (const cap of ['vision.analyze', 'audio.transcribe']) {
+      await db.query(
+        `INSERT INTO capability_routes(id, tenant_id, route_name, capability_key, primary_connection_id, primary_model, is_default)
+         VALUES ($1,$2,$3,$4,$5,$6,true)`,
+        [randomUUID(), t, `m15-${cap}`, cap, m15FakeConn, cap === 'vision.analyze' ? 'fake-vision' : 'fake-audio-transcribe'],
+      );
+    }
+    try {
+      // 1) 迁移 0038 台账/幂等重跑 + 真实表列索引
+      const led = await db.query(`SELECT version FROM schema_migrations WHERE version LIKE '0038%'`);
+      assert(led.rows.length === 1, `M15：schema_migrations 未记录 0038：${JSON.stringify(led.rows)}`);
+      const migRerun = spawnSync(process.execPath, [join(root, 'apps/server/dist/db/migrate.js')], { cwd: root, env: sharedEnv, encoding: 'utf8' });
+      assert(migRerun.status === 0, `M15：0038 重跑迁移失败：${migRerun.stderr || migRerun.stdout}`);
+      const mcols = await db.query(`SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name='media_objects' AND column_name IN ('capture_source','capture_purpose')`);
+      assert(mcols.rows.length === 2, 'M15：media_objects 缺少 capture_source/capture_purpose');
+      for (const tbl of ['media_claims','media_sessions','media_session_chunks','media_session_turns','device_simulators','device_simulator_commands']) {
+        const r = await db.query(`SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename=$1`, [tbl]);
+        assert(r.rows.length === 1, `M15：缺少表 ${tbl}`);
+      }
+      const idxs = (await db.query(`SELECT indexname FROM pg_indexes WHERE schemaname='public'`)).rows.map((r) => r.indexname);
+      for (const name of ['media_sessions_one_active_uidx','media_claims_media_idx','device_simulator_commands_sim_idx']) {
+        assert(idxs.includes(name), `M15：缺少索引 ${name}`);
+      }
+
+      // 2) 单次采集上传（真实 multipart 路由）+ 捕捉参数/魔数校验 + 声明/推断区分
+      const cAudioConsent = await insertConsent(t, u, ['media.audio', 'media.image', 'cloud.llm']);
+      const mediaOne = await uploadMultipart(
+        `/media?retentionClass=session&conversationId=${conv.id}&captureSource=camera&capturePurpose=chat`,
+        jpeg, 'camera.jpg', a.AH,
+      );
+      assert(mediaOne.status === 201 && mediaOne.data?.media?.captureSource === 'camera', `M15：相机采集上传失败：${mediaOne.status} ${JSON.stringify(mediaOne.data)}`);
+      const mediaId = mediaOne.data.media.mediaId;
+      const badCombo = await uploadMultipart(
+        `/media?retentionClass=session&conversationId=${conv.id}&captureSource=microphone&capturePurpose=chat`,
+        jpeg, 'bad.jpg', a.AH,
+      );
+      assert(badCombo.status === 422 && badCombo.data?.error?.code === 'MEDIA_CAPTURE_INVALID', `M15：非法采集组合未拒绝：${badCombo.status} ${JSON.stringify(badCombo.data)}`);
+      const badMagic = await uploadMultipart(
+        `/media?retentionClass=session&conversationId=${conv.id}&captureSource=camera&capturePurpose=chat`,
+        Buffer.from('not-an-image'), 'fake.jpg', a.AH,
+      );
+      assert(badMagic.status === 415 && badMagic.data?.error?.code === 'MEDIA_UNSUPPORTED', `M15：伪造图片魔数未拒绝：${badMagic.status} ${JSON.stringify(badMagic.data)}`);
+      const crossMeta = await apiCall('GET', `/media/${mediaId}/meta`, undefined, aOther.AH);
+      assert(crossMeta.status === 404, `M15：非归属伙伴可读取媒体元数据：${crossMeta.status}`);
+
+      const claimRes = await apiCall('POST', `/media/${mediaId}/claims`, { text: 'M15 用户说明：这是客厅台灯' }, a.AH);
+      assert(claimRes.status === 201 && claimRes.data?.claim?.text?.includes('客厅台灯'), `M15：创建用户说明失败：${claimRes.status} ${JSON.stringify(claimRes.data)}`);
+      const obsInfId = randomUUID();
+      await db.query(
+        `INSERT INTO observations(id, tenant_id, agent_id, user_id, session_id, modality, observation_type, content,
+           provenance_type, source_ref, confidence, observed_at, privacy_scope, retention_class, consent_ref,
+           raw_object_ref, provenance_source, provenance_processing, epistemic_status, visibility_scope, owner_user_id)
+         VALUES ($1,$2,$3,$4,$5,'image','vision_description',$6::jsonb,'inference',$7,0.6,now(),'agent_local','session',NULL,$7,
+                 'system_generated','["inferred"]'::jsonb,'inferred','private',$4)`,
+        [obsInfId, t, a.id, u, conv.id, JSON.stringify({ text: 'M15 模型推断：画面里有一盏台灯', mediaId }), mediaId],
+      );
+      const metaRes = await apiCall('GET', `/media/${mediaId}/meta`, undefined, a.AH);
+      assert(metaRes.ok && metaRes.data.claims.length === 1 && metaRes.data.claims[0].label === '你提供的说明/已确认', `M15：声明标签异常：${JSON.stringify(metaRes.data)}`);
+      assert(metaRes.data.inferences.length === 1 && metaRes.data.inferences[0].label === '模型推断' && metaRes.data.inferences[0].epistemicStatus === 'inferred', `M15：推断标签异常：${JSON.stringify(metaRes.data.inferences)}`);
+
+      // 3) 实时会话：单活跃约束/分片处理/乱序/旧 epoch/暂停/恢复/迟到回复丢弃/打断/结束清理
+      const sres = await apiCall('POST', '/media/sessions', { mode: 'audio', conversationId: conv.id }, a.AH);
+      assert(sres.status === 201 && sres.data?.session?.state === 'active' && sres.data.session.epoch === 1, `M15：开始语音会话失败：${sres.status} ${JSON.stringify(sres.data)}`);
+      const sid = sres.data.session.id;
+      const secondStart = await apiCall('POST', '/media/sessions', { mode: 'audio', conversationId: conv.id }, a.AH);
+      assert(secondStart.status === 409, `M15：单活跃会话约束未生效：${secondStart.status} ${JSON.stringify(secondStart.data)}`);
+      const ch0 = await uploadMultipart(`/media/sessions/${sid}/chunks?epoch=1&seq=0&kind=audio`, makeWav(1000), 'c0.wav', a.AH);
+      assert(ch0.status === 201 && ch0.data?.chunk?.status === 'received', `M15：上传语音分片失败：${ch0.status} ${JSON.stringify(ch0.data)}`);
+      const detail0 = await poll(
+        () => apiCall('GET', `/media/sessions/${sid}`, undefined, a.AH),
+        (r) => r.ok && r.data.chunks.some((c) => c.seq === 0 && c.status === 'processed'),
+        'M15 分片 seq0 处理完成',
+        30_000,
+      );
+      const chunk0 = detail0.data.chunks.find((c) => c.seq === 0);
+      assert(chunk0.observationId && detail0.data.transcripts.length === 1, `M15：分片未生成转写观察：${JSON.stringify(detail0.data)}`);
+      const obsChunk = (await db.query(`SELECT modality, provenance_source, epistemic_status, visibility_scope, raw_object_ref, content FROM observations WHERE id=$1`, [chunk0.observationId])).rows[0];
+      assert(obsChunk?.modality === 'audio' && obsChunk.provenance_source === 'system_generated' && obsChunk.epistemic_status === 'inferred' && obsChunk.visibility_scope === 'private' && obsChunk.content?.inferred === true, `M15：分片观察推断标记异常：${JSON.stringify(obsChunk)}`);
+      const dupSeq = await uploadMultipart(`/media/sessions/${sid}/chunks?epoch=1&seq=0&kind=audio`, makeWav(1000), 'c0.wav', a.AH);
+      assert(dupSeq.status === 201 && dupSeq.data?.duplicate === true, `M15：重复 seq 未幂等返回：${dupSeq.status} ${JSON.stringify(dupSeq.data)}`);
+      const ch2 = await uploadMultipart(`/media/sessions/${sid}/chunks?epoch=1&seq=2&kind=audio`, makeWav(500), 'c2.wav', a.AH);
+      assert(ch2.status === 201, `M15：上传 seq2 失败：${ch2.status} ${JSON.stringify(ch2.data)}`);
+      const outOfOrder = await uploadMultipart(`/media/sessions/${sid}/chunks?epoch=1&seq=1&kind=audio`, makeWav(500), 'c1.wav', a.AH);
+      assert(outOfOrder.status === 409 && outOfOrder.data?.error?.code === 'MEDIA_SESSION_OUT_OF_ORDER', `M15：乱序分片未拒绝：${outOfOrder.status} ${JSON.stringify(outOfOrder.data)}`);
+      await poll(
+        () => apiCall('GET', `/media/sessions/${sid}`, undefined, a.AH),
+        (r) => r.ok && r.data.chunks.filter((c) => c.status === 'processed').length >= 2,
+        'M15 seq2 处理完成',
+        30_000,
+      );
+      const pauseRes = await apiCall('POST', `/media/sessions/${sid}/actions`, { action: 'pause' }, a.AH);
+      assert(pauseRes.ok && pauseRes.data.session.state === 'paused' && pauseRes.data.session.epoch === 1, `M15：暂停会话失败：${JSON.stringify(pauseRes.data)}`);
+      const uploadPaused = await uploadMultipart(`/media/sessions/${sid}/chunks?epoch=1&seq=3&kind=audio`, makeWav(500), 'c3.wav', a.AH);
+      assert(uploadPaused.status === 409 && uploadPaused.data?.error?.code === 'MEDIA_SESSION_INVALID_ACTION', `M15：暂停中分片未拒绝：${uploadPaused.status} ${JSON.stringify(uploadPaused.data)}`);
+      const resumeRes = await apiCall('POST', `/media/sessions/${sid}/actions`, { action: 'resume' }, a.AH);
+      assert(resumeRes.ok && resumeRes.data.session.state === 'active' && resumeRes.data.session.epoch === 2, `M15：恢复会话未升 epoch：${JSON.stringify(resumeRes.data)}`);
+      const oldEpoch = await uploadMultipart(`/media/sessions/${sid}/chunks?epoch=1&seq=3&kind=audio`, makeWav(500), 'old.wav', a.AH);
+      assert(oldEpoch.status === 409 && oldEpoch.data?.error?.code === 'MEDIA_SESSION_OLD_EPOCH', `M15：旧 epoch 分片未拒绝：${oldEpoch.status} ${JSON.stringify(oldEpoch.data)}`);
+
+      // 直接调用服务注入可控回复生成器：冻结当前 epoch 的未处理分片状态后提交一轮，同时暂停 -> 迟到回复丢弃且不写助手消息。
+      const chOldPaused = await sessionSvc.uploadMediaSessionChunk(t, a.id, u, sid, { epoch: 2, seq: 0, kind: 'audio', buffer: makeWav(500) }, null);
+      await poll(
+        () => apiCall('GET', `/media/sessions/${sid}`, undefined, a.AH),
+        (r) => r.ok && r.data.chunks.some((c) => c.epoch === 2 && c.seq === 0 && c.status === 'processed'),
+        'M15 epoch2 分片处理完成',
+        30_000,
+      );
+      const lateTurn = await sessionSvc.submitMediaSessionTurn(t, a.id, u, sid, {
+        replyGenerator: async () => ({ text: 'M15 迟到回复不应写入', model: 'fake-scripted' }),
+        beforeReplyCommit: async () => {
+          await sessionSvc.actionMediaSession(t, a.id, u, sid, 'pause');
+        },
+      });
+      assert(lateTurn.discarded === true && lateTurn.reason === 'session_paused' && lateTurn.reply === null, `M15：迟到回复未丢弃：${JSON.stringify(lateTurn)}`);
+      const lateAssistant = Number((await db.query(`SELECT count(*)::int AS n FROM messages WHERE tenant_id=$1 AND conversation_id=$2 AND role='assistant' AND meta->>'turnId'=$3`, [t, conv.id, lateTurn.turnId])).rows[0].n);
+      assert(lateAssistant === 0, 'M15：迟到回复写入了助手消息');
+      const lateAudit = await db.query(`SELECT count(*)::int AS n FROM audit_records WHERE tenant_id=$1 AND action='media.session_turn_discarded' AND target_id=$2`, [t, lateTurn.turnId]).catch(async () => {
+        return db.query(`SELECT count(*)::int AS n FROM audit_records WHERE tenant_id=$1 AND action='media.session_turn_discarded' AND target_id=$2`, [t, lateTurn.turnId]);
+      });
+      assert(Number(lateAudit.rows[0].n) >= 1, 'M15：迟到回复丢弃缺少审计记录');
+      const resume2 = await apiCall('POST', `/media/sessions/${sid}/actions`, { action: 'resume' }, a.AH);
+      assert(resume2.ok && resume2.data.session.epoch === 3, `M15：第二次恢复 epoch 异常：${JSON.stringify(resume2.data)}`);
+      const chE3 = await sessionSvc.uploadMediaSessionChunk(t, a.id, u, sid, { epoch: 3, seq: 0, kind: 'audio', buffer: makeWav(500) }, null);
+      await poll(
+        () => apiCall('GET', `/media/sessions/${sid}`, undefined, a.AH),
+        (r) => r.ok && r.data.chunks.some((c) => c.epoch === 3 && c.seq === 0 && c.status === 'processed'),
+        'M15 epoch3 分片处理完成',
+        30_000,
+      );
+      const goodTurn = await sessionSvc.submitMediaSessionTurn(t, a.id, u, sid, {
+        replyGenerator: async () => ({ text: 'M15 正常回复（脚本 fake）', model: 'fake-scripted' }),
+      });
+      assert(goodTurn.discarded === false && goodTurn.state === 'completed' && goodTurn.reply?.text.includes('正常回复'), `M15：正常轮次未提交：${JSON.stringify(goodTurn)}`);
+      const goodMsg = (await db.query(`SELECT content, meta FROM messages WHERE id=$1`, [goodTurn.assistantMessageId])).rows[0];
+      assert(goodMsg?.meta?.turnId === goodTurn.turnId && goodMsg.meta.source === 'media_session', `M15：助手消息元数据异常：${JSON.stringify(goodMsg)}`);
+      const interruptTurn = await sessionSvc.submitMediaSessionTurn(t, a.id, u, sid, {
+        replyGenerator: async () => ({ text: 'M15 被打断回复', model: 'fake-scripted' }),
+        beforeReplyCommit: async () => {
+          await sessionSvc.actionMediaSession(t, a.id, u, sid, 'interrupt');
+        },
+      });
+      assert(interruptTurn.discarded === true && interruptTurn.reason === 'turn_interrupted', `M15：打断后迟到回复未丢弃：${JSON.stringify(interruptTurn)}`);
+      const intState = (await db.query(`SELECT state FROM media_session_turns WHERE id=$1`, [interruptTurn.turnId])).rows[0];
+      assert(intState?.state === 'interrupted', `M15：被打断轮次状态异常：${JSON.stringify(intState)}`);
+
+      const endSid1 = await apiCall('POST', `/media/sessions/${sid}/actions`, { action: 'end' }, a.AH);
+      assert(endSid1.ok && endSid1.data.session.state === 'ended', `M15：结束第一会话失败：${JSON.stringify(endSid1.data)}`);
+      const paths1 = (await db.query(`SELECT storage_path, status FROM media_session_chunks WHERE session_id=$1`, [sid])).rows;
+      assert(paths1.every((r) => (r.status === 'discarded' || r.status === 'processed') && r.storage_path === ''), `M15：第一会话结束后分片状态/路径异常：${JSON.stringify(paths1)}`);
+
+      // 处理中暂停：分片在提交门禁被丢弃，观察不落库（真实 worker 处理器注入暂停钩子）
+      const st2 = await apiCall('POST', '/media/sessions', { mode: 'audio', conversationId: conv.id }, a.AH);
+      assert(st2.status === 201, `M15：新会话失败：${st2.status} ${JSON.stringify(st2.data)}`);
+      const sid2 = st2.data.session.id;
+      const chDrop = await sessionSvc.uploadMediaSessionChunk(t, a.id, u, sid2, { epoch: 1, seq: 0, kind: 'audio', buffer: makeWav(400) }, null);
+      const dropRes = await sessionWorker.processMediaSessionChunk(chDrop.chunk.id, {
+        resolveChunk: async () => ({ observationType: 'transcript', content: 'M15 迟到转写不应落库', model: 'fake-scripted' }),
+        beforePersist: async () => { await sessionSvc.actionMediaSession(t, a.id, u, sid2, 'pause'); },
+      });
+      assert(dropRes.outcome === 'discarded' && dropRes.reason === 'session_paused', `M15：处理中暂停后分片未丢弃：${JSON.stringify(dropRes)}`);
+      const droppedObs = Number((await db.query(`SELECT count(*)::int AS n FROM observations WHERE tenant_id=$1 AND raw_object_ref=$2`, [t, chDrop.chunk.id])).rows[0].n);
+      assert(droppedObs === 0, 'M15：被丢弃分片仍写入观察');
+      const endSession2 = await apiCall('POST', `/media/sessions/${sid2}/actions`, { action: 'end' }, a.AH);
+      assert(endSession2.ok, `M15：结束第二会话失败：${endSession2.status}`);
+
+      // 撤销：会话终态 + 自动撤销关联同意 + 分片文件清理
+      const st3 = await apiCall('POST', '/media/sessions', { mode: 'video', conversationId: conv.id }, a.AH);
+      assert(st3.status === 201, `M15：视频会话开启失败：${st3.status} ${JSON.stringify(st3.data)}`);
+      const sid3 = st3.data.session.id;
+      const chV = await uploadMultipart(`/media/sessions/${sid3}/chunks?epoch=1&seq=0&kind=frame`, jpeg, 'frame.jpg', a.AH);
+      assert(chV.status === 201, `M15：视频帧上传失败：${chV.status} ${JSON.stringify(chV.data)}`);
+      const revokeRes = await apiCall('POST', `/media/sessions/${sid3}/actions`, { action: 'revoke' }, a.AH);
+      assert(revokeRes.ok && revokeRes.data.session.state === 'revoked', `M15：撤销会话失败：${JSON.stringify(revokeRes.data)}`);
+      const consentAfter = (await db.query(`SELECT revoked_at FROM consent_grants WHERE id=$1`, [cAudioConsent])).rows[0];
+      assert(consentAfter?.revoked_at !== null, 'M15：撤销会话未撤销关联媒体同意');
+      const pathAfter = (await db.query(`SELECT storage_path FROM media_session_chunks WHERE session_id=$1`, [sid3])).rows;
+      assert(pathAfter.every((r) => r.storage_path === ''), 'M15：撤销后分片路径未清理');
+
+      // 控制器时钟扫描：空闲断线 -> 重连宽限过期，分片物理文件删除（独立租户避免影响主租户）
+      const tSweep = randomUUID(); const uSweep = randomUUID(); const aSweep = randomUUID(); const cSweep = randomUUID();
+      await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M15 扫描租户')`, [tSweep]);
+      const swFakeConn = randomUUID();
+      await db.query(
+        `INSERT INTO connections(id, tenant_id, connection_key, display_name, adapter, declared_capabilities, config)
+         VALUES ($1,$2,'m15-sweep-fake','M15 扫描 Fake 多模态连接','fake','["vision.analyze","audio.transcribe"]'::jsonb,'{}'::jsonb)`,
+        [swFakeConn, tSweep],
+      );
+      await db.query(
+        `INSERT INTO capability_routes(id, tenant_id, route_name, capability_key, primary_connection_id, primary_model, is_default)
+         VALUES ($1,$2,'m15-sweep-audio','audio.transcribe',$3,'fake-audio-transcribe',true)`,
+        [randomUUID(), tSweep, swFakeConn],
+      );
+      const ph = (await db.query(`SELECT password_hash FROM users WHERE id=$1`, [u])).rows[0].password_hash;
+      await db.query(`INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,'owner')`, [uSweep, tSweep, `m15_sweep_${uSweep.slice(0, 8)}`, ph]);
+      await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M15 扫描伙伴')`, [aSweep, tSweep]);
+      await db.query(`INSERT INTO conversations(id, tenant_id, agent_id, user_id, title) VALUES ($1,$2,$3,$4,'M15 扫描会话')`, [cSweep, tSweep, aSweep, uSweep]);
+      await db.query(
+        `INSERT INTO consent_grants(id, tenant_id, user_id, scopes, purpose, data_categories, processing_location, retention_class)
+         VALUES ($1,$2,$3,ARRAY['media.audio','media.image'],'M15 扫描同意','{}'::text[],'approved_cloud','standard')`,
+        [randomUUID(), tSweep, uSweep],
+      );
+      const baseTime = new Date('2026-12-21T00:00:00.000Z');
+      const sweepS = await sessionSvc.startMediaSession(tSweep, aSweep, uSweep, { mode: 'audio', conversationId: cSweep }, null, { now: baseTime });
+      const sweepChunk = await sessionSvc.uploadMediaSessionChunk(tSweep, aSweep, uSweep, sweepS.id, { epoch: 1, seq: 0, kind: 'audio', buffer: makeWav(300) }, null, { now: baseTime });
+      const sweepChunkRow = (await db.query(`SELECT storage_path FROM media_session_chunks WHERE id=$1`, [sweepChunk.chunk.id])).rows[0];
+      const sweepFilePath = join(DATA_DIR, 'media-sessions', sweepChunkRow.storage_path);
+      assert(fsMod.existsSync(sweepFilePath), 'M15：分片物理文件未落盘');
+      const sw1 = await sessionSvc.sweepMediaSessions(new Date(baseTime.getTime() + 31_000), tSweep);
+      assert(sw1.disconnected === 1, `M15：空闲 30s 未转 disconnected：${JSON.stringify(sw1)}`);
+      const sw2 = await sessionSvc.sweepMediaSessions(new Date(baseTime.getTime() + 92_000), tSweep);
+      assert(sw2.expired === 1, `M15：断线宽限 60s 未过期：${JSON.stringify(sw2)}`);
+      const sweepRow = (await db.query(`SELECT state, end_reason FROM media_sessions WHERE id=$1`, [sweepS.id])).rows[0];
+      assert(sweepRow?.state === 'expired' && sweepRow.end_reason === 'reconnect_timeout', `M15：扫描终态异常：${JSON.stringify(sweepRow)}`);
+      assert(!fsMod.existsSync(sweepFilePath), 'M15：过期会话分片物理文件未删除');
+      const sweepChunkAfter = (await db.query(`SELECT status, storage_path FROM media_session_chunks WHERE id=$1`, [sweepChunk.chunk.id])).rows[0];
+      assert((sweepChunkAfter?.status === 'discarded' || sweepChunkAfter?.status === 'processed') && sweepChunkAfter.storage_path === '', `M15：过期分片状态/路径异常：${JSON.stringify(sweepChunkAfter)}`);
+      // 暂停超时 + 最大时长
+      const pS = await sessionSvc.startMediaSession(tSweep, aSweep, uSweep, { mode: 'audio', conversationId: cSweep }, null, { now: new Date(baseTime.getTime() + 200_000) });
+      await sessionSvc.actionMediaSession(tSweep, aSweep, uSweep, pS.id, 'pause', { now: new Date(baseTime.getTime() + 200_000) });
+      const swP = await sessionSvc.sweepMediaSessions(new Date(baseTime.getTime() + 200_000 + 121_000), tSweep);
+      assert(swP.expired === 1, `M15：暂停 2min 未过期：${JSON.stringify(swP)}`);
+      const pRow = (await db.query(`SELECT state, end_reason FROM media_sessions WHERE id=$1`, [pS.id])).rows[0];
+      assert(pRow?.state === 'expired' && pRow.end_reason === 'paused_timeout', `M15：暂停超时原因异常：${JSON.stringify(pRow)}`);
+
+      // 4) 设备模拟器：模拟状态/版本冲突/幂等命令/非法动作/跨伙伴 404，无真实设备控制
+      const simCreate = await apiCall('POST', '/device-simulators', { deviceType: 'light', name: 'M15 台灯' }, a.AH);
+      assert(simCreate.status === 201 && simCreate.data?.simulator?.simulated === true && simCreate.data.simulator.version === 1, `M15：创建设备模拟器失败：${simCreate.status} ${JSON.stringify(simCreate.data)}`);
+      const simId = simCreate.data.simulator.id;
+      const simPatch = await apiCall('PATCH', `/device-simulators/${simId}/state`, { state: { power: true }, version: 1 }, a.AH);
+      assert(simPatch.ok && simPatch.data?.simulator?.version === 2 && simPatch.data.simulator.state.power === true, `M15：更新模拟器状态失败：${JSON.stringify(simPatch.data)}`);
+      const simStale = await apiCall('PATCH', `/device-simulators/${simId}/state`, { state: { power: false }, version: 1 }, a.AH);
+      assert(simStale.status === 409 && simStale.data?.error?.code === 'DEVICE_SIMULATOR_CONFLICT', `M15：模拟器版本冲突未拒绝：${simStale.status} ${JSON.stringify(simStale.data)}`);
+      const simCmd = await apiCall('POST', `/device-simulators/${simId}/commands`, { action: 'set_volume', payload: { level: 55 }, idempotencyKey: 'm15-cmd-1' }, a.AH);
+      assert(simCmd.ok && simCmd.data?.duplicate === false && simCmd.data?.command?.status === 'simulated_succeeded' && simCmd.data.command.result?.simulated === true, `M15：模拟命令失败：${JSON.stringify(simCmd.data)}`);
+      const simCmdDup = await apiCall('POST', `/device-simulators/${simId}/commands`, { action: 'set_volume', payload: { level: 55 }, idempotencyKey: 'm15-cmd-1' }, a.AH);
+      assert(simCmdDup.ok && simCmdDup.data?.duplicate === true, `M15：模拟命令幂等异常：${JSON.stringify(simCmdDup.data)}`);
+      const simAfter = (await db.query(`SELECT state, version FROM device_simulators WHERE id=$1`, [simId])).rows[0];
+      assert(Number(simAfter.version) === 3 && Number(simAfter.state.volume) === 55, `M15：模拟器状态未按命令更新：${JSON.stringify(simAfter)}`);
+      const simBad = await apiCall('POST', `/device-simulators/${simId}/commands`, { action: 'set_led', payload: { color: 'pink' }, idempotencyKey: 'm15-cmd-bad' }, a.AH);
+      assert(simBad.status === 422 && simBad.data?.error?.code === 'DEVICE_SIMULATOR_INVALID', `M15：非法模拟动作未拒绝：${simBad.status} ${JSON.stringify(simBad.data)}`);
+      const simCross = await apiCall('GET', `/device-simulators/${simId}/commands`, undefined, aOther.AH);
+      assert(simCross.status === 404, `M15：其他伙伴可读取模拟器命令：${simCross.status}`);
+      const simAudit = await db.query(`SELECT metadata_redacted AS metadata FROM audit_records WHERE tenant_id=$1 AND action='device.simulator.command' AND metadata_redacted->>'simulatorId'=$2 ORDER BY created_at DESC LIMIT 1`, [t, simId]);
+      assert(simAudit.rows[0]?.metadata?.simulated === true && !JSON.stringify(simAudit.rows[0].metadata).includes('55'), `M15：模拟器审计异常：${JSON.stringify(simAudit.rows[0])}`);
+
+      // 5) 媒体删除传播：观察/世界/记忆/来源/证据/知识/上下文包/声明/研究引用清理 + 物理文件删除 + 幂等审计事件
+      const worldId = randomUUID();
+      await db.query(
+        `INSERT INTO world_entries(id, tenant_id, agent_id, user_id, conversation_id, observation_id, statement, source_refs, status, dedupe_key)
+         VALUES ($1,$2,$3,$4,$5,$6,'M15 媒体派生世界条目',$7::jsonb,'candidate',$8)`,
+        [worldId, t, a.id, u, conv.id, obsInfId, JSON.stringify([`observation:${obsInfId}`, `media:${mediaId}`]), `m15-world-${worldId}`],
+      );
+      const memId = randomUUID();
+      await db.query(
+        `INSERT INTO memory_records(id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
+           provenance_type, source_refs, evidence_refs, derived_from, confidence, importance, dedupe_key, visibility_scope, clarity)
+         VALUES ($1,$2,$3,$4,$4,'episodic','active','M15 媒体派生记忆','inference',$5::jsonb,$5::jsonb,$5::jsonb,0.7,0.5,$6,'private','vivid')`,
+        [memId, t, a.id, u, JSON.stringify([`media:${mediaId}`, `observation:${obsInfId}`]), `m15-mem-${memId}`],
+      );
+      const srcId = randomUUID();
+      await db.query(
+        `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, canonical_url, title,
+           visibility_scope, source_status, raw_object_ref)
+         VALUES ($1,$2,$3,$4,'user','web',NULL,'M15 媒体来源','agent','available',$5)`,
+        [srcId, t, a.id, u, `media:${mediaId}`],
+      );
+      const kid = randomUUID();
+      await db.query(
+        `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, version, knowledge_type, statement, summary,
+           epistemic_status, evidence_refs, relation_refs, visibility_scope, dedupe_key)
+         VALUES ($1,$2,$3,$4,$4,1,'fact','M15 媒体支持的结论','M15 摘要','supported','[]'::jsonb,'[]'::jsonb,'agent',$5)`,
+        [kid, t, a.id, u, `m15-kn-${kid}`],
+      );
+      const evId = randomUUID();
+      await db.query(
+        `INSERT INTO knowledge_evidence(id, tenant_id, knowledge_item_id, external_source_id, evidence_role, excerpt_ref, excerpt_hash, locator, independence_group)
+         VALUES ($1,$2,$3,$4,'supports',$5,$6,$7,$8)`,
+        [evId, t, kid, srcId, `m15:${evId}`, `m15hash-${evId}`, `loc-${evId.slice(0, 8)}`, `m15-g-${evId}`],
+      );
+      const ctxId = randomUUID();
+      await db.query(
+        `INSERT INTO context_packages(id, tenant_id, agent_id, user_id, session_id, task_type, policy_version, package)
+         VALUES ($1,$2,$3,$4,$5,'conversation','m15',$6::jsonb)`,
+        [ctxId, t, a.id, u, conv.id, JSON.stringify({ mediaRef: `media:${mediaId}`, raw: 'M15_SECRET_CONTEXT' })],
+      );
+      const imp = await apiCall('GET', `/media/${mediaId}/impact`, undefined, a.AH);
+      assert(imp.ok && imp.data.observations >= 1 && imp.data.worldEntries >= 1 && imp.data.externalSources === 1 && imp.data.mediaClaims === 1, `M15：删除影响预览计数异常：${JSON.stringify(imp.data)}`);
+      const mediaPathRow = (await db.query(`SELECT storage_path FROM media_objects WHERE id=$1`, [mediaId])).rows[0];
+      const mediaFilePath = join(DATA_DIR, 'media', mediaPathRow.storage_path);
+      assert(fsMod.existsSync(mediaFilePath), 'M15：单次采集媒体文件未落盘');
+      const delRes = await apiCall('DELETE', `/media/${mediaId}`, undefined, a.AH);
+      assert(delRes.ok && delRes.data?.ok === true && delRes.data?.impact?.observations >= 1, `M15：媒体删除失败：${delRes.status} ${JSON.stringify(delRes.data)}`);
+      await poll(
+        () => Promise.resolve(fsMod.existsSync(mediaFilePath)),
+        (exists) => exists === false,
+        'M15 媒体物理文件清理',
+        20_000,
+      );
+      const mediaRowAfter = (await db.query(`SELECT deleted_at, metadata FROM media_objects WHERE id=$1`, [mediaId])).rows[0];
+      assert(mediaRowAfter.deleted_at !== null, 'M15：媒体未软删');
+      const mediaGetAfter = await fetch(`${BASE}/api/media/${mediaId}`, { headers: { ...headers(), ...a.AH } });
+      assert(mediaGetAfter.status === 404, `M15：删除后媒体仍可读取：${mediaGetAfter.status}`);
+      const claimAfterDel = await apiCall('POST', `/media/${mediaId}/claims`, { text: '删除后补说明' }, a.AH);
+      assert(claimAfterDel.status === 404, `M15：删除后仍可新增声明：${claimAfterDel.status}`);
+      const obsAfter = Number((await db.query(`SELECT count(*)::int AS n FROM observations WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL`, [t, obsInfId])).rows[0].n);
+      const worldAfter = Number((await db.query(`SELECT count(*)::int AS n FROM world_entries WHERE id=$1`, [worldId])).rows[0].n);
+      const memAfter = (await db.query(`SELECT status, content, evidence_refs, source_refs FROM memory_records WHERE id=$1`, [memId])).rows[0];
+      const srcAfter = (await db.query(`SELECT source_status, deleted_at, raw_object_ref, title FROM external_sources WHERE id=$1`, [srcId])).rows[0];
+      const knAfter = (await db.query(`SELECT epistemic_status, evidence_refs FROM knowledge_items WHERE id=$1`, [kid])).rows[0];
+      const evAfter = Number((await db.query(`SELECT count(*)::int AS n FROM knowledge_evidence WHERE id=$1`, [evId])).rows[0].n);
+      const ctxAfter = (await db.query(`SELECT package FROM context_packages WHERE id=$1`, [ctxId])).rows[0];
+      const claimCountAfter = Number((await db.query(`SELECT count(*)::int AS n FROM media_claims WHERE media_id=$1`, [mediaId])).rows[0].n);
+      assert(obsAfter === 0, 'M15：删除后观察残留');
+      assert(worldAfter === 0, 'M15：删除后世界条目残留');
+      assert(memAfter?.status === 'tombstoned' && memAfter.content === '' || memAfter?.status === 'tombstoned', `M15：媒体派生记忆未墓碑化：${JSON.stringify(memAfter)}`);
+      assert(srcAfter?.source_status === 'deleted' && srcAfter.deleted_at !== null && srcAfter.raw_object_ref === null, `M15：外部来源未清理：${JSON.stringify(srcAfter)}`);
+      assert(knAfter?.epistemic_status === 'retracted', `M15：仅由媒体支持的知识未撤回：${JSON.stringify(knAfter)}`);
+      assert(evAfter === 0, 'M15：知识证据未删除');
+      const ctxAfterText = ctxAfter ? JSON.stringify(ctxAfter) : '';
+      assert(!ctxAfterText.includes('M15_SECRET_CONTEXT'), `M15：上下文包未脱敏：${JSON.stringify(ctxAfter)}`);
+      assert(claimCountAfter === 0, 'M15：用户说明未随媒体删除');
+      const mediaEvents = Number((await db.query(`SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND event_type='media.deleted' AND aggregate_id=$2`, [t, mediaId])).rows[0].n);
+      assert(mediaEvents >= 1, 'M15：缺少 media.deleted 事件');
+
+      // 6) 导出：媒体元数据分区 + 不可读引用（再上传一张活媒体用于区分 readable；撤销后重新授予新同意）
+      await insertConsent(t, u, ['media.image', 'media.audio', 'cloud.llm']);
+      const mediaLive = await uploadMultipart(`/media?retentionClass=user_managed&conversationId=${conv.id}&captureSource=file&capturePurpose=record`, jpeg, 'live.jpg', a.AH);
+      assert(mediaLive.status === 201, `M15：第二张媒体上传失败：${mediaLive.status}`);
+      const liveId = mediaLive.data.media.mediaId;
+      await apiCall('POST', `/media/${liveId}/claims`, { text: 'M15 活媒体说明' }, a.AH);
+      const expReq = await apiCall('POST', '/privacy/exports', { types: ['media'] }, a.AH);
+      assert(expReq.status === 202 && expReq.data?.id, `M15：创建 media 导出失败：${expReq.status} ${JSON.stringify(expReq.data)}`);
+      await poll(
+        () => apiCall('GET', '/privacy/exports', undefined, a.AH),
+        (r) => r.ok && r.data.items.some((x) => x.id === expReq.data.id && x.status === 'succeeded'),
+        'M15 media 导出完成',
+        30_000,
+      );
+      const expDl = await fetch(`${BASE}/api/privacy/exports/${expReq.data.id}/download`, { headers: { ...headers(), ...a.AH } });
+      assert(expDl.ok, `M15：下载 media 导出失败：${expDl.status}`);
+      const expJson = await expDl.json();
+      assert(Array.isArray(expJson.mediaObjects) && Array.isArray(expJson.mediaClaims) && Array.isArray(expJson.mediaSessions) && Array.isArray(expJson.deviceSimulators), `M15：导出缺少媒体分区：${JSON.stringify(Object.keys(expJson))}`);
+      const expDeleted = expJson.mediaObjects.find((m) => m.mediaId === mediaId);
+      const expLive = expJson.mediaObjects.find((m) => m.mediaId === liveId);
+      assert(expDeleted && expDeleted.readable === false && expLive && expLive.readable === true, `M15：导出媒体可读引用异常：${JSON.stringify({ expDeleted, expLive })}`);
+      assert(!JSON.stringify(expJson).includes('M15 模型推断'), 'M15：媒体导出泄漏推断正文');
+
+      // 7) 伙伴删除清理媒体域与设备模拟器并回执计数（真实 DELETE /agents/:id 路由）
+      const delAgent = await apiCall('DELETE', `/agents/${a.id}`, { confirmName: a.name });
+      assert(delAgent.status === 202 && delAgent.data?.id, `M15：删除伙伴请求失败：${delAgent.status} ${JSON.stringify(delAgent.data)}`);
+      await poll(
+        () => apiCall('GET', '/privacy/deletions'),
+        (r) => r.ok && r.data.items.some((x) => x.id === delAgent.data.id && x.status === 'completed'),
+        'M15 伙伴删除完成',
+        45_000,
+      );
+      const rem = (await db.query(
+        `SELECT
+           (SELECT count(*)::int FROM media_claims WHERE tenant_id=$1 AND agent_id=$2) AS mc,
+           (SELECT count(*)::int FROM media_sessions WHERE tenant_id=$1 AND agent_id=$2) AS ms,
+           (SELECT count(*)::int FROM media_session_chunks WHERE tenant_id=$1 AND agent_id=$2) AS msc,
+           (SELECT count(*)::int FROM media_session_turns WHERE tenant_id=$1 AND agent_id=$2) AS mst,
+           (SELECT count(*)::int FROM device_simulators WHERE tenant_id=$1 AND agent_id=$2) AS ds,
+           (SELECT count(*)::int FROM device_simulator_commands WHERE tenant_id=$1 AND agent_id=$2) AS dsc`,
+        [t, a.id],
+      )).rows[0];
+      assert(Object.values(rem).every((n) => Number(n) === 0), `M15：伙伴删除媒体/模拟器残留：${JSON.stringify(rem)}`);
+      const delReceipt = (await db.query(`SELECT receipt FROM deletion_jobs WHERE id=$1 AND tenant_id=$2`, [delAgent.data.id, t])).rows[0]?.receipt;
+      assert(Number(delReceipt?.counts?.deviceSimulators ?? 0) >= 1 && Number(delReceipt?.counts?.mediaSessions ?? 0) >= 3 && Number(delReceipt?.counts?.mediaObjects ?? 0) >= 1, `M15：伙伴删除媒体域回执计数异常：${JSON.stringify(delReceipt?.counts)}`);
+
+      // 8) 账户级删除清理媒体域 + 设备模拟器（隔离账户，真实 PG）
+      const tDel = randomUUID(); const uDel = randomUUID(); const aDel = randomUUID(); const cDel = randomUUID();
+      await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M15 账户删除租户')`, [tDel]);
+      await db.query(`INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,'owner')`, [uDel, tDel, `m15_del_${uDel.slice(0, 8)}`, ph]);
+      await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M15 删除伙伴')`, [aDel, tDel]);
+      await db.query(`INSERT INTO conversations(id, tenant_id, agent_id, user_id, title) VALUES ($1,$2,$3,$4,'M15 删除会话')`, [cDel, tDel, aDel, uDel]);
+      const delConsent = await insertConsent(tDel, uDel, ['media.audio', 'media.image', 'cloud.llm']);
+      const simDel = await simSvc.createDeviceSimulator(tDel, aDel, uDel, { deviceType: 'generic', name: 'M15 删除模拟器' }, null);
+      await simSvc.submitSimulatorCommand(tDel, aDel, uDel, simDel.id, { action: 'set_power', payload: { on: true }, idempotencyKey: 'm15-del-cmd' }, null);
+      const sessDel = await sessionSvc.startMediaSession(tDel, aDel, uDel, { mode: 'audio', conversationId: cDel }, null);
+      const delChunk = await sessionSvc.uploadMediaSessionChunk(tDel, aDel, uDel, sessDel.id, { epoch: 1, seq: 0, kind: 'audio', buffer: makeWav(300) }, null);
+      const delChunkPath = join(DATA_DIR, 'media-sessions', (await db.query(`SELECT storage_path FROM media_session_chunks WHERE id=$1`, [delChunk.chunk.id])).rows[0].storage_path);
+      const delMediaStored = await mediaSvc.storeMedia({
+        tenantId: tDel, agentId: aDel, userId: uDel, conversationId: cDel, buffer: jpeg, filename: 'del.jpg', retentionClass: 'session', captureSource: 'camera', capturePurpose: 'chat',
+      });
+      const delMediaPath = join(DATA_DIR, 'media', (await db.query(`SELECT storage_path FROM media_objects WHERE id=$1`, [delMediaStored.mediaId])).rows[0].storage_path);
+      assert(fsMod.existsSync(delChunkPath) && fsMod.existsSync(delMediaPath), 'M15：账户删除夹具文件未落盘');
+      const delReq = await deletionMod.requestDeletion(tDel, uDel, { types: ['all'], all: true });
+      await poll(
+        async () => (await db.query(`SELECT status FROM deletion_jobs WHERE id=$1 AND tenant_id=$2`, [delReq.id, tDel])).rows[0],
+        (row) => row?.status === 'completed',
+        'M15 账户删除完成',
+        45_000,
+      );
+      const remAcc = (await db.query(
+        `SELECT
+           (SELECT count(*)::int FROM media_sessions WHERE tenant_id=$1 AND user_id=$2) AS ms,
+           (SELECT count(*)::int FROM media_session_chunks WHERE tenant_id=$1 AND user_id=$2) AS msc,
+           (SELECT count(*)::int FROM media_session_turns WHERE tenant_id=$1 AND user_id=$2) AS mst,
+           (SELECT count(*)::int FROM device_simulators WHERE tenant_id=$1 AND user_id=$2) AS ds,
+           (SELECT count(*)::int FROM device_simulator_commands WHERE tenant_id=$1 AND user_id=$2) AS dsc,
+           (SELECT count(*)::int FROM media_objects WHERE tenant_id=$1 AND user_id=$2 AND deleted_at IS NULL) AS mo`,
+        [tDel, uDel],
+      )).rows[0];
+      assert(Object.values(remAcc).every((n) => Number(n) === 0), `M15：账户删除媒体/模拟器残留：${JSON.stringify(remAcc)}`);
+      const accReceipt = (await db.query(`SELECT receipt FROM deletion_jobs WHERE id=$1 AND tenant_id=$2`, [delReq.id, tDel])).rows[0]?.receipt;
+      assert(Number(accReceipt?.counts?.mediaSessions ?? 0) >= 1 && Number(accReceipt?.counts?.deviceSimulators ?? 0) >= 1 && Number(accReceipt?.counts?.deviceSimulatorCommands ?? 0) >= 1 && Number(accReceipt?.counts?.mediaObjects ?? 0) >= 1, `M15：账户删除回执计数异常：${JSON.stringify(accReceipt?.counts)}`);
+      await poll(
+        () => Promise.resolve(fsMod.existsSync(delChunkPath) || fsMod.existsSync(delMediaPath)),
+        (exists) => exists === false,
+        'M15 账户删除物理文件清理',
+        10_000,
+      );
+      assert(!fsMod.existsSync(delChunkPath) && !fsMod.existsSync(delMediaPath), 'M15：账户删除后媒体夹具物理文件仍存在');
+      // 清理隔离租户的 consent 引用不影响断言（删除保留 consent_grants 属于既有隐私策略）
     } finally {
       await poolMod.closePool().catch(() => undefined);
       await db.end().catch(() => undefined);

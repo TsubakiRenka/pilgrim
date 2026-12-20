@@ -23,6 +23,7 @@ export const EXPORT_TYPES = [
   'feedback',
   'preferences',
   'contact_controls',
+  'media',
 ] as const;
 export type ExportType = (typeof EXPORT_TYPES)[number];
 
@@ -87,6 +88,12 @@ export function selectExportSections(
   }
   if (want.has('contact_controls')) {
     out.contactControls = sections.contactControls ?? [];
+  }
+  if (want.has('media')) {
+    out.mediaObjects = sections.mediaObjects ?? [];
+    out.mediaClaims = sections.mediaClaims ?? [];
+    out.mediaSessions = sections.mediaSessions ?? [];
+    out.deviceSimulators = sections.deviceSimulators ?? [];
   }
   return out;
 }
@@ -384,6 +391,39 @@ async function collectData(tenantId: string, userId: string, types: ExportType[]
         [tenantId, userId],
       ).then((r) => {
         sections.contactControls = r.rows;
+      }),
+    );
+  }
+  if (want.has('media')) {
+    tasks.push(
+      Promise.all([
+        query(
+          `SELECT id AS "mediaId", kind, mime, size_bytes, sha256, retention_class, consent_ref,
+                  source_channel, capture_source, capture_purpose, conversation_id, created_at, deleted_at,
+                  (deleted_at IS NULL AND COALESCE((metadata->>'purgeStatus'),'') <> 'purged') AS readable
+           FROM media_objects WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at, id`,
+          [tenantId, userId],
+        ),
+        query(
+          `SELECT id, media_id AS "mediaId", observation_id AS "observationId", text, created_at
+           FROM media_claims WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at, id`,
+          [tenantId, userId],
+        ),
+        query(
+          `SELECT id, conversation_id AS "conversationId", mode, state, epoch, started_at, ended_at, expires_at, end_reason
+           FROM media_sessions WHERE tenant_id=$1 AND user_id=$2 ORDER BY started_at, id`,
+          [tenantId, userId],
+        ),
+        query(
+          `SELECT id, device_type AS "deviceType", name, capabilities, state, version, created_at, updated_at
+           FROM device_simulators WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at, id`,
+          [tenantId, userId],
+        ),
+      ]).then(([mediaRows, claimRows, sessionRows, simRows]) => {
+        sections.mediaObjects = mediaRows.rows;
+        sections.mediaClaims = claimRows.rows;
+        sections.mediaSessions = sessionRows.rows;
+        sections.deviceSimulators = simRows.rows;
       }),
     );
   }

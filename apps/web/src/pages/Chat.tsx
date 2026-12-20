@@ -4,6 +4,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, postSse, uploadFormData, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { Badge, Button, Empty, Spinner, StatusBadge } from '../components/ui';
+import { MediaCapturePanel } from '../components/MediaCapturePanel';
+import { MediaSessionPanel } from '../components/MediaSessionPanel';
 
 interface Conversation {
   id: string;
@@ -419,6 +421,17 @@ export default function Chat() {
       )}
 
       <div className="border-t border-slate-100 p-3">
+        <MediaCapturePanel
+          conversationId={conversationId}
+          disabled={busy || uploading}
+          onUploaded={(m) => {
+            setAttached((cur) => {
+              if (cur.some((x) => x.mediaId === m.mediaId) || cur.length >= 4) return cur;
+              return [...cur, m];
+            });
+          }}
+        />
+        <MediaSessionPanel conversationId={conversationId} />
         {attached.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-2">
             {attached.map((a) => (
@@ -486,6 +499,49 @@ export default function Chat() {
         </div>
       </div>
     </div>
+  );
+}
+
+function MessageAttachmentView({ attachment }: { attachment: MessageAttachment }) {
+  const [unavailable, setUnavailable] = useState(false);
+  if (unavailable) {
+    return (
+      <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-500">
+        附件已删除或不可访问
+      </div>
+    );
+  }
+  if (attachment.kind === 'image') {
+    return (
+      <a href={`/api/media/${attachment.mediaId}`} target="_blank" rel="noreferrer">
+        <img
+          src={`/api/media/${attachment.mediaId}`}
+          alt="用户上传的图片"
+          className="max-h-56 max-w-full rounded-lg border border-white/20 object-contain"
+          onError={() => setUnavailable(true)}
+        />
+      </a>
+    );
+  }
+  if (attachment.kind === 'audio') {
+    return (
+      <audio
+        controls
+        src={`/api/media/${attachment.mediaId}`}
+        className="max-w-full"
+        onError={() => setUnavailable(true)}
+      />
+    );
+  }
+  return (
+    <a
+      href={`/api/media/${attachment.mediaId}`}
+      target="_blank"
+      rel="noreferrer"
+      className="underline underline-offset-2"
+    >
+      📎 查看附件
+    </a>
   );
 }
 
@@ -792,26 +848,7 @@ function MessageBubble({
           <div className="mb-2 space-y-1.5">
             {attachments.map((a) => (
               <div key={a.mediaId}>
-                {a.kind === 'image' ? (
-                  <a href={`/api/media/${a.mediaId}`} target="_blank" rel="noreferrer">
-                    <img
-                      src={`/api/media/${a.mediaId}`}
-                      alt="用户上传的图片"
-                      className="max-h-56 max-w-full rounded-lg border border-white/20 object-contain"
-                    />
-                  </a>
-                ) : a.kind === 'audio' ? (
-                  <audio controls src={`/api/media/${a.mediaId}`} className="max-w-full" />
-                ) : (
-                  <a
-                    href={`/api/media/${a.mediaId}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="underline underline-offset-2"
-                  >
-                    📎 查看附件
-                  </a>
-                )}
+                <MessageAttachmentView attachment={a} />
               </div>
             ))}
           </div>

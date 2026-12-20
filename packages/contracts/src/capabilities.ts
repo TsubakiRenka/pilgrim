@@ -315,6 +315,10 @@ export const mediaRefSchema = z.object({
   kind: z.enum(['image', 'audio', 'video', 'file']),
   sha256: z.string().min(16).max(128),
   durationMs: z.number().int().nonnegative().optional(),
+  captureSource: z.enum(['file', 'camera', 'screen', 'microphone']).optional(),
+  capturePurpose: z.enum(['chat', 'research', 'record', 'other']).optional(),
+  consentScope: z.string().nullable().optional(),
+  retentionClass: z.string().optional(),
 });
 export type MediaRef = z.infer<typeof mediaRefSchema>;
 

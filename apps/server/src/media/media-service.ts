@@ -135,14 +135,21 @@ function toMediaRef(row: Record<string, unknown>): MediaRef & {
   createdAt: unknown;
   sourceChannel: string | null;
   consentRef: string | null;
+  captureSource: string;
+  capturePurpose: string;
+  consentScope: string | null;
 } {
+  const kind = String(row.kind) as MediaRef['kind'];
   return {
     mediaId: String(row.id),
     mimeType: String(row.mime),
     sizeBytes: Number(row.size_bytes),
-    kind: String(row.kind) as MediaRef['kind'],
+    kind,
     sha256: String(row.sha256),
     ...(row.duration_ms !== null && row.duration_ms !== undefined ? { durationMs: Number(row.duration_ms) } : {}),
+    captureSource: (row.capture_source ? String(row.capture_source) : 'file') as NonNullable<MediaRef['captureSource']>,
+    capturePurpose: (row.capture_purpose ? String(row.capture_purpose) : 'chat') as NonNullable<MediaRef['capturePurpose']>,
+    consentScope: kind === 'image' ? 'media.image' : kind === 'audio' ? 'media.audio' : null,
     retentionClass: String(row.retention_class),
     conversationId: row.conversation_id ? String(row.conversation_id) : null,
     createdAt: row.created_at,
@@ -152,7 +159,29 @@ function toMediaRef(row: Record<string, unknown>): MediaRef & {
 }
 
 const MEDIA_COLUMNS =
-  'id, tenant_id, agent_id, user_id, conversation_id, kind, mime, size_bytes, sha256, storage_path, retention_class, consent_ref, source_channel, duration_ms, metadata, created_at, deleted_at';
+  'id, tenant_id, agent_id, user_id, conversation_id, kind, mime, size_bytes, sha256, storage_path, retention_class, consent_ref, source_channel, duration_ms, metadata, capture_source, capture_purpose, created_at, deleted_at';
+
+const CAPTURE_SOURCES = ['file', 'camera', 'screen', 'microphone'] as const;
+const CAPTURE_PURPOSES = ['chat', 'research', 'record', 'other'] as const;
+
+export function validateCaptureCombination(
+  kind: 'image' | 'audio' | 'video' | 'file',
+  captureSource: string,
+  capturePurpose: string,
+): void {
+  if (!(CAPTURE_SOURCES as readonly string[]).includes(captureSource)) {
+    throw new AppError('MEDIA_CAPTURE_INVALID', 'captureSource 不合法');
+  }
+  if (!(CAPTURE_PURPOSES as readonly string[]).includes(capturePurpose)) {
+    throw new AppError('MEDIA_CAPTURE_INVALID', 'capturePurpose 不合法');
+  }
+  if ((captureSource === 'camera' || captureSource === 'screen') && kind !== 'image') {
+    throw new AppError('MEDIA_CAPTURE_INVALID', '摄像头/屏幕采集只支持图片');
+  }
+  if (captureSource === 'microphone' && kind !== 'audio') {
+    throw new AppError('MEDIA_CAPTURE_INVALID', '麦克风采集只支持音频');
+  }
+}
 
 export interface UploadMediaInput {
   tenantId: string;
@@ -164,6 +193,8 @@ export interface UploadMediaInput {
   retentionClass?: 'ephemeral' | 'session' | 'standard' | 'user_managed';
   consentRef?: string | null;
   sourceChannel?: string | null;
+  captureSource?: 'file' | 'camera' | 'screen' | 'microphone';
+  capturePurpose?: 'chat' | 'research' | 'record' | 'other';
   /** 服务端生成音频（TTS）时已知真实时长/格式。 */
   trustedKind?: 'image' | 'audio' | 'file';
   trustedMime?: string;
@@ -181,6 +212,9 @@ export async function storeMedia(input: UploadMediaInput) {
   if (input.trustedKind && sniffed.kind !== input.trustedKind) {
     throw new AppError('MEDIA_UNSUPPORTED', '生成媒体类型校验失败');
   }
+  const captureSource = input.captureSource ?? 'file';
+  const capturePurpose = input.capturePurpose ?? 'chat';
+  validateCaptureCombination(sniffed.kind, captureSource, capturePurpose);
   const limit = MEDIA_LIMITS[sniffed.kind];
   if (input.buffer.length > (input.retentionMaxBytes ?? limit)) {
     throw new AppError('MEDIA_TOO_LARGE', `文件超出大小限制（最大 ${Math.round(limit / 1024 / 1024)}MB）`);
@@ -230,8 +264,9 @@ export async function storeMedia(input: UploadMediaInput) {
       const inserted = await client.query(
         `INSERT INTO media_objects(
            id, tenant_id, agent_id, user_id, conversation_id, kind, mime, size_bytes, sha256,
-           storage_path, retention_class, consent_ref, source_channel, duration_ms, metadata
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+           storage_path, retention_class, consent_ref, source_channel, duration_ms, metadata,
+           capture_source, capture_purpose
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
          RETURNING ${MEDIA_COLUMNS}`,
         [
           id,
@@ -249,6 +284,8 @@ export async function storeMedia(input: UploadMediaInput) {
           input.sourceChannel ?? 'web',
           durationMs,
           JSON.stringify(input.metadata ?? {}),
+          captureSource,
+          capturePurpose,
         ],
       );
       await writeAudit(client, {
@@ -260,7 +297,15 @@ export async function storeMedia(input: UploadMediaInput) {
         targetId: id,
         outcome: 'success',
         correlationId: input.correlationId ?? null,
-        metadata: { kind: sniffed.kind, mime: sniffed.mimeType, sizeBytes: input.buffer.length, retentionClass },
+        metadata: {
+          kind: sniffed.kind,
+          mime: sniffed.mimeType,
+          sizeBytes: input.buffer.length,
+          retentionClass,
+          captureSource,
+          capturePurpose,
+          consentScope,
+        },
       });
       return inserted.rows[0]!;
     });
@@ -319,33 +364,16 @@ export async function deleteMedia(
   userId: string,
   mediaId: string,
   correlationId?: string | null,
+  agentId?: string | null,
 ) {
-  const row = await getOwnedMedia(tenantId, userId, mediaId);
-  await withTransaction(async (client) => {
-    await client.query(
-      `UPDATE media_objects SET deleted_at=now() WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`,
-      [mediaId, tenantId],
-    );
-    await writeAudit(client, {
-      tenantId,
-      actorType: 'user',
-      actorId: userId,
-      action: 'media.delete',
-      targetType: 'media_object',
-      targetId: mediaId,
-      outcome: 'success',
-      correlationId: correlationId ?? null,
-      metadata: { kind: String(row.kind) },
-    });
-    await enqueueJob(client, {
-      tenantId,
-      jobType: 'media.cleanup',
-      idempotencyKey: `media-delete:${mediaId}`,
-      payload: { mediaId, tenantId, reason: 'delete' },
-      aggregateId: mediaId,
-    });
-  });
-  return { ok: true, mediaId };
+  // M15：删除不再只写墓碑，而是同一事务内停止读取并传播清理观察/世界/记忆/知识/上下文依赖。
+  const { deleteMediaWithDependencies } = await import('./media-deletion-service.js');
+  let resolvedAgentId = agentId ?? null;
+  if (!resolvedAgentId) {
+    const own = await getOwnedMedia(tenantId, userId, mediaId, null);
+    resolvedAgentId = String(own.agent_id);
+  }
+  return deleteMediaWithDependencies(tenantId, resolvedAgentId, userId, mediaId, correlationId);
 }
 
 export interface MediaPurgeResult {
@@ -423,7 +451,7 @@ export async function cleanupExpiredMedia(limit = 200): Promise<{
   errors: { mediaId: string; error: string }[];
 }> {
   const { rows } = await query(
-    `SELECT tenant_id, id FROM media_objects
+    `SELECT tenant_id, id, user_id FROM media_objects
      WHERE (deleted_at IS NOT NULL AND COALESCE(metadata->>'purgeStatus','') <> 'purged') OR (
        deleted_at IS NULL AND (
          (retention_class='ephemeral' AND created_at < now() - interval '1 hour')
@@ -436,9 +464,14 @@ export async function cleanupExpiredMedia(limit = 200): Promise<{
   let cleaned = 0;
   let failed = 0;
   const errors: { mediaId: string; error: string }[] = [];
+  const { propagateExpiredMediaInTx } = await import('./media-deletion-service.js');
   for (const row of rows) {
     const mediaId = String(row.id);
     try {
+      // M15：过期清理与用户删除走同一依赖失效路径，避免文件删了但派生观察/记忆仍在。
+      await withTransaction((client) =>
+        propagateExpiredMediaInTx(client, String(row.tenant_id), mediaId, row.user_id ? String(row.user_id) : null),
+      );
       const result = await purgeMediaObject(String(row.tenant_id), mediaId);
       if (result.found && result.purged) cleaned++;
       else if (result.found) {

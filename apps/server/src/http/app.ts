@@ -14,6 +14,8 @@ import capabilityRoutes from './routes-capabilities.js';
 import partnerRoutes from './routes-partners.js';
 import opsRoutes from './routes-ops.js';
 import mediaRoutes from './routes-media.js';
+import mediaSessionRoutes from './routes-media-sessions.js';
+import deviceSimulatorRoutes from './routes-device-simulators.js';
 import pluginRoutes from './routes-plugins.js';
 import knowledgeRoutes from './routes-knowledge.js';
 import researchRoutes from './routes-research.js';
@@ -129,6 +131,8 @@ export async function buildApp() {
       await api.register(governanceRoutes);
       await api.register(capabilityRoutes);
       await api.register(mediaRoutes);
+      await api.register(mediaSessionRoutes);
+      await api.register(deviceSimulatorRoutes);
       await api.register(pluginRoutes);
 await api.register(knowledgeRoutes);
       await api.register(researchRoutes);
