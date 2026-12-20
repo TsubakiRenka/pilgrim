@@ -7,7 +7,7 @@
  * 用例 id、旧/新 prompt SHA-256、确定性检查结果、分析计数。
  *
  * 不写入任何伪造的模型对照/自然度/盲评分数；modelComparison 与 blindReview 如实标为未运行。
- * 用法：node scripts/m13-eval.mjs [--out docs/progress/M13-eval-result.json] [--stdout]
+ * 用法：node scripts/m13-eval.mjs [--out release/m13-eval-result.json] [--stdout]
  */
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -282,7 +282,7 @@ const out = {
 const args = process.argv.slice(2);
 const stdoutOnly = args.includes('--stdout');
 const outIdx = args.indexOf('--out');
-const outPath = outIdx >= 0 && args[outIdx + 1] ? resolve(args[outIdx + 1]) : join(root, 'docs', 'progress', 'M13-eval-result.json');
+const outPath = outIdx >= 0 && args[outIdx + 1] ? resolve(args[outIdx + 1]) : join(root, 'release', 'm13-eval-result.json');
 const json = JSON.stringify(out, null, 2) + '\n';
 if (!stdoutOnly) {
   mkdirSync(dirname(outPath), { recursive: true });
