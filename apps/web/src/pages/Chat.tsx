@@ -18,11 +18,26 @@ interface MessageAttachment {
   url?: string;
   durationMs?: number;
 }
+interface CitationItem {
+  citationIndex: number;
+  knowledgeId: string;
+  evidenceId: string;
+  sourceId: string;
+  sourceTitle: string | null;
+  sourceType: string;
+  locator: string | null;
+  role: 'support' | 'refute';
+  knowledgeStatus: 'supported' | 'validated' | 'conflicted';
+  statement: string;
+  sourceUrl: string | null;
+}
 interface Message {
   id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
   meta?: Record<string, unknown>;
+  citations?: CitationItem[];
+  citationInvalidated?: boolean;
   createdAt?: string;
 }
 interface UploadedMedia {
@@ -346,6 +361,12 @@ export default function Chat() {
                 attachments={Array.isArray(m.meta?.attachments) ? (m.meta!.attachments as MessageAttachment[]) : []}
                 hasObservation={Array.isArray(m.meta?.observationRefs) && (m.meta!.observationRefs as unknown[]).length > 0}
                 proactive={m.meta?.proactive === true}
+                citations={m.role === 'assistant' ? (m.citations ?? []) : []}
+                citationInvalidated={
+                  m.role === 'assistant' &&
+                  (m.citationInvalidated === true || Boolean(m.meta?.citationInvalidatedAt))
+                }
+                conversationId={conversationId}
               />
             ))}
             {pendingUser && <MessageBubble role="user" content={pendingUser} />}
@@ -466,6 +487,9 @@ function MessageBubble({
   proactive,
   attachments,
   hasObservation,
+  citations,
+  citationInvalidated,
+  conversationId,
 }: {
   id?: string;
   role: string;
@@ -474,6 +498,9 @@ function MessageBubble({
   proactive?: boolean;
   attachments?: MessageAttachment[];
   hasObservation?: boolean;
+  citations?: CitationItem[];
+  citationInvalidated?: boolean;
+  conversationId?: string | null;
 }) {
   const isUser = role === 'user';
   const [ttsBusy, setTtsBusy] = useState(false);
@@ -481,21 +508,112 @@ function MessageBubble({
   const [ttsError, setTtsError] = useState<string | null>(null);
   const [feedbackBusy, setFeedbackBusy] = useState(false);
   const [feedbackDone, setFeedbackDone] = useState<string | null>(null);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const qc = useQueryClient();
+  const [panel, setPanel] = useState<null | 'negative' | 'correction' | 'preference'>(null);
+  const [note, setNote] = useState('');
+  const [prefStatement, setPrefStatement] = useState('');
+  const [prefCategory, setPrefCategory] = useState('tone');
+  const [scopeKind, setScopeKind] = useState<'global' | 'conversation' | 'occasion'>('global');
+  const [scopeKey, setScopeKey] = useState('');
+  const [explicitRequest, setExplicitRequest] = useState(false);
+  const [correctionTarget, setCorrectionTarget] = useState<'memory' | 'preference'>('memory');
+  const [memoryId, setMemoryId] = useState('');
+  const [correctedContent, setCorrectedContent] = useState('');
+  const memoriesQuery = useQuery({
+    queryKey: ['chat-feedback-memories', conversationId ?? 'none'],
+    enabled: panel === 'correction' && correctionTarget === 'memory',
+    queryFn: () => api.get<{ items: { id: string; content: string }[] }>('/memories?limit=20&status=active'),
+  });
+
+  const closePanel = () => {
+    setPanel(null);
+    setFeedbackError(null);
+  };
+
+  const buildPreference = () => {
+    const statement = prefStatement.trim();
+    if (!statement) {
+      setFeedbackError('请填写偏好内容');
+      return null;
+    }
+    const key =
+      scopeKind === 'global'
+        ? undefined
+        : scopeKind === 'conversation'
+          ? scopeKey.trim() || conversationId || ''
+          : scopeKey.trim();
+    if (scopeKind !== 'global' && !key) {
+      setFeedbackError(scopeKind === 'conversation' ? '缺少当前会话范围' : '请填写场合关键词');
+      return null;
+    }
+    return {
+      statement,
+      category: prefCategory,
+      scopeKind,
+      ...(key ? { scopeKey: key } : {}),
+      explicitRequest,
+    };
+  };
 
   const sendFeedback = async (signal: 'positive' | 'negative' | 'correction' | 'preference') => {
     if (!id || feedbackBusy) return;
-    let note: string | undefined;
-    if (signal === 'correction') {
-      const input = window.prompt('请填写纠正说明（可选，将脱敏后作为候选记忆，不会写入知识库）');
-      if (input === null) return;
-      note = input.trim() || undefined;
+    setFeedbackError(null);
+    let payload: Record<string, unknown> = { signal };
+    if (signal === 'negative') {
+      const text = note.trim();
+      payload = { signal, ...(text ? { note: text } : {}) };
+    } else if (signal === 'preference') {
+      const preference = buildPreference();
+      if (!preference) return;
+      const text = note.trim();
+      payload = { signal, preference, ...(text ? { note: text } : {}) };
+    } else if (signal === 'correction') {
+      const text = note.trim();
+      if (correctionTarget === 'memory') {
+        if (!memoryId) {
+          setFeedbackError('请选择要纠正的记忆');
+          return;
+        }
+        if (!correctedContent.trim()) {
+          setFeedbackError('请填写纠正后的记忆内容');
+          return;
+        }
+        payload = {
+          signal,
+          correction: { target: 'memory', memoryId, correctedContent: correctedContent.trim() },
+          ...(text ? { note: text } : {}),
+        };
+      } else {
+        const preference = buildPreference();
+        if (!preference) return;
+        payload = {
+          signal,
+          preference,
+          correction: { target: 'preference' },
+          ...(text ? { note: text } : {}),
+        };
+      }
     }
+    payload.clientRequestId = newClientMessageId();
     setFeedbackBusy(true);
     try {
-      await api.post(`/messages/${id}/feedback`, { signal, ...(note ? { note } : {}) });
+      const res = await api.post<{
+        feedback?: { status?: string; statusLabel?: string };
+        proposal?: { id: string; state?: string };
+        preview?: { before?: string | null; after?: string };
+      }>(`/messages/${id}/feedback`, payload);
       setFeedbackDone(signal);
+      closePanel();
+      if (res.proposal) {
+        setFeedbackError(null);
+        setFeedbackDone(`${signal}:proposal`);
+      }
+      qc.invalidateQueries({ queryKey: ['proposals'] });
+      qc.invalidateQueries({ queryKey: ['growth-timeline'] });
+      qc.invalidateQueries({ queryKey: ['preferences'] });
     } catch (err) {
-      setTtsError(err instanceof Error ? err.message : '反馈提交失败');
+      setFeedbackError(err instanceof Error ? err.message : '反馈提交失败');
     } finally {
       setFeedbackBusy(false);
     }
@@ -546,6 +664,63 @@ function MessageBubble({
     }
   };
 
+  const preferenceFields = (
+    <div className="mt-1.5 space-y-1.5 rounded-lg border border-slate-200 bg-white p-2 text-xs">
+      <textarea
+        aria-label="偏好内容"
+        className="min-h-[52px] w-full rounded border border-slate-300 px-2 py-1 text-slate-800"
+        placeholder="例如：回答尽量简洁，先给结论"
+        maxLength={600}
+        value={prefStatement}
+        onChange={(e) => setPrefStatement(e.target.value)}
+      />
+      <div className="flex flex-wrap gap-1.5">
+        <select
+          aria-label="偏好类别"
+          className="rounded border border-slate-300 px-1.5 py-1"
+          value={prefCategory}
+          onChange={(e) => setPrefCategory(e.target.value)}
+        >
+          <option value="tone">语气</option>
+          <option value="format">格式</option>
+          <option value="timing">时机</option>
+          <option value="topic">话题</option>
+          <option value="boundary">边界</option>
+          <option value="interaction">互动</option>
+          <option value="other">其他</option>
+        </select>
+        <select
+          aria-label="适用范围"
+          className="rounded border border-slate-300 px-1.5 py-1"
+          value={scopeKind}
+          onChange={(e) => setScopeKind(e.target.value as 'global' | 'conversation' | 'occasion')}
+        >
+          <option value="global">全局</option>
+          <option value="conversation">当前会话</option>
+          <option value="occasion">特定场合</option>
+        </select>
+        {scopeKind === 'occasion' && (
+          <input
+            aria-label="场合关键词"
+            className="w-28 rounded border border-slate-300 px-1.5 py-1"
+            placeholder="场合关键词"
+            maxLength={100}
+            value={scopeKey}
+            onChange={(e) => setScopeKey(e.target.value)}
+          />
+        )}
+      </div>
+      <label className="flex items-center gap-1.5 text-slate-700">
+        <input
+          type="checkbox"
+          checked={explicitRequest}
+          onChange={(e) => setExplicitRequest(e.target.checked)}
+        />
+        这是我的明确要求（优先于推断偏好，且不能被普通反馈覆盖）
+      </label>
+    </div>
+  );
+
   return (
     <div className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
       <div
@@ -595,6 +770,40 @@ function MessageBubble({
         )}
         {content}
         {streaming && <span className="ml-0.5 inline-block animate-pulse">▍</span>}
+        {!isUser && role === 'assistant' && citationInvalidated && !streaming && (
+          <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800">
+            参考来源已失效，原引用不再展示，请重新核验相关内容。
+          </div>
+        )}
+        {!isUser && role === 'assistant' && !citationInvalidated && citations && citations.length > 0 && !streaming && (
+          <details className="mt-2 rounded-lg border border-slate-200 bg-white/70 px-2.5 py-1.5 text-xs text-slate-700">
+            <summary className="cursor-pointer font-medium text-slate-700">参考来源（{citations.length}）</summary>
+            <ol className="mt-1.5 space-y-1.5">
+              {citations.map((c) => {
+                const safeUrl =
+                  c.sourceUrl && /^https?:\/\//i.test(c.sourceUrl) ? c.sourceUrl : null;
+                return (
+                  <li key={`${c.citationIndex}-${c.evidenceId}`} className="leading-snug">
+                    <span className="mr-1 text-slate-500">[{c.citationIndex}]</span>
+                    <Badge tone={c.role === 'support' ? 'green' : 'red'}>
+                      {c.role === 'support' ? '支持' : '反驳'}
+                    </Badge>{' '}
+                    <Badge tone={c.knowledgeStatus === 'conflicted' ? 'amber' : 'blue'}>{c.knowledgeStatus}</Badge>{' '}
+                    {safeUrl ? (
+                      <a href={safeUrl} target="_blank" rel="noreferrer noopener" className="text-indigo-600 underline">
+                        {c.sourceTitle || c.sourceType || '来源'}
+                      </a>
+                    ) : (
+                      <span className="font-medium">{c.sourceTitle || c.sourceType || '来源'}</span>
+                    )}
+                    {c.locator && <span className="ml-1 text-slate-500">（{c.locator}）</span>}
+                    <div className="mt-0.5 text-slate-600">{c.statement}</div>
+                  </li>
+                );
+              })}
+            </ol>
+          </details>
+        )}
         {!isUser && role === 'assistant' && id && !streaming && content.trim() && (
           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
             <button
@@ -617,7 +826,10 @@ function MessageBubble({
             <button
               type="button"
               disabled={feedbackBusy}
-              onClick={() => void sendFeedback('negative')}
+              onClick={() => {
+                setPanel(panel === 'negative' ? null : 'negative');
+                setFeedbackError(null);
+              }}
               className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
               title="这条回复不满意"
             >
@@ -626,15 +838,156 @@ function MessageBubble({
             <button
               type="button"
               disabled={feedbackBusy}
-              onClick={() => void sendFeedback('correction')}
+              onClick={() => {
+                setPanel(panel === 'correction' ? null : 'correction');
+                setFeedbackError(null);
+              }}
               className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
-              title="纠正这条回复"
+              title="纠正这条回复或已有记忆/偏好"
             >
               ✏️ 纠正
             </button>
-            {feedbackDone && <span className="text-emerald-700">反馈已记录，待后台映射为候选记忆</span>}
+            <button
+              type="button"
+              disabled={feedbackBusy}
+              onClick={() => {
+                setPanel(panel === 'preference' ? null : 'preference');
+                setFeedbackError(null);
+              }}
+              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
+              title="表达一条偏好"
+            >
+              ⚙ 偏好
+            </button>
+            {feedbackDone && (
+              <span className="text-emerald-700">
+                {feedbackDone.endsWith(':proposal')
+                  ? '已生成待确认提案，请前往提案审批确认后生效'
+                  : feedbackDone === 'positive'
+                    ? '反馈已记录'
+                    : '反馈已提交'}
+              </span>
+            )}
+            {feedbackError && <span className="text-rose-600">{feedbackError}</span>}
             {ttsError && <span className="text-rose-600">{ttsError}</span>}
             {audioUrl && <audio controls autoPlay src={audioUrl} className="h-8 max-w-[220px]" />}
+            {panel && (
+              <div className="w-full basis-full text-xs text-slate-700">
+                {panel === 'negative' && (
+                  <div className="mt-1 rounded-lg border border-slate-200 bg-white p-2">
+                    <textarea
+                      aria-label="负反馈说明"
+                      className="min-h-[48px] w-full rounded border border-slate-300 px-2 py-1"
+                      placeholder="可选：说明哪里不满意（最多 300 字；普通赞/踩不会自动变成事实）"
+                      maxLength={300}
+                      value={note}
+                      onChange={(e) => setNote(e.target.value)}
+                    />
+                    <div className="mt-1.5 flex gap-2">
+                      <Button loading={feedbackBusy} onClick={() => void sendFeedback('negative')}>
+                        提交反馈
+                      </Button>
+                      <Button variant="secondary" onClick={closePanel}>
+                        取消
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                {panel === 'preference' && (
+                  <div>
+                    {preferenceFields}
+                    <textarea
+                      aria-label="偏好补充说明"
+                      className="mt-1.5 min-h-[40px] w-full rounded border border-slate-300 px-2 py-1"
+                      placeholder="补充说明（可选，不会覆盖上方偏好内容）"
+                      maxLength={300}
+                      value={note}
+                      onChange={(e) => setNote(e.target.value)}
+                    />
+                    <div className="mt-1.5 flex gap-2">
+                      <Button loading={feedbackBusy} onClick={() => void sendFeedback('preference')}>
+                        提交偏好（待确认）
+                      </Button>
+                      <Button variant="secondary" onClick={closePanel}>
+                        取消
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                {panel === 'correction' && (
+                  <div>
+                    <div className="mt-1 flex flex-wrap gap-1.5">
+                      <select
+                        aria-label="纠正目标"
+                        className="rounded border border-slate-300 px-1.5 py-1"
+                        value={correctionTarget}
+                        onChange={(e) => setCorrectionTarget(e.target.value as 'memory' | 'preference')}
+                      >
+                        <option value="memory">纠正已有记忆</option>
+                        <option value="preference">纠正/更新已有偏好</option>
+                      </select>
+                    </div>
+                    {correctionTarget === 'memory' ? (
+                      <div className="mt-1.5 space-y-1.5 rounded-lg border border-slate-200 bg-white p-2">
+                        <select
+                          aria-label="选择记忆"
+                          className="w-full rounded border border-slate-300 px-1.5 py-1"
+                          value={memoryId}
+                          onChange={(e) => {
+                            setMemoryId(e.target.value);
+                            const chosen = memoriesQuery.data?.items?.find((m) => m.id === e.target.value);
+                            if (chosen) setCorrectedContent(chosen.content);
+                          }}
+                        >
+                          <option value="">{memoriesQuery.isLoading ? '加载记忆中…' : '选择要纠正的记忆'}</option>
+                          {memoriesQuery.data?.items?.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.content.slice(0, 60)}
+                            </option>
+                          ))}
+                        </select>
+                        <textarea
+                          aria-label="纠正后的记忆内容"
+                          className="min-h-[52px] w-full rounded border border-slate-300 px-2 py-1"
+                          placeholder="填写纠正后的记忆内容（最多 4000 字）"
+                          maxLength={4000}
+                          value={correctedContent}
+                          onChange={(e) => setCorrectedContent(e.target.value)}
+                        />
+                        <textarea
+                          aria-label="纠正说明"
+                          className="min-h-[36px] w-full rounded border border-slate-300 px-2 py-1"
+                          placeholder="补充说明（可选）"
+                          maxLength={300}
+                          value={note}
+                          onChange={(e) => setNote(e.target.value)}
+                        />
+                      </div>
+                    ) : (
+                      <>
+                        {preferenceFields}
+                        <textarea
+                          aria-label="偏好纠正说明"
+                          className="mt-1.5 min-h-[36px] w-full rounded border border-slate-300 px-2 py-1"
+                          placeholder="补充说明（可选）"
+                          maxLength={300}
+                          value={note}
+                          onChange={(e) => setNote(e.target.value)}
+                        />
+                      </>
+                    )}
+                    <div className="mt-1.5 flex gap-2">
+                      <Button loading={feedbackBusy} onClick={() => void sendFeedback('correction')}>
+                        提交纠正（待确认）
+                      </Button>
+                      <Button variant="secondary" onClick={closePanel}>
+                        取消
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>

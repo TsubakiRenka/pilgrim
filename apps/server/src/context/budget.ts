@@ -250,6 +250,7 @@ export function summarizeContextForCompare(snapshot: CognitiveContextSnapshot): 
     interests: [...snapshot.selectedRefs.interests],
     actions: [...snapshot.selectedRefs.actions],
     worldStates: [...snapshot.selectedRefs.worldStates],
+    preferences: [...(snapshot.selectedRefs.preferences ?? [])],
   };
   return {
     taskType: snapshot.taskType,

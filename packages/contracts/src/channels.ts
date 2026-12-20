@@ -62,12 +62,6 @@ export type ChannelDeliveryReceiptStatus = (typeof channelDeliveryReceiptStatuse
 export const messageFeedbackSignals = ['positive', 'negative', 'correction', 'preference'] as const;
 export type MessageFeedbackSignal = (typeof messageFeedbackSignals)[number];
 
-export const createMessageFeedbackSchema = z.object({
-  signal: z.enum(messageFeedbackSignals),
-  note: z.string().trim().max(500).optional(),
-});
-export type CreateMessageFeedbackInput = z.infer<typeof createMessageFeedbackSchema>;
-
 export const autonomyEventTypes = [
   'external_source.collected',
   'knowledge.supported',

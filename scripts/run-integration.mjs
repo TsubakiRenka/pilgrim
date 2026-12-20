@@ -2156,17 +2156,27 @@ async function main() {
       await relMod.transitionRelationship(...args, 'active', paused.version);
       assert((await db.query(`SELECT status FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, args)).rows[0].status === 'active', 'A2：恢复关系失败');
 
-      // A4：无备注点踩生成候选且不得含“表示认可”；重复消费只生成一条候选。
+      // A4（M13 更新）：无说明负反馈只落 applied 反馈，不生成候选记忆/偏好/提案；带说明才生成候选且幂等。
       const replyId = randomUUID();
       await db.query(`INSERT INTO messages(id, tenant_id, conversation_id, role, content, reply_to_message_id)
                       VALUES ($1,$2,$3,'assistant','合成回复',$4)`, [replyId, t, conv.id, randomUUID()]).catch(async () => {
         await db.query(`INSERT INTO messages(id, tenant_id, conversation_id, role, content) VALUES ($1,$2,$3,'assistant','合成回复')`, [replyId, t, conv.id]);
       });
-      const fb = await fbMod.submitMessageFeedback(t, { userId: u, agentId: a }, replyId, { signal: 'negative' });
+      const fbRes = await fbMod.submitMessageFeedback(t, { userId: u, agentId: a }, replyId, { signal: 'negative' });
+      const fb = fbRes.feedback;
+      assert(fb?.status === 'applied' && Array.isArray(fb?.appliedRefs) && fb.appliedRefs.length === 0, `A4：无说明负反馈应为 applied 且无引用：${JSON.stringify(fbRes)}`);
       const appliedFb = await fbMod.applyMessageFeedback(t, fb.id, a, u);
-      const dupFb = await fbMod.applyMessageFeedback(t, fb.id, a, u);
-      assert(appliedFb.applied === true && dupFb.duplicate === true, `A4：重复消费应幂等：${JSON.stringify({ appliedFb, dupFb })}`);
-      const fbRows = (await db.query(`SELECT id, content, status FROM memory_records WHERE tenant_id=$1 AND source_refs @> $2::jsonb`, [t, JSON.stringify([`message_feedback:${fb.id}`])])).rows;
+      assert(appliedFb.duplicate === true && appliedFb.applied !== true, `A4：无说明反馈不应被旧任务推断：${JSON.stringify(appliedFb)}`);
+      const noNoteMems = (await db.query(`SELECT id FROM memory_records WHERE tenant_id=$1 AND source_refs @> $2::jsonb`, [t, JSON.stringify([`message_feedback:${fb.id}`])])).rows;
+      const noNoteProps = (await db.query(`SELECT id FROM reflection_proposals WHERE tenant_id=$1 AND proposed_patch->>'feedbackId'=$2`, [t, fb.id])).rows;
+      assert(noNoteMems.length === 0 && noNoteProps.length === 0, `A4：无说明反馈不得生成候选/提案：mem=${noNoteMems.length} prop=${noNoteProps.length}`);
+      const fbNoteRes = await fbMod.submitMessageFeedback(t, { userId: u, agentId: a }, replyId, { signal: 'negative', note: '回复太长了' });
+      const fbNote = fbNoteRes.feedback;
+      assert(fbNote?.status === 'pending' && fbNote?.jobEnqueued === true, `A4：带说明反馈应入队候选：${JSON.stringify(fbNoteRes)}`);
+      const appliedNote = await fbMod.applyMessageFeedback(t, fbNote.id, a, u);
+      const dupNote = await fbMod.applyMessageFeedback(t, fbNote.id, a, u);
+      assert(appliedNote.applied === true && dupNote.duplicate === true, `A4：带说明反馈重复消费应幂等：${JSON.stringify({ appliedNote, dupNote })}`);
+      const fbRows = (await db.query(`SELECT id, content, status FROM memory_records WHERE tenant_id=$1 AND source_refs @> $2::jsonb`, [t, JSON.stringify([`message_feedback:${fbNote.id}`])])).rows;
       assert(fbRows.length === 1 && !fbRows[0].content.includes('表示认可'), `A4：负反馈候选内容/数量异常：${JSON.stringify(fbRows)}`);
 
       // A5：A 先入库、B 后入库，按 A 的触发 ID 构建时必须回答 A、历史不含 B；附件从触发消息 meta 重建；重投复用回复。
@@ -8122,6 +8132,1352 @@ async function main() {
       await schedulerGuard.end().catch(() => undefined);
       await poolMod.closePool().catch(() => undefined);
       await db.end();
+    }
+  }
+
+  // ---------- 5.16) M12 从疑问到可引用知识（隔离伙伴，真实 PostgreSQL + Worker） ----------
+  {
+    const { default: pg } = await import('pg');
+    const db = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await db.connect();
+    const mod = (p) => import(pathToFileURL(join(root, p)).href);
+    const researchMod = await mod('apps/server/dist/knowledge/research-service.js');
+    const knowledgeMod = await mod('apps/server/dist/knowledge/knowledge-service.js');
+    const deletionMod = await mod('apps/server/dist/privacy/deletion-service.js');
+    const poolMod = await mod('apps/server/dist/db/pool.js');
+    const t = me.data.tenantId;
+    const u = me.data.user.id;
+    const mk = (rel) => join(root, rel);
+    void mk;
+
+    const newAgentRes = await apiCall('POST', '/agents', { name: `M12 研究伙伴 ${Date.now().toString().slice(-5)}` });
+    assert(newAgentRes.ok && newAgentRes.data?.id, `M12：创建隔离伙伴失败：${newAgentRes.status} ${JSON.stringify(newAgentRes.data)}`);
+    const aid = newAgentRes.data.id;
+    const AH = { 'X-Agent-Id': aid };
+
+    const seedSource = async (key, opts = {}) => {
+      const id = randomUUID();
+      await db.query(
+        `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type,
+           canonical_url, title, summary, permitted_excerpt, visibility_scope, source_status, deleted_at)
+         VALUES ($1,$2,$3,$4,'user',COALESCE($5,'web'),$6,$7,$8,$9,'agent',COALESCE($10,'available'),NULL)`,
+        [
+          id, t, aid, u, opts.sourceType ?? 'web', opts.url === undefined ? `https://example.com/${key}` : opts.url,
+          `M12 来源 ${key}`, `M12 摘要 ${key}`, `M12 摘录 ${key}`, opts.status ?? 'available',
+        ],
+      );
+      return id;
+    };
+    const seedKnowledge = async (key, opts = {}) => {
+      const id = randomUUID();
+      await db.query(
+        `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, version, knowledge_type,
+           statement, summary, epistemic_status, evidence_refs, relation_refs, visibility_scope, dedupe_key)
+         VALUES ($1,$2,$3,$4,$4,1,'fact',$5,$6,$7,'[]'::jsonb,'[]'::jsonb,'agent',$8)`,
+        [id, t, aid, u, opts.statement ?? `m12 知识 ${key}`, `M12 摘要 ${key}`, opts.status ?? 'supported', `m12-${key}-${id}`],
+      );
+      return id;
+    };
+    const seedEvidence = async (kid, sid, opts = {}) => {
+      const id = randomUUID();
+      await db.query(
+        `INSERT INTO knowledge_evidence(id, tenant_id, knowledge_item_id, external_source_id, evidence_role,
+           excerpt_ref, excerpt_hash, locator, independence_group)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [
+          id, t, kid, sid, opts.role ?? 'supports', `m12:${id}`, `m12hash-${id}`, opts.locator ?? `loc-${id.slice(0, 8)}`,
+          opts.group ?? `grp-${id.slice(0, 8)}`,
+        ],
+      );
+      return id;
+    };
+    const waitQuestion = async (qid, pred, label, timeoutMs = 35_000) =>
+      poll(
+        async () => {
+          const r = await apiCall('GET', `/research/questions/${qid}`, undefined, AH);
+          return r.ok ? r.data : null;
+        },
+        (q) => q && pred(q),
+        label,
+        timeoutMs,
+      );
+    const createQ = async (body, extra = {}) => {
+      const r = await apiCall('POST', '/research/questions', body, { ...AH, ...extra });
+      assert(r.status === 201 || r.status === 200, `M12：创建研究问题失败：${r.status} ${JSON.stringify(r.data)}`);
+      return r;
+    };
+
+    try {
+      // 迁移台账/幂等重跑
+      const led = await db.query(`SELECT version FROM schema_migrations WHERE version LIKE '0035%'`);
+      assert(led.rows.length === 1, `M12：schema_migrations 未记录 0035：${JSON.stringify(led.rows)}`);
+      const migRerun = spawnSync(process.execPath, [join(root, 'apps/server/dist/db/migrate.js')], {
+        cwd: root, env: sharedEnv, encoding: 'utf8',
+      });
+      assert(migRerun.status === 0, `M12：0035 重跑迁移失败：${migRerun.stderr || migRerun.stdout}`);
+      const reg = await db.query(
+        `SELECT tablename FROM pg_tables WHERE schemaname='public'
+           AND tablename IN ('research_questions','research_question_evidence','research_steps','message_citations')
+         ORDER BY tablename`,
+      );
+      assert(
+        reg.rows.map((r) => r.tablename).join(',') === 'message_citations,research_question_evidence,research_questions,research_steps',
+        `M12：0035 四表缺失：${JSON.stringify(reg.rows)}`,
+      );
+
+      // 1) 充分证据 → answered；唯一组计数、证据充分时调用模型一次
+      const sA1 = await seedSource('alpha1');
+      const sA2 = await seedSource('alpha2');
+      const kA1 = await seedKnowledge('alpha1', { status: 'supported', statement: 'm12alpha 核心结论：来源一支持该陈述。' });
+      const kA2 = await seedKnowledge('alpha2', { status: 'supported', statement: 'm12alpha 核心结论：来源二提供独立支持。' });
+      const eA1 = await seedEvidence(kA1, sA1, { group: 'm12-alpha-g1' });
+      const eA1dup = await seedEvidence(kA1, sA2, { group: 'm12-alpha-g1', locator: 'dup-group' });
+      const eA2 = await seedEvidence(kA2, sA2, { group: 'm12-alpha-g2' });
+
+      const alphaQ = await createQ({
+        question: '  M12Alpha   核心结论是什么？ ',
+        stopCondition: '找到至少一个独立支持组并给出结论',
+      });
+      assert(alphaQ.data.duplicate === false && alphaQ.data.jobEnqueued === true, `M12：首次创建应入队：${JSON.stringify(alphaQ.data)}`);
+      const alphaId = alphaQ.data.question.id;
+      // 规范化后同一活跃问题重复创建：duplicate=true 且不重复入队（用独立问题降低与 worker 的竞争）。
+      const dupQ1 = await createQ({ question: 'm12dup 活跃重复问题？', stopCondition: '无证据即结束', maxModelCalls: 0, maxRounds: 1 });
+      const dupQ2 = await apiCall('POST', '/research/questions', { question: '  M12DUP   活跃重复问题？ ', stopCondition: '无证据即结束' }, AH);
+      assert(
+        dupQ2.status === 200 && dupQ2.data.duplicate === true && dupQ2.data.jobEnqueued === false &&
+          dupQ2.data.question.id === dupQ1.data.question.id,
+        `M12：活跃重复问题应 duplicate=true 不重复入队：${JSON.stringify({ s: dupQ2.status, d: dupQ2.data })}`,
+      );
+      const dupJobs = await db.query(
+        `SELECT count(*)::int AS n FROM jobs WHERE tenant_id=$1 AND job_type='research.run' AND aggregate_id=$2`,
+        [t, dupQ1.data.question.id],
+      );
+      assert(Number(dupJobs.rows[0].n) === 1, `M12：活跃重复问题重复入队 Job：${dupJobs.rows[0].n}`);
+
+      const alphaDone = await waitQuestion(alphaId, (q) => ['answered', 'insufficient', 'conflicted', 'stale', 'expired'].includes(q.state), 'M12 alpha 研究完成');
+      assert(
+        alphaDone.state === 'answered' && alphaDone.roundsUsed === 1 && alphaDone.modelCallsUsed === 1 &&
+          typeof alphaDone.conclusion === 'string' && alphaDone.conclusion.length > 0 &&
+          alphaDone.reasonCode === 'answered_from_supported_evidence',
+        `M12：充分证据研究应为 answered：${JSON.stringify({ state: alphaDone.state, reason: alphaDone.reasonCode, calls: alphaDone.modelCallsUsed, c: alphaDone.conclusion })}`,
+      );
+      assert(
+        alphaDone.citations.length === 2 && alphaDone.citations.every((c) => c.role === 'support') &&
+          alphaDone.steps.length === 4 && alphaDone.steps.some((s) => s.stepKind === 'generate_answer' && s.outcome === 'sufficient') &&
+          alphaDone.steps.some((s) => s.stepKind === 'evaluate_evidence' && s.independentSupportCount === 2),
+        `M12：alpha 引用/步骤/独立组异常：${JSON.stringify({ c: alphaDone.citations, s: alphaDone.steps })}`,
+      );
+      assert(
+        !/https?:\/\/|www\./i.test(alphaDone.conclusion),
+        `M12：结论不得包含模型/URL 伪造：${alphaDone.conclusion}`,
+      );
+      assert(alphaDone.budget && alphaDone.budget.maxRounds === 3 && alphaDone.budget.maxModelCalls === 1, 'M12：详情缺少 budget 摘要');
+
+      // 2) 冲突：证据双方保留，不调用模型
+      const sC1 = await seedSource('conflict1');
+      const sC2 = await seedSource('conflict2');
+      const kC = await seedKnowledge('conflict', { status: 'conflicted', statement: 'm12conflict 的陈述存在支持与反驳双方。' });
+      await seedEvidence(kC, sC1, { role: 'supports', group: 'm12-cf-g1' });
+      await seedEvidence(kC, sC2, { role: 'refutes', group: 'm12-cf-g2' });
+      const cfCreate = await createQ({ question: 'm12conflict 的冲突证据是什么？', stopCondition: '识别冲突并保留双方证据' });
+      const cfDone = await waitQuestion(cfCreate.data.question.id, (q) => q.state !== 'open' && q.state !== 'researching', 'M12 conflict 研究完成');
+      assert(
+        cfDone.state === 'conflicted' && cfDone.reasonCode === 'evidence_conflict' && cfDone.modelCallsUsed === 0 &&
+          cfDone.citations.some((c) => c.role === 'support') && cfDone.citations.some((c) => c.role === 'refute') &&
+          cfDone.conflicts.supports.length > 0 && cfDone.conflicts.refutes.length > 0 &&
+          cfDone.steps.some((s) => s.stepKind === 'generate_answer' && s.outcome === 'skipped' && s.reasonCode === 'evidence_conflict'),
+        `M12：冲突研究应保留双方且不调模型：${JSON.stringify({ st: cfDone.state, r: cfDone.reasonCode, calls: cfDone.modelCallsUsed, c: cfDone.citations })}`,
+      );
+
+      // 3) 不足：仅候选线索不调用模型、不生成引用
+      const sCand = await seedSource('candidate');
+      const kCand = await seedKnowledge('candidate', { status: 'candidate', statement: 'm12candidate 只有候选知识线索。' });
+      await seedEvidence(kCand, sCand, { group: 'm12-cand-g1' });
+      const candCreate = await createQ({ question: 'm12candidate 有什么可引用证据？', stopCondition: '没有可引用证据则结束' });
+      const candDone = await waitQuestion(candCreate.data.question.id, (q) => q.state !== 'open' && q.state !== 'researching', 'M12 candidate 研究完成');
+      assert(
+        candDone.state === 'insufficient' && candDone.reasonCode === 'candidate_only' && candDone.modelCallsUsed === 0 &&
+          candDone.citations.length === 0 && typeof candDone.missingEvidence === 'string' && candDone.missingEvidence.includes('候选'),
+        `M12：仅候选应为 insufficient/candidate_only 且不调模型：${JSON.stringify({ st: candDone.state, r: candDone.reasonCode, calls: candDone.modelCallsUsed, c: candDone.citations })}`,
+      );
+      const noneCreate = await createQ({ question: 'm12none 完全没有匹配资料的问题', stopCondition: '无证据则结束' });
+      const noneDone = await waitQuestion(noneCreate.data.question.id, (q) => q.state !== 'open' && q.state !== 'researching', 'M12 no_evidence 研究完成');
+      assert(
+        noneDone.state === 'insufficient' && noneDone.reasonCode === 'no_evidence' && noneDone.modelCallsUsed === 0 && noneDone.citations.length === 0,
+        `M12：无证据应为 insufficient/no_evidence：${JSON.stringify({ st: noneDone.state, r: noneDone.reasonCode })}`,
+      );
+
+      // 4) 聊天引用闭环：SSE done / 消息 DTO 显式 citations；空引用也显式 []
+      const chatRes = await fetch(`${BASE}/api/agents/${aid}/conversation/messages`, {
+        method: 'POST',
+        headers: headers(AH),
+        body: JSON.stringify({ content: 'm12alpha 核心结论是什么？', clientMessageId: `m12-chat-${Date.now()}` }),
+      });
+      assert(chatRes.ok, `M12：聊天发送失败 ${chatRes.status}`);
+      const chatStream = await chatRes.text();
+      const m12Done = [...chatStream.matchAll(/event: done\ndata: (.+)/g)].map((m) => JSON.parse(m[1])).pop();
+      assert(
+        m12Done && Array.isArray(m12Done.citations) && m12Done.citations.length >= 1 &&
+          m12Done.citations.some((c) => c.knowledgeId === kA1 || c.knowledgeId === kA2) &&
+          m12Done.citations.every((c) => !('excerpt' in c) && (c.sourceUrl === null || /^https?:\/\//i.test(c.sourceUrl))),
+        `M12：SSE done 应显式返回引用：${JSON.stringify(m12Done)}`,
+      );
+      const chatMsgId = m12Done.assistantMessageId;
+      const convMsgRes = await apiCall('GET', `/agents/${aid}/conversation/messages?limit=50`, undefined, AH);
+      assert(convMsgRes.ok, 'M12：读取会话消息失败');
+      const chatAssistant = convMsgRes.data.items.find((m) => m.id === chatMsgId);
+      const chatUser = convMsgRes.data.items.find((m) => m.role === 'user' && m.content.includes('m12alpha'));
+      assert(
+        chatAssistant && Array.isArray(chatAssistant.citations) && chatAssistant.citations.length >= 1 &&
+          chatUser && Array.isArray(chatUser.citations) && chatUser.citations.length === 0,
+        `M12：消息列表 DTO 应显式 citations（助手非空、用户为空）：${JSON.stringify({ a: chatAssistant, u: chatUser })}`,
+      );
+      // 5) 知识归档/撤回 → 研究问题 stale、结论与引用清理；消息引用失效并记 meta
+      const actionRes = await apiCall(
+        'POST', `/knowledge/${kA1}/actions`, { action: 'archive', expectedVersion: 1, reason: 'M12 失效传播测试' }, AH,
+      );
+      assert(actionRes.ok, `M12：归档知识失败：${actionRes.status} ${JSON.stringify(actionRes.data)}`);
+      const alphaStale = await apiCall('GET', `/research/questions/${alphaId}`, undefined, AH);
+      assert(
+        alphaStale.ok && alphaStale.data.state === 'stale' && alphaStale.data.conclusion === null &&
+          alphaStale.data.citations.length === 0 && alphaStale.data.reasonCode === 'evidence_invalidated',
+        `M12：知识归档后研究问题应变 stale 且清空结论/引用：${JSON.stringify(alphaStale.data)}`,
+      );
+      const staleQe = await db.query(`SELECT count(*)::int AS n FROM research_question_evidence WHERE question_id=$1`, [alphaId]);
+      assert(Number(staleQe.rows[0].n) === 0, 'M12：stale 研究问题仍残留旧问题证据');
+      const msgAfterInvalid = await apiCall('GET', `/agents/${aid}/conversation/messages?limit=50`, undefined, AH);
+      const invalidAssistant = msgAfterInvalid.data.items.find((m) => m.id === chatMsgId);
+      assert(
+        invalidAssistant && invalidAssistant.citationInvalidated === true &&
+          Array.isArray(invalidAssistant.citations) && invalidAssistant.citations.length === 0 &&
+          invalidAssistant.meta?.citationInvalidatedAt,
+        `M12：引用失效后消息应过滤旧引用并标记：${JSON.stringify(invalidAssistant)}`,
+      );
+      const oldCitationRows = await db.query(`SELECT count(*)::int AS n FROM message_citations WHERE message_id=$1`, [chatMsgId]);
+      assert(Number(oldCitationRows.rows[0].n) === 0, 'M12：消息失效后仍残留 message_citations 行');
+
+      // 6) 证据变化（validateKnowledgeForJob）→ stale；来源删除（隐私删除）→ stale + source_deleted
+      const sE1 = await seedSource('evolve1');
+      const sE2 = await seedSource('evolve2');
+      const kE = await seedKnowledge('evolve', { status: 'supported', statement: 'm12evolve 的有效证据集将会变化。' });
+      await seedEvidence(kE, sE1, { group: 'm12-ev-g1' });
+      const evCreate = await createQ({ question: 'm12evolve 的有效证据是什么？', stopCondition: '得到支持结论' });
+      const evDone = await waitQuestion(evCreate.data.question.id, (q) => q.state === 'answered', 'M12 evolve 研究完成');
+      assert(evDone.state === 'answered' && evDone.citations.length >= 1, 'M12：evolve 应先 answered');
+      await seedEvidence(kE, sE2, { role: 'refutes', group: 'm12-ev-g2' });
+      await knowledgeMod.validateKnowledgeForJob(t, { itemIds: [kE], agentId: aid, actorUserId: u });
+      const evStale = await apiCall('GET', `/research/questions/${evCreate.data.question.id}`, undefined, AH);
+      assert(
+        evStale.ok && evStale.data.state === 'stale' && evStale.data.conclusion === null && evStale.data.citations.length === 0,
+        `M12：证据变化后历史研究应 stale：${JSON.stringify(evStale.data)}`,
+      );
+
+      // 来源删除：冲突问题（引用 sC1/sC2）→ stale，来源/证据清理，研究证据清空
+      const delSrc = await apiCall('POST', '/privacy/deletions', { types: ['external_source'], ids: [sC1] });
+      assert(delSrc.status === 202 && delSrc.data.id, `M12：来源删除请求失败：${delSrc.status} ${JSON.stringify(delSrc.data)}`);
+      const delSrcDone = await poll(
+        () => apiCall('GET', '/privacy/deletions'),
+        (r) => r.ok && r.data.items.some((d) => d.id === delSrc.data.id && d.status === 'completed'),
+        'M12 来源删除传播完成',
+        40_000,
+      );
+      const srcReceipt = delSrcDone.data.items.find((d) => d.id === delSrc.data.id)?.receipt;
+      assert(
+        srcReceipt && Number(srcReceipt.counts?.researchQuestionsStaled ?? 0) >= 1,
+        `M12：来源删除回执应记录被置 stale 的研究问题：${JSON.stringify(srcReceipt?.counts)}`,
+      );
+      const cfStale = await apiCall('GET', `/research/questions/${cfCreate.data.question.id}`, undefined, AH);
+      assert(
+        cfStale.ok && cfStale.data.state === 'stale' && cfStale.data.reasonCode === 'source_deleted' &&
+          cfStale.data.citations.length === 0 && cfStale.data.conclusion === null,
+        `M12：来源删除后研究问题应 stale/source_deleted：${JSON.stringify(cfStale.data)}`,
+      );
+      const srcRow = await db.query(`SELECT source_status, deleted_at FROM external_sources WHERE id=$1`, [sC1]);
+      assert(srcRow.rows[0]?.source_status === 'deleted' && srcRow.rows[0]?.deleted_at, 'M12：来源未清理');
+
+      // 7) 预算/期限/重跑/取消/重复 job
+      const sB = await seedSource('budget');
+      const kB = await seedKnowledge('budget', { status: 'supported', statement: 'm12budget 预算受控结论。' });
+      await seedEvidence(kB, sB, { group: 'm12-budget-g1' });
+      const bCreate = await createQ({
+        question: 'm12budget 的预算结论是什么？', stopCondition: '一次模型调用内完成', maxRounds: 1, maxModelCalls: 1,
+      });
+      const bDone = await waitQuestion(bCreate.data.question.id, (q) => q.state === 'answered', 'M12 budget answered');
+      assert(bDone.roundsUsed === 1 && bDone.modelCallsUsed === 1, 'M12：预算用例首轮未正常完成');
+      const bRun = await apiCall('POST', `/research/questions/${bCreate.data.question.id}/run`, {}, AH);
+      assert(
+        bRun.status === 409 && bRun.data?.error?.code === 'RESEARCH_BUDGET_EXHAUSTED',
+        `M12：轮次耗尽重跑应 409 RESEARCH_BUDGET_EXHAUSTED：${bRun.status} ${JSON.stringify(bRun.data)}`,
+      );
+      const bExpired = await apiCall('GET', `/research/questions/${bCreate.data.question.id}`, undefined, AH);
+      assert(
+        bExpired.ok && bExpired.data.state === 'expired' && bExpired.data.reasonCode === 'round_budget_exhausted',
+        `M12：轮次耗尽后应转 expired：${JSON.stringify(bExpired.data)}`,
+      );
+
+      const costCreate = await createQ({
+        question: 'm12budget 的零模型预算是什么？', stopCondition: '不允许模型调用', maxRounds: 2, maxModelCalls: 0,
+      });
+      const costDone = await waitQuestion(costCreate.data.question.id, (q) => q.state !== 'open' && q.state !== 'researching', 'M12 model budget 0');
+      assert(
+        costDone.state === 'insufficient' && costDone.reasonCode === 'model_budget_exhausted' &&
+          costDone.modelCallsUsed === 0 && costDone.citations.length === 0,
+        `M12：maxModelCalls=0 应 insufficient/model_budget_exhausted 且不调用模型：${JSON.stringify({ st: costDone.state, r: costDone.reasonCode, calls: costDone.modelCallsUsed })}`,
+      );
+
+      // 期限过期：直接插入 open 问题，runResearchJob 领取即 expired
+      const expiredId = randomUUID();
+      await db.query(
+        `INSERT INTO research_questions(id, tenant_id, agent_id, user_id, question, question_key, stop_condition,
+           state, max_rounds, rounds_used, max_model_calls, model_calls_used, deadline_at)
+         VALUES ($1,$2,$3,$4,'m12deadline 过期问题',$5,'截止即过期','open',3,0,1,0, now() - interval '1 hour')`,
+        [expiredId, t, aid, u, randomUUID().replace(/-/g, '').repeat(2).slice(0, 64)],
+      );
+      await researchMod.runResearchJob(t, { questionId: expiredId }, { now: new Date() });
+      const expiredRow = await db.query(`SELECT state, reason_code FROM research_questions WHERE id=$1`, [expiredId]);
+      assert(expiredRow.rows[0]?.state === 'expired' && expiredRow.rows[0]?.reason_code === 'deadline_exceeded', `M12：过期问题未转 expired/deadline_exceeded：${JSON.stringify(expiredRow.rows[0])}`);
+
+      // 成功重跑：轮次 2/2，仍只生成答案一次
+      const sR = await seedSource('rerun');
+      const kR = await seedKnowledge('rerun', { status: 'supported', statement: 'm12rerun 重跑结论。' });
+      await seedEvidence(kR, sR, { group: 'm12-rerun-g1' });
+      const rCreate = await createQ({ question: 'm12rerun 的结论是什么？', stopCondition: '允许重跑一次', maxRounds: 2, maxModelCalls: 2 });
+      const rFirst = await waitQuestion(rCreate.data.question.id, (q) => q.state === 'answered', 'M12 rerun 首轮');
+      assert(rFirst.roundsUsed === 1, 'M12：rerun 首轮轮次异常');
+      const rRun = await apiCall('POST', `/research/questions/${rCreate.data.question.id}/run`, {}, AH);
+      assert(rRun.ok && rRun.data.jobEnqueued === true, `M12：重跑请求失败：${rRun.status} ${JSON.stringify(rRun.data)}`);
+      const rSecond = await waitQuestion(rCreate.data.question.id, (q) => q.state === 'answered' && q.roundsUsed === 2, 'M12 rerun 第二轮');
+      assert(rSecond.roundsUsed === 2 && rSecond.modelCallsUsed === 2 && rSecond.citations.length >= 1, 'M12：重跑未完成第二轮预算/引用');
+      const rerunIdem = await apiCall('GET', `/ops/jobs?limit=100`, undefined, AH);
+      void rerunIdem;
+
+      // 取消：允许非终态，终态后 run 409，直接 job 跳过
+      const cancelId = randomUUID();
+      await db.query(
+        `INSERT INTO research_questions(id, tenant_id, agent_id, user_id, question, question_key, stop_condition,
+           state, max_rounds, rounds_used, max_model_calls, model_calls_used, deadline_at)
+         VALUES ($1,$2,$3,$4,'m12cancel 取消问题',$5,'用户取消','open',3,0,1,0, now() + interval '1 day')`,
+        [cancelId, t, aid, u, randomUUID().replace(/-/g, '').repeat(2).slice(0, 64)],
+      );
+      const cCancel = await apiCall('POST', `/research/questions/${cancelId}/cancel`, {}, AH);
+      assert(cCancel.ok && cCancel.data.question.state === 'cancelled', `M12：取消失败：${JSON.stringify(cCancel.data)}`);
+      const cJob = await researchMod.runResearchJob(t, { questionId: cancelId }, { now: new Date() });
+      assert(cJob.skipped === true && cJob.reason === 'state_cancelled', `M12：cancelled 问题 job 应跳过：${JSON.stringify(cJob)}`);
+      const cRun = await apiCall('POST', `/research/questions/${cancelId}/run`, {}, AH);
+      assert(cRun.status === 409 && cRun.data?.error?.code === 'RESEARCH_INVALID_STATE', `M12：cancelled 重跑应 409 RESEARCH_INVALID_STATE：${JSON.stringify(cRun.data)}`);
+
+      // 并发重复 job + 完成后重复 job：唯一步骤（4 条）与唯一引用，不重复调用模型
+      const concId = randomUUID();
+      await db.query(
+        `INSERT INTO research_questions(id, tenant_id, agent_id, user_id, question, question_key, stop_condition,
+           state, max_rounds, rounds_used, max_model_calls, model_calls_used, deadline_at)
+         VALUES ($1,$2,$3,$4,'m12alpha 并发重复任务结论？',$5,'并发出结果','open',3,0,1,0, now() + interval '1 day')`,
+        [concId, t, aid, u, randomUUID().replace(/-/g, '').repeat(2).slice(0, 64)],
+      );
+      const concNow = new Date();
+      const concRuns = await Promise.all([
+        researchMod.runResearchJob(t, { questionId: concId }, { now: concNow }),
+        researchMod.runResearchJob(t, { questionId: concId }, { now: concNow }),
+      ]);
+      const concQ = await db.query(`SELECT state, rounds_used, model_calls_used FROM research_questions WHERE id=$1`, [concId]);
+      const concSteps = await db.query(`SELECT count(*)::int AS n FROM research_steps WHERE question_id=$1`, [concId]);
+      const concEv = await db.query(`SELECT count(*)::int AS n FROM research_question_evidence WHERE question_id=$1`, [concId]);
+      assert(
+        concQ.rows[0]?.state === 'answered' && Number(concQ.rows[0].rounds_used) === 1 && Number(concQ.rows[0].model_calls_used) === 1 &&
+          Number(concSteps.rows[0].n) === 4 && Number(concEv.rows[0].n) > 0 && Number(concEv.rows[0].n) <= 20,
+        `M12：并发重复 job 产生重复步骤/引用/调用：${JSON.stringify({ q: concQ.rows[0], steps: concSteps.rows[0].n, ev: concEv.rows[0].n, runs: concRuns })}`,
+      );
+      const replay = await researchMod.runResearchJob(t, { questionId: concId }, { now: new Date() });
+      assert(replay.skipped === true && replay.reason === 'state_answered', `M12：完成后重复 job 应跳过：${JSON.stringify(replay)}`);
+
+      // 8) 权限：未登录 401；另一伙伴 404；默认参数/分页/删除接口
+      const noAuth = await fetch(`${BASE}/api/research/questions/${alphaId}`);
+      assert(noAuth.status === 401, `M12：未登录访问研究 API 应 401，实际 ${noAuth.status}`);
+      const otherAgentRes = await apiCall('POST', '/agents', { name: `M12 越权伙伴 ${Date.now().toString().slice(-5)}` });
+      assert(otherAgentRes.ok && otherAgentRes.data?.id, 'M12：创建越权测试伙伴失败');
+      const otherAgentId = otherAgentRes.data.id;
+      const forbiddenGet = await apiCall('GET', `/research/questions/${alphaId}`, undefined, { 'X-Agent-Id': otherAgentId });
+      const forbiddenCancel = await apiCall('POST', `/research/questions/${alphaId}/cancel`, {}, { 'X-Agent-Id': otherAgentId });
+      const forbiddenDelete = await apiCall('DELETE', `/research/questions/${alphaId}`, undefined, { 'X-Agent-Id': otherAgentId });
+      assert(
+        forbiddenGet.status === 404 && forbiddenCancel.status === 404 && forbiddenDelete.status === 404,
+        `M12：跨伙伴访问应 404：${JSON.stringify([forbiddenGet.status, forbiddenCancel.status, forbiddenDelete.status])}`,
+      );
+      const listPage = await apiCall('GET', '/research/questions?limit=2', undefined, AH);
+      assert(listPage.ok && listPage.data.items.length === 2 && typeof listPage.data.nextCursor === 'string' && listPage.data.nextCursor, `M12：研究问题分页异常：${JSON.stringify(listPage.data)}`);
+      const listPage2 = await apiCall('GET', `/research/questions?limit=2&cursor=${encodeURIComponent(listPage.data.nextCursor)}`, undefined, AH);
+      assert(listPage2.ok && listPage2.data.items.every((q) => !listPage.data.items.some((x) => x.id === q.id)), 'M12：cursor 分页重复项');
+      const badCreate = await apiCall('POST', '/research/questions', { question: '', stopCondition: '' }, AH);
+      assert(badCreate.status === 400, `M12：非法创建应 400，实际 ${badCreate.status}`);
+      const badDeadline = await apiCall('POST', '/research/questions', {
+        question: 'm12 非法期限', stopCondition: 'x', deadlineAt: new Date(Date.now() + 8 * 24 * 3600_000).toISOString(),
+      }, AH);
+      assert(badDeadline.status === 400, `M12：超过 7 天期限应 400，实际 ${badDeadline.status}`);
+      const delTmp = await apiCall('DELETE', `/research/questions/${dupQ1.data.question.id}`, undefined, AH);
+      assert(delTmp.ok && delTmp.data.deleted === true, `M12：删除研究问题失败：${JSON.stringify(delTmp.data)}`);
+
+      // 9) 导出：只导出本人 research；不含来源原文/摘要/permitted_excerpt；不含他人问题
+      const otherUserId = randomUUID();
+      await db.query(
+        `INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!m12','member')`,
+        [otherUserId, t, `m12_other_${otherUserId.slice(0, 8)}`],
+      );
+      const otherQ = randomUUID();
+      await db.query(
+        `INSERT INTO research_questions(id, tenant_id, agent_id, user_id, question, question_key, stop_condition, deadline_at)
+         VALUES ($1,$2,$3,$4,'m12 他人私有问题',$5,'不导出','now'::timestamptz + interval '1 day')`,
+        [otherQ, t, aid, otherUserId, randomUUID().replace(/-/g, '').repeat(2).slice(0, 64)],
+      );
+      const expReq = await apiCall('POST', '/privacy/exports', { types: ['research'] });
+      assert(expReq.status === 202 && expReq.data.id, `M12：research 导出请求失败：${expReq.status} ${JSON.stringify(expReq.data)}`);
+      await poll(
+        () => apiCall('GET', '/privacy/exports'),
+        (r) => r.ok && r.data.items.some((x) => x.id === expReq.data.id && x.status === 'succeeded'),
+        'M12 research 导出完成',
+        30_000,
+      );
+      const expDl = await fetch(`${BASE}/api/privacy/exports/${expReq.data.id}/download`, { headers: headers() });
+      assert(expDl.ok, `M12：research 导出下载失败 ${expDl.status}`);
+      const expJson = await expDl.json();
+      const expText = JSON.stringify(expJson);
+      assert(
+        Array.isArray(expJson.researchQuestions) && expJson.researchQuestions.some((q) => q.id === alphaId) &&
+          !expJson.researchQuestions.some((q) => q.id === otherQ) &&
+          Array.isArray(expJson.researchSteps) && Array.isArray(expJson.researchCitations),
+        `M12：research 导出分区/隔离异常：${Object.keys(expJson)}`,
+      );
+      assert(
+        !expText.includes('permitted_excerpt') && !expText.includes('excerptRef') && !expText.includes('M12 摘录'),
+        'M12：research 导出泄漏来源原文/摘录字段',
+      );
+      const staleExportQ = expJson.researchQuestions.find((q) => q.id === alphaId);
+      assert(staleExportQ && staleExportQ.conclusion === null, 'M12：导出不应包含 stale 问题已清空前的结论');
+
+      // 10) 账户级删除传播：隔离租户/用户，验证四表清空与回执计数
+      {
+        const t2 = randomUUID(); const u2 = randomUUID(); const a2 = randomUUID();
+        await db.query(`INSERT INTO tenants(id,name) VALUES ($1,'M12 账户删除隔离')`, [t2]);
+        await db.query(`INSERT INTO users(id,tenant_id,username,password_hash,role) VALUES ($1,$2,$3,'!m12','owner')`, [u2, t2, `m12_del_${u2.slice(0, 8)}`]);
+        await db.query(`INSERT INTO agents(id,tenant_id,name) VALUES ($1,$2,'M12 删除伙伴')`, [a2, t2]);
+        const qd = randomUUID();
+        await db.query(
+          `INSERT INTO research_questions(id,tenant_id,agent_id,user_id,question,question_key,stop_condition,deadline_at)
+           VALUES ($1,$2,$3,$4,'m12delete 待删除问题',$5,'x', now() + interval '1 day')`,
+          [qd, t2, a2, u2, randomUUID().replace(/-/g, '').repeat(2).slice(0, 64)],
+        );
+        await db.query(
+          `INSERT INTO research_steps(id,tenant_id,question_id,run_id,step_no,step_kind,outcome)
+           VALUES ($1,$2,$3,$4,1,'search_knowledge','missing')`,
+          [randomUUID(), t2, qd, randomUUID()],
+        );
+        const delReq = await deletionMod.requestDeletion(t2, u2, { types: ['all'], all: true });
+        await deletionMod.propagateDeletion(delReq.id);
+        const rem = await db.query(
+          `SELECT
+             (SELECT count(*)::int FROM research_questions WHERE tenant_id=$1 AND user_id=$2) AS q,
+             (SELECT count(*)::int FROM research_question_evidence qe JOIN research_questions q ON q.id=qe.question_id WHERE q.tenant_id=$1) AS e,
+             (SELECT count(*)::int FROM research_steps st JOIN research_questions q ON q.id=st.question_id WHERE q.tenant_id=$1) AS s,
+             (SELECT count(*)::int FROM message_citations WHERE tenant_id=$1 AND user_id=$2) AS c`,
+          [t2, u2],
+        );
+        assert(
+          Number(rem.rows[0].q) === 0 && Number(rem.rows[0].e) === 0 && Number(rem.rows[0].s) === 0 && Number(rem.rows[0].c) === 0,
+          `M12：账户级删除后研究/引用表仍有残留：${JSON.stringify(rem.rows[0])}`,
+        );
+        const jobReceipt = await db.query(`SELECT receipt FROM deletion_jobs WHERE id=$1`, [delReq.id]);
+        const rc = jobReceipt.rows[0]?.receipt?.counts;
+        assert(rc && Number(rc.researchQuestions) >= 1 && Number(rc.researchSteps) >= 1, `M12：账户级删除回执缺少研究计数：${JSON.stringify(rc)}`);
+      }
+
+      // 11) 伙伴删除传播：清理隔离伙伴四表，不残留其它伙伴问题
+      const agentDel = await apiCall('POST', '/privacy/deletions', { types: ['agent'], ids: [aid] });
+      if (agentDel.status === 202 && agentDel.data?.id) {
+        await poll(
+          () => apiCall('GET', '/privacy/deletions'),
+          (r) => r.ok && r.data.items.some((d) => d.id === agentDel.data.id && d.status === 'completed'),
+          'M12 伙伴删除传播完成',
+          40_000,
+        );
+        const remAgent = await db.query(
+          `SELECT
+             (SELECT count(*)::int FROM research_questions WHERE tenant_id=$1 AND agent_id=$2) AS q,
+             (SELECT count(*)::int FROM message_citations WHERE tenant_id=$1 AND agent_id=$2) AS c`,
+          [t, aid],
+        );
+        assert(Number(remAgent.rows[0].q) === 0 && Number(remAgent.rows[0].c) === 0, `M12：伙伴删除后研究/引用表残留：${JSON.stringify(remAgent.rows[0])}`);
+      }
+    } finally {
+      await poolMod.closePool().catch(() => undefined);
+      await db.end().catch(() => undefined);
+    }
+  }
+
+  // ---------- 5.17) M13 反馈修正与偏好版本（隔离伙伴，真实 PostgreSQL + Worker） ----------
+  {
+    const { default: pg } = await import('pg');
+    const db = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await db.connect();
+    const mod = (p) => import(pathToFileURL(join(root, p)).href);
+    const chatMod = await mod('apps/server/dist/domain/chat-service.js');
+    const memMod = await mod('apps/server/dist/domain/memory-service.js');
+    const builderMod = await mod('apps/server/dist/context/builder.js');
+    const cogMod = await mod('apps/server/dist/context/cognitive-context.js');
+    const deletionMod = await mod('apps/server/dist/privacy/deletion-service.js');
+    const poolMod = await mod('apps/server/dist/db/pool.js');
+    const t = me.data.tenantId;
+    const u = me.data.user.id;
+
+    const m13AgentName = `M13 偏好伙伴 ${Date.now().toString().slice(-5)}`;
+    const newAgentRes = await apiCall('POST', '/agents', { name: m13AgentName });
+    assert(newAgentRes.ok && newAgentRes.data?.id, `M13：创建隔离伙伴失败：${newAgentRes.status} ${JSON.stringify(newAgentRes.data)}`);
+    const aid = newAgentRes.data.id;
+    const AH = { 'X-Agent-Id': aid };
+    const otherAgentRes = await apiCall('POST', '/agents', { name: `M13 越权伙伴 ${Date.now().toString().slice(-5)}` });
+    assert(otherAgentRes.ok && otherAgentRes.data?.id, 'M13：创建越权测试伙伴失败');
+    const otherAid = otherAgentRes.data.id;
+    const OH = { 'X-Agent-Id': otherAid };
+
+    const conv = await chatMod.ensureCanonicalConversation(t, aid, u);
+    const convId = conv.id;
+    const insertAssistant = async (cid, text) => {
+      const mid = randomUUID();
+      await db.query(
+        `INSERT INTO messages(id, tenant_id, conversation_id, role, content) VALUES ($1,$2,$3,'assistant',$4)`,
+        [mid, t, cid, text],
+      );
+      return mid;
+    };
+    const insertConv = async (title) => {
+      const id = randomUUID();
+      await db.query(
+        `INSERT INTO conversations(id, tenant_id, agent_id, user_id, title, merged_into_id) VALUES ($1,$2,$3,$4,$5,$6)`,
+        [id, t, aid, u, title, convId],
+      );
+      const um = (await chatMod.addUserMessage(t, aid, u, id, { content: `${title} 触发消息` })).message.id;
+      const am = await insertAssistant(id, `${title} 回复`);
+      return { id, um, am };
+    };
+    const postFeedback = async (msgId, body, extra = AH) => apiCall('POST', `/messages/${msgId}/feedback`, body, extra);
+    const assertFeedbackError = async (msgId, body, status, code, label) => {
+      const r = await postFeedback(msgId, body);
+      assert(
+        r.status === status && r.data?.error?.code === code,
+        `M13：${label} 应返回 ${status}/${code}，实际 ${r.status} ${JSON.stringify(r.data)}`,
+      );
+      return r;
+    };
+    const approve = async (proposalId, extra = AH) => apiCall('POST', `/proposals/${proposalId}/approve`, {}, extra);
+    const reject = async (proposalId, extra = AH) => apiCall('POST', `/proposals/${proposalId}/reject`, { reason: 'M13 测试拒绝' }, extra);
+    const listPrefs = async (state = 'all', extra = AH) => apiCall('GET', `/preferences?state=${state}&limit=50`, undefined, extra);
+    const getProfile = async (profileId) => {
+      const r = await listPrefs('all');
+      assert(r.ok, `M13：偏好列表失败 ${r.status}`);
+      return r.data.items.find((p) => p.id === profileId);
+    };
+    const buildBoth = async (cid, triggerMessageId) => {
+      const params = { tenantId: t, agentId: aid, userId: u, conversationId: cid, triggerMessageId };
+      const legacy = await builderMod.buildConversationContextLegacy(params);
+      const unified = await cogMod.buildUnifiedConversationContext(params);
+      const systemOf = (b) => (b.messages ?? []).filter((m) => m.role === 'system').map((m) => m.content).join('\n');
+      return {
+        legacyRefs: legacy.selectedPreferenceRefs ?? [],
+        unifiedRefs: unified.selectedPreferenceRefs ?? [],
+        legacySystem: systemOf(legacy),
+        unifiedSystem: systemOf(unified),
+        unifiedAll: (unified.messages ?? []).map((m) => m.content).join('\n'),
+      };
+    };
+    const otherOwner = async (label) => {
+      const uid = randomUUID();
+      const uname = `m13_${label}_${uid.slice(0, 8)}`;
+      const ph = (await db.query(`SELECT password_hash FROM users WHERE id=$1`, [u])).rows[0]?.password_hash;
+      await db.query(
+        `INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,'owner')`,
+        [uid, t, uname, ph],
+      );
+      const res = await fetch(`${BASE}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: uname, password }),
+      });
+      assert(res.ok, `M13：第二用户登录失败 ${res.status}`);
+      const ck = cookieFrom(res);
+      const j = await res.json();
+      const call = async (method, path, body, extra = {}) => {
+        const r = await fetch(`${BASE}/api${path}`, {
+          method,
+          headers: {
+            'Content-Type': 'application/json',
+            Cookie: ck,
+            'X-CSRF-Token': j.csrfToken,
+            ...extra,
+          },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        const text = await r.text();
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
+        return { status: r.status, ok: r.ok, data };
+      };
+      return { uid, call };
+    };
+
+    try {
+      // 0) 迁移台账/幂等重跑 + 新表/列
+      const led = await db.query(`SELECT version FROM schema_migrations WHERE version LIKE '0036%'`);
+      assert(led.rows.length === 1, `M13：schema_migrations 未记录 0036：${JSON.stringify(led.rows)}`);
+      const migRerun = spawnSync(process.execPath, [join(root, 'apps/server/dist/db/migrate.js')], {
+        cwd: root, env: sharedEnv, encoding: 'utf8',
+      });
+      assert(migRerun.status === 0, `M13：0036 重跑迁移失败：${migRerun.stderr || migRerun.stdout}`);
+      const reg = await db.query(
+        `SELECT tablename FROM pg_tables WHERE schemaname='public'
+           AND tablename IN ('preference_profiles','preference_versions','memory_corrections')
+         ORDER BY tablename`,
+      );
+      assert(
+        reg.rows.map((r) => r.tablename).join(',') === 'memory_corrections,preference_profiles,preference_versions',
+        `M13：0036 三表缺失：${JSON.stringify(reg.rows)}`,
+      );
+      const cols = await db.query(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema='public' AND table_name='message_feedback'
+           AND column_name IN ('category','scope_kind','scope_key','explicit_request','target_kind','proposal_id','target_memory_id','client_request_id')`,
+      );
+      assert(cols.rows.length === 8, `M13：message_feedback 扩展列缺失：${JSON.stringify(cols.rows)}`);
+
+      const trigger1 = (await chatMod.addUserMessage(t, aid, u, convId, { content: 'M13 初始触发消息' })).message.id;
+      const reply1 = await insertAssistant(convId, 'M13 初始助手回复');
+
+      // 1) 普通赞/踩（无说明）：只落 applied 反馈，不入队、不推断候选记忆/偏好/提案
+      const pos1 = await postFeedback(reply1, { signal: 'positive', clientRequestId: 'm13-pos-1' });
+      assert(
+        pos1.ok && pos1.data.feedback?.status === 'applied' && pos1.data.feedback?.jobEnqueued !== true &&
+          !pos1.data.proposal && Array.isArray(pos1.data.feedback?.appliedRefs) && pos1.data.feedback.appliedRefs.length === 0,
+        `M13：无说明赞应 applied 且无提案：${pos1.status} ${JSON.stringify(pos1.data)}`,
+      );
+      const pos1Dup = await postFeedback(reply1, { signal: 'positive', clientRequestId: 'm13-pos-1' });
+      assert(pos1Dup.ok && pos1Dup.data.feedback?.id === pos1.data.feedback.id, 'M13：clientRequestId 幂等失败');
+      const neg1 = await postFeedback(reply1, { signal: 'negative', clientRequestId: 'm13-neg-1' });
+      assert(
+        neg1.ok && neg1.data.feedback?.status === 'applied' && neg1.data.feedback?.jobEnqueued !== true && !neg1.data.proposal,
+        `M13：无说明踩应 applied 且无提案：${JSON.stringify(neg1.data)}`,
+      );
+      // 确认无说明反馈不会产生记忆/提案/偏好。
+      const noInferM = (await db.query(
+        `SELECT count(*)::int AS n FROM memory_records WHERE tenant_id=$1 AND agent_id=$2 AND source_refs @> $3::jsonb`,
+        [t, aid, JSON.stringify([`message_feedback:${neg1.data.feedback.id}`])],
+      )).rows[0].n;
+      const noInferP = (await db.query(
+        `SELECT count(*)::int AS n FROM reflection_proposals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND target_type IN ('preference','memory')`,
+        [t, aid, u],
+      )).rows[0].n;
+      const noInferPref = (await db.query(
+        `SELECT count(*)::int AS n FROM preference_profiles WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`,
+        [t, aid, u],
+      )).rows[0].n;
+      assert(noInferM === 0 && noInferP === 0 && noInferPref === 0, `M13：无说明反馈产生了推断：${JSON.stringify({ noInferM, noInferP, noInferPref })}`);
+
+      // 2) 普通反馈带说明：入队并生成候选记忆（不生成偏好/提案，不进入上下文）
+      const noteSecret = 'M13_SECRET_NOTE 回复太慢且没有重点';
+      const negNote = await postFeedback(reply1, { signal: 'negative', note: noteSecret, clientRequestId: 'm13-neg-note-1' });
+      assert(
+        negNote.ok && negNote.data.feedback?.status === 'pending' && negNote.data.feedback?.jobEnqueued === true,
+        `M13：带说明反馈应 pending+入队：${negNote.status} ${JSON.stringify(negNote.data)}`,
+      );
+      const noteFbId = negNote.data.feedback.id;
+      await poll(
+        async () => (await db.query(
+          `SELECT count(*)::int AS n FROM memory_records WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND source_refs @> $4::jsonb AND status='candidate'`,
+          [t, aid, u, JSON.stringify([`message_feedback:${noteFbId}`])],
+        )).rows[0].n,
+        (n) => Number(n) === 1,
+        'M13 带说明反馈候选记忆生成',
+        25_000,
+      );
+      const candCount = await db.query(
+        `SELECT
+           (SELECT count(*)::int FROM memory_records WHERE tenant_id=$1 AND agent_id=$2 AND source_refs @> $3::jsonb AND status='candidate') AS m,
+           (SELECT count(*)::int FROM preference_profiles WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$4) AS pref,
+           (SELECT count(*)::int FROM reflection_proposals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$4 AND target_type IN ('preference','memory')) AS prop`,
+        [t, aid, JSON.stringify([`message_feedback:${noteFbId}`]), u],
+      );
+      assert(
+        Number(candCount.rows[0].m) === 1 && Number(candCount.rows[0].pref) === 0 && Number(candCount.rows[0].prop) === 0,
+        `M13：带说明反馈不应生成偏好/提案：${JSON.stringify(candCount.rows[0])}`,
+      );
+      const builtCand = await buildBoth(convId, trigger1);
+      assert(
+        !builtCand.legacySystem.includes('M13_SECRET_NOTE') && !builtCand.unifiedSystem.includes('M13_SECRET_NOTE') &&
+          builtCand.legacyRefs.length === 0 && builtCand.unifiedRefs.length === 0,
+        'M13：未确认候选记忆/反馈说明不得注入上下文',
+      );
+
+      // 3) 确认性反馈：一次审批生效、版本 v1；同 clientRequestId 幂等；未批准前不注入上下文
+      const prefBody1 = {
+        signal: 'preference',
+        note: 'M13 明确偏好',
+        preference: {
+          statement: 'M13PREF_A1 回答先给结论并保持简洁',
+          category: 'format',
+          scopeKind: 'global',
+          explicitRequest: true,
+        },
+        clientRequestId: 'm13-pref-a1',
+      };
+      const pref1 = await postFeedback(reply1, prefBody1);
+      assert(
+        pref1.ok && pref1.data.feedback?.status === 'awaiting_confirmation' &&
+          pref1.data.feedback?.targetKind === 'preference' && pref1.data.proposal?.id &&
+          pref1.data.proposal?.state === 'proposed' && pref1.data.preview?.before === null &&
+          pref1.data.preview?.after === 'M13PREF_A1 回答先给结论并保持简洁',
+        `M13：偏好反馈应生成待确认提案与预览：${pref1.status} ${JSON.stringify(pref1.data)}`,
+      );
+      const pref1Dup = await postFeedback(reply1, prefBody1);
+      assert(
+        pref1Dup.ok && pref1Dup.data.feedback?.id === pref1.data.feedback.id && pref1Dup.data.proposal?.id === pref1.data.proposal.id,
+        'M13：偏好反馈幂等应复用同一反馈/提案',
+      );
+      const propCount1 = await db.query(
+        `SELECT count(*)::int AS n FROM reflection_proposals WHERE tenant_id=$1 AND agent_id=$2 AND proposed_patch->>'feedbackId'=$3`,
+        [t, aid, pref1.data.feedback.id],
+      );
+      assert(Number(propCount1.rows[0].n) === 1, 'M13：同 clientRequestId 重复创建了提案');
+      const beforeApprove = await buildBoth(convId, trigger1);
+      assert(
+        !beforeApprove.legacySystem.includes('M13PREF_A1') && !beforeApprove.unifiedSystem.includes('M13PREF_A1') &&
+          beforeApprove.legacyRefs.length === 0 && beforeApprove.unifiedRefs.length === 0,
+        'M13：待确认偏好不得注入上下文',
+      );
+      const ap1 = await approve(pref1.data.proposal.id);
+      assert(ap1.ok && ap1.data?.state === 'applied', `M13：偏好提案批准失败：${ap1.status} ${JSON.stringify(ap1.data)}`);
+      const listAfterA1 = await listPrefs('all');
+      const profA1 = listAfterA1.data?.items?.find((p) => p.currentVersion?.statement?.includes('M13PREF_A1'));
+      assert(
+        profA1 && profA1.state === 'active' && profA1.currentVersionNo === 1 && profA1.versions.length === 1 &&
+          profA1.currentVersion?.statement === 'M13PREF_A1 回答先给结论并保持简洁' &&
+          profA1.currentVersion?.explicitRequest === true && profA1.currentVersion?.status === 'active',
+        `M13：批准后 profile 状态异常：${JSON.stringify({ profA1, list: listAfterA1.data })}`,
+      );
+      const profileAId = profA1.id;
+      const fbAfterApprove = await db.query(`SELECT status, applied_refs, proposal_id, target_kind FROM message_feedback WHERE id=$1`, [pref1.data.feedback.id]);
+      assert(
+        fbAfterApprove.rows[0]?.status === 'applied' && fbAfterApprove.rows[0]?.proposal_id === pref1.data.proposal.id &&
+          fbAfterApprove.rows[0]?.target_kind === 'preference',
+        `M13：批准后反馈状态未同步 applied：${JSON.stringify(fbAfterApprove.rows[0])}`,
+      );
+      const v1Id = profA1.currentVersion.id;
+      const afterA1 = await buildBoth(convId, trigger1);
+      assert(
+        afterA1.legacyRefs.includes(v1Id) && afterA1.unifiedRefs.includes(v1Id) &&
+          afterA1.legacySystem.includes('M13PREF_A1') && afterA1.unifiedSystem.includes('M13PREF_A1') &&
+          afterA1.legacySystem.includes('明确要求优先于推断偏好') && afterA1.unifiedSystem.includes('明确要求优先于推断偏好'),
+        `M13：批准后的偏好未注入 legacy+unified 上下文：${JSON.stringify({ lr: afterA1.legacyRefs, ur: afterA1.unifiedRefs })}`,
+      );
+      // 上下文包 meta/top-level 记录 selectedPreferenceRefs
+      const pkgRow = await db.query(
+        `SELECT package FROM context_packages WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 ORDER BY created_at DESC LIMIT 1`,
+        [t, aid, u],
+      );
+      const pkg = pkgRow.rows[0]?.package;
+      assert(
+        Array.isArray(pkg?.selectedPreferenceRefs) && Array.isArray(pkg?.meta?.selectedPreferenceRefs),
+        'M13：context_packages 未持久化 selectedPreferenceRefs',
+      );
+
+      // 4) 偏好纠正 v2（旧 v1 superseded）；拒绝分支 feedback rejected
+      const pref2 = await postFeedback(reply1, {
+        signal: 'correction',
+        preference: {
+          profileId: profileAId,
+          statement: 'M13PREF_A2 回答先给结论并补充一条理由',
+          category: 'format',
+          scopeKind: 'global',
+          explicitRequest: true,
+        },
+        correction: { target: 'preference' },
+        clientRequestId: 'm13-pref-a2',
+      });
+      assert(pref2.ok && pref2.data.proposal?.id && pref2.data.preview?.before?.includes('M13PREF_A1'), `M13：偏好纠正应带 before/after 预览：${JSON.stringify(pref2.data)}`);
+      const ap2 = await approve(pref2.data.proposal.id);
+      assert(ap2.ok && ap2.data?.state === 'applied', `M13：v2 批准失败：${JSON.stringify(ap2.data)}`);
+      const profA2 = await getProfile(profileAId);
+      assert(
+        profA2.currentVersionNo === 2 && profA2.versions.length === 2 &&
+          profA2.versions.find((v) => v.versionNo === 1)?.status === 'superseded' &&
+          profA2.versions.find((v) => v.versionNo === 2)?.status === 'active' &&
+          profA2.currentVersion?.statement.includes('M13PREF_A2'),
+        `M13：v2 版本历史/旧版本状态异常：${JSON.stringify(profA2)}`,
+      );
+      const rejectPref = await postFeedback(reply1, {
+        signal: 'preference',
+        preference: { statement: 'M13PREF_REJECTED 不应生效的偏好', category: 'tone', scopeKind: 'global' },
+        clientRequestId: 'm13-pref-rej',
+      });
+      assert(rejectPref.ok && rejectPref.data.proposal?.id, 'M13：拒绝测试提案创建失败');
+      const rejRes = await reject(rejectPref.data.proposal.id);
+      assert(rejRes.ok && rejRes.data?.state === 'rejected', `M13：拒绝提案失败：${JSON.stringify(rejRes.data)}`);
+      const rejFb = await db.query(`SELECT status, applied_refs FROM message_feedback WHERE id=$1`, [rejectPref.data.feedback.id]);
+      assert(rejFb.rows[0]?.status === 'rejected' && JSON.stringify(rejFb.rows[0]?.applied_refs) === '[]', `M13：拒绝后反馈应为 rejected：${JSON.stringify(rejFb.rows[0])}`);
+      const rejProfileCount = await db.query(
+        `SELECT count(*)::int AS n FROM preference_versions WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND statement LIKE 'M13PREF_REJECTED%'`,
+        [t, aid, u],
+      );
+      assert(Number(rejProfileCount.rows[0].n) === 0, 'M13：被拒绝偏好不应落版本');
+
+      // 5) 明确要求保护：非明确请求不能覆盖 active 明确偏好
+      const blocked = await postFeedback(reply1, {
+        signal: 'preference',
+        preference: {
+          profileId: profileAId,
+          statement: 'M13PREF_BLOCKED 非明确请求不应覆盖',
+          category: 'format',
+          scopeKind: 'global',
+          explicitRequest: false,
+        },
+        clientRequestId: 'm13-pref-blocked',
+      });
+      assert(blocked.ok && blocked.data.proposal?.id, `M13：非明确提案创建失败：${JSON.stringify(blocked.data)}`);
+      const apBlocked = await approve(blocked.data.proposal.id);
+      assert(
+        apBlocked.status === 409 && apBlocked.data?.error?.code === 'PREFERENCE_EXPLICIT_PROTECTED',
+        `M13：非明确提案覆盖明确偏好应 409 protected：${apBlocked.status} ${JSON.stringify(apBlocked.data)}`,
+      );
+      const blockedState = await db.query(
+        `SELECT p.state, (SELECT current_version_no FROM preference_profiles WHERE id=$2) AS cv, (SELECT count(*)::int FROM preference_versions WHERE profile_id=$2) AS n
+         FROM reflection_proposals p WHERE p.id=$1`,
+        [blocked.data.proposal.id, profileAId],
+      );
+      assert(
+        blockedState.rows[0]?.state === 'proposed' && Number(blockedState.rows[0]?.cv) === 2 && Number(blockedState.rows[0]?.n) === 2,
+        `M13：明确保护失败后状态应完整回滚：${JSON.stringify(blockedState.rows[0])}`,
+      );
+
+      // 6) 乐观锁冲突：stale 提案在 v3 生效后批准必须 409 conflict 且不写版本
+      const stalePref = await postFeedback(reply1, {
+        signal: 'correction',
+        preference: {
+          profileId: profileAId,
+          statement: 'M13PREF_STALE 过期版本不应生效',
+          category: 'format',
+          scopeKind: 'global',
+          explicitRequest: true,
+        },
+        correction: { target: 'preference' },
+        clientRequestId: 'm13-pref-stale',
+      });
+      const freshPref = await postFeedback(reply1, {
+        signal: 'correction',
+        preference: {
+          profileId: profileAId,
+          statement: 'M13PREF_A3 回答先给结论并最多补充两条理由',
+          category: 'format',
+          scopeKind: 'global',
+          explicitRequest: true,
+        },
+        correction: { target: 'preference' },
+        clientRequestId: 'm13-pref-a3',
+      });
+      assert(stalePref.ok && freshPref.ok && stalePref.data.proposal?.id && freshPref.data.proposal?.id, 'M13：stale/fresh 提案创建失败');
+      const ap3 = await approve(freshPref.data.proposal.id);
+      assert(ap3.ok && ap3.data?.state === 'applied', `M13：v3 批准失败：${JSON.stringify(ap3.data)}`);
+      const apStale = await approve(stalePref.data.proposal.id);
+      assert(
+        apStale.status === 409 && apStale.data?.error?.code === 'PREFERENCE_VERSION_CONFLICT',
+        `M13：stale 提案批准应 409 conflict：${apStale.status} ${JSON.stringify(apStale.data)}`,
+      );
+      const v3State = await db.query(
+        `SELECT p.state, (SELECT current_version_no FROM preference_profiles WHERE id=$2) AS cv, (SELECT count(*)::int FROM preference_versions WHERE profile_id=$2) AS n
+         FROM reflection_proposals p WHERE p.id=$1`,
+        [stalePref.data.proposal.id, profileAId],
+      );
+      assert(
+        v3State.rows[0]?.state === 'proposed' && Number(v3State.rows[0]?.cv) === 3 && Number(v3State.rows[0]?.n) === 3,
+        `M13：版本冲突失败后状态异常：${JSON.stringify(v3State.rows[0])}`,
+      );
+
+      // 7) 回滚到 v1 生成新 v4（不可变历史），重复回滚幂等；撤回后不再注入
+      const rbRes = await apiCall('POST', `/preferences/profiles/${profileAId}/rollback`, { versionNo: 1, clientRequestId: 'm13-rb-1' }, AH);
+      assert(
+        rbRes.ok && rbRes.data?.currentVersionNo === 4 && rbRes.data?.currentVersion?.statement === 'M13PREF_A1 回答先给结论并保持简洁' &&
+          rbRes.data?.currentVersion?.sourceKind === 'rollback' && rbRes.data?.versions?.length === 4 &&
+          rbRes.data.versions.find((v) => v.versionNo === 3)?.status === 'superseded' &&
+          rbRes.data.versions.find((v) => v.versionNo === 4)?.status === 'active',
+        `M13：回滚应生成新版本 v4：${rbRes.status} ${JSON.stringify(rbRes.data)}`,
+      );
+      const rbDup = await apiCall('POST', `/preferences/profiles/${profileAId}/rollback`, { versionNo: 1, clientRequestId: 'm13-rb-1' }, AH);
+      assert(rbDup.ok && rbDup.data?.currentVersionNo === 4 && rbDup.data?.versions?.length === 4, 'M13：重复回滚不应新增版本');
+      const afterRollback = await buildBoth(convId, trigger1);
+      assert(
+        afterRollback.legacyRefs.length === 1 && afterRollback.unifiedRefs.length === 1 &&
+          afterRollback.legacySystem.includes('M13PREF_A1') && afterRollback.unifiedSystem.includes('M13PREF_A1') &&
+          !afterRollback.legacySystem.includes('M13PREF_A3') && !afterRollback.unifiedSystem.includes('M13PREF_A3'),
+        'M13：回滚后上下文应切回 v1 且不注入旧 v3',
+      );
+      const retractRes = await apiCall('POST', `/preferences/profiles/${profileAId}/retract`, { clientRequestId: 'm13-retract-1' }, AH);
+      assert(
+        retractRes.ok && retractRes.data?.state === 'retracted' && retractRes.data?.currentVersion === null &&
+          retractRes.data?.versions.every((v) => v.status === 'superseded' || v.status === 'retracted') &&
+          retractRes.data.versions.find((v) => v.versionNo === 4)?.status === 'retracted' &&
+          retractRes.data?.versions.length === 4,
+        `M13：撤回后应无 active 版本：${retractRes.status} ${JSON.stringify(retractRes.data)}`,
+      );
+      const retractDup = await apiCall('POST', `/preferences/profiles/${profileAId}/retract`, { clientRequestId: 'm13-retract-1' }, AH);
+      assert(retractDup.ok && retractDup.data?.state === 'retracted' && retractDup.data?.versions?.length === 4, 'M13：重复撤回应幂等');
+      const afterRetract = await buildBoth(convId, trigger1);
+      assert(
+        afterRetract.legacyRefs.length === 0 && afterRetract.unifiedRefs.length === 0 &&
+          !afterRetract.legacySystem.includes('M13PREF_A1') && !afterRetract.unifiedSystem.includes('M13PREF_A1'),
+        'M13：撤回后偏好不得注入上下文',
+      );
+      const activeList = await listPrefs('active');
+      assert(activeList.ok && !activeList.data.items.some((p) => p.id === profileAId), 'M13：active 列表不应含已撤回偏好');
+      const rbAfterRetract = await apiCall('POST', `/preferences/profiles/${profileAId}/rollback`, { versionNo: 1 }, AH);
+      assert(
+        rbAfterRetract.status === 409 && rbAfterRetract.data?.error?.code === 'PREFERENCE_INVALID_STATE',
+        `M13：已撤回偏好回滚应 409 invalid state：${rbAfterRetract.status} ${JSON.stringify(rbAfterRetract.data)}`,
+      );
+
+      // 8) 范围过滤：conversation 只命中本会话、occasion 只命中匹配场合（legacy+unified）
+      const conv2 = await insertConv('M13 模拟面试');
+      const conv3 = await insertConv('M13 日常闲聊');
+      const convPref = await postFeedback(reply1, {
+        signal: 'preference',
+        preference: { statement: 'M13PREF_CONV 当前会话请用要点列表', category: 'format', scopeKind: 'conversation', scopeKey: convId },
+        clientRequestId: 'm13-pref-conv',
+      });
+      const occPref = await postFeedback(reply1, {
+        signal: 'preference',
+        preference: { statement: 'M13PREF_OCC 面试场合请先给鼓励', category: 'tone', scopeKind: 'occasion', scopeKey: ' 面试 ' },
+        clientRequestId: 'm13-pref-occ',
+      });
+      assert(convPref.ok && occPref.ok, `M13：范围偏好创建失败：${convPref.status}/${occPref.status} ${JSON.stringify(convPref.data)} ${JSON.stringify(occPref.data)}`);
+      assert((await approve(convPref.data.proposal.id)).ok && (await approve(occPref.data.proposal.id)).ok, 'M13：范围偏好批准失败');
+      const pConv = await buildBoth(convId, trigger1);
+      assert(
+        pConv.legacyRefs.length === 1 && pConv.unifiedRefs.length === 1 &&
+          pConv.legacySystem.includes('M13PREF_CONV') && pConv.unifiedSystem.includes('M13PREF_CONV') &&
+          !pConv.legacySystem.includes('M13PREF_OCC') && !pConv.unifiedSystem.includes('M13PREF_OCC'),
+        'M13：当前会话范围偏好过滤异常',
+      );
+      const pOcc = await buildBoth(conv2.id, conv2.um);
+      assert(
+        pOcc.legacyRefs.length === 1 && pOcc.unifiedRefs.length === 1 &&
+          pOcc.legacySystem.includes('M13PREF_OCC') && pOcc.unifiedSystem.includes('M13PREF_OCC') &&
+          !pOcc.legacySystem.includes('M13PREF_CONV') && !pOcc.unifiedSystem.includes('M13PREF_CONV'),
+        'M13：场合范围偏好在匹配场合未注入',
+      );
+      const pOther = await buildBoth(conv3.id, conv3.um);
+      assert(
+        pOther.legacyRefs.length === 0 && pOther.unifiedRefs.length === 0 &&
+          !pOther.legacySystem.includes('M13PREF_') && !pOther.unifiedSystem.includes('M13PREF_'),
+        'M13：无关会话/场合不应注入偏好',
+      );
+
+      // 9) 记忆纠正：审批生效（版本+快照+embedding 删除+派生 superseded+事件）、上下文替换、回滚恢复并可重复
+      const parentMem = await memMod.createUserMemory(t, aid, u, {
+        content: 'M13MEM_OLD 用户喜欢旧版方案', memoryType: 'episodic', confidence: 1, importance: 0.9,
+      });
+      const memId = parentMem.id;
+      const derivedId = randomUUID();
+      await db.query(
+        `INSERT INTO memory_records(id, tenant_id, agent_id, user_id, memory_type, status, content, provenance_type, derived_from, confidence, importance)
+         VALUES ($1,$2,$3,$4,'episodic','active','M13MEM_DERIVED 派生记忆',$5,$6::jsonb,0.7,0.5)`,
+        [derivedId, t, aid, u, 'agent_inference', JSON.stringify([memId])],
+      );
+      const addEmbedding = async (mid) => db.query(
+        `INSERT INTO memory_embeddings(id, tenant_id, memory_id, model, dim, embedding)
+         VALUES ($1,$2,$3,'m13-fake',1536, array_fill(0.1::real, ARRAY[1536])::vector)`,
+        [randomUUID(), t, mid],
+      );
+      await addEmbedding(memId);
+      await addEmbedding(derivedId);
+      const corrFb = await postFeedback(reply1, {
+        signal: 'correction',
+        note: 'M13 记忆纠正说明',
+        correction: { target: 'memory', memoryId: memId, correctedContent: 'M13MEM_NEW 用户现在更喜欢新版方案' },
+        clientRequestId: 'm13-corr-mem',
+      });
+      assert(
+        corrFb.ok && corrFb.data.proposal?.id && corrFb.data.feedback?.status === 'awaiting_confirmation' &&
+          corrFb.data.feedback?.targetKind === 'memory' && corrFb.data.feedback?.targetMemoryId === memId &&
+          corrFb.data.preview?.before === 'M13MEM_OLD 用户喜欢旧版方案' &&
+          corrFb.data.preview?.after === 'M13MEM_NEW 用户现在更喜欢新版方案',
+        `M13：记忆纠正应生成待确认提案与 before/after：${corrFb.status} ${JSON.stringify(corrFb.data)}`,
+      );
+      const corrPropId = corrFb.data.proposal.id;
+      const apCorr = await approve(corrPropId);
+      assert(apCorr.ok && apCorr.data?.state === 'applied', `M13：记忆纠正批准失败：${apCorr.status} ${JSON.stringify(apCorr.data)}`);
+      const memAfterCorr = await memMod.getMemory(t, aid, u, memId);
+      const corrRow = (await db.query(
+        `SELECT id, old_content, new_content, memory_version_before, memory_version_after, status, proposal_id, feedback_id
+         FROM memory_corrections WHERE tenant_id=$1 AND memory_id=$2 ORDER BY created_at DESC LIMIT 1`,
+        [t, memId],
+      )).rows[0];
+      const versionAfter = await db.query(`SELECT version, provenance_type, content FROM memory_records WHERE id=$1`, [memId]);
+      const derivedAfter = await db.query(`SELECT status FROM memory_records WHERE id=$1`, [derivedId]);
+      const embLeft = await db.query(`SELECT count(*)::int AS n FROM memory_embeddings WHERE tenant_id=$1 AND memory_id = ANY($2::uuid[])`, [t, [memId, derivedId]]);
+      assert(
+        memAfterCorr?.content === 'M13MEM_NEW 用户现在更喜欢新版方案' &&
+          memAfterCorr?.corrections?.length === 1 && memAfterCorr.corrections[0].id === corrRow?.id &&
+          versionAfter.rows[0]?.content === 'M13MEM_NEW 用户现在更喜欢新版方案' &&
+          versionAfter.rows[0]?.provenance_type === 'user_assertion' &&
+          Number(versionAfter.rows[0]?.version) === Number(parentMem.version) + 1 &&
+          corrRow?.old_content === 'M13MEM_OLD 用户喜欢旧版方案' &&
+          corrRow?.new_content === 'M13MEM_NEW 用户现在更喜欢新版方案' &&
+          Number(corrRow?.memory_version_before) === Number(parentMem.version) &&
+          Number(corrRow?.memory_version_after) === Number(parentMem.version) + 1 &&
+          corrRow?.status === 'applied' && corrRow?.proposal_id === corrPropId && corrRow?.feedback_id === corrFb.data.feedback.id &&
+          derivedAfter.rows[0]?.status === 'superseded' && Number(embLeft.rows[0].n) === 0,
+        `M13：记忆纠正生效状态异常：${JSON.stringify({ memAfterCorr, corrRow, versionAfter: versionAfter.rows[0], derivedAfter: derivedAfter.rows[0], embLeft: embLeft.rows[0] })}`,
+      );
+      const corrEvents = await db.query(
+        `SELECT event_type, payload FROM events WHERE tenant_id=$1 AND aggregate_id=$2 ORDER BY recorded_at DESC, event_id DESC LIMIT 20`,
+        [t, memId],
+      );
+      const corrEvent = corrEvents.rows.find((e) => e.event_type === 'memory.corrected');
+      assert(
+        corrEvent && corrEvent.payload?.correctionId === corrRow.id && corrEvent.payload?.proposalId === corrPropId &&
+          !JSON.stringify(corrEvent.payload).includes('M13MEM_OLD') && !JSON.stringify(corrEvent.payload).includes('M13MEM_NEW'),
+        `M13：memory.corrected 事件缺失或泄漏正文：${JSON.stringify(corrEvent)}`,
+      );
+      const searchAfterCorr = await memMod.searchMemories({ tenantId: t, agentId: aid, userId: u, queryText: 'M13MEM', limit: 20 });
+      assert(
+        searchAfterCorr.some((m) => m.id === memId && m.content.includes('M13MEM_NEW')) &&
+          !searchAfterCorr.some((m) => m.content.includes('M13MEM_OLD') || m.content.includes('M13MEM_DERIVED') || m.id === derivedId),
+        `M13：纠正后检索仍返回旧内容/派生记忆：${JSON.stringify(searchAfterCorr)}`,
+      );
+      const builtMem = await buildBoth(convId, trigger1);
+      assert(
+        builtMem.legacySystem.includes('M13MEM_NEW') && builtMem.unifiedAll.includes('M13MEM_NEW') &&
+          !builtMem.legacySystem.includes('M13MEM_OLD') && !builtMem.unifiedAll.includes('M13MEM_OLD') &&
+          !builtMem.unifiedAll.includes('M13MEM_DERIVED'),
+        'M13：纠正后上下文未反映新内容或仍含旧记忆/派生记忆',
+      );
+      const rbCorr = await apiCall('POST', `/memory-corrections/${corrRow.id}/rollback`, {}, AH);
+      assert(
+        rbCorr.ok && rbCorr.data?.duplicate === false && rbCorr.data?.memory?.content === 'M13MEM_OLD 用户喜欢旧版方案' &&
+          Number(rbCorr.data?.memory?.version) === Number(parentMem.version) + 2,
+        `M13：记忆纠正回滚失败：${rbCorr.status} ${JSON.stringify(rbCorr.data)}`,
+      );
+      const rbCorrDup = await apiCall('POST', `/memory-corrections/${corrRow.id}/rollback`, {}, AH);
+      assert(rbCorrDup.ok && rbCorrDup.data?.duplicate === true && rbCorrDup.data?.memory?.content === 'M13MEM_OLD 用户喜欢旧版方案' && Number(rbCorrDup.data?.memory?.version) === Number(parentMem.version) + 2, 'M13：记忆纠正回滚应幂等且不新增版本');
+      const corrHistory = await db.query(
+        `SELECT id, status, old_content, new_content FROM memory_corrections WHERE tenant_id=$1 AND memory_id=$2 ORDER BY created_at, id`,
+        [t, memId],
+      );
+      assert(
+        corrHistory.rows.length === 2 &&
+          corrHistory.rows.find((r) => r.id === corrRow.id)?.status === 'rolled_back' &&
+          corrHistory.rows.some((r) => r.status === 'applied' && r.old_content === 'M13MEM_NEW 用户现在更喜欢新版方案' && r.new_content === 'M13MEM_OLD 用户喜欢旧版方案'),
+        `M13：回滚历史异常：${JSON.stringify(corrHistory.rows)}`,
+      );
+      const memAfterRb = await memMod.getMemory(t, aid, u, memId);
+      assert(memAfterRb.corrections.length === 2 && memAfterRb.content === 'M13MEM_OLD 用户喜欢旧版方案', 'M13：回滚后记忆 corrections 元数据异常');
+      const searchAfterRb = await memMod.searchMemories({ tenantId: t, agentId: aid, userId: u, queryText: 'M13MEM', limit: 20 });
+      assert(
+        searchAfterRb.some((m) => m.id === memId && m.content.includes('M13MEM_OLD')) &&
+          !searchAfterRb.some((m) => m.content.includes('M13MEM_NEW') || m.id === derivedId),
+        `M13：记忆回滚后检索内容异常：${JSON.stringify(searchAfterRb)}`,
+      );
+      const embAfterRb = await db.query(`SELECT count(*)::int AS n FROM memory_embeddings WHERE tenant_id=$1 AND memory_id=$2`, [t, memId]);
+      assert(Number(embAfterRb.rows[0].n) === 0, 'M13：回滚后应继续删除 embedding');
+
+      // 10) 时间线：真实聚合、phase 映射、稳定倒序、cursor、类型白名单、不泄漏说明原文
+      const tl1 = await apiCall('GET', '/growth/timeline?types=feedback,preference,memory&limit=3', undefined, AH);
+      assert(
+        tl1.ok && Array.isArray(tl1.data.items) && tl1.data.items.length === 3 && typeof tl1.data.nextCursor === 'string' && tl1.data.nextCursor,
+        `M13：时间线分页首页异常：${tl1.status} ${JSON.stringify(tl1.data)}`,
+      );
+      assert(
+        tl1.data.items.every((it) => ['feedback', 'preference', 'memory'].includes(it.kind) && Array.isArray(it.refs) && typeof it.title === 'string'),
+        `M13：时间线条目结构异常：${JSON.stringify(tl1.data.items)}`,
+      );
+      const tl2 = await apiCall('GET', `/growth/timeline?types=feedback,preference,memory&limit=50`, undefined, AH);
+      assert(tl2.ok && tl2.data.items.length > 3, 'M13：时间线应有更多条目');
+      const tlIds = new Set(tl2.data.items.map((it) => it.id));
+      assert(tlIds.size === tl2.data.items.length, 'M13：时间线存在重复 ID');
+      const occs = tl2.data.items.map((it) => new Date(it.occurredAt).getTime());
+      assert(occs.every((v, i) => i === 0 || occs[i - 1] >= v), 'M13：时间线未稳定倒序');
+      const tlKinds = new Set(tl2.data.items.map((it) => it.kind));
+      for (const k of ['feedback', 'preference', 'memory']) assert(tlKinds.has(k), `M13：时间线缺少类型 ${k}`);
+      assert(
+        tl2.data.items.some((it) => it.kind === 'feedback' && it.phase === 'completed' && it.resultCode === 'applied') &&
+          tl2.data.items.some((it) => it.kind === 'feedback' && (it.phase === 'queued' || it.phase === 'skipped')) &&
+          tl2.data.items.some((it) => it.kind === 'preference' && it.title.includes('v')) &&
+          tl2.data.items.some((it) => it.kind === 'memory' && it.phase === 'completed'),
+        `M13：时间线 phase/标题覆盖不足：${JSON.stringify(tl2.data.items.slice(0, 8))}`,
+      );
+      const tlPage2 = await apiCall('GET', `/growth/timeline?types=feedback,preference,memory&limit=3&cursor=${encodeURIComponent(tl1.data.nextCursor)}`, undefined, AH);
+      assert(
+        tlPage2.ok && tlPage2.data.items.every((it) => !tl1.data.items.some((x) => x.id === it.id)),
+        `M13：时间线 cursor 分页重复：${JSON.stringify(tlPage2.data)}`,
+      );
+      const tlAllText = JSON.stringify(tl2.data.items);
+      assert(!tlAllText.includes('M13_SECRET_NOTE') && !tlAllText.includes('M13MEM_OLD') && !tlAllText.includes('M13MEM_NEW'), 'M13：时间线泄漏反馈说明或记忆正文');
+      const tlBad = await apiCall('GET', '/growth/timeline?types=unknown_type', undefined, AH);
+      assert(tlBad.status === 400, `M13：未知时间线类型应 400：${tlBad.status}`);
+      const evLeak = await db.query(
+        `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND payload::text LIKE '%M13_SECRET_NOTE%'`,
+        [t],
+      );
+      const auLeak = await db.query(
+        `SELECT count(*)::int AS n FROM audit_records WHERE tenant_id=$1 AND metadata_redacted::text LIKE '%M13_SECRET_NOTE%'`,
+        [t],
+      );
+      assert(Number(evLeak.rows[0].n) === 0 && Number(auLeak.rows[0].n) === 0, 'M13：事件/审计记录了反馈说明原文');
+      const badNote = await postFeedback(reply1, { signal: 'negative', note: 'M13_SECRET_NOTE ' + 'x'.repeat(400) });
+      assert(
+        badNote.status === 400 && !JSON.stringify(badNote.data).includes('M13_SECRET_NOTE'),
+        `M13：非法超长说明应 400 且不回显原文：${badNote.status} ${JSON.stringify(badNote.data)}`,
+      );
+
+      // 11) 导出：feedback/preferences 分区且仅本人数据
+      const other = await otherOwner('export');
+      const otherProfileId = randomUUID();
+      const otherFb = randomUUID();
+      const otherMsg = randomUUID();
+      const otherConv = randomUUID();
+      await db.query(
+        `INSERT INTO conversations(id, tenant_id, agent_id, user_id, title) VALUES ($1,$2,$3,$4,'M13 他人会话')`,
+        [otherConv, t, aid, other.uid],
+      );
+      await db.query(
+        `INSERT INTO messages(id, tenant_id, conversation_id, role, content) VALUES ($1,$2,$3,'assistant','M13 他人回复')`,
+        [otherMsg, t, otherConv],
+      );
+      await db.query(
+        `INSERT INTO message_feedback(id, tenant_id, agent_id, user_id, conversation_id, message_id, signal, status)
+         VALUES ($1,$2,$3,$4,$5,$6,'positive','applied')`,
+        [otherFb, t, aid, other.uid, otherConv, otherMsg],
+      );
+      await db.query(
+        `INSERT INTO preference_profiles(id, tenant_id, agent_id, user_id, profile_key, category, state, current_version_no)
+         VALUES ($1,$2,$3,$4,$5,'other','active',0)`,
+        [otherProfileId, t, aid, other.uid, 'f'.repeat(64)],
+      );
+      const expReq = await apiCall('POST', '/privacy/exports', { types: ['feedback', 'preferences'] }, AH);
+      assert(expReq.status === 202 && expReq.data?.id, `M13：导出请求失败：${expReq.status} ${JSON.stringify(expReq.data)}`);
+      await poll(
+        () => apiCall('GET', '/privacy/exports', undefined, AH),
+        (r) => r.ok && r.data.items.some((x) => x.id === expReq.data.id && x.status === 'succeeded'),
+        'M13 feedback/preferences 导出完成',
+        30_000,
+      );
+      const expDl = await fetch(`${BASE}/api/privacy/exports/${expReq.data.id}/download`, { headers: headers(AH) });
+      assert(expDl.ok, `M13：导出下载失败 ${expDl.status}`);
+      const expJson = await expDl.json();
+      const expText = JSON.stringify(expJson);
+      assert(
+        Array.isArray(expJson.messageFeedback) && expJson.messageFeedback.some((f) => f.id === pos1.data.feedback.id) &&
+          Array.isArray(expJson.preferenceProfiles) && expJson.preferenceProfiles.some((p) => p.id === profileAId) &&
+          Array.isArray(expJson.preferenceVersions) && expJson.preferenceVersions.some((v) => v.profile_id === profileAId) &&
+          Array.isArray(expJson.memoryCorrections) && expJson.memoryCorrections.some((c) => c.id === corrRow.id),
+        `M13：导出缺少 feedback/preferences 分区数据：${Object.keys(expJson)}`,
+      );
+      assert(
+        !expJson.messageFeedback.some((f) => f.id === otherFb) &&
+          !expJson.preferenceProfiles.some((p) => p.id === otherProfileId) &&
+          !expText.includes('M13 他人回复'),
+        'M13：导出包含他人反馈/偏好',
+      );
+
+      // 12) 跨用户/跨 agent 隔离：读取不泄漏、写操作 404、批准不生效
+      const otherIso = await otherOwner('iso');
+      const prefsOtherUser = await otherIso.call('GET', '/preferences?state=all', undefined, AH);
+      assert(prefsOtherUser.ok && prefsOtherUser.data.items.length === 0, `M13：第二用户偏好列表泄漏：${JSON.stringify(prefsOtherUser.data)}`);
+      const retractOtherUser = await otherIso.call('POST', `/preferences/profiles/${profileAId}/retract`, { clientRequestId: 'x' }, AH);
+      assert(retractOtherUser.status === 404, `M13：跨用户撤回应 404：${retractOtherUser.status}`);
+      const feedbackOtherUser = await otherIso.call('POST', `/messages/${reply1}/feedback`, { signal: 'positive' }, AH);
+      assert(feedbackOtherUser.status === 404, `M13：跨用户写反馈应 404：${feedbackOtherUser.status}`);
+      const readFbOtherUser = await otherIso.call('GET', `/messages/${reply1}/feedback`, undefined, AH);
+      assert(readFbOtherUser.status === 404, `M13：跨用户读反馈应 404：${readFbOtherUser.status}`);
+      const timelineOtherUser = await otherIso.call('GET', '/growth/timeline?limit=50', undefined, AH);
+      assert(timelineOtherUser.ok && timelineOtherUser.data.items.length === 0, `M13：第二用户时间线泄漏：${JSON.stringify(timelineOtherUser.data?.items?.length)}`);
+      const rbCorrOtherUser = await otherIso.call('POST', `/memory-corrections/${corrRow.id}/rollback`, {}, AH);
+      assert(rbCorrOtherUser.status === 404, `M13：跨用户回滚记忆纠正应 404：${rbCorrOtherUser.status}`);
+      const approveOtherUser = await otherIso.call('POST', `/proposals/${blocked.data.proposal.id}/approve`, {}, AH);
+      assert(!approveOtherUser.ok && [403, 404].includes(approveOtherUser.status), `M13：跨用户批准应拒绝：${approveOtherUser.status}`);
+      const blockedStill = await db.query(`SELECT state FROM reflection_proposals WHERE id=$1`, [blocked.data.proposal.id]);
+      assert(blockedStill.rows[0]?.state === 'proposed', 'M13：跨用户批准不应改变提案状态');
+      const prefsOtherAgent = await listPrefs('all', OH);
+      assert(prefsOtherAgent.ok && prefsOtherAgent.data.items.length === 0, 'M13：跨 agent 偏好列表泄漏');
+      const retractOtherAgent = await apiCall('POST', `/preferences/profiles/${(await activeList.data.items[0]?.id) ?? profileAId}/retract`, { clientRequestId: 'x' }, OH);
+      assert(retractOtherAgent.status === 404, `M13：跨 agent 撤回应 404：${retractOtherAgent.status}`);
+      const feedbackOtherAgent = await postFeedback(reply1, { signal: 'positive' }, OH);
+      assert(feedbackOtherAgent.status === 404, `M13：跨 agent 写反馈应 404：${feedbackOtherAgent.status}`);
+      const timelineOtherAgent = await apiCall('GET', '/growth/timeline?limit=50', undefined, OH);
+      assert(timelineOtherAgent.ok && timelineOtherAgent.data.items.length === 0, 'M13：跨 agent 时间线泄漏');
+
+      // 13) 删除传播：记忆删除清理 corrections 并拒绝 pending 纠正提案；会话删除拒绝引用反馈的提案；伙伴删除清三表
+      const memDel = await memMod.createUserMemory(t, aid, u, {
+        content: 'M13MEM_DEL_PENDING 待删除记忆', memoryType: 'episodic', confidence: 1, importance: 0.5,
+      });
+      const delMemFb = await postFeedback(reply1, {
+        signal: 'correction',
+        correction: { target: 'memory', memoryId: memDel.id, correctedContent: 'M13MEM_DEL_NEW 不应生效' },
+        clientRequestId: 'm13-del-mem-corr',
+      });
+      assert(delMemFb.ok && delMemFb.data.proposal?.id, `M13：待删除记忆纠正提案创建失败：${JSON.stringify(delMemFb.data)}`);
+      const memDelJob = await apiCall('POST', '/privacy/deletions', { types: ['memory'], ids: [memId, memDel.id] }, AH);
+      assert(memDelJob.status === 202 && memDelJob.data?.id, `M13：记忆删除请求失败：${memDelJob.status}`);
+      await poll(
+        () => apiCall('GET', '/privacy/deletions', undefined, AH),
+        (r) => r.ok && r.data.items.some((x) => x.id === memDelJob.data.id && x.status === 'completed'),
+        'M13 记忆删除传播完成',
+        40_000,
+      );
+      const memDelReceipt = (await db.query(`SELECT receipt FROM deletion_jobs WHERE id=$1`, [memDelJob.data.id])).rows[0]?.receipt;
+      const memDelRem = await db.query(
+        `SELECT
+           (SELECT count(*)::int FROM memory_records WHERE tenant_id=$1 AND id = ANY($2::uuid[]) AND status <> 'tombstoned') AS m,
+           (SELECT count(*)::int FROM memory_corrections WHERE tenant_id=$1 AND memory_id = ANY($2::uuid[])) AS c,
+           (SELECT state FROM reflection_proposals WHERE id=$3) AS ps,
+           (SELECT status FROM message_feedback WHERE id=$4) AS fs`,
+        [t, [memId, memDel.id], delMemFb.data.proposal.id, delMemFb.data.feedback.id],
+      );
+      assert(
+        Number(memDelRem.rows[0].m) === 0 && Number(memDelRem.rows[0].c) === 0 &&
+          memDelRem.rows[0].ps === 'rejected' && memDelRem.rows[0].fs === 'rejected' &&
+          Number(memDelReceipt?.counts?.memoryCorrections ?? 0) >= 2,
+        `M13：记忆删除后纠正/提案残留或回执缺计数：${JSON.stringify({ rem: memDelRem.rows[0], receipt: memDelReceipt })}`,
+      );
+
+      const convDel = await insertConv('M13 待删除会话');
+      const prefDelFb = await postFeedback(convDel.am, {
+        signal: 'preference',
+        preference: { statement: 'M13PREF_DEL_CONV 随会话删除不应可批准', category: 'topic', scopeKind: 'global' },
+        clientRequestId: 'm13-del-conv-pref',
+      });
+      assert(prefDelFb.ok && prefDelFb.data.proposal?.id, `M13：待删除会话偏好提案创建失败：${JSON.stringify(prefDelFb.data)}`);
+      const convDelJob = await apiCall('DELETE', `/conversations/${convDel.id}`, undefined, AH);
+      assert(convDelJob.status === 202 && convDelJob.data?.id, `M13：会话删除请求失败：${convDelJob.status} ${JSON.stringify(convDelJob.data)}`);
+      await poll(
+        () => apiCall('GET', '/privacy/deletions', undefined, AH),
+        (r) => r.ok && r.data.items.some((x) => x.id === convDelJob.data.id && x.status === 'completed'),
+        'M13 会话删除传播完成',
+        40_000,
+      );
+      const convDelRem = await db.query(
+        `SELECT
+           (SELECT count(*)::int FROM message_feedback WHERE tenant_id=$1 AND conversation_id=$2) AS f,
+           (SELECT state FROM reflection_proposals WHERE id=$3) AS ps,
+           (SELECT proposed_patch FROM reflection_proposals WHERE id=$3) AS patch`,
+        [t, convDel.id, prefDelFb.data.proposal.id],
+      );
+      assert(
+        Number(convDelRem.rows[0].f) === 0 && convDelRem.rows[0].ps === 'rejected' &&
+          JSON.stringify(convDelRem.rows[0].patch) === '{}',
+        `M13：会话删除后反馈/提案未清理：${JSON.stringify(convDelRem.rows[0])}`,
+      );
+
+      // 伙伴删除传播：三表与反馈零残留，回执包含新计数
+      const agentDel = await apiCall('DELETE', `/agents/${aid}`, { confirmName: m13AgentName });
+      if (agentDel.status === 202 && agentDel.data?.id) {
+        await poll(
+          () => apiCall('GET', '/privacy/deletions'),
+          (r) => r.ok && r.data.items.some((d) => d.id === agentDel.data.id && d.status === 'completed'),
+          'M13 伙伴删除传播完成',
+          40_000,
+        );
+        const remAgent = await db.query(
+          `SELECT
+             (SELECT count(*)::int FROM preference_profiles WHERE tenant_id=$1 AND agent_id=$2) AS p,
+             (SELECT count(*)::int FROM preference_versions WHERE tenant_id=$1 AND agent_id=$2) AS v,
+             (SELECT count(*)::int FROM memory_corrections WHERE tenant_id=$1 AND agent_id=$2) AS c,
+             (SELECT count(*)::int FROM message_feedback WHERE tenant_id=$1 AND agent_id=$2) AS f`,
+          [t, aid],
+        );
+        const agentReceipt = (await db.query(`SELECT receipt FROM deletion_jobs WHERE id=$1`, [agentDel.data.id])).rows[0]?.receipt;
+        assert(
+          Number(remAgent.rows[0].p) === 0 && Number(remAgent.rows[0].v) === 0 &&
+            Number(remAgent.rows[0].c) === 0 && Number(remAgent.rows[0].f) === 0 &&
+            Number(agentReceipt?.counts?.preferenceProfiles ?? 0) >= 1 &&
+            Number(agentReceipt?.counts?.preferenceVersions ?? 0) >= 1 &&
+            Number(agentReceipt?.counts?.memoryCorrections ?? 0) >= 0,
+          `M13：伙伴删除后残留或回执异常：${JSON.stringify({ rem: remAgent.rows[0], receipt: agentReceipt })}`,
+        );
+      } else {
+        assert(false, `M13：伙伴删除请求失败：${agentDel.status} ${JSON.stringify(agentDel.data)}`);
+      }
+
+      // 14) 账户级删除传播（隔离租户+用户）：三表/反馈/待确认提案零残留，回执计数
+      {
+        const t2 = randomUUID(); const u2 = randomUUID(); const a2 = randomUUID();
+        await db.query(`INSERT INTO tenants(id,name) VALUES ($1,'M13 账户删除隔离')`, [t2]);
+        await db.query(`INSERT INTO users(id,tenant_id,username,password_hash,role) VALUES ($1,$2,$3,'!m13','owner')`, [u2, t2, `m13_del_${u2.slice(0, 8)}`]);
+        await db.query(`INSERT INTO agents(id,tenant_id,name) VALUES ($1,$2,'M13 删除伙伴')`, [a2, t2]);
+        const c2 = randomUUID();
+        const m2 = randomUUID();
+        await db.query(`INSERT INTO conversations(id,tenant_id,agent_id,user_id,title) VALUES ($1,$2,$3,$4,'M13 删除会话')`, [c2, t2, a2, u2]);
+        await db.query(`INSERT INTO messages(id,tenant_id,conversation_id,role,content) VALUES ($1,$2,$3,'assistant','M13 删除回复')`, [m2, t2, c2]);
+        const f2 = randomUUID();
+        await db.query(
+          `INSERT INTO message_feedback(id,tenant_id,agent_id,user_id,conversation_id,message_id,signal,status)
+           VALUES ($1,$2,$3,$4,$5,$6,'negative','pending')`,
+          [f2, t2, a2, u2, c2, m2],
+        );
+        const p2 = randomUUID();
+        await db.query(
+          `INSERT INTO preference_profiles(id,tenant_id,agent_id,user_id,profile_key,category,state,current_version_no)
+           VALUES ($1,$2,$3,$4,$5,'format','active',1)`,
+          [p2, t2, a2, u2, 'e'.repeat(64)],
+        );
+        await db.query(
+          `INSERT INTO preference_versions(id,tenant_id,agent_id,user_id,profile_id,version_no,statement,normalized_claims,category,scope_kind,source_kind,status)
+           VALUES ($1,$2,$3,$4,$5,1,'M13DEL_PREF','[\"M13DEL_PREF\"]'::jsonb,'format','global','feedback','active')`,
+          [randomUUID(), t2, a2, u2, p2],
+        );
+        const prop2 = randomUUID();
+        await db.query(
+          `INSERT INTO reflection_proposals(id,tenant_id,agent_id,user_id,target_type,operation,proposed_patch,state)
+           VALUES ($1,$2,$3,$4,'preference','add',$5::jsonb,'proposed')`,
+          [prop2, t2, a2, u2, JSON.stringify({ feedbackId: f2, statement: 'M13DEL_PREF', profileKey: 'e'.repeat(64) })],
+        );
+        const p3 = randomUUID();
+        await db.query(
+          `INSERT INTO preference_profiles(id,tenant_id,agent_id,user_id,profile_key,category,state,current_version_no)
+           VALUES ($1,$2,$3,$4,$5,'tone','active',1)`,
+          [p3, t2, a2, u2, 'd'.repeat(64)],
+        );
+        await db.query(
+          `INSERT INTO preference_versions(id,tenant_id,agent_id,user_id,profile_id,version_no,statement,normalized_claims,category,scope_kind,source_kind,status,source_feedback_id,source_proposal_id)
+           VALUES ($1,$2,$3,$4,$5,1,'M13DEL_PREF2','[\"M13DEL_PREF2\"]'::jsonb,'tone','global','feedback','active',$6,$7)`,
+          [randomUUID(), t2, a2, u2, p3, f2, prop2],
+        );
+        const mm2 = (await memMod.createUserMemory(t2, a2, u2, { content: 'M13DEL_MEM 账户删除记忆', memoryType: 'episodic', confidence: 1, importance: 0.5 })).id;
+        await db.query(
+          `INSERT INTO memory_corrections(id,tenant_id,agent_id,user_id,memory_id,old_content,new_content,memory_version_before,memory_version_after,status)
+           VALUES ($1,$2,$3,$4,$5,'old','new',1,2,'applied')`,
+          [randomUUID(), t2, a2, u2, mm2],
+        );
+        const delReq = await deletionMod.requestDeletion(t2, u2, { types: ['all'], all: true });
+        await deletionMod.propagateDeletion(delReq.id);
+        const rem2 = await db.query(
+          `SELECT
+             (SELECT count(*)::int FROM preference_profiles WHERE tenant_id=$1 AND user_id=$2) AS p,
+             (SELECT count(*)::int FROM preference_versions WHERE tenant_id=$1 AND user_id=$2) AS v,
+             (SELECT count(*)::int FROM memory_corrections WHERE tenant_id=$1 AND user_id=$2) AS c,
+             (SELECT count(*)::int FROM message_feedback WHERE tenant_id=$1 AND user_id=$2) AS f,
+             (SELECT count(*)::int FROM reflection_proposals WHERE tenant_id=$1 AND user_id=$2 AND target_type IN ('preference','memory') AND state IN ('proposed','validating')) AS pr`,
+          [t2, u2],
+        );
+        assert(
+          Number(rem2.rows[0].p) === 0 && Number(rem2.rows[0].v) === 0 && Number(rem2.rows[0].c) === 0 &&
+            Number(rem2.rows[0].f) === 0 && Number(rem2.rows[0].pr) === 0,
+          `M13：账户级删除后偏好/纠正/反馈仍有残留：${JSON.stringify(rem2.rows[0])}`,
+        );
+        const jobReceipt = await db.query(`SELECT receipt FROM deletion_jobs WHERE id=$1`, [delReq.id]);
+        const rc = jobReceipt.rows[0]?.receipt?.counts;
+        assert(
+          rc && Number(rc.preferenceProfiles) >= 2 && Number(rc.preferenceVersions) >= 2 &&
+            Number(rc.memoryCorrections) >= 1 && Number(rc.messageFeedback) >= 1,
+          `M13：账户级删除回执缺少偏好/纠正/反馈计数：${JSON.stringify(rc)}`,
+        );
+      }
+    } finally {
+      await poolMod.closePool().catch(() => undefined);
+      await db.end().catch(() => undefined);
     }
   }
 

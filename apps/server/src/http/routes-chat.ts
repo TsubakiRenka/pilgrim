@@ -22,6 +22,7 @@ import { proposeAction, parseActionProposals } from '../actions/gateway.js';
 import { maybeEnqueueSessionReflection } from '../domain/reflection-service.js';
 import { getLatestProactiveMessage } from '../domain/proactive-service.js';
 import { AppError } from '../lib/errors.js';
+import { loadMessageCitations } from '../knowledge/research-service.js';
 
 /** 正在生成的流式响应 AbortController 注册表（供 POST /conversations/:id/stop 主动取消）。 */
 const activeGenerations = new Map<string, Set<AbortController>>();
@@ -330,9 +331,16 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     }
 
     if (existingReply) {
+      const existingMeta = (existingReply.meta ?? {}) as Record<string, unknown>;
+      const invalidated = !!existingMeta.citationInvalidatedAt;
+      const map = invalidated
+        ? new Map()
+        : await loadMessageCitations(auth.tenantId, agentId, auth.userId, [String(existingReply.id)]);
       send('done', {
         duplicate: true,
         assistantMessageId: existingReply.id,
+        citations: invalidated ? [] : (map.get(String(existingReply.id)) ?? []),
+        ...(invalidated ? { citationInvalidated: true } : {}),
         cancelled: false,
       });
       raw.end();
@@ -437,6 +445,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
 
     let assistantMessageId: string | null = null;
     let savedDuplicate = false;
+    let assistantCitations: unknown[] = [];
     if (full.trim() && usage) {
       try {
         const saved = await recordAssistantMessage({
@@ -454,9 +463,12 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           usage,
           finishReason,
           correlationId: req.correlationId,
+          selectedKnowledgeRefs: context.selectedKnowledgeRefs ?? [],
+          selectedPreferenceRefs: context.selectedPreferenceRefs ?? [],
         });
         assistantMessageId = saved.id || null;
         savedDuplicate = saved.duplicate;
+        assistantCitations = saved.citations ?? [];
       } catch (err) {
         send('error', { code: 'INTERNAL_ERROR', message: '回复保存失败', retryable: true });
         req.log.error({ err }, '保存助手消息失败');
@@ -518,11 +530,13 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       duplicate: savedDuplicate,
       cancelled: false,
       assistantMessageId,
+      citations: assistantCitations,
       provider: currentMeta.connectionKey,
       model,
       usage,
       finishReason,
       contextPackageId: context.contextPackageId,
+      selectedPreferenceRefs: context.selectedPreferenceRefs ?? [],
       proposals: proposalsOut,
     });
     raw.end();

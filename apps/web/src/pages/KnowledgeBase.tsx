@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, uploadFormData } from '../api/client';
 import { Badge, Button, Card, Empty, ErrorText, Field, Input, PageHeader, Select, Spinner, Textarea, formatDate } from '../components/ui';
 
-type Tab = 'sources' | 'knowledge';
+type Tab = 'sources' | 'knowledge' | 'research';
 
 interface SourceRow {
   id: string;
@@ -94,8 +94,11 @@ export default function KnowledgeBase() {
         <Button variant={tab === 'knowledge' ? 'primary' : 'secondary'} onClick={() => setTab('knowledge')}>
           知识列表
         </Button>
+        <Button variant={tab === 'research' ? 'primary' : 'secondary'} onClick={() => setTab('research')}>
+          研究问题
+        </Button>
       </div>
-      {tab === 'sources' ? <SourcesTab /> : <KnowledgeTab />}
+      {tab === 'sources' ? <SourcesTab /> : tab === 'knowledge' ? <KnowledgeTab /> : <ResearchTab />}
     </div>
   );
 }
@@ -583,4 +586,361 @@ function KnowledgeTab() {
       </div>
     </div>
   );
+}
+
+const RESEARCH_STATE_LABEL: Record<string, string> = {
+  open: '待研究',
+  researching: '研究中',
+  answered: '已回答',
+  conflicted: '证据冲突',
+  insufficient: '证据不足',
+  stale: '已失效',
+  expired: '已过期',
+  cancelled: '已取消',
+};
+
+interface ResearchRow {
+  id: string;
+  question: string;
+  stopCondition: string;
+  state: string;
+  reasonCode?: string | null;
+  conclusion?: string | null;
+  missingEvidence?: string | null;
+  remainingQuestions: string[];
+  maxRounds: number;
+  roundsUsed: number;
+  maxModelCalls: number;
+  modelCallsUsed: number;
+  deadlineAt: string;
+  updatedAt: string;
+}
+
+interface ResearchDetail extends ResearchRow {
+  citations: Array<{
+    citationIndex: number;
+    role: string;
+    knowledgeStatus: string;
+    statement: string;
+    sourceTitle?: string | null;
+    sourceType: string;
+    locator?: string | null;
+    sourceUrl?: string | null;
+  }>;
+  steps: Array<{
+    stepNo: number;
+    stepKind: string;
+    outcome: string;
+    reasonCode?: string | null;
+    evidenceCount: number;
+    independentSupportCount: number;
+    independentRefuteCount: number;
+  }>;
+}
+
+function researchTone(state: string): 'gray' | 'green' | 'amber' | 'red' | 'blue' | 'violet' {
+  if (state === 'answered') return 'green';
+  if (state === 'conflicted') return 'red';
+  if (state === 'insufficient' || state === 'stale' || state === 'expired') return 'amber';
+  if (state === 'researching' || state === 'open') return 'blue';
+  return 'gray';
+}
+
+function ResearchTab() {
+  const qc = useQueryClient();
+  const [question, setQuestion] = useState('');
+  const [stopCondition, setStopCondition] = useState('');
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [maxRounds, setMaxRounds] = useState('3');
+  const [maxModelCalls, setMaxModelCalls] = useState('1');
+  const [deadlineLocal, setDeadlineLocal] = useState('');
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const list = useQuery({
+    queryKey: ['research-questions'],
+    queryFn: () => api.get<{ items: ResearchRow[]; nextCursor: string | null }>('/research/questions?limit=50'),
+    refetchInterval: 3000,
+  });
+  const detail = useQuery({
+    queryKey: ['research-question', selectedId],
+    queryFn: () => api.get<ResearchDetail>(`/research/questions/${selectedId}`),
+    enabled: !!selectedId,
+    refetchInterval: 3000,
+  });
+
+  const refreshAll = async (id?: string) => {
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: ['research-questions'] }),
+      id ? qc.invalidateQueries({ queryKey: ['research-question', id] }) : Promise.resolve(),
+    ]);
+  };
+
+  const create = async () => {
+    if (!question.trim() || !stopCondition.trim()) {
+      setActionError('请填写研究问题和结束条件。');
+      return;
+    }
+    setBusy(true);
+    setActionError(null);
+    setNotice(null);
+    try {
+      const body: Record<string, unknown> = {
+        question: question.trim(),
+        stopCondition: stopCondition.trim(),
+      };
+      if (showAdvanced) {
+        const r = Number(maxRounds);
+        const m = Number(maxModelCalls);
+        if (Number.isInteger(r) && r >= 1 && r <= 5) body.maxRounds = r;
+        if (Number.isInteger(m) && m >= 0 && m <= 3) body.maxModelCalls = m;
+        if (deadlineLocal) body.deadlineAt = new Date(deadlineLocal).toISOString();
+      }
+      const res = await api.post<{ question: ResearchRow; duplicate: boolean; jobEnqueued: boolean }>(
+        '/research/questions',
+        body,
+      );
+      setNotice(res.duplicate ? '已存在活跃的相同问题，未重复入队。' : '已创建研究问题并提交后台研究任务。');
+      setQuestion('');
+      setStopCondition('');
+      setSelectedId(res.question.id);
+      await refreshAll(res.question.id);
+    } catch (err) {
+      setActionError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const run = async (id: string) => {
+    setBusy(true);
+    setActionError(null);
+    setNotice(null);
+    try {
+      const res = await api.post<{ jobEnqueued: boolean }>(`/research/questions/${id}/run`);
+      setNotice(res.jobEnqueued ? '已重新入队研究任务。' : '问题已在待研究队列中。');
+      await refreshAll(id);
+    } catch (err) {
+      setActionError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cancel = async (id: string) => {
+    if (!window.confirm('确认取消该研究问题？取消后为终态，不能重跑。')) return;
+    setBusy(true);
+    setActionError(null);
+    setNotice(null);
+    try {
+      await api.post(`/research/questions/${id}/cancel`);
+      setNotice('已取消研究问题。');
+      await refreshAll(id);
+    } catch (err) {
+      setActionError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (id: string) => {
+    if (!window.confirm('确认删除该研究问题及其步骤/引用？此操作不可恢复。')) return;
+    setBusy(true);
+    setActionError(null);
+    setNotice(null);
+    try {
+      await api.del(`/research/questions/${id}`);
+      setNotice('已删除研究问题。');
+      if (selectedId === id) setSelectedId(null);
+      await refreshAll();
+    } catch (err) {
+      setActionError(errMsg(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <div className="mb-3 text-sm font-medium">新建研究问题</div>
+        <div className="space-y-3">
+          <Field label="研究问题（必填，≤500 字）">
+            <Textarea value={question} onChange={(e) => setQuestion(e.target.value)} rows={2} maxLength={500} placeholder="例如：这个来源中的说法有哪些支持或反驳证据？" />
+          </Field>
+          <Field label="结束条件（必填，≤500 字）">
+            <Textarea value={stopCondition} onChange={(e) => setStopCondition(e.target.value)} rows={2} maxLength={500} placeholder="例如：找到至少 2 个独立支持组，或确认证据不足/冲突" />
+          </Field>
+          <button type="button" className="text-xs text-indigo-600 underline" onClick={() => setShowAdvanced((v) => !v)}>
+            {showAdvanced ? '收起高级预算/期限' : '高级：轮次/模型调用预算与期限'}
+          </button>
+          {showAdvanced && (
+            <div className="grid gap-3 md:grid-cols-3">
+              <Field label="最大轮次（1–5）">
+                <Input type="number" min={1} max={5} value={maxRounds} onChange={(e) => setMaxRounds(e.target.value)} />
+              </Field>
+              <Field label="最大模型调用（0–3）">
+                <Input type="number" min={0} max={3} value={maxModelCalls} onChange={(e) => setMaxModelCalls(e.target.value)} />
+              </Field>
+              <Field label="截止时间（默认 24 小时后；最晚 7 天）">
+                <Input type="datetime-local" value={deadlineLocal} onChange={(e) => setDeadlineLocal(e.target.value)} />
+              </Field>
+            </div>
+          )}
+          <div className="flex items-center gap-3">
+            <Button disabled={busy || !question.trim() || !stopCondition.trim()} onClick={() => void create()}>
+              {busy ? '处理中…' : '创建并开始研究'}
+            </Button>
+            <span className="text-xs text-gray-500">只引用可用、可见且未删除的已导入来源证据；候选知识只作线索，不会自动升级。</span>
+          </div>
+          {notice && <div className="rounded bg-green-50 p-2 text-sm text-green-700">{notice}</div>}
+          {actionError && <div className="rounded bg-red-50 p-2 text-sm text-red-700">{actionError}</div>}
+        </div>
+      </Card>
+
+      <div className="grid gap-4 lg:grid-cols-5">
+        <Card>
+          <div className="mb-2 flex items-center justify-between">
+            <div className="text-sm font-medium">研究问题列表</div>
+            <Button variant="secondary" onClick={() => void sizeRefresh(refreshAll)}>刷新</Button>
+          </div>
+          {list.isLoading ? (
+            <Spinner text="加载研究问题…" />
+          ) : list.isError ? (
+            <ErrorText error={list.error} />
+          ) : !list.data?.items?.length ? (
+            <Empty text="还没有研究问题" />
+          ) : (
+            <div className="space-y-2">
+              {list.data.items.map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => setSelectedId(r.id)}
+                  className={`w-full rounded-lg border p-2 text-left text-xs ${selectedId === r.id ? 'border-indigo-300 bg-indigo-50' : 'border-slate-200 hover:bg-slate-50'}`}
+                >
+                  <div className="mb-1 flex items-center gap-2">
+                    <Badge tone={researchTone(r.state)}>{RESEARCH_STATE_LABEL[r.state] ?? r.state}</Badge>
+                    <span className="text-gray-500">第 {r.roundsUsed}/{r.maxRounds} 轮</span>
+                  </div>
+                  <div className="line-clamp-2 font-medium text-slate-800">{r.question}</div>
+                </button>
+              ))}
+            </div>
+          )}
+        </Card>
+
+        <div className="lg:col-span-4">
+          <Card>
+            {!selectedId ? (
+              <Empty text="选择左侧研究问题查看结论、引用与步骤" />
+            ) : detail.isLoading ? (
+              <Spinner text="加载研究详情…" />
+            ) : detail.isError ? (
+              <ErrorText error={detail.error} />
+            ) : detail.data ? (
+              <div className="space-y-3 text-sm">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone={researchTone(detail.data.state)}>{RESEARCH_STATE_LABEL[detail.data.state] ?? detail.data.state}</Badge>
+                  <span className="text-xs text-gray-500">版本 {String((detail.data as unknown as { version?: number }).version ?? '')}</span>
+                  <div className="ml-auto flex gap-2">
+                    <Button variant="secondary" disabled={busy || detail.data.state === 'researching' || detail.data.state === 'expired' || detail.data.state === 'cancelled'} onClick={() => void run(detail.data!.id)}>
+                      重跑
+                    </Button>
+                    <Button variant="secondary" disabled={busy || detail.data.state === 'expired' || detail.data.state === 'cancelled'} onClick={() => void cancel(detail.data!.id)}>
+                      取消
+                    </Button>
+                    <Button variant="danger" disabled={busy} onClick={() => void remove(detail.data!.id)}>
+                      删除
+                    </Button>
+                  </div>
+                </div>
+                <div className="rounded border border-slate-200 bg-slate-50 p-2">
+                  <div className="text-xs text-gray-500">研究问题</div>
+                  <div className="font-medium whitespace-pre-wrap">{detail.data.question}</div>
+                  <div className="mt-1 text-xs text-gray-500">结束条件</div>
+                  <div className="whitespace-pre-wrap text-slate-700">{detail.data.stopCondition}</div>
+                </div>
+                <div className="grid gap-2 text-xs md:grid-cols-3">
+                  <div>轮次：{detail.data.roundsUsed}/{detail.data.maxRounds}</div>
+                  <div>模型调用：{detail.data.modelCallsUsed}/{detail.data.maxModelCalls}</div>
+                  <div>截止：{formatDate(detail.data.deadlineAt)}</div>
+                </div>
+                {detail.data.reasonCode && <div className="text-xs text-gray-500">原因码：{detail.data.reasonCode}</div>}
+                {detail.data.conclusion && (
+                  <div className="rounded border border-emerald-200 bg-emerald-50 p-2">
+                    <div className="mb-1 text-xs font-medium text-emerald-800">结论（仅基于支持证据；supported ≠ 已验证事实）</div>
+                    <div className="whitespace-pre-wrap">{detail.data.conclusion}</div>
+                  </div>
+                )}
+                {detail.data.missingEvidence && (
+                  <div className="rounded border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800">
+                    缺失证据：{detail.data.missingEvidence}
+                  </div>
+                )}
+                {detail.data.remainingQuestions?.length > 0 && (
+                  <div className="text-xs text-slate-600">剩余问题：{detail.data.remainingQuestions.join('；')}</div>
+                )}
+                {detail.data.citations?.length > 0 && (
+                  <div>
+                    <div className="mb-1 text-xs font-medium text-slate-600">引用（{detail.data.citations.length}）</div>
+                    <ol className="space-y-1.5 rounded border border-slate-200 p-2 text-xs">
+                      {detail.data.citations.map((c) => (
+                        <li key={`${c.citationIndex}-${c.statement}`}>
+                          <span className="text-gray-500">[{c.citationIndex}]</span>{' '}
+                          <Badge tone={c.role === 'support' ? 'green' : 'red'}>{c.role === 'support' ? '支持' : '反驳'}</Badge>{' '}
+                          <Badge tone={c.knowledgeStatus === 'conflicted' ? 'amber' : 'blue'}>{c.knowledgeStatus}</Badge>{' '}
+                          {c.sourceUrl && /^https?:\/\//i.test(c.sourceUrl) ? (
+                            <a href={c.sourceUrl} target="_blank" rel="noreferrer noopener" className="text-indigo-600 underline">
+                              {c.sourceTitle || c.sourceType}
+                            </a>
+                          ) : (
+                            <span className="font-medium">{c.sourceTitle || c.sourceType}</span>
+                          )}
+                          {c.locator && <span className="text-gray-500">（{c.locator}）</span>}
+                          <div className="text-slate-700">{c.statement}</div>
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                )}
+                <div>
+                  <div className="mb-1 text-xs font-medium text-slate-600">最近步骤</div>
+                  {!detail.data.steps?.length ? (
+                    <div className="text-xs text-gray-500">暂无步骤（等待 worker 执行）</div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="text-gray-500">
+                          <tr><th className="py-1 pr-2">#</th><th className="py-1 pr-2">步骤</th><th className="py-1 pr-2">结果</th><th className="py-1 pr-2">证据数</th><th className="py-1 pr-2">独立支持/反驳</th><th className="py-1">原因</th></tr>
+                        </thead>
+                        <tbody>
+                          {detail.data.steps.map((s, i) => (
+                            <tr key={`${s.stepNo}-${s.stepKind}-${i}`} className="border-t border-slate-100">
+                              <td className="py-1 pr-2">{s.stepNo}</td>
+                              <td className="py-1 pr-2 font-mono">{s.stepKind}</td>
+                              <td className="py-1 pr-2">{s.outcome}</td>
+                              <td className="py-1 pr-2">{s.evidenceCount}</td>
+                              <td className="py-1 pr-2">{s.independentSupportCount}/{s.independentRefuteCount}</td>
+                              <td className="py-1 text-gray-500">{s.reasonCode ?? '—'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </Card>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+async function sizeRefresh(refresh: () => Promise<void>) {
+  await refresh();
 }

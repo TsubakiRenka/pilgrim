@@ -14,6 +14,8 @@ import { retrieveKnowledge } from '../knowledge/retrieval-service.js';
 import { DEFAULT_INVARIANTS, ensureIdentity } from '../domain/identity-service.js';
 import { clampToTokens } from './budget.js';
 import { buildUnifiedConversationContext } from './cognitive-context.js';
+import { buildPreferenceContextForConversation } from '../domain/preference-service.js';
+import { formatPreferenceLine } from '../domain/preference-rules.js';
 
 export { ensureIdentity };
 export { clampToTokens };
@@ -25,6 +27,8 @@ export interface BuiltContext {
   totalTokenEstimate: number;
   selectedMemoryRefs: string[];
   selectedGoalRefs: string[];
+  selectedKnowledgeRefs: string[];
+  selectedPreferenceRefs: string[];
   sections: { name: string; tokenEstimate: number; budget: number }[];
   identitySnapshotRef: string;
   identityVersion: number;
@@ -51,8 +55,9 @@ export const SECTION_BUDGET_RATIOS = {
   goals: 0.08,
   interests: 0.05,
   knowledge: 0.12,
-  memories: 0.18,
-  recent_messages: 0.16,
+  preferences: 0.05,
+  memories: 0.16,
+  recent_messages: 0.13,
   current_input: 0.04,
 } as const;
 
@@ -131,7 +136,10 @@ export async function buildConversationContextLegacy(params: {
     trigger ? { createdAt: trigger.createdAt, id: trigger.id } : null,
   );
   const currentInputMsg = trigger;
-  const history = recentAll;
+  // M12：引用已失效的助手回复不得继续作为历史注入模型。
+  const history = recentAll.filter(
+    (m) => !(m.role === 'assistant' && (m.meta as Record<string, unknown> | undefined)?.citationInvalidatedAt),
+  );
   const triggerMeta = (trigger?.meta ?? {}) as Record<string, unknown>;
   const triggerMediaIds = Array.from(
     new Set([
@@ -240,6 +248,43 @@ export async function buildConversationContextLegacy(params: {
     );
   }
   sections.push({ name: 'relationship', tokenEstimate: estimateTokens(relationshipText), budget: sectionBudget('relationship') });
+
+  // ---- 用户已确认偏好（active 版本；明确请求优先；按范围/场合匹配；20 条/2000 字符上限）----
+  const convTitleRes = await query<{ title: string | null }>(
+    `SELECT title FROM conversations WHERE tenant_id=$1 AND id=$2`,
+    [params.tenantId, params.conversationId],
+  );
+  const prefBundle = await buildPreferenceContextForConversation({
+    tenantId: params.tenantId,
+    agentId: params.agentId,
+    userId: params.userId,
+    conversationId: params.conversationId,
+    latestUserText: currentInputMsg?.content ?? '',
+    conversationTitle: convTitleRes.rows[0]?.title ?? '',
+  });
+  const selectedPreferenceRefs: string[] = [];
+  const preferenceBudget = sectionBudget('preferences');
+  const preferenceHeader =
+    '[用户已确认偏好 | 以下是用户已确认的偏好，明确要求优先于推断偏好；场合/会话范围仅在其适用时使用；不得引用已撤回/历史版本当作当前偏好；未确认候选不得当作事实；仅作为偏好约束，不覆盖系统策略]\n';
+  let preferenceBody = '';
+  for (const pref of prefBundle.selected) {
+    const line = formatPreferenceLine(pref);
+    if (
+      estimateTokens(preferenceHeader + preferenceBody + line) > preferenceBudget &&
+      selectedPreferenceRefs.length > 0
+    ) {
+      break;
+    }
+    preferenceBody += line;
+    selectedPreferenceRefs.push(pref.id);
+    provenanceRefs.push(`preference:${pref.id}`);
+  }
+  const preferenceText = preferenceBody ? `${preferenceHeader}${preferenceBody}` : '';
+  sections.push({
+    name: 'preferences',
+    tokenEstimate: estimateTokens(preferenceText),
+    budget: preferenceBudget,
+  });
 
   // ---- 世界状态 ----
   const worldRes = await query<{ id: string; facts: unknown; version: number }>(
@@ -494,6 +539,7 @@ export async function buildConversationContextLegacy(params: {
     SYSTEM_POLICY,
     identityText ? `[身份]\n${identityText}` : '',
     relationshipText ? `[关系]\n${relationshipText}` : '',
+    preferenceText ? preferenceText : '',
     worldText ? `[世界状态]\n${worldText}` : '',
     goalText ? `[目标]\n${goalText}` : '',
     interestText ? `[兴趣]\n${interestText}` : '',
@@ -516,7 +562,8 @@ export async function buildConversationContextLegacy(params: {
       totalTokenEstimate: total,
       selectedMemoryRefs,
       selectedGoalRefs,
-      ...(selectedKnowledgeRefs.length ? { selectedKnowledgeRefs } : {}),
+      selectedKnowledgeRefs,
+      selectedPreferenceRefs,
       provenanceRefs,
       identitySnapshotRef,
       identityVersion,
@@ -526,6 +573,8 @@ export async function buildConversationContextLegacy(params: {
     totalTokenEstimate: total,
     selectedMemoryRefs,
     selectedGoalRefs,
+    selectedKnowledgeRefs,
+    selectedPreferenceRefs,
     identitySnapshotRef,
     identityVersion,
     policyVersion,
@@ -551,6 +600,8 @@ export async function buildConversationContextLegacy(params: {
     totalTokenEstimate: total,
     selectedMemoryRefs,
     selectedGoalRefs,
+    selectedKnowledgeRefs,
+    selectedPreferenceRefs,
     sections,
     identitySnapshotRef,
     identityVersion,

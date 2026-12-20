@@ -6,6 +6,7 @@ import { AppError } from '../lib/errors.js';
 import { appendEvent } from '../events/outbox.js';
 import { appendObservationCreatedEvent } from '../events/observation-events.js';
 import { pageParams, slicePage } from '../lib/pagination.js';
+import { loadMessageCitations, writeMessageCitationsInTx } from '../knowledge/research-service.js';
 
 const CONV_COLUMNS = 'id, tenant_id, agent_id, user_id, title, created_at, updated_at';
 const MSG_COLUMNS = 'id, tenant_id, conversation_id, role, content, meta, client_message_id, created_at';
@@ -154,7 +155,20 @@ export async function listMessages(
     [conversationId, tenantId, userId],
   );
   const sliced = slicePage(camelRows(rows), page.limit, page.offset, rows.length);
-  return { items: sliced.items, nextCursor: sliced.nextCursor };
+  const assistantIds = sliced.items
+    .filter((m) => m.role === 'assistant' && !(m.meta as Record<string, unknown> | undefined)?.citationInvalidatedAt)
+    .map((m) => String(m.id));
+  const citationMap = await loadMessageCitations(tenantId, agentId, userId, assistantIds);
+  const items = sliced.items.map((m) => {
+    const meta = (m.meta && typeof m.meta === 'object' ? m.meta : {}) as Record<string, unknown>;
+    const invalidated = m.role === 'assistant' && !!meta.citationInvalidatedAt;
+    return {
+      ...m,
+      citations: m.role === 'assistant' && !invalidated ? (citationMap.get(String(m.id)) ?? []) : [],
+      ...(invalidated ? { citationInvalidated: true } : {}),
+    };
+  });
+  return { items, nextCursor: sliced.nextCursor };
 }
 
 export interface ContextMessage {
@@ -454,7 +468,11 @@ export async function recordAssistantMessage(input: {
   };
   finishReason: string;
   correlationId?: string;
-}): Promise<{ id: string; duplicate: boolean }> {
+  /** M12：本轮实际进入统一上下文的最终知识 id（可选，兼容旧调用）。 */
+  selectedKnowledgeRefs?: string[];
+  /** M13：本轮实际进入上下文的 active 偏好版本 id（可选，兼容旧调用）。 */
+  selectedPreferenceRefs?: string[];
+}): Promise<{ id: string; duplicate: boolean; citations: ReturnType<typeof loadMessageCitations> extends Promise<Map<string, infer V>> ? V : never }> {
   const { enqueueJob } = await import('../jobs/queue.js');
   return withTransaction(async (client) => {
     const conv = await client.query(
@@ -490,6 +508,9 @@ export async function recordAssistantMessage(input: {
           model: input.model,
           finishReason: input.finishReason,
           usageEstimated: input.usage.estimated,
+          ...(input.selectedPreferenceRefs?.length
+            ? { selectedPreferenceRefs: input.selectedPreferenceRefs }
+            : {}),
         }),
         input.replyToMessageId,
         originVis,
@@ -498,16 +519,29 @@ export async function recordAssistantMessage(input: {
       ],
     );
     if (!inserted.rows[0]) {
-      const existing = await client.query<{ id: string }>(
-        `SELECT id FROM messages
+      const existing = await client.query<{ id: string; meta: Record<string, unknown> }>(
+        `SELECT id, meta FROM messages
          WHERE tenant_id=$1 AND conversation_id=$2 AND reply_to_message_id=$3
            AND role='assistant' AND deleted_at IS NULL
          LIMIT 1`,
         [input.tenantId, input.conversationId, input.replyToMessageId],
       );
-      return { id: existing.rows[0]?.id ?? '', duplicate: true };
+      const existingId = existing.rows[0]?.id ?? '';
+      const invalidated = !!(existing.rows[0]?.meta ?? {})?.citationInvalidatedAt;
+      const map = existingId && !invalidated
+        ? await loadMessageCitations(input.tenantId, input.agentId, input.userId, [existingId], client)
+        : new Map();
+      const citations = map.get(existingId) ?? [];
+      return { id: existingId, duplicate: true, citations };
     }
     await client.query(`UPDATE conversations SET updated_at=now() WHERE id=$1`, [input.conversationId]);
+    const citations = await writeMessageCitationsInTx(client, {
+      tenantId: input.tenantId,
+      agentId: input.agentId,
+      userId: input.userId,
+      messageId: id,
+      knowledgeIds: input.selectedKnowledgeRefs ?? [],
+    });
 
     // R-02：usage_records 统一由能力网关记账（完整与非流式共用同一口径），此处不再重复插入。
 
@@ -537,6 +571,6 @@ export async function recordAssistantMessage(input: {
       payload: { conversationId: input.conversationId, assistantMessageId: id },
       aggregateId: id,
     });
-    return { id, duplicate: false };
+    return { id, duplicate: false, citations };
   });
 }

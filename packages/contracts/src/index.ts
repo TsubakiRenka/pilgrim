@@ -7,5 +7,7 @@ export * from './events.js';
 export * from './capabilities.js';
 export * from './partners.js';
 export * from './knowledge.js';
+export * from './research.js';
 export * from './operations.js';
 export * from './channels.js';
+export * from './preferences.js';
