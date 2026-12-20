@@ -11,6 +11,7 @@ import {
   MOTIVATION_REVIEW_WINDOW_MS,
   MOTIVATION_STRATEGY_FAILURE_LIMIT,
   MOTIVATION_TERMINAL_COOLDOWN_DAYS,
+  MOTIVATION_UNRESOLVED_HORIZON_MS,
   buildCommitmentQuestion,
   buildQuestionKey,
   buildStrategyQuestion,
@@ -39,6 +40,8 @@ export const MOTIVATION_EVALUATE_JOB = 'motivation.evaluate';
 
 export const MOTIVATION_EVENT_TYPES = [
   'goal.proposed',
+  'goal.activated',
+  'goal.paused',
   'goal.completed',
   'goal.cancelled',
   'goal.abandoned',
@@ -47,6 +50,7 @@ export const MOTIVATION_EVENT_TYPES = [
   'goal.blocked',
   'goal.budget_exceeded',
   'knowledge.conflicted',
+  'knowledge.evidence_changed',
   'knowledge.supported',
   'knowledge.validated',
   'knowledge.retracted',
@@ -441,22 +445,36 @@ async function transitionCandidateInTx(
   return row;
 }
 
+function boundedNextReviewAt(now: Date, deadline: Date | null | undefined): Date {
+  const nextMs = now.getTime() + MOTIVATION_REVIEW_WINDOW_MS;
+  const deadlineMs = deadline ? new Date(deadline).getTime() : null;
+  if (deadlineMs !== null && Number.isFinite(deadlineMs) && deadlineMs > now.getTime()) {
+    return new Date(Math.min(nextMs, deadlineMs));
+  }
+  return new Date(nextMs);
+}
+
 async function touchCandidateReasonInTx(
   client: pg.PoolClient,
   candidate: MotivationCandidateRow,
   reasonCode: string,
-  opts: { now: Date; nextReviewAt?: Date | null; action?: string },
+  opts: { now: Date; nextReviewAt?: Date | null; reviewDeadline?: Date | null; action?: string },
 ): Promise<MotivationCandidateRow> {
   const nextReview = opts.nextReviewAt !== undefined ? opts.nextReviewAt : candidate.next_review_at;
+  const nextDeadline = opts.reviewDeadline !== undefined ? opts.reviewDeadline : candidate.review_deadline;
   const nextReviewMs = nextReview ? new Date(nextReview).getTime() : null;
   const curReviewMs = candidate.next_review_at ? new Date(candidate.next_review_at).getTime() : null;
-  if (candidate.reason_code === reasonCode && nextReviewMs === curReviewMs) return candidate;
+  const nextDeadlineMs = nextDeadline ? new Date(nextDeadline).getTime() : null;
+  const curDeadlineMs = candidate.review_deadline ? new Date(candidate.review_deadline).getTime() : null;
+  if (candidate.reason_code === reasonCode && nextReviewMs === curReviewMs && nextDeadlineMs === curDeadlineMs) {
+    return candidate;
+  }
   const upd = await client.query<MotivationCandidateRow>(
     `UPDATE motivation_candidates
-     SET reason_code=$2, next_review_at=$3, version=version+1, updated_at=$4
+     SET reason_code=$2, next_review_at=$3, review_deadline=$5, version=version+1, updated_at=$4
      WHERE id=$1
      RETURNING ${CANDIDATE_COLUMNS}`,
-    [candidate.id, reasonCode, nextReview, opts.now],
+    [candidate.id, reasonCode, nextReview, opts.now, nextDeadline],
   );
   const row = upd.rows[0]!;
   await appendCandidateEvent(client, row, 'motivation.candidate_updated');
@@ -604,6 +622,58 @@ export interface LinkResult {
   reason?: string;
 }
 
+async function checkUncertaintyCandidateLifecycleInTx(
+  client: pg.PoolClient,
+  tenantId: string,
+  candidate: MotivationCandidateRow,
+  now: Date,
+): Promise<LinkResult | null> {
+  if (candidate.motivation !== 'uncertainty_reduction') return null;
+  const token = (candidate.evidence_refs ?? []).find((r) => r.startsWith('knowledge:')) ?? '';
+  const kid = token.slice('knowledge:'.length);
+  const krow = isUuid(kid)
+    ? (
+        await client.query<{
+          epistemic_status: string;
+          deleted_at: Date | null;
+          agent_id: string;
+          owner_user_id: string | null;
+          user_id: string | null;
+          visibility_scope: string;
+        }>(
+          `SELECT epistemic_status, deleted_at, agent_id, owner_user_id, user_id, visibility_scope
+           FROM knowledge_items WHERE id=$1 AND tenant_id=$2`,
+          [kid, tenantId],
+        )
+      ).rows[0]
+    : undefined;
+  const visible =
+    !!krow &&
+    krow.agent_id === candidate.agent_id &&
+    (krow.visibility_scope === 'public' ||
+      krow.visibility_scope === 'tenant' ||
+      (krow.visibility_scope === 'agent' && krow.agent_id === candidate.agent_id) ||
+      (krow.visibility_scope === 'user' &&
+        (krow.owner_user_id === candidate.user_id || krow.user_id === candidate.user_id)));
+  if (!krow || krow.deleted_at || !visible || ['retracted', 'archived', 'superseded'].includes(krow.epistemic_status)) {
+    const row = await transitionCandidateInTx(client, candidate, 'revoked', {
+      now,
+      reasonCode: 'evidence_withdrawn',
+      action: 'motivation.knowledge_closed',
+    });
+    return { status: 'skipped', candidateId: candidate.id, goalId: null, reason: row.reason_code ?? 'evidence_withdrawn' };
+  }
+  if (krow.epistemic_status !== 'conflicted') {
+    const row = await transitionCandidateInTx(client, candidate, 'expired', {
+      now,
+      reasonCode: 'resolved',
+      action: 'motivation.knowledge_resolved',
+    });
+    return { status: 'skipped', candidateId: candidate.id, goalId: null, reason: row.reason_code ?? 'resolved' };
+  }
+  return null;
+}
+
 export async function linkMotivationCandidateInTx(
   client: pg.PoolClient,
   tenantId: string,
@@ -625,20 +695,57 @@ export async function linkMotivationCandidateInTx(
       `SELECT id, state FROM goals WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`,
       [candidate.goal_id, tenantId],
     );
-    if (goal.rows[0]) {
-      if (candidate.state !== 'linked') {
-        await transitionCandidateInTx(client, candidate, 'linked', {
-          now,
-          reasonCode: candidate.reason_code ?? 'goal_linked',
-          goalId: candidate.goal_id,
-        });
-      }
-      return { status: 'already_linked', candidateId, goalId: candidate.goal_id };
+    const existingGoal = goal.rows[0];
+    if (!existingGoal) {
+      const row = await transitionCandidateInTx(client, candidate, 'revoked', {
+        now,
+        reasonCode: 'goal_missing',
+        action: 'motivation.goal_missing',
+      });
+      return { status: 'skipped', candidateId, goalId: null, reason: row.reason_code ?? 'goal_missing' };
     }
+    const closed = await goalCloseForState(existingGoal.state);
+    if (closed) {
+      const row = await transitionCandidateInTx(client, candidate, closed.toState, {
+        now,
+        reasonCode: closed.reasonCode,
+        action: 'motivation.goal_closed',
+      });
+      return { status: 'skipped', candidateId, goalId: existingGoal.id, reason: row.reason_code ?? closed.reasonCode };
+    }
+    if (candidate.state !== 'linked') {
+      await transitionCandidateInTx(client, candidate, 'linked', {
+        now,
+        reasonCode: candidate.reason_code ?? 'goal_linked',
+        goalId: candidate.goal_id,
+      });
+    }
+    return { status: 'already_linked', candidateId, goalId: candidate.goal_id };
   }
-  if (candidate.state === 'linked' && !candidate.goal_id) {
-    return { status: 'skipped', candidateId, reason: 'linked_without_goal' };
+  if (candidate.state === 'linked') {
+    // 外键置空或目标被硬删除后不得重建新目标。
+    const row = await transitionCandidateInTx(client, candidate, 'revoked', {
+      now,
+      reasonCode: 'goal_missing',
+      action: 'motivation.goal_missing',
+    });
+    return { status: 'skipped', candidateId, goalId: null, reason: row.reason_code ?? 'goal_missing' };
   }
+  if (
+    (candidate.state === 'candidate' || candidate.state === 'deferred') &&
+    candidate.review_deadline &&
+    new Date(candidate.review_deadline).getTime() <= now.getTime()
+  ) {
+    const row = await transitionCandidateInTx(client, candidate, 'expired', {
+      now,
+      reasonCode: 'review_deadline',
+      action: 'motivation.link_deadline_expired',
+    });
+    return { status: 'skipped', candidateId, goalId: null, reason: row.reason_code ?? 'review_deadline' };
+  }
+
+  const knowledgeLifecycle = await checkUncertaintyCandidateLifecycleInTx(client, tenantId, candidate, now);
+  if (knowledgeLifecycle) return knowledgeLifecycle;
 
   const subject = await client.query<{
     agent_archived: Date | null;
@@ -657,8 +764,8 @@ export async function linkMotivationCandidateInTx(
   );
   const s = subject.rows[0];
   if (!s || s.agent_archived || s.agent_deleted || s.user_disabled) {
-    const next = new Date(now.getTime() + MOTIVATION_REVIEW_WINDOW_MS);
-    const row = await transitionCandidateInTx(client, candidate, candidate.state === 'deferred' ? 'deferred' : 'deferred', {
+    const next = boundedNextReviewAt(now, candidate.review_deadline);
+    const row = await transitionCandidateInTx(client, candidate, 'deferred', {
       now,
       reasonCode: 'subject_inactive',
       nextReviewAt: next,
@@ -666,7 +773,7 @@ export async function linkMotivationCandidateInTx(
     return { status: 'blocked', candidateId, goalId: null, reason: row.reason_code ?? 'subject_inactive' };
   }
   if (s.relationship_status !== 'active') {
-    const next = new Date(now.getTime() + MOTIVATION_REVIEW_WINDOW_MS);
+    const next = boundedNextReviewAt(now, candidate.review_deadline);
     await transitionCandidateInTx(client, candidate, 'deferred', {
       now,
       reasonCode: 'relationship_inactive',
@@ -683,7 +790,7 @@ export async function linkMotivationCandidateInTx(
     candidate.evidence_refs ?? [],
   );
   if (concreteEvidence.length === 0) {
-    const next = new Date(now.getTime() + MOTIVATION_REVIEW_WINDOW_MS);
+    const next = boundedNextReviewAt(now, candidate.review_deadline);
     await touchCandidateReasonInTx(client, candidate, 'evidence_unresolved', {
       now,
       nextReviewAt: next,
@@ -1247,20 +1354,41 @@ async function handleKnowledgeConflict(
   const itemRefs = Array.isArray(item.evidence_refs)
     ? item.evidence_refs.filter((x): x is string => typeof x === 'string')
     : [];
+  const question = buildUncertaintyQuestion(item.subject, item.predicate);
+  const existingScheduleRes = await client.query<{ next_review_at: Date | null; review_deadline: Date | null }>(
+    `SELECT next_review_at, review_deadline FROM motivation_candidates
+     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND visibility_scope='private' AND group_id IS NULL
+       AND motivation='uncertainty_reduction' AND question_key=$4 AND ${ACTIVE_STATES_SQL}
+     ORDER BY created_at ASC, id ASC LIMIT 1`,
+    [event.tenant_id, item.agent_id, userId, buildQuestionKey(question)],
+  );
+  const existingSchedule = existingScheduleRes.rows[0];
+  const evidenceVersion =
+    typeof payload.evidenceVersion === 'string' && payload.evidenceVersion.trim()
+      ? payload.evidenceVersion.trim()
+      : null;
   const meta = [
     `knowledge:${item.id}`,
     `itemVersion:${item.version}`,
+    `trigger:${event.event_type}`,
+    ...(evidenceVersion ? [`evidenceVersion:${evidenceVersion}`] : []),
     ...relRes.rows.map((r) => `relation:${r.id}`),
     ...itemRefs.map((r) => `evidence:${r}`),
   ];
-  const reviewDeadline = new Date(now.getTime() + MOTIVATION_REVIEW_WINDOW_MS);
+  // 复核周期 24h 与硬截止 7d 分离；首次产生时间决定上限，重放沿用既有时间不续期。
+  const nextReviewAt = existingSchedule?.next_review_at
+    ? new Date(existingSchedule.next_review_at)
+    : new Date(now.getTime() + MOTIVATION_REVIEW_WINDOW_MS);
+  const reviewDeadline = existingSchedule?.review_deadline
+    ? new Date(existingSchedule.review_deadline)
+    : new Date(now.getTime() + MOTIVATION_UNRESOLVED_HORIZON_MS);
   const res = await upsertMotivationCandidateInTx(client, {
     tenantId: event.tenant_id,
     agentId: item.agent_id,
     userId,
     motivation: 'uncertainty_reduction',
     initiatedBy: 'agent',
-    question: buildUncertaintyQuestion(item.subject, item.predicate),
+    question,
     stopCondition: defaultStopCondition('uncertainty_reduction', item.id.slice(0, 24)),
     evidenceRefs: [`knowledge:${item.id}`],
     evidenceVersionMeta: meta,
@@ -1268,7 +1396,7 @@ async function handleKnowledgeConflict(
     state: 'candidate',
     triggerEventId: event.event_id,
     triggerEventType: event.event_type,
-    nextReviewAt: reviewDeadline,
+    nextReviewAt,
     reviewDeadline,
     now,
     enqueueLink: true,
@@ -1279,6 +1407,28 @@ async function handleKnowledgeConflict(
     action: `candidate_${res.action}`,
     candidateIds: res.row ? [res.row.id] : [],
   };
+}
+
+async function handleKnowledgeEvidenceChanged(
+  client: pg.PoolClient,
+  event: MotivationEventInput,
+  now: Date,
+): Promise<MotivationApplyResult> {
+  const payload = asRecord(event.payload);
+  const itemId = typeof payload.itemId === 'string' ? payload.itemId : event.aggregate_id;
+  if (!isUuid(itemId)) return { handled: true, changed: false, action: 'invalid_knowledge_item' };
+  const itemRes = await client.query<{ epistemic_status: string; deleted_at: Date | null }>(
+    `SELECT epistemic_status, deleted_at FROM knowledge_items WHERE id=$1 AND tenant_id=$2`,
+    [itemId, event.tenant_id],
+  );
+  const item = itemRes.rows[0];
+  if (!item || item.deleted_at || ['retracted', 'archived', 'superseded'].includes(item.epistemic_status)) {
+    return closeKnowledgeCandidates(client, event, now, 'revoked', 'evidence_withdrawn');
+  }
+  if (item.epistemic_status !== 'conflicted') {
+    return closeKnowledgeCandidates(client, event, now, 'expired', 'resolved');
+  }
+  return handleKnowledgeConflict(client, event, now);
 }
 
 async function closeKnowledgeCandidates(
@@ -1539,6 +1689,7 @@ export async function applyMotivationEvent(
     return { handled: true, changed: rows.length > 0, action: `closed_${close.toState}`, candidateIds: rows.map((r) => r.id) };
   }
   if (event.event_type === 'knowledge.conflicted') return handleKnowledgeConflict(client, event, now);
+  if (event.event_type === 'knowledge.evidence_changed') return handleKnowledgeEvidenceChanged(client, event, now);
   if (event.event_type === 'knowledge.supported' || event.event_type === 'knowledge.validated') {
     return closeKnowledgeCandidates(client, event, now, 'expired', 'resolved');
   }

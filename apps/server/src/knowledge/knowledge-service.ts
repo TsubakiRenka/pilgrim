@@ -452,19 +452,43 @@ export async function validateKnowledgeForJob(
       if (['superseded', 'retracted', 'archived'].includes(current)) continue;
       const evRows = await client.query<{
         id: string;
+        external_source_id: string;
         evidence_role: string;
         independence_group: string | null;
         excerpt_hash: string | null;
       }>(
-        `SELECT e.id, e.evidence_role, e.independence_group, e.excerpt_hash
+        `SELECT e.id, e.external_source_id, e.evidence_role, e.independence_group, e.excerpt_hash
          FROM knowledge_evidence e JOIN external_sources s ON s.id = e.external_source_id AND s.tenant_id=e.tenant_id
          WHERE e.tenant_id=$1 AND e.knowledge_item_id=$2
            AND s.deleted_at IS NULL AND s.source_status = 'available'
            AND (s.visibility_scope IN ('public','tenant')
                 OR (s.visibility_scope='agent' AND s.agent_id=$3)
-                OR (s.visibility_scope='user' AND s.owner_user_id=$4::uuid))`,
+                OR (s.visibility_scope='user' AND s.owner_user_id=$4::uuid))
+         ORDER BY e.id`,
         [tenantId, id, itemAgentId, viewerId],
       );
+      const evidenceFingerprint = sha256Hex(
+        JSON.stringify(
+          evRows.rows.map((r) => [
+            r.id,
+            r.external_source_id,
+            r.evidence_role,
+            r.independence_group,
+            r.excerpt_hash,
+          ]),
+        ),
+      );
+      const lastValidatedMs = item.last_validated_at ? new Date(item.last_validated_at as Date).getTime() : null;
+      const touchedRes = await client.query<{ touched: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1 FROM knowledge_evidence e
+           JOIN external_sources s ON s.id=e.external_source_id AND s.tenant_id=e.tenant_id
+           WHERE e.tenant_id=$1 AND e.knowledge_item_id=$2
+             AND ($3::timestamptz IS NULL OR e.created_at > $3::timestamptz OR s.updated_at > $3::timestamptz)
+         ) AS touched`,
+        [tenantId, id, item.last_validated_at ?? null],
+      );
+      const evidenceTouchedSinceLastValidation = touchedRes.rows[0]?.touched === true;
       const evidence: EvidenceLite[] = evRows.rows.map((r) => ({
         role: r.evidence_role as EvidenceLite['role'],
         independenceGroup: r.independence_group,
@@ -523,9 +547,10 @@ export async function validateKnowledgeForJob(
         }
       }
       // 已 validated 的旧数据也随证据重算：证据不足/冲突时可降级为 supported/conflicted/candidate/retracted。
+      let nextVersion = Number(item.version);
       if (target !== current) {
         changed++;
-        const nextVersion = Number(item.version) + 1;
+        nextVersion = Number(item.version) + 1;
         await client.query(
           `UPDATE knowledge_items
            SET epistemic_status=$2, version=$3, last_validated_at=now(), validation_rule_version=$4, updated_at=now()
@@ -559,6 +584,7 @@ export async function validateKnowledgeForJob(
             independentSupportCount: result.independentSupportCount,
             independentRefuteCount: result.independentRefuteCount,
             evidenceRefs: asStringArray(item.evidence_refs),
+            evidenceVersion: evidenceFingerprint,
             ruleVersion: KNOWLEDGE_RULE_VERSION,
           },
         });
@@ -584,6 +610,21 @@ export async function validateKnowledgeForJob(
            WHERE id=$1 AND tenant_id=$3`,
           [id, KNOWLEDGE_RULE_VERSION, tenantId],
         );
+      }
+      // 有效证据集合在验证之间发生变化时（例如补证/来源恢复），即使状态保持 conflicted 也发出幂等通知。
+      if (target === 'conflicted' && target === current && evidenceTouchedSinceLastValidation) {
+        await appendEvent(client, {
+          tenantId,
+          agentId: String(item.agent_id),
+          userId: (item.owner_user_id as string | null) ?? null,
+          correlationId,
+          eventType: 'knowledge.evidence_changed',
+          aggregateType: 'knowledge_item',
+          aggregateId: id,
+          aggregateVersion: nextVersion,
+          idempotencyKey: `knowledge-evidence:${id}:${evidenceFingerprint.slice(0, 24)}:${lastValidatedMs ?? 0}`,
+          payload: { itemId: id, version: nextVersion, evidenceVersion: evidenceFingerprint },
+        });
       }
       if (!['retracted', 'archived', 'superseded'].includes(target)) toEmbed.push(id);
     }
