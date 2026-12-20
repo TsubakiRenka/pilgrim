@@ -5,7 +5,6 @@
  */
 import { z } from 'zod';
 import { query, withTransaction } from '../db/pool.js';
-import { logger } from '../lib/logger.js';
 import { now as clockNow } from '../lib/clock.js';
 import { isUuid, newId } from '../lib/ids.js';
 import { writeAudit } from '../lib/audit.js';
@@ -251,13 +250,16 @@ export async function runProactiveMessage(
     behaviorDecisionId?: string | null;
     correlationId?: string | null;
     now?: Date;
+    /** 可注入时钟：入口取开始时间，最终事务在锁内重新取值（测试/复现跨边界用）。 */
+    clock?: () => Date;
     observationId?: string | null;
     eventId?: string | null;
     goalId?: string | null;
     interestId?: string | null;
   },
 ): Promise<ProactiveOutcome> {
-  const now = input.now ?? clockNow();
+  const currentClock = (): Date => (input.clock ? input.clock() : clockNow());
+  const now = input.now ?? currentClock();
   const { agentId, userId, jobId } = input;
   const correlationId = input.correlationId ?? null;
   const db = poolDb();
@@ -276,31 +278,24 @@ export async function runProactiveMessage(
       messageId?: string | null;
     },
     txClient?: { query: (text: string, params?: unknown[]) => Promise<unknown> },
+    at: Date = now,
   ): Promise<void> => {
     if (!behaviorDecisionId) return;
-    try {
-      const payload = {
-        tenantId,
-        decisionId: behaviorDecisionId,
-        executor: 'proactive_message' as const,
-        state: args.state,
-        reasonCode: args.reasonCode,
-        candidateState: args.candidateState,
-        nextReviewAt: args.nextReviewAt ?? null,
-        reservationState: args.reservationState,
-        messageId: args.messageId ?? null,
-      };
-      if (txClient) {
-        await recordBehaviorExecutionOutcomeInTx(txClient as never, payload, now);
-      } else {
-        await recordBehaviorExecutionOutcome(payload, now);
-      }
-    } catch (err) {
-      logger.warn('proactive 行为结果回写失败', {
-        tenantId,
-        decisionId: behaviorDecisionId,
-        error: err instanceof Error ? err.message : String(err),
-      });
+    const payload = {
+      tenantId,
+      decisionId: behaviorDecisionId,
+      executor: 'proactive_message' as const,
+      state: args.state,
+      reasonCode: args.reasonCode,
+      candidateState: args.candidateState,
+      nextReviewAt: args.nextReviewAt ?? null,
+      reservationState: args.reservationState,
+      messageId: args.messageId ?? null,
+    };
+    if (txClient) {
+      await recordBehaviorExecutionOutcomeInTx(txClient as never, payload, at);
+    } else {
+      await recordBehaviorExecutionOutcome(payload, at);
     }
   };
 
@@ -318,7 +313,7 @@ export async function runProactiveMessage(
     }
     return { status: 'skipped', reasonCode };
   };
-  const fail = async (reasonCode: string, error: string): Promise<ProactiveOutcome> => {
+  const fail = async (reasonCode: string, error: string, at: Date = now): Promise<ProactiveOutcome> => {
     await writeAudit(db as never, {
       tenantId,
       actorType: 'agent_runtime',
@@ -332,12 +327,16 @@ export async function runProactiveMessage(
       metadata: { jobId, agentId, error: error.slice(0, 200) },
     });
     if (bCandidate && bExecution) {
-      await applyBehaviorOutcome({
-        state: 'failed',
-        reasonCode,
-        candidateState: 'closed',
-        reservationState: 'released',
-      });
+      await applyBehaviorOutcome(
+        {
+          state: 'failed',
+          reasonCode,
+          candidateState: 'closed',
+          reservationState: 'released',
+        },
+        undefined,
+        at,
+      );
     }
     return { status: 'failed', reasonCode, error };
   };
@@ -368,7 +367,14 @@ export async function runProactiveMessage(
     return { status: 'skipped', reasonCode: bExecution.reason_code ?? 'EXECUTION_FINISHED' };
   }
   if (bCandidate.state !== 'dispatched') {
-    const reason = bCandidate.state === 'expired' ? 'CANDIDATE_EXPIRED' : 'BEHAVIOR_EXECUTION_INVALID';
+    const reason = bCandidate.state === 'expired' ? BEHAVIOR_REASONS.CANDIDATE_EXPIRED : 'BEHAVIOR_EXECUTION_INVALID';
+    // P1-01A：执行器发现非 dispatched（含终态）时先幂等收敛 execution，不能只写审计后提前返回。
+    await applyBehaviorOutcome({
+      state: 'skipped',
+      reasonCode: reason,
+      candidateState: bCandidate.state === 'expired' ? 'expired' : 'closed',
+      reservationState: 'released',
+    });
     await writeSkipAudit(db, tenantId, userId, agentId, jobId, reason, correlationId);
     return { status: 'skipped', reasonCode: reason };
   }
@@ -538,17 +544,25 @@ export async function runProactiveMessage(
     );
   } catch (err) {
     const code = (err as { code?: string } | null)?.code ?? 'LLM_CALL_FAILED';
-    return fail(code, err instanceof Error ? err.message : String(err));
+    return fail(code, err instanceof Error ? err.message : String(err), currentClock());
   }
   void started;
 
   const content = parseProactiveOutput(res.text);
-  if (!content) return fail('INVALID_PROACTIVE_OUTPUT', '主动消息输出不是合法 JSON 或为空/超长');
+  if (!content) return fail('INVALID_PROACTIVE_OUTPUT', '主动消息输出不是合法 JSON 或为空/超长', currentClock());
 
   // 写前事务：锁 + 复检 + 幂等 + 先写 requested 审计/事件，再写消息与 created 事件。
   try {
     const result = await withTransaction(async (client) => {
-      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`proactive:${suffix}`]);
+      // P1-02：最终事务在锁内重新取执行时时间；入口 now 只用于模型调用前的前置检查。
+      const finalNow = currentClock();
+      const timezoneSettings = await getProactiveSettings(tenantId, client);
+      const finalDateKey = localDateKey(finalNow, timezoneSettings.quietHours.timezone);
+      const finalWindow = computeProactiveWindow(finalNow.getTime(), timezoneSettings.minIntervalMinutes);
+      const finalSuffix = proactiveDedupeSuffix(tenantId, agentId, userId, finalDateKey, finalWindow);
+      const finalCreatedKey = `proactive-created:${finalSuffix}`;
+      const finalRequestedKey = `proactive-requested:${finalSuffix}`;
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`proactive:${finalSuffix}`]);
       const txDb: DbLike = {
         query: async (text: string, params?: unknown[]) => {
           const r = await client.query(text, params);
@@ -575,10 +589,24 @@ export async function runProactiveMessage(
         return { kind: 'skipped' as const, reasonCode: lockedExec.reason_code ?? 'EXECUTION_FINISHED' };
       }
       if (lockedCand.state !== 'dispatched') {
-        const reason = lockedCand.state === 'expired' ? 'CANDIDATE_EXPIRED' : 'BEHAVIOR_EXECUTION_INVALID';
+        const reason = lockedCand.state === 'expired' ? BEHAVIOR_REASONS.CANDIDATE_EXPIRED : 'BEHAVIOR_EXECUTION_INVALID';
+        await recordBehaviorExecutionOutcomeInTx(
+          client,
+          {
+            tenantId,
+            decisionId: behaviorDecisionId,
+            executor: 'proactive_message',
+            state: 'skipped',
+            reasonCode: reason,
+            candidateState: lockedCand.state === 'expired' ? 'expired' : 'closed',
+            reservationState: 'released',
+          },
+          finalNow,
+        );
+        await writeSkipAudit(txDb, tenantId, userId, agentId, jobId, reason, correlationId, { phase: 'final' });
         return { kind: 'skipped' as const, reasonCode: reason };
       }
-      if (new Date(lockedCand.expires_at).getTime() <= now.getTime()) {
+      if (new Date(lockedCand.expires_at).getTime() <= finalNow.getTime()) {
         await recordBehaviorExecutionOutcomeInTx(
           client,
           {
@@ -590,7 +618,7 @@ export async function runProactiveMessage(
             candidateState: 'expired',
             reservationState: 'released',
           },
-          now,
+          finalNow,
         );
         await writeSkipAudit(txDb, tenantId, userId, agentId, jobId, 'CANDIDATE_EXPIRED', correlationId, {
           phase: 'final',
@@ -599,7 +627,7 @@ export async function runProactiveMessage(
       }
       const already = await client.query(
         `SELECT aggregate_id FROM events WHERE tenant_id=$1 AND idempotency_key=$2 LIMIT 1`,
-        [tenantId, createdKey],
+        [tenantId, finalCreatedKey],
       );
       if (already.rows[0]) {
         await recordBehaviorExecutionOutcomeInTx(
@@ -613,14 +641,14 @@ export async function runProactiveMessage(
             candidateState: 'closed',
             reservationState: 'released',
           },
-          now,
+          finalNow,
         );
         return { kind: 'duplicate' as const, messageId: String(already.rows[0].aggregate_id) };
       }
-      // 最终复检（模型调用期间开关/关系/频控可能变化）。
-      const gate = await checkGates(txDb, tenantId, agentId, userId, now);
+      // 最终复检（模型调用期间开关/关系/频控可能变化）；统一使用 finalNow。
+      const gate = await checkGates(txDb, tenantId, agentId, userId, finalNow);
       if (gate.skip) {
-        const plan = await planBehaviorSkip(txDb, lockedCand, gate.settings, gate.skip, now);
+        const plan = await planBehaviorSkip(txDb, lockedCand, gate.settings, gate.skip, finalNow);
         await recordBehaviorExecutionOutcomeInTx(
           client,
           {
@@ -633,7 +661,7 @@ export async function runProactiveMessage(
             nextReviewAt: plan.nextReviewAt,
             reservationState: plan.reservationState,
           },
-          now,
+          finalNow,
         );
         await writeSkipAudit(txDb, tenantId, userId, agentId, jobId, gate.skip, correlationId, { phase: 'final' });
         return { kind: 'skipped' as const, reasonCode: gate.skip };
@@ -651,7 +679,7 @@ export async function runProactiveMessage(
             candidateState: 'closed',
             reservationState: 'released',
           },
-          now,
+          finalNow,
         );
         await writeSkipAudit(txDb, tenantId, userId, agentId, jobId, 'CONSENT_REQUIRED', correlationId, {
           phase: 'final',
@@ -680,7 +708,7 @@ export async function runProactiveMessage(
         aggregateType: 'message',
         aggregateId: messageId,
         aggregateVersion: 1,
-        idempotencyKey: `proactive-requested:${suffix}`,
+        idempotencyKey: finalRequestedKey,
         payload: { messageId, conversationId, goalId, reason, jobId },
       });
       await client.query(
@@ -693,13 +721,13 @@ export async function runProactiveMessage(
           conversationId,
           content,
           JSON.stringify({ proactive: true, goalId, reason, jobId }),
-          now,
+          finalNow,
         ],
       );
       await client.query(`UPDATE conversations SET updated_at=$3 WHERE id=$1 AND tenant_id=$2`, [
         conversationId,
         tenantId,
-        now,
+        finalNow,
       ]);
       await appendEvent(client, {
         tenantId,
@@ -710,7 +738,7 @@ export async function runProactiveMessage(
         aggregateType: 'message',
         aggregateId: messageId,
         aggregateVersion: 1,
-        idempotencyKey: createdKey,
+        idempotencyKey: finalCreatedKey,
         payload: { messageId, conversationId, goalId, reason, jobId },
       });
       await recordBehaviorExecutionOutcomeInTx(
@@ -725,7 +753,7 @@ export async function runProactiveMessage(
           reservationState: 'consumed',
           messageId,
         },
-        now,
+        finalNow,
       );
       return { kind: 'created' as const, messageId };
     });
@@ -737,7 +765,7 @@ export async function runProactiveMessage(
     }
     return { status: 'created', messageId: result.messageId, conversationId, reasonCode: null };
   } catch (err) {
-    return fail('PROACTIVE_WRITE_FAILED', err instanceof Error ? err.message : String(err));
+    return fail('PROACTIVE_WRITE_FAILED', err instanceof Error ? err.message : String(err), currentClock());
   }
 }
 

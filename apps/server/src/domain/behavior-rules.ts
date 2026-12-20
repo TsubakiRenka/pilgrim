@@ -51,6 +51,8 @@ export const BEHAVIOR_REASONS = {
   RELATIONSHIP_ENDED: 'RELATIONSHIP_ENDED',
   RELATIONSHIP_PAUSED: 'RELATIONSHIP_PAUSED',
   RELATIONSHIP_NOT_ACTIVE: 'RELATIONSHIP_NOT_ACTIVE',
+  RELATIONSHIP_NOT_FOUND: 'RELATIONSHIP_NOT_FOUND',
+  SCOPE_MISMATCH: 'SCOPE_MISMATCH',
   AUTONOMY_DISABLED: 'AUTONOMY_DISABLED',
   CONSENT_REQUIRED: 'CONSENT_REQUIRED',
   POLICY_DENIED: 'POLICY_DENIED',
@@ -125,6 +127,15 @@ export function behaviorIntakeLockKey(input: {
   dedupeKey: string;
 }): string {
   return `behavior_intake:${input.tenantId}:${input.agentId}:${input.userId ?? '-'}:${input.purpose}:${input.dedupeKey}`;
+}
+
+/** contact 候选按用户串行化合并；不同 dedupeKey（如 scheduler 与 attention）也必须互斥。 */
+export function behaviorContactIntakeLockKey(input: {
+  tenantId: string;
+  agentId: string;
+  userId: string;
+}): string {
+  return `behavior_intake_contact:${input.tenantId}:${input.agentId}:${input.userId}:contact`;
 }
 
 export function behaviorBudgetLockKey(tenantId: string, bucket: string): string {
@@ -368,6 +379,9 @@ export function evaluateBehaviorGates(input: BehaviorGateSnapshot): BehaviorGate
       const goalGate = mapGoalGate(input.goalState, input.goalDeletedAt);
       if (goalGate.kind === 'idle') return result('idle', goalGate.reasonCode, 'closed');
       if (goalGate.kind === 'defer') {
+        // P2-01：外部动作的工具名/参数不落行为表，paused/blocked 后无法从行为表恢复输入；
+        // 明确 idle/closed，避免到期复审以空 triggerInput 误走 POLICY_DENIED。
+        if (purpose === 'external_action') return result('idle', goalGate.reasonCode, 'closed');
         return deferResult(goalGate.reasonCode, now, expiresAt, new Date(now.getTime() + 3600_000));
       }
     }

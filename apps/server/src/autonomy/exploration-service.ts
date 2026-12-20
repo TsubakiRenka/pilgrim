@@ -12,15 +12,16 @@ import { canInitiateProactiveContact } from './relationship-guards.js';
 import { proposeAction, executeAction } from '../actions/gateway.js';
 import { writeAudit } from '../lib/audit.js';
 import { getPool } from '../db/pool.js';
-import { isQuietHours, localDayRangeUtc } from '../lib/time.js';
-import { logger } from '../lib/logger.js';
+import { isQuietHours, localDateKey, localDayRangeUtc } from '../lib/time.js';
 import {
   BEHAVIOR_REASONS,
   capReviewAt,
   nextQuietEnd,
+  urlRefHash,
 } from '../domain/behavior-rules.js';
 import {
   loadBehaviorExecutionByDecisionId,
+  persistBehaviorExecutionActionRequest,
   recordBehaviorExecutionOutcome,
   type BehaviorCandidateRow,
 } from '../domain/behavior-service.js';
@@ -103,7 +104,7 @@ export async function runScheduledReadonlyExploration(
         reasonCode: 'INVALID_INPUT',
         candidateState: 'closed',
         reservationState: 'released',
-      }, effectiveNow).catch(() => undefined);
+      }, effectiveNow);
     }
     return { skipped: true, reason: 'INVALID_INPUT' };
   }
@@ -121,25 +122,17 @@ export async function runScheduledReadonlyExploration(
     actionRequestId?: string | null;
   }): Promise<void> => {
     if (!decisionId) return;
-    try {
-      await recordBehaviorExecutionOutcome({
-        tenantId,
-        decisionId,
-        executor: 'readonly_exploration',
-        state: args.state,
-        reasonCode: args.reasonCode,
-        candidateState: args.candidateState,
-        nextReviewAt: args.nextReviewAt ?? null,
-        reservationState: args.reservationState,
-        actionRequestId: args.actionRequestId ?? null,
-      }, effectiveNow);
-    } catch (err) {
-      logger.warn('exploration 行为结果回写失败', {
-        tenantId,
-        decisionId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+    await recordBehaviorExecutionOutcome({
+      tenantId,
+      decisionId,
+      executor: 'readonly_exploration',
+      state: args.state,
+      reasonCode: args.reasonCode,
+      candidateState: args.candidateState,
+      nextReviewAt: args.nextReviewAt ?? null,
+      reservationState: args.reservationState,
+      actionRequestId: args.actionRequestId ?? null,
+    }, effectiveNow);
   };
 
   const recordGateSkip = async (gateReason: string, metadata?: Record<string, unknown>) => {
@@ -209,6 +202,13 @@ export async function runScheduledReadonlyExploration(
     }
     if (bCandidate.state !== 'dispatched') {
       const reason = bCandidate.state === 'expired' ? BEHAVIOR_REASONS.CANDIDATE_EXPIRED : 'BEHAVIOR_EXECUTION_INVALID';
+      // P1-01A：即使候选已终态，也必须幂等收敛 execution（候选本身由终态保护保持不变）。
+      await recordBehavior({
+        state: 'skipped',
+        reasonCode: reason,
+        candidateState: bCandidate.state === 'expired' ? 'expired' : 'closed',
+        reservationState: 'released',
+      });
       await auditSkip(reason);
       return { skipped: true, reason };
     }
@@ -239,6 +239,22 @@ export async function runScheduledReadonlyExploration(
     return { skipped: true, reason: 'NO_READONLY_URL' };
   }
   settings = await getProactiveSettings(tenantId);
+  if (decisionId && bCandidate) {
+    const expectedHash = typeof bCandidate.trigger_ref?.url_hash === 'string' ? bCandidate.trigger_ref.url_hash : '';
+    const actualHash = urlRefHash(finalUrl);
+    if (!expectedHash || actualHash !== expectedHash) {
+      // P2-02：执行前重算规范化 URL 哈希；不一致不提案/不执行，直接幂等终态并释放预留。
+      await recordBehavior({
+        state: 'skipped',
+        reasonCode: BEHAVIOR_REASONS.INVALID_TARGET,
+        candidateState: 'closed',
+        reservationState: 'released',
+      });
+      await auditSkip('INVALID_TARGET', { expectedHash: expectedHash || null, actualHash });
+      return { skipped: true, reason: 'INVALID_TARGET' };
+    }
+  }
+  const actionDateKey = localDateKey(effectiveNow, settings.quietHours.timezone);
   const relRes = await query<{ status: string }>(
     `SELECT status FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`,
     [tenantId, agentId, userId],
@@ -304,7 +320,7 @@ export async function runScheduledReadonlyExploration(
         arguments: { url: finalUrl },
         rationale: '自主目标规划：只读探索公开来源（R0，经行动网关策略评估）',
         goalId,
-        idempotencyKey: `explore:${goalId}:${finalUrl}:${effectiveNow.toISOString().slice(0, 10)}`,
+        idempotencyKey: `explore:${goalId}:${finalUrl}:${actionDateKey}`,
       },
     );
   } catch (err) {
@@ -322,6 +338,46 @@ export async function runScheduledReadonlyExploration(
     throw err;
   }
   const request = proposed.request as { id?: string; state?: string };
+  if (decisionId && request.id) {
+    // P2-06：propose 成功即持久化关联，崩溃后重试/事件消费可按 action_request_id 找回 execution。
+    await persistBehaviorExecutionActionRequest(tenantId, decisionId, request.id, effectiveNow);
+  }
+  if (request.id && request.state === 'succeeded') {
+    if (decisionId) {
+      await recordBehavior({
+        state: 'succeeded',
+        reasonCode: BEHAVIOR_REASONS.READ_EXECUTED,
+        candidateState: 'closed',
+        reservationState: 'consumed',
+        actionRequestId: request.id,
+      });
+    }
+    return { actionId: request.id, state: 'succeeded', executed: false };
+  }
+  if (request.id && request.state === 'unknown_external_outcome') {
+    if (decisionId) {
+      await recordBehavior({
+        state: 'unknown_external_outcome',
+        reasonCode: BEHAVIOR_REASONS.UNKNOWN_EXTERNAL_OUTCOME,
+        candidateState: 'closed',
+        reservationState: 'consumed',
+        actionRequestId: request.id,
+      });
+    }
+    return { actionId: request.id, state: 'unknown_external_outcome', executed: false };
+  }
+  if (request.id && (request.state === 'failed' || request.state === 'timed_out')) {
+    if (decisionId) {
+      await recordBehavior({
+        state: 'failed',
+        reasonCode: BEHAVIOR_REASONS.EXECUTION_FAILED,
+        candidateState: 'closed',
+        reservationState: 'consumed',
+        actionRequestId: request.id,
+      });
+    }
+    return { actionId: request.id, state: request.state, executed: false };
+  }
   if (!request.id || request.state !== 'authorized') {
     if (decisionId) {
       const reason =
@@ -332,7 +388,7 @@ export async function runScheduledReadonlyExploration(
         state: 'skipped',
         reasonCode: reason,
         candidateState: 'closed',
-        reservationState: proposed.duplicate ? 'released' : request.id ? 'consumed' : 'released',
+        reservationState: 'released',
         actionRequestId: request.id ?? null,
       });
     }

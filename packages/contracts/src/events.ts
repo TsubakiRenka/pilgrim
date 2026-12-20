@@ -66,6 +66,7 @@ export const MVP_EVENT_TYPES = [
   'action.succeeded',
   'action.failed',
   'action.reconcile_required',
+  'action.reauthorized',
   'behavior.candidate_created',
   'behavior.decided',
   'behavior.execution_finished',

@@ -22,6 +22,7 @@ import {
   attentionBehaviorDedupeKey,
   behaviorBudgetLockKey,
   behaviorContactBucket,
+  behaviorContactIntakeLockKey,
   behaviorDecideJobKey,
   behaviorIntakeLockKey,
   behaviorReadBucket,
@@ -191,6 +192,14 @@ async function lockIntake(
     dedupeKey: input.dedupeKey,
   });
   await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [key]);
+  if (input.purpose === 'contact' && input.userId) {
+    const contactKey = behaviorContactIntakeLockKey({
+      tenantId: input.tenantId,
+      agentId: input.agentId,
+      userId: input.userId,
+    });
+    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [contactKey]);
+  }
 }
 
 /**
@@ -436,6 +445,36 @@ export async function finalizeBehaviorReservationInTx(
       action: target === 'consumed' ? 'behavior.reservation_consumed' : 'behavior.reservation_released',
       targetType: 'behavior_decision',
       targetId: decisionId,
+      outcome: 'success',
+      metadata: { count },
+    });
+  }
+  return count;
+}
+
+/** 释放候选当前仍 reserved 的预留（用于决策到期分支；新 decisionId 尚无预留）。 */
+export async function releaseReservedBehaviorReservationsForCandidateInTx(
+  client: DbLike,
+  tenantId: string,
+  candidateId: string,
+  now: Date,
+): Promise<number> {
+  const released = await client.query<{ id: string; decision_id: string }>(
+    `UPDATE behavior_reservations
+     SET state='released', updated_at=$3
+     WHERE tenant_id=$1 AND candidate_id=$2 AND state='reserved'
+     RETURNING id, decision_id`,
+    [tenantId, candidateId, now],
+  );
+  const count = released.rowCount ?? 0;
+  if (count > 0) {
+    await writeAudit(client as never, {
+      tenantId,
+      actorType: 'system',
+      actorId: 'behavior.budget',
+      action: 'behavior.reservation_released',
+      targetType: 'behavior_candidate',
+      targetId: candidateId,
       outcome: 'success',
       metadata: { count },
     });
@@ -851,7 +890,8 @@ export async function decideBehaviorCandidate(
     };
 
     if (asDate(candidate.expires_at).getTime() <= now.getTime()) {
-      await finalizeBehaviorReservationInTx(client, tenantId, decisionId, 'released', now).catch(() => 0);
+      // 过期时还没有本次 decisionId 对应的预留；释放该候选既有的 reserved 预留。
+      await releaseReservedBehaviorReservationsForCandidateInTx(client, tenantId, candidate.id, now);
       return finalizeDecision({
         outcome: 'idle',
         reasonCode: BEHAVIOR_REASONS.CANDIDATE_EXPIRED,
@@ -1236,6 +1276,28 @@ export async function loadBehaviorExecutionByDecisionId(
   return { execution: row.e, candidate: row.c, decision: row.d };
 }
 
+/** 只读执行在 proposeAction 成功后立即持久化 action_request_id，闭合 execute 后回写前的崩溃窗口。 */
+export async function persistBehaviorExecutionActionRequest(
+  tenantId: string,
+  decisionId: string,
+  actionRequestId: string,
+  now: Date = new Date(),
+): Promise<BehaviorExecutionRow | null> {
+  if (!isUuid(tenantId) || !isUuid(decisionId) || !isUuid(actionRequestId)) return null;
+  return withTransaction(async (client) => {
+    const res = await client.query<BehaviorExecutionRow>(
+      `UPDATE behavior_executions
+       SET action_request_id=$3, updated_at=$4
+       WHERE tenant_id=$1 AND decision_id=$2
+         AND state IN ('queued','running','awaiting_user')
+         AND action_request_id IS NULL
+       RETURNING ${EXECUTION_COLUMNS}`,
+      [tenantId, decisionId, actionRequestId, now],
+    );
+    return res.rows[0] ?? null;
+  });
+}
+
 export async function markBehaviorExecutionRunningInTx(
   client: DbLike,
   tenantId: string,
@@ -1359,16 +1421,18 @@ export async function recordBehaviorExecutionOutcomeInTx(
     } else candidateState = 'closed';
   }
   if (candidate) {
-    const nextState =
-      isTerminalCandidateState(candidate.state) && input.state !== 'succeeded'
-        ? candidate.state
-        : candidateState;
-    const nextReview = input.state === 'awaiting_user' ? input.nextReviewAt ?? null : input.nextReviewAt ?? null;
-    if (nextState === candidate.state || canTransitionCandidate(candidate.state, nextState)) {
+    if (isTerminalCandidateState(candidate.state)) {
+      // P1-01B：终态候选不可被迟到的执行结果改写 state/reason/next_review/version。
+      updatedCandidate = candidate;
+    } else {
+      let nextState: BehaviorCandidateState =
+        input.state === 'awaiting_user' && !input.candidateState ? 'awaiting_user' : candidateState;
+      const nextReview = input.nextReviewAt ?? null;
       if (nextState === 'deferred' && !nextReview) {
-        // 防御：deferred 必须有 next_review_at；无合法时间时安全关闭。
-        candidateState = 'closed';
-      } else {
+        // 防御：deferred 必须有 next_review_at；无合法时间时安全关闭并真实更新候选行。
+        nextState = 'closed';
+      }
+      if (nextState === candidate.state || canTransitionCandidate(candidate.state, nextState)) {
         const cUpd = await client.query<BehaviorCandidateRow>(
           `UPDATE behavior_candidates
            SET state=$4, reason_code=$5, next_review_at=$6, version=version+1, updated_at=$7
@@ -1380,14 +1444,14 @@ export async function recordBehaviorExecutionOutcomeInTx(
             candidate.version,
             nextState,
             input.reasonCode,
-            nextReview,
+            nextState === 'deferred' || nextState === 'awaiting_user' ? nextReview : null,
             now,
           ],
         );
         updatedCandidate = cUpd.rows[0];
+      } else {
+        throw new Error(`非法候选状态迁移：${candidate.state} -> ${nextState}`);
       }
-    } else if (isTerminalCandidateState(candidate.state)) {
-      updatedCandidate = candidate;
     }
   }
 
@@ -1406,13 +1470,7 @@ export async function recordBehaviorExecutionOutcomeInTx(
     await finalizeBehaviorReservationInTx(client, input.tenantId, input.decisionId, reservationState, now);
   }
 
-  if (
-    input.state === 'awaiting_user' ||
-    input.state === 'succeeded' ||
-    input.state === 'skipped' ||
-    input.state === 'failed' ||
-    input.state === 'unknown_external_outcome'
-  ) {
+  if (TERMINAL_EXECUTION_STATES.has(input.state)) {
     await writeAudit(client as never, {
       tenantId: input.tenantId,
       actorType: 'system',
@@ -1420,7 +1478,7 @@ export async function recordBehaviorExecutionOutcomeInTx(
       action: 'behavior.execution_finished',
       targetType: 'behavior_execution',
       targetId: execution.id,
-      outcome: input.state === 'succeeded' || input.state === 'awaiting_user' ? 'success' : 'failure',
+      outcome: input.state === 'succeeded' ? 'success' : 'failure',
       reasonCode: input.reasonCode,
       correlationId: null,
       metadata: {
@@ -1429,6 +1487,7 @@ export async function recordBehaviorExecutionOutcomeInTx(
         executor: execution.executor,
         state: input.state,
         candidateState: updatedCandidate?.state ?? candidate?.state ?? null,
+        candidateUnchanged: !!candidate && isTerminalCandidateState(candidate.state),
         reservationState,
       },
     });
@@ -1440,7 +1499,7 @@ export async function recordBehaviorExecutionOutcomeInTx(
       aggregateType: 'behavior_execution',
       aggregateId: execution.id,
       aggregateVersion: 1,
-      idempotencyKey: `behavior:execution-finished:${execution.id}`,
+      idempotencyKey: `behavior:execution-finished:${execution.id}:${input.state}`,
       payload: {
         executionId: execution.id,
         decisionId: input.decisionId,
@@ -1451,6 +1510,7 @@ export async function recordBehaviorExecutionOutcomeInTx(
         actionRequestId: updatedExecution.action_request_id ?? null,
         messageId: updatedExecution.message_id ?? null,
         proposalId: updatedExecution.proposal_id ?? null,
+        candidateState: updatedCandidate?.state ?? candidate?.state ?? null,
       },
     });
   }
@@ -1486,7 +1546,7 @@ function actionEventOutcome(event: EventRow): {
   }
   switch (event.event_type) {
     case 'action.succeeded':
-      return { state: 'succeeded', reasonCode: 'ACTION_SUCCEEDED', candidateState: 'closed' };
+      return { state: 'succeeded', reasonCode: BEHAVIOR_REASONS.READ_EXECUTED, candidateState: 'closed' };
     case 'action.cancelled':
       return {
         state: 'skipped',
@@ -1521,13 +1581,17 @@ export async function applyBehaviorActionEvent(
   opts: { now: Date },
 ): Promise<void> {
   if (!BEHAVIOR_ACTION_EVENT_TYPES.has(event.event_type)) return;
+  // 注意：action.* 事件 payload.decisionId 是动作策略决策 ID（并非 behavior_decisions.id），
+  // 不能用于匹配执行器；按 action_request_id 关联，并优先选择仍非终态的执行器。
   const execRes = await client.query<BehaviorExecutionRow & { candidate_agent_id: string; candidate_user_id: string | null }>(
     `SELECT ${EXECUTION_COLUMNS.split(',').map((c) => `e.${c.trim()}`).join(', ')},
             c.agent_id AS candidate_agent_id, c.user_id AS candidate_user_id
      FROM behavior_executions e
      JOIN behavior_candidates c ON c.id=e.candidate_id AND c.tenant_id=e.tenant_id
      WHERE e.tenant_id=$1 AND e.action_request_id=$2
-     ORDER BY e.created_at DESC LIMIT 1`,
+     ORDER BY CASE WHEN e.state IN ('queued','running','awaiting_user') THEN 0 ELSE 1 END,
+              e.updated_at DESC, e.created_at DESC, e.id DESC
+     LIMIT 1`,
     [event.tenant_id, event.aggregate_id],
   );
   const execution = execRes.rows[0];
@@ -1617,17 +1681,30 @@ export async function scanBehaviorCandidatesForTenant(
     for (const row of expiredRows.rows) {
       try {
         const didExpire = await withTransaction(async (client) => {
-          const locked = await client.query<{ id: string; version: number; state: string; agent_id: string; user_id: string | null }>(
-            `SELECT id, version, state, agent_id, user_id FROM behavior_candidates
+          // 与 recordBehaviorExecutionOutcomeInTx 保持一致的锁顺序：executions -> candidate。
+          const execRows = await client.query<{ decision_id: string }>(
+            `SELECT decision_id FROM behavior_executions
+             WHERE tenant_id=$1 AND candidate_id=$2
+               AND state IN ('queued','running','awaiting_user')
+             ORDER BY decision_id
+             FOR UPDATE`,
+            [tenantId, row.id],
+          );
+          const locked = await client.query<{
+            id: string;
+            version: number;
+            state: string;
+            agent_id: string;
+            user_id: string | null;
+            expires_at: Date | string;
+          }>(
+            `SELECT id, version, state, agent_id, user_id, expires_at FROM behavior_candidates
              WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
             [row.id, tenantId],
           );
           const cur = locked.rows[0];
           if (!cur || !['pending', 'deferred', 'dispatched', 'awaiting_user'].includes(cur.state)) return false;
-          if (new Date((await client.query<{ expires_at: Date }>(
-            `SELECT expires_at FROM behavior_candidates WHERE id=$1 AND tenant_id=$2`,
-            [cur.id, tenantId],
-          )).rows[0]!.expires_at).getTime() > now.getTime()) return false;
+          if (asDate(cur.expires_at).getTime() > now.getTime()) return false;
           await client.query(
             `UPDATE behavior_candidates
              SET state='expired', reason_code=$4, version=version+1, updated_at=$5
@@ -1679,6 +1756,21 @@ export async function scanBehaviorCandidatesForTenant(
               reasonCode: BEHAVIOR_REASONS.CANDIDATE_EXPIRED,
             },
           });
+          // P1-01A：同一事务内收敛仍非终态的关联执行，避免 queued/running/awaiting_user 永久遗留。
+          for (const ex of execRows.rows) {
+            await recordBehaviorExecutionOutcomeInTx(
+              client,
+              {
+                tenantId,
+                decisionId: ex.decision_id,
+                state: 'skipped',
+                reasonCode: BEHAVIOR_REASONS.CANDIDATE_EXPIRED,
+                candidateState: 'expired',
+                reservationState: 'released',
+              },
+              now,
+            );
+          }
           return true;
         });
         if (didExpire) out.expired += 1;

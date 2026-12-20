@@ -14,6 +14,7 @@ import {
   attentionBehaviorDedupeKey,
   behaviorBudgetLockKey,
   behaviorContactBucket,
+  behaviorContactIntakeLockKey,
   behaviorDecideJobKey,
   behaviorIntakeLockKey,
   behaviorReadBucket,
@@ -143,6 +144,8 @@ describe('M11 行为选择（纯规则 + 静态门禁）', () => {
       'RELATIONSHIP_ENDED',
       'RELATIONSHIP_PAUSED',
       'RELATIONSHIP_NOT_ACTIVE',
+      'RELATIONSHIP_NOT_FOUND',
+      'SCOPE_MISMATCH',
       'AUTONOMY_DISABLED',
       'CONSENT_REQUIRED',
       'POLICY_DENIED',
@@ -293,6 +296,31 @@ describe('M11 行为选择（纯规则 + 静态门禁）', () => {
     expect(evaluateBehaviorGates(snapshot({ purpose: 'read', goalId: GOAL, goalState: 'blocked' })).reasonCode).toBe(
       'TARGET_BLOCKED',
     );
+    // P2-01：外部动作遇 paused/blocked 不能进入无法恢复的 defer（输入不落行为表），明确 idle/closed。
+    for (const goalState of ['paused', 'blocked'] as const) {
+      const ext = evaluateBehaviorGates(
+        snapshot({
+          purpose: 'external_action',
+          goalId: GOAL,
+          goalState,
+          policyDecision: 'require_confirmation',
+          consentOk: true,
+        }),
+      );
+      expect([ext.outcome, ext.reasonCode, ext.candidateState]).toEqual([
+        'idle',
+        goalState === 'paused' ? 'TARGET_PAUSED' : 'TARGET_BLOCKED',
+        'closed',
+      ]);
+      const contact = evaluateBehaviorGates(snapshot({ purpose: 'contact', goalId: GOAL, goalState }));
+      expect([contact.outcome, contact.candidateState]).toEqual(['defer', 'deferred']);
+    }
+    // P2-08：internal_change 即使完全没有目标/Goal 也稳定返回 UNSUPPORTED_PURPOSE。
+    expect(
+      evaluateBehaviorGates(
+        snapshot({ purpose: 'internal_change', goalId: null, goalState: null, agentExists: true, userExists: true }),
+      ).reasonCode,
+    ).toBe('UNSUPPORTED_PURPOSE');
     for (const p of ['contact', 'read', 'external_action'] as const) {
       expect(evaluateBehaviorGates(snapshot({ purpose: p, relationshipStatus: 'ended_by_user' })).reasonCode).toBe(
         'RELATIONSHIP_ENDED',
@@ -441,18 +469,27 @@ describe('M11 行为选择（纯规则 + 静态门禁）', () => {
     expect(service).toContain('recordBehaviorExecutionOutcome');
     expect(service).toContain('pg_advisory_xact_lock');
     expect(service).toContain('applyBehaviorActionEvent');
+    expect(service).toContain('behaviorContactIntakeLockKey');
+    expect(service).toContain('persistBehaviorExecutionActionRequest');
+    expect(service).toContain('isTerminalCandidateState(candidate.state)');
+    expect(service).toContain('releaseReservedBehaviorReservationsForCandidateInTx');
+    expect(behaviorContactIntakeLockKey({ tenantId: 't', agentId: 'a', userId: 'u' })).toContain(':contact');
 
     const gateway = serverSrc('actions/gateway.ts');
     expect(gateway).toContain('export async function proposeActionInTx');
     expect(gateway).toContain("eventType: 'action.reconcile_required'");
+    expect(gateway).toContain('action.reauthorized');
     const proactive = serverSrc('domain/proactive-service.ts');
     expect(proactive).toContain('behaviorDecisionId');
     expect(proactive).toContain('BEHAVIOR_DECISION_REQUIRED');
     expect(proactive).toContain('recordBehaviorExecutionOutcomeInTx');
+    expect(proactive).toContain('const finalNow = currentClock()');
     const exploration = serverSrc('autonomy/exploration-service.ts');
     expect(exploration).toContain('behaviorDecisionId');
     expect(exploration).toContain('recordBehaviorExecutionOutcome');
     expect(exploration).toContain('localDayRangeUtc');
+    expect(exploration).toContain('persistBehaviorExecutionActionRequest');
+    expect(exploration).toContain('urlRefHash');
   });
 
   it('静态门禁：隐私删除/导出覆盖四表、事件类型登记、0028 不引用', () => {
@@ -476,7 +513,10 @@ describe('M11 行为选择（纯规则 + 静态门禁）', () => {
     expect(exportSvc).toContain('behavior_decisions');
     expect(exportSvc).toContain('behavior_reservations');
     expect(exportSvc).toContain('behavior_executions');
+    expect(exportSvc).toContain("visibility_scope='private'");
     expect(exportSvc).not.toContain('arguments FROM behavior');
+    expect(deletion).toContain('affectedKnowledgeIds');
+    expect(deletion).toContain('export async function verifyNoRemaining');
     const events = read('packages/contracts/src/events.ts');
     for (const t of [
       'behavior.candidate_created',
@@ -484,6 +524,7 @@ describe('M11 行为选择（纯规则 + 静态门禁）', () => {
       'behavior.execution_finished',
       'behavior.candidate_expired',
       'action.reconcile_required',
+      'action.reauthorized',
     ]) {
       expect(events).toContain(t);
     }

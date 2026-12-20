@@ -1147,12 +1147,16 @@ export async function reconcileStaleExecutingActions(
         tenantId,
         agentId: action.agent_id,
         userId: action.user_id,
-        eventType: 'action.failed',
+        eventType: readOnly ? 'action.reauthorized' : 'action.failed',
         aggregateType: 'action_request',
         aggregateId: action.id,
         aggregateVersion: action.version + 1,
-        idempotencyKey: `action-reconcile:${action.id}:${action.version}`,
-        payload: { reconciled: true, newState: nextState, reason: 'executing_timeout' },
+        idempotencyKey: readOnly
+          ? `action-reauthorized:${action.id}:${action.version}`
+          : `action-reconcile:${action.id}:${action.version}`,
+        payload: readOnly
+          ? { reauthorized: true, newState: nextState, reason: 'executing_timeout' }
+          : { reconciled: true, newState: nextState, reason: 'executing_timeout' },
       });
       if (!readOnly) {
         await appendEvent(client, {

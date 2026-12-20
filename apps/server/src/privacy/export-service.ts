@@ -231,7 +231,7 @@ async function collectData(tenantId: string, userId: string, types: ExportType[]
                   d.budget_bucket, d.budget_units, d.next_review_at, d.expires_at, d.decided_at
            FROM behavior_decisions d
            JOIN behavior_candidates c ON c.id=d.candidate_id AND c.tenant_id=d.tenant_id
-           WHERE d.tenant_id=$1 AND c.user_id=$2
+           WHERE d.tenant_id=$1 AND c.user_id=$2 AND c.visibility_scope='private'
            ORDER BY d.decided_at ASC, d.id`,
           [tenantId, userId],
         ),
@@ -240,7 +240,7 @@ async function collectData(tenantId: string, userId: string, types: ExportType[]
                   r.expires_at, r.created_at, r.updated_at
            FROM behavior_reservations r
            JOIN behavior_candidates c ON c.id=r.candidate_id AND c.tenant_id=r.tenant_id
-           WHERE r.tenant_id=$1 AND c.user_id=$2
+           WHERE r.tenant_id=$1 AND c.user_id=$2 AND c.visibility_scope='private'
            ORDER BY r.created_at ASC, r.id`,
           [tenantId, userId],
         ),
@@ -250,7 +250,7 @@ async function collectData(tenantId: string, userId: string, types: ExportType[]
                   e.created_at, e.updated_at
            FROM behavior_executions e
            JOIN behavior_candidates c ON c.id=e.candidate_id AND c.tenant_id=e.tenant_id
-           WHERE e.tenant_id=$1 AND c.user_id=$2
+           WHERE e.tenant_id=$1 AND c.user_id=$2 AND c.visibility_scope='private'
            ORDER BY e.created_at ASC, e.id`,
           [tenantId, userId],
         ),

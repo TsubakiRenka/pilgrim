@@ -1213,7 +1213,7 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
   return receipt;
 }
 
-async function verifyNoRemaining(
+export async function verifyNoRemaining(
   client: pg.PoolClient,
   tenantId: string,
   userId: string,
@@ -1602,7 +1602,8 @@ async function verifyNoRemaining(
       );
     }
     if (bulk) {
-      const affectedKnowledgeTokens = [...externalSourceAffectedKnowledgeIds].map((kid) => `knowledge:${kid}`);
+      const affectedKnowledgeIds = [...externalSourceAffectedKnowledgeIds];
+      const affectedKnowledgeTokens = affectedKnowledgeIds.map((kid) => `knowledge:${kid}`);
       await count(
         `SELECT count(*)::int AS n FROM behavior_candidates c
          WHERE c.tenant_id=$1 AND c.user_id=$2 AND (
@@ -1614,7 +1615,7 @@ async function verifyNoRemaining(
                AND d.evidence_refs::text LIKE '%external_source:%'
            )
            OR c.trigger_ref->>'knowledge_id' = ANY($3::text[])
-           OR (cardinality($3::text[]) > 0 AND (
+           OR (cardinality($4::text[]) > 0 AND (
              c.trigger_ref::text LIKE ANY($4::text[])
              OR EXISTS (
                SELECT 1 FROM behavior_decisions d
@@ -1623,7 +1624,7 @@ async function verifyNoRemaining(
              )
            ))
          )`,
-        [tenantId, userId, affectedKnowledgeTokens, affectedKnowledgeTokens.map((t) => `%${t}%`)],
+        [tenantId, userId, affectedKnowledgeIds, affectedKnowledgeTokens.map((t) => `%${t}%`)],
       );
     } else if (ids.length > 0) {
       const sourceTokens = ids.flatMap((sid) => [`external_source:${sid}`, `source:${sid}`]);
