@@ -3266,6 +3266,17 @@ async function main() {
       }
       const mig = (await db.query(`SELECT version FROM schema_migrations WHERE version LIKE '0031%'`)).rows;
       assert(mig.length === 1, `M10：schema_migrations 未记录 0031：${JSON.stringify(mig)}`);
+      const mig32 = (await db.query(`SELECT version FROM schema_migrations WHERE version LIKE '0032%'`)).rows;
+      assert(mig32.length === 1, `M10：schema_migrations 未记录 0032：${JSON.stringify(mig32)}`);
+      const reviewCols = (await db.query(
+        `SELECT column_name, is_nullable FROM information_schema.columns
+         WHERE table_schema='public' AND table_name='motivation_candidates'
+           AND column_name IN ('next_review_at','review_deadline') ORDER BY column_name`,
+      )).rows;
+      assert(
+        reviewCols.length === 2 && reviewCols.every((c) => c.is_nullable === 'NO'),
+        `M10：0032 后候选时间列必须 NOT NULL：${JSON.stringify(reviewCols)}`,
+      );
       const draftApplied = (await db.query(`SELECT 1 FROM schema_migrations WHERE version LIKE '0028%'`)).rows;
       assert(draftApplied.length === 0, 'M10：禁用草稿 0028 不应被应用');
 
@@ -3852,6 +3863,873 @@ async function main() {
           [t, a1, u1, missingQuestion],
         )).rows[0].n) === 1,
         'M10：补证重试与重复 upsert 不应增建 Goal',
+      );
+
+      // 2.3) K 补充修复：24h 复核/7d 硬截止分离、真实冲突补证后自动重连、并发重放幂等、截止终止与前置生命周期。
+      const kBase = new Date(now.getTime() + 40 * 24 * 3600 * 1000);
+      const kFixItem = randomUUID();
+      const kFixOther = randomUUID();
+      const kFixSrc = randomUUID();
+      const kFixOtherSrc = randomUUID();
+      const kFixEv = randomUUID();
+      const kFixOtherEv = randomUUID();
+      await db.query(
+        `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, title, visibility_scope, source_status, content_hash)
+         VALUES ($1,$2,$3,$4,'user','document','M10 K1 补证来源','user','available',$5),
+                ($6,$2,$3,$4,'user','document','M10 K1 冲突对照来源','user','available',$7)`,
+        [kFixSrc, t, a1, u1, `m10-kfix-src-${kFixSrc}`, kFixOtherSrc, `m10-kfix-other-${kFixOtherSrc}`],
+      );
+      await db.query(
+        `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, knowledge_type, subject, predicate,
+           statement, epistemic_status, evidence_refs, visibility_scope, version, last_validated_at)
+         VALUES ($1,$2,$3,$4,$4,'fact','M10 K1 主题','结论','M10 K1 陈述 A','conflicted',$5::jsonb,'user',1,$7),
+                ($6,$2,$3,$4,$4,'fact','M10 K1 主题','结论','M10 K1 陈述 B','supported',$8::jsonb,'user',1,$7)`,
+        [kFixItem, t, a1, u1, JSON.stringify([kFixEv]), kFixOther, kBase, JSON.stringify([kFixOtherEv])],
+      );
+      await db.query(
+        `INSERT INTO knowledge_evidence(id, tenant_id, knowledge_item_id, external_source_id, evidence_role, excerpt_hash, independence_group)
+         VALUES ($1,$2,$3,$4,'supports','m10-kfix-ev','m10-kfix-group-a'),
+                ($5,$2,$6,$7,'supports','m10-kfix-other-ev','m10-kfix-group-b')`,
+        [kFixEv, t, kFixItem, kFixSrc, kFixOtherEv, kFixOther, kFixOtherSrc],
+      );
+      await db.query(
+        `INSERT INTO knowledge_relations(id, tenant_id, from_knowledge_id, to_knowledge_id, relation_type, reason)
+         VALUES ($1,$2,$3,$4,'contradicts','M10 K1 补证定向冲突')`,
+        [randomUUID(), t, kFixItem, kFixOther],
+      );
+      // 先让来源不可用，模拟冲突事件到达时证据暂时缺失。
+      await db.query(
+        `UPDATE external_sources SET source_status='unavailable', updated_at=$2 WHERE id=$1 AND tenant_id=$3`,
+        [kFixSrc, new Date(kBase.getTime() + 5 * 1000), t],
+      );
+      const kFixEvent = await insertEvent(
+        randomUUID(),
+        'knowledge.conflicted',
+        kFixItem,
+        { itemId: kFixItem, toStatus: 'conflicted', evidenceVersion: 'kfix-v1' },
+        { at: kBase },
+      );
+      const kFixInit = await withTransaction(async (client) => {
+        const applied = await svc.applyMotivationEvent(client, kFixEvent, { now: kBase });
+        const cid = Array.isArray(applied.candidateIds) ? applied.candidateIds[0] : null;
+        assert(cid, `M10 K1：冲突事件未创建候选：${JSON.stringify(applied)}`);
+        const linked = await svc.linkMotivationCandidateInTx(client, t, cid, new Date(kBase.getTime() + 5000));
+        const row = (await client.query(`SELECT * FROM motivation_candidates WHERE id=$1 AND tenant_id=$2`, [cid, t])).rows[0];
+        return { cid, linked, row };
+      });
+      assert(
+        kFixInit.linked.status === 'unresolved_evidence' &&
+          kFixInit.row.state === 'candidate' &&
+          kFixInit.row.reason_code === 'evidence_unresolved' &&
+          !kFixInit.row.goal_id,
+        `M10 K1：缺证据冲突候选应保持 candidate/unresolved：${JSON.stringify(kFixInit)}`,
+      );
+      const kFixNextMs = new Date(kFixInit.row.next_review_at).getTime();
+      const kFixDeadlineMs = new Date(kFixInit.row.review_deadline).getTime();
+      assert(
+        Math.abs(kFixDeadlineMs - (kBase.getTime() + 7 * 24 * 3600 * 1000)) < 1000 &&
+          kFixNextMs > kBase.getTime() + 23 * 3600 * 1000 &&
+          kFixNextMs < kBase.getTime() + 25 * 3600 * 1000 &&
+          kFixNextMs < kFixDeadlineMs,
+        `M10 K1：首次冲突候选应 24h 复核、7d 硬截止且两者分离：${JSON.stringify(kFixInit.row)}`,
+      );
+      // 重复投递同一冲突事件：不续期 deadline/next_review、不增候选。
+      const kReplay = await applyMot(kFixEvent, new Date(kBase.getTime() + 30 * 1000));
+      const kAfterReplay = (await candidatesFor(`AND id=$2`, [kFixInit.cid]))[0];
+      assert(
+        kReplay.handled &&
+          new Date(kAfterReplay.next_review_at).getTime() === kFixNextMs &&
+          new Date(kAfterReplay.review_deadline).getTime() === kFixDeadlineMs &&
+          (await candidatesFor(`AND evidence_refs @> $2::jsonb`, [JSON.stringify([`knowledge:${kFixItem}`])])).length === 1,
+        `M10 K1/K2：重复冲突事件不应续期或增建候选：${JSON.stringify({ kReplay, kAfterReplay })}`,
+      );
+      // 正常补证入口：恢复来源后执行真实知识校验，输出 knowledge.evidence_changed，由 Worker 自动重连。
+      await db.query(
+        `UPDATE external_sources SET source_status='available', updated_at=$2 WHERE id=$1 AND tenant_id=$3`,
+        [kFixSrc, new Date(kBase.getTime() + 3600 * 1000), t],
+      );
+      const kValidate = await knowMod.validateKnowledgeForJob(t, {
+        itemIds: [kFixItem],
+        agentId: a1,
+        actorUserId: u1,
+        correlationId: null,
+      });
+      assert(kValidate.validated === 1, `M10 K1：补证后知识校验未执行：${JSON.stringify(kValidate)}`);
+      const kChangedRow = (await db.query(
+        `SELECT event_id, event_type, aggregate_id, aggregate_version, payload FROM events
+         WHERE tenant_id=$1 AND event_type='knowledge.evidence_changed' AND aggregate_id=$2
+         ORDER BY recorded_at DESC LIMIT 1`,
+        [t, kFixItem],
+      )).rows[0];
+      assert(
+        kChangedRow && kChangedRow.payload && typeof kChangedRow.payload.evidenceVersion === 'string',
+        `M10 K1：补证后未产生带 evidenceVersion 的 knowledge.evidence_changed：${JSON.stringify(kChangedRow)}`,
+      );
+      assert(
+        !JSON.stringify(kChangedRow.payload).includes('M10_SECRET') && !JSON.stringify(kChangedRow.payload).includes('M10 K1 陈述'),
+        `M10 K1：evidence_changed 事件不得携带正文：${JSON.stringify(kChangedRow.payload)}`,
+      );
+      let kFixedCand = null;
+      let kFixedGoal = null;
+      for (let i = 0; i < 180; i += 1) {
+        kFixedCand = (await candidatesFor(`AND id=$2`, [kFixInit.cid]))[0];
+        if (kFixedCand?.goal_id) {
+          kFixedGoal = (await db.query(`SELECT * FROM goals WHERE id=$1 AND tenant_id=$2`, [kFixedCand.goal_id, t])).rows[0];
+          if (kFixedGoal?.state === 'proposed') break;
+        }
+        await sleep(200);
+      }
+      assert(
+        kFixedCand?.state === 'linked' &&
+          kFixedCand?.id === kFixInit.cid &&
+          kFixedGoal?.state === 'proposed' &&
+          kFixedGoal?.due_at === null &&
+          Array.isArray(kFixedGoal?.evidence_refs) &&
+          kFixedGoal.evidence_refs.includes(kFixEv),
+        `M10 K1：补证后 Worker 未自动重连原候选并生成带有效证据的 proposed Goal：${JSON.stringify({ kFixedCand, kFixedGoal })}`,
+      );
+      assert(
+        new Date(kFixedCand.review_deadline).getTime() === kFixDeadlineMs,
+        `M10 K1/K2：补证重连不得顺延原硬截止：${JSON.stringify({ before: kFixDeadlineMs, after: kFixedCand.review_deadline })}`,
+      );
+      // 并发重复消费同一 evidence_changed payload：只保留一个候选和一个目标。
+      const kChangedPayload = kChangedRow.payload;
+      const kConcurrentEv = () => ({
+        event_id: randomUUID(),
+        event_type: 'knowledge.evidence_changed',
+        tenant_id: t,
+        agent_id: a1,
+        user_id: u1,
+        aggregate_id: kFixItem,
+        aggregate_version: kChangedRow.aggregate_version,
+        payload: kChangedPayload,
+      });
+      const kConcurrent = await Promise.all([
+        applyMot(kConcurrentEv(), new Date(kBase.getTime() + 2 * 3600 * 1000)),
+        applyMot(kConcurrentEv(), new Date(kBase.getTime() + 2 * 3600 * 1000)),
+      ]);
+      assert(
+        kConcurrent.every((r) => r.handled),
+        `M10 K1：并发重复 evidence_changed 应幂等处理：${JSON.stringify(kConcurrent)}`,
+      );
+      assert(
+        (await candidatesFor(`AND id=$2`, [kFixInit.cid])).length === 1 &&
+          Number((await db.query(
+            `SELECT count(*)::int AS n FROM goals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND title=$4`,
+            [t, a1, u1, kFixedCand.question],
+          )).rows[0].n) === 1,
+        'M10 K1：并发重复消费不得增建候选或 Goal',
+      );
+
+      // K1：从正常知识抽取（Fake Provider 真实服务/Worker）触发冲突；首次证据暂不可用，恢复后自动补建 proposed Goal。
+      const aK = randomUUID();
+      const uK = randomUUID();
+      const rK = randomUUID();
+      await db.query(
+        `INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!m10_int','owner')`,
+        [uK, t, `m10_k1_${uK.slice(0, 8)}`],
+      );
+      await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M10 K1 真实抽取伙伴')`, [aK, t]);
+      await db.query(
+        `INSERT INTO relationship_states(id, tenant_id, agent_id, user_id) VALUES ($1,$2,$3,$4)`,
+        [rK, t, aK, uK],
+      );
+      const mkKExtractSource = async (suffix, text) => {
+        const sourceId = randomUUID();
+        const observationId = randomUUID();
+        await db.query(
+          `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, canonical_url,
+             title, visibility_scope, source_status, content_hash)
+           VALUES ($1,$2,$3,$4,'user','web',$5,$6,'user','available',$7)`,
+          [
+            sourceId,
+            t,
+            aK,
+            uK,
+            `https://example.invalid/m10-k1-${t.slice(0, 8)}-${suffix}`,
+            `M10 K1 真实抽取来源 ${suffix}`,
+            `m10-k1-hash-${sourceId}`,
+          ],
+        );
+        await db.query(
+          `INSERT INTO observations(id, tenant_id, agent_id, user_id, owner_user_id, modality, observation_type, content,
+             provenance_type, observed_at, source_ref, visibility_scope)
+           VALUES ($1,$2,$3,$4,$4,'text','m10_k1_extract',$5::jsonb,'user_input',$6,$7,'private')`,
+          [observationId, t, aK, uK, JSON.stringify({ text }), new Date(), `m10-k1-extract:${suffix}`],
+        );
+        return { sourceId, observationId };
+      };
+      const kRealSrc1 = await mkKExtractSource('r1', '摄影补证主题首次结论甲。');
+      const kRealEx1 = await knowMod.extractKnowledgeForJob(t, {
+        sourceId: kRealSrc1.sourceId,
+        observationId: kRealSrc1.observationId,
+        actorUserId: uK,
+        correlationId: null,
+      });
+      assert(kRealEx1.created >= 1, `M10 K1：真实抽取首条知识失败：${JSON.stringify(kRealEx1)}`);
+      let kRealItem1 = null;
+      for (let i = 0; i < 150; i += 1) {
+        kRealItem1 = (await db.query(
+          `SELECT k.id, k.epistemic_status, k.subject, k.predicate, e.id AS evidence_id
+           FROM knowledge_items k JOIN knowledge_evidence e ON e.knowledge_item_id=k.id AND e.tenant_id=k.tenant_id
+           WHERE k.tenant_id=$1 AND e.external_source_id=$2 AND k.deleted_at IS NULL ORDER BY k.created_at LIMIT 1`,
+          [t, kRealSrc1.sourceId],
+        )).rows[0];
+        if (kRealItem1?.epistemic_status === 'supported') break;
+        await sleep(200);
+      }
+      assert(kRealItem1?.epistemic_status === 'supported', `M10 K1：真实抽取首条知识未完成验证：${JSON.stringify(kRealItem1)}`);
+      const kRealSrc2 = await mkKExtractSource('r2', '摄影补证主题首次结论乙。');
+      // 暂时占住动机候选 upsert 的同一把 advisory lock，确保冲突事件消费前来源已切为 unavailable。
+      const kQuestion = rules.buildUncertaintyQuestion(kRealItem1.subject, kRealItem1.predicate);
+      const kLockKey = `motivation:${t}:${aK}:${uK}:private::uncertainty_reduction:${rules.buildQuestionKey(kQuestion)}`;
+      const kHold = new PgClient({ connectionString: process.env.DATABASE_URL });
+      await kHold.connect();
+      let kRealItem2 = null;
+      try {
+        await kHold.query('BEGIN');
+        await kHold.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [kLockKey]);
+        const kRealEx2 = await knowMod.extractKnowledgeForJob(t, {
+          sourceId: kRealSrc2.sourceId,
+          observationId: kRealSrc2.observationId,
+          actorUserId: uK,
+          correlationId: null,
+        });
+        assert(kRealEx2.created >= 1, `M10 K1：真实抽取第二条知识失败：${JSON.stringify(kRealEx2)}`);
+        // 等真实 knowledge.validate Job 完成冲突判定，同时保持动机候选锁，避免候选先建出来。
+        for (let i = 0; i < 150; i += 1) {
+          kRealItem2 = (await db.query(
+            `SELECT k.id, k.epistemic_status, e.id AS evidence_id
+             FROM knowledge_items k JOIN knowledge_evidence e ON e.knowledge_item_id=k.id AND e.tenant_id=k.tenant_id
+             WHERE k.tenant_id=$1 AND e.external_source_id=$2 AND k.deleted_at IS NULL ORDER BY k.created_at LIMIT 1`,
+            [t, kRealSrc2.sourceId],
+          )).rows[0];
+          if (kRealItem2?.epistemic_status === 'conflicted') break;
+          await sleep(200);
+        }
+        assert(kRealItem2?.epistemic_status === 'conflicted', `M10 K1：真实冲突判定未置为 conflicted：${JSON.stringify(kRealItem2)}`);
+        await db.query(
+          `UPDATE external_sources SET source_status='unavailable', updated_at=$2 WHERE id=$1 AND tenant_id=$3`,
+          [kRealSrc2.sourceId, new Date(Date.now() + 1000), t],
+        );
+        await kHold.query('COMMIT');
+      } catch (err) {
+        await kHold.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      } finally {
+        await kHold.end().catch(() => undefined);
+      }
+      let kRealCand = null;
+      for (let i = 0; i < 180; i += 1) {
+        kRealCand = (await candidatesFor(`AND motivation='uncertainty_reduction' AND evidence_refs @> $2::jsonb`, [
+          JSON.stringify([`knowledge:${kRealItem2.id}`]),
+        ]))[0];
+        if (kRealCand?.state === 'candidate' && kRealCand?.reason_code === 'evidence_unresolved') break;
+        await sleep(200);
+      }
+      assert(
+        kRealCand?.state === 'candidate' &&
+          kRealCand?.reason_code === 'evidence_unresolved' &&
+          !kRealCand?.goal_id &&
+          new Date(kRealCand.next_review_at).getTime() < new Date(kRealCand.review_deadline).getTime() &&
+          Math.abs(new Date(kRealCand.review_deadline).getTime() - (Date.now() + 7 * 24 * 3600 * 1000)) < 30_000,
+        `M10 K1：真实抽取冲突首次证据不可用时应保持 unresolved 且 24h/7d 分离：${JSON.stringify(kRealCand)}`,
+      );
+      const kRealCandId = kRealCand.id;
+      const kRealDeadlineMs = new Date(kRealCand.review_deadline).getTime();
+      await db.query(
+        `UPDATE external_sources SET source_status='available', updated_at=$2 WHERE id=$1 AND tenant_id=$3`,
+        [kRealSrc2.sourceId, new Date(Date.now() + 3600 * 1000), t],
+      );
+      const kRealValidate = await knowMod.validateKnowledgeForJob(t, {
+        itemIds: [kRealItem2.id],
+        agentId: aK,
+        actorUserId: uK,
+        correlationId: null,
+      });
+      assert(kRealValidate.validated === 1, `M10 K1：真实补证后知识校验失败：${JSON.stringify(kRealValidate)}`);
+      let kRealLinked = null;
+      let kRealGoal = null;
+      for (let i = 0; i < 180; i += 1) {
+        kRealLinked = (await candidatesFor(`AND id=$2`, [kRealCandId]))[0];
+        if (kRealLinked?.goal_id) {
+          kRealGoal = (await db.query(`SELECT * FROM goals WHERE id=$1 AND tenant_id=$2`, [kRealLinked.goal_id, t])).rows[0];
+          if (kRealGoal?.state === 'proposed') break;
+        }
+        await sleep(200);
+      }
+      assert(
+        kRealLinked?.state === 'linked' &&
+          kRealLinked?.goal_id &&
+          kRealGoal?.state === 'proposed' &&
+          kRealGoal?.due_at === null &&
+          Array.isArray(kRealGoal?.evidence_refs) &&
+          kRealGoal.evidence_refs.includes(kRealItem2.evidence_id),
+        `M10 K1：真实补证后自动重连未生成唯一带有效证据的 proposed Goal：${JSON.stringify({ kRealLinked, kRealGoal })}`,
+      );
+      assert(
+        (await candidatesFor(`AND motivation='uncertainty_reduction' AND evidence_refs @> $2::jsonb`, [
+          JSON.stringify([`knowledge:${kRealItem2.id}`]),
+        ])).length === 1 &&
+          Number((await db.query(
+            `SELECT count(*)::int AS n FROM goals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND title=$4`,
+            [t, aK, uK, kRealLinked.question],
+          )).rows[0].n) === 1 &&
+          Math.abs(new Date(kRealLinked.review_deadline).getTime() - kRealDeadlineMs) < 1000,
+        'M10 K1：真实补证重连不得增建候选/Goal 或顺延硬截止',
+      );
+
+      // 乱序投递旧版本 evidence_changed：候选已关联时不得新建/改写目标，也不得顺延截止。
+      const kStaleEv = {
+        event_id: randomUUID(),
+        event_type: 'knowledge.evidence_changed',
+        tenant_id: t,
+        agent_id: a1,
+        user_id: u1,
+        aggregate_id: kFixItem,
+        aggregate_version: 1,
+        payload: { itemId: kFixItem, version: 1, evidenceVersion: 'stale-kfix-v0' },
+      };
+      await applyMot(kStaleEv, new Date(kBase.getTime() + 3 * 3600 * 1000));
+      const kAfterStale = (await candidatesFor(`AND id=$2`, [kFixInit.cid]))[0];
+      assert(
+        kAfterStale?.state === 'linked' &&
+          kAfterStale?.goal_id === kFixedGoal.id &&
+          new Date(kAfterStale.review_deadline).getTime() === kFixDeadlineMs &&
+          (await candidatesFor(`AND id=$2`, [kFixInit.cid])).length === 1 &&
+          Number((await db.query(
+            `SELECT count(*)::int AS n FROM goals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND title=$4`,
+            [t, a1, u1, kFixedCand.question],
+          )).rows[0].n) === 1,
+        `M10 K3：乱序旧 evidence_changed 不得增建/改写目标或顺延截止：${JSON.stringify(kAfterStale)}`,
+      );
+
+      // K2/K3：硬截止先终止；link/review 对知识撤回/删除/解消及关联缺失做前置校验，不重建目标。
+      const kHardItem = randomUUID();
+      const kHardSrc = randomUUID();
+      const kHardEv = randomUUID();
+      const kHardStart = new Date(kBase.getTime() + 8 * 24 * 3600 * 1000);
+      await db.query(
+        `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, title, visibility_scope, source_status, content_hash)
+         VALUES ($1,$2,$3,$4,'user','document','M10 K2 硬截止来源','user','unavailable',$5)`,
+        [kHardSrc, t, a1, u1, `m10-khard-src-${kHardSrc}`],
+      );
+      await db.query(
+        `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, knowledge_type, subject, predicate,
+           statement, epistemic_status, evidence_refs, visibility_scope, version)
+         VALUES ($1,$2,$3,$4,$4,'fact','M10 K2 主题','结论','M10 K2 陈述','conflicted',$5::jsonb,'user',1)`,
+        [kHardItem, t, a1, u1, JSON.stringify([kHardEv])],
+      );
+      await db.query(
+        `INSERT INTO knowledge_evidence(id, tenant_id, knowledge_item_id, external_source_id, evidence_role, excerpt_hash, independence_group)
+         VALUES ($1,$2,$3,$4,'supports','m10-khard-ev','m10-khard-group')`,
+        [kHardEv, t, kHardItem, kHardSrc],
+      );
+      const kHardEvent = await insertEvent(
+        randomUUID(),
+        'knowledge.conflicted',
+        kHardItem,
+        { itemId: kHardItem, toStatus: 'conflicted' },
+        { at: kHardStart },
+      );
+      const kHardCid = await withTransaction(async (client) => {
+        const applied = await svc.applyMotivationEvent(client, kHardEvent, { now: kHardStart });
+        const cid = applied.candidateIds[0];
+        await svc.linkMotivationCandidateInTx(client, t, cid, new Date(kHardStart.getTime() + 5000));
+        return cid;
+      });
+      const kFixedLinkNow = new Date(kHardStart.getTime() + 2 * 3600 * 1000);
+      const kFixedLink = await svc.runMotivationLinkJob(t, kHardCid, kFixedLinkNow);
+      const kHardAfterFixed = (await candidatesFor(`AND id=$2`, [kHardCid]))[0];
+      assert(
+        kFixedLink.status === 'unresolved_evidence' &&
+          Math.abs(new Date(kHardAfterFixed.next_review_at).getTime() - (kFixedLinkNow.getTime() + 24 * 3600 * 1000)) < 1000,
+        `M10 G/K：runMotivationLinkJob 必须使用传入的确定性 now 计算复核时间：${JSON.stringify({ kFixedLink, kHardAfterFixed })}`,
+      );
+      const kHardReviewAt = new Date(kFixedLinkNow.getTime() + 24 * 3600 * 1000 + 1000);
+      const kHardReview = await svc.reviewMotivationCandidateById(t, kHardCid, kHardReviewAt);
+      assert(
+        kHardReview.status === 'reviewed' &&
+          kHardReview.candidate?.state === 'candidate' &&
+          new Date(kHardReview.candidate.next_review_at).getTime() <= new Date(kHardReview.candidate.review_deadline).getTime(),
+        `M10 K：到期复审重试 unresolved 时 next_review 不得超过硬截止：${JSON.stringify(kHardReview)}`,
+      );
+      const kHardExpire = await svc.reviewMotivationCandidateById(
+        t,
+        kHardCid,
+        new Date(kHardStart.getTime() + 7 * 24 * 3600 * 1000 + 1000),
+      );
+      assert(
+        kHardExpire.status === 'reviewed' &&
+          kHardExpire.reason === 'review_deadline' &&
+          kHardExpire.candidate?.state === 'expired' &&
+          (await candidatesFor(`AND id=$2`, [kHardCid]))[0].goal_id === null,
+        `M10 K2：到达 7 天硬截止必须先终止候选且不得建 Goal：${JSON.stringify(kHardExpire)}`,
+      );
+
+      // K2 兜底：补证通知漏投（不调用 validate 产生 evidence_changed），首次到期复审仍能补建一次。
+      const kFallbackItem = randomUUID();
+      const kFallbackSrc = randomUUID();
+      const kFallbackEv = randomUUID();
+      const kFallbackT0 = new Date(kBase.getTime() + 16 * 24 * 3600 * 1000);
+      await db.query(
+        `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, title, visibility_scope, source_status, content_hash)
+         VALUES ($1,$2,$3,$4,'user','document','M10 K2 漏投补证来源','user','unavailable',$5)`,
+        [kFallbackSrc, t, a1, u1, `m10-kfallback-src-${kFallbackSrc}`],
+      );
+      await db.query(
+        `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, knowledge_type, subject, predicate,
+           statement, epistemic_status, evidence_refs, visibility_scope, version)
+         VALUES ($1,$2,$3,$4,$4,'fact','M10 K2 兜底主题','结论','M10 K2 兜底陈述','conflicted',$5::jsonb,'user',1)`,
+        [kFallbackItem, t, a1, u1, JSON.stringify([kFallbackEv])],
+      );
+      await db.query(
+        `INSERT INTO knowledge_evidence(id, tenant_id, knowledge_item_id, external_source_id, evidence_role, excerpt_hash, independence_group)
+         VALUES ($1,$2,$3,$4,'supports','m10-kfallback-ev','m10-kfallback-group')`,
+        [kFallbackEv, t, kFallbackItem, kFallbackSrc],
+      );
+      const kFallbackEvent = await insertEvent(
+        randomUUID(),
+        'knowledge.conflicted',
+        kFallbackItem,
+        { itemId: kFallbackItem, toStatus: 'conflicted' },
+        { at: kFallbackT0 },
+      );
+      const kFallbackInit = await withTransaction(async (client) => {
+        const applied = await svc.applyMotivationEvent(client, kFallbackEvent, { now: kFallbackT0 });
+        const cid = applied.candidateIds[0];
+        await svc.linkMotivationCandidateInTx(client, t, cid, new Date(kFallbackT0.getTime() + 5000));
+        const row = (await client.query(`SELECT * FROM motivation_candidates WHERE id=$1 AND tenant_id=$2`, [cid, t])).rows[0];
+        return { cid, row };
+      });
+      await db.query(
+        `UPDATE external_sources SET source_status='available', updated_at=$2 WHERE id=$1 AND tenant_id=$3`,
+        [kFallbackSrc, new Date(kFallbackT0.getTime() + 3600 * 1000), t],
+      );
+      const kFallbackChangedBefore = Number((await db.query(
+        `SELECT count(*)::int AS n FROM events WHERE tenant_id=$1 AND event_type='knowledge.evidence_changed' AND aggregate_id=$2`,
+        [t, kFallbackItem],
+      )).rows[0].n);
+      assert(kFallbackChangedBefore === 0, 'M10 K2：漏投通知场景不应存在 evidence_changed 事件');
+      const kFallbackFirstReviewAt = new Date(kFallbackT0.getTime() + 24 * 3600 * 1000 + 10 * 1000);
+      const kFallbackReview = await svc.reviewMotivationCandidateById(t, kFallbackInit.cid, kFallbackFirstReviewAt);
+      const kFallbackAfter = (await candidatesFor(`AND id=$2`, [kFallbackInit.cid]))[0];
+      const kFallbackGoals = (await db.query(
+        `SELECT * FROM goals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND title=$4`,
+        [t, a1, u1, kFallbackAfter?.question],
+      )).rows;
+      assert(
+        kFallbackReview.status === 'reviewed' &&
+          kFallbackAfter?.state === 'linked' &&
+          kFallbackAfter?.goal_id === kFallbackGoals[0]?.id &&
+          kFallbackGoals.length === 1 &&
+          kFallbackGoals[0]?.state === 'proposed' &&
+          Array.isArray(kFallbackGoals[0]?.evidence_refs) &&
+          kFallbackGoals[0].evidence_refs.includes(kFallbackEv) &&
+          Math.abs(new Date(kFallbackAfter.review_deadline).getTime() - new Date(kFallbackInit.row.review_deadline).getTime()) < 1000,
+        `M10 K2：首次到期复审应兜底补建一次 Goal 且不顺延截止：${JSON.stringify({ kFallbackReview, kFallbackAfter, kFallbackGoals })}`,
+      );
+      const kFallbackReview2 = await svc.reviewMotivationCandidateById(t, kFallbackInit.cid, kFallbackFirstReviewAt);
+      assert(
+        kFallbackReview2.status === 'reviewed' &&
+          Number((await db.query(
+            `SELECT count(*)::int AS n FROM goals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND title=$4`,
+            [t, a1, u1, kFallbackAfter.question],
+          )).rows[0].n) === 1,
+        `M10 K2：兜底复审重放不得增建 Goal：${JSON.stringify(kFallbackReview2)}`,
+      );
+
+      const kWithdrawItem = randomUUID();
+      await db.query(
+        `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, knowledge_type, subject, predicate,
+           statement, epistemic_status, evidence_refs, visibility_scope, version)
+         VALUES ($1,$2,$3,$4,$4,'fact','M10 K3 撤回','结论','M10 K3 撤回陈述','conflicted','[]'::jsonb,'user',1)`,
+        [kWithdrawItem, t, a1, u1],
+      );
+      const kWithdrawEvent = await insertEvent(
+        randomUUID(),
+        'knowledge.conflicted',
+        kWithdrawItem,
+        { itemId: kWithdrawItem, toStatus: 'conflicted' },
+        { at: kHardStart },
+      );
+      const kWithdrawRes = await withTransaction(async (client) => {
+        const applied = await svc.applyMotivationEvent(client, kWithdrawEvent, { now: kHardStart });
+        const cid = applied.candidateIds[0];
+        await client.query(
+          `UPDATE knowledge_items SET epistemic_status='retracted', version=version+1, updated_at=now() WHERE id=$1 AND tenant_id=$2`,
+          [kWithdrawItem, t],
+        );
+        const linked = await svc.linkMotivationCandidateInTx(client, t, cid, new Date(kHardStart.getTime() + 5000));
+        const row = (await client.query(`SELECT * FROM motivation_candidates WHERE id=$1 AND tenant_id=$2`, [cid, t])).rows[0];
+        return { cid, linked, row };
+      });
+      assert(
+        kWithdrawRes.linked.status === 'skipped' &&
+          kWithdrawRes.row.state === 'revoked' &&
+          kWithdrawRes.row.reason_code === 'evidence_withdrawn' &&
+          kWithdrawRes.row.goal_id === null,
+        `M10 K3：知识项撤回后 link 必须先撤销候选且不建 Goal：${JSON.stringify(kWithdrawRes)}`,
+      );
+
+      const kDeletedItem = randomUUID();
+      const kResolvedItem = randomUUID();
+      await db.query(
+        `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, knowledge_type, subject, predicate,
+           statement, epistemic_status, evidence_refs, visibility_scope, version)
+         VALUES ($1,$2,$3,$4,$4,'fact','M10 K3 删除','结论','M10 K3 删除陈述','conflicted','[]'::jsonb,'user',1),
+                ($5,$2,$3,$4,$4,'fact','M10 K3 解消','结论','M10 K3 解消陈述','conflicted','[]'::jsonb,'user',1)`,
+        [kDeletedItem, t, a1, u1, kResolvedItem],
+      );
+      const kDeletedEvent = await insertEvent(
+        randomUUID(),
+        'knowledge.conflicted',
+        kDeletedItem,
+        { itemId: kDeletedItem, toStatus: 'conflicted' },
+        { at: kHardStart },
+      );
+      const kDeletedRes = await withTransaction(async (client) => {
+        const applied = await svc.applyMotivationEvent(client, kDeletedEvent, { now: kHardStart });
+        const cid = applied.candidateIds[0];
+        await client.query(
+          `UPDATE knowledge_items SET deleted_at=now(), version=version+1, updated_at=now() WHERE id=$1 AND tenant_id=$2`,
+          [kDeletedItem, t],
+        );
+        const linked = await svc.linkMotivationCandidateInTx(client, t, cid, new Date(kHardStart.getTime() + 5000));
+        const row = (await client.query(`SELECT * FROM motivation_candidates WHERE id=$1 AND tenant_id=$2`, [cid, t])).rows[0];
+        return { cid, linked, row };
+      });
+      assert(
+        kDeletedRes.linked.status === 'skipped' &&
+          kDeletedRes.row.state === 'revoked' &&
+          kDeletedRes.row.reason_code === 'evidence_withdrawn' &&
+          kDeletedRes.row.goal_id === null,
+        `M10 K3：知识项删除后 link 必须先撤销候选且不建 Goal：${JSON.stringify(kDeletedRes)}`,
+      );
+      const kResolvedEvent = await insertEvent(
+        randomUUID(),
+        'knowledge.conflicted',
+        kResolvedItem,
+        { itemId: kResolvedItem, toStatus: 'conflicted' },
+        { at: kHardStart },
+      );
+      const kResolvedRes = await withTransaction(async (client) => {
+        const applied = await svc.applyMotivationEvent(client, kResolvedEvent, { now: kHardStart });
+        const cid = applied.candidateIds[0];
+        await client.query(
+          `UPDATE knowledge_items SET epistemic_status='supported', version=version+1, updated_at=now() WHERE id=$1 AND tenant_id=$2`,
+          [kResolvedItem, t],
+        );
+        const linked = await svc.linkMotivationCandidateInTx(client, t, cid, new Date(kHardStart.getTime() + 5000));
+        const row = (await client.query(`SELECT * FROM motivation_candidates WHERE id=$1 AND tenant_id=$2`, [cid, t])).rows[0];
+        return { cid, linked, row };
+      });
+      assert(
+        kResolvedRes.linked.status === 'skipped' &&
+          kResolvedRes.row.state === 'expired' &&
+          kResolvedRes.row.reason_code === 'resolved' &&
+          kResolvedRes.row.goal_id === null,
+        `M10 K3：冲突已解后 link 必须终止候选且不建 Goal：${JSON.stringify(kResolvedRes)}`,
+      );
+
+      // 2.4) G 补充修复：长时目标持续关联、无期限滚动复核、Goal 生命周期/删除一致与确定性时钟。
+      const waitLinkedForGoal = async (goalId) => {
+        for (let i = 0; i < 160; i += 1) {
+          const c = (await candidatesFor(`AND goal_id=$2`, [goalId]))[0];
+          if (c?.state === 'linked') return c;
+          await sleep(200);
+        }
+        return (await candidatesFor(`AND goal_id=$2`, [goalId]))[0];
+      };
+      const gLong = await goalMod.createUserGoal(t, a1, u1, {
+        title: 'M10 G1 无期限活跃目标',
+        description: 'M10 G1 长时目标',
+        priority: 60,
+      });
+      let cLong = await waitLinkedForGoal(gLong.id);
+      const gLongRow0 = (await db.query(`SELECT * FROM goals WHERE id=$1 AND tenant_id=$2`, [gLong.id, t])).rows[0];
+      assert(
+        cLong?.state === 'linked' && gLongRow0?.state === 'active' && gLongRow0?.due_at === null,
+        `M10 G1：无期限活跃 Goal 初始关联异常：${JSON.stringify({ cLong, gLongRow0 })}`,
+      );
+      const longReviewAt = new Date(Math.max(new Date(cLong.next_review_at).getTime(), now.getTime()) + 3600 * 1000);
+      const longReview = await svc.reviewMotivationCandidateById(t, cLong.id, longReviewAt);
+      const cLongAfter = (await candidatesFor(`AND id=$2`, [cLong.id]))[0];
+      const gLongAfter = (await db.query(`SELECT due_at FROM goals WHERE id=$1 AND tenant_id=$2`, [gLong.id, t])).rows[0];
+      assert(
+        longReview.status === 'reviewed' &&
+          cLongAfter?.state === 'linked' &&
+          cLongAfter?.goal_id === gLong.id &&
+          cLongAfter?.reason_code === 'goal_linked' &&
+          new Date(cLongAfter.next_review_at).getTime() > longReviewAt.getTime() &&
+          new Date(cLongAfter.review_deadline).getTime() > longReviewAt.getTime() &&
+          Math.abs(new Date(cLongAfter.next_review_at).getTime() - new Date(cLongAfter.review_deadline).getTime()) < 1000 &&
+          gLongAfter?.due_at === null,
+        `M10 G1：无期限活跃目标 25h 复审不得过期，应保持 linked 并滚动推进：${JSON.stringify({ longReview, cLongAfter, gLongAfter })}`,
+      );
+      const longReview2 = await svc.reviewMotivationCandidateById(t, cLong.id, longReviewAt);
+      assert(
+        longReview2.status === 'reviewed' && longReview2.changed === false,
+        `M10 G1：同一时刻重复复审不得重复推进或改期：${JSON.stringify(longReview2)}`,
+      );
+      // 跨天、跨周推进到第 7、8 天，再完成目标；原候选/Goal ID 不变，完成后仅关闭一次。
+      const gLong8 = await goalMod.createUserGoal(t, a1, u1, {
+        title: 'M10 G1 跨周无期限目标',
+        description: 'M10 G1 第 8 天仍关联',
+        priority: 58,
+      });
+      let cLong8 = await waitLinkedForGoal(gLong8.id);
+      assert(cLong8?.state === 'linked', `M10 G1：跨周目标初始未关联：${JSON.stringify(cLong8)}`);
+      const long8CandId = cLong8.id;
+      const long8Times = [
+        new Date(now.getTime() + 25 * 3600 * 1000),
+        new Date(now.getTime() + 7 * 24 * 3600 * 1000 + 3600 * 1000),
+        new Date(now.getTime() + 8 * 24 * 3600 * 1000 + 3600 * 1000),
+      ];
+      let prevNextMs = new Date(cLong8.next_review_at).getTime();
+      for (const at of long8Times) {
+        const r8 = await svc.reviewMotivationCandidateById(t, long8CandId, at);
+        const row8 = (await candidatesFor(`AND id=$2`, [long8CandId]))[0];
+        assert(
+          r8.status === 'reviewed' &&
+            row8?.state === 'linked' &&
+            row8?.id === long8CandId &&
+            row8?.goal_id === gLong8.id &&
+            row8?.reason_code === 'goal_linked' &&
+            new Date(row8.next_review_at).getTime() > at.getTime() &&
+            new Date(row8.next_review_at).getTime() > prevNextMs,
+          `M10 G1：无期限目标跨天/跨周复审应保持 linked 且推进 next_review：${JSON.stringify({ at, r8, row8 })}`,
+        );
+        prevNextMs = new Date(row8.next_review_at).getTime();
+      }
+      const gLong8CompletedAt = new Date(long8Times[2].getTime() + 3600 * 1000);
+      await db.query(
+        `UPDATE goals SET state='completed', version=version+1, updated_at=$2 WHERE id=$1 AND tenant_id=$3`,
+        [gLong8.id, gLong8CompletedAt, t],
+      );
+      const long8CompleteEv = await insertEvent(
+        randomUUID(),
+        'goal.completed',
+        gLong8.id,
+        { toState: 'completed' },
+        { at: gLong8CompletedAt },
+      );
+      const long8Complete1 = await applyMot(long8CompleteEv, gLong8CompletedAt);
+      const long8Closed = (await candidatesFor(`AND id=$2`, [long8CandId]))[0];
+      const long8Complete2 = await applyMot(long8CompleteEv, gLong8CompletedAt);
+      const long8AfterDup = (await candidatesFor(`AND id=$2`, [long8CandId]))[0];
+      assert(
+        long8Complete1.handled &&
+          long8Complete1.changed &&
+          long8Closed?.state === 'expired' &&
+          long8Closed?.reason_code === 'goal_completed' &&
+          long8Closed?.goal_id === gLong8.id &&
+          long8Complete2.action === 'closed_expired' &&
+          long8AfterDup?.version === long8Closed?.version,
+        `M10 G1：无期限目标完成后仅关闭一次并保留原因：${JSON.stringify({ long8Complete1, long8Closed, long8Complete2, long8AfterDup })}`,
+      );
+      // Goal 暂停 → 激活、预算阻塞 → 激活：保留具体原因并推进复核，不建新 Goal。
+      const pauseAt = new Date(longReviewAt.getTime() + 3600 * 1000);
+      await db.query(
+        `UPDATE goals SET state='paused', version=version+1, updated_at=$2 WHERE id=$1 AND tenant_id=$3`,
+        [gLong.id, pauseAt, t],
+      );
+      await applyMot(
+        await insertEvent(randomUUID(), 'goal.paused', gLong.id, { toState: 'paused' }, { at: pauseAt }),
+        pauseAt,
+      );
+      const cLongPaused = (await candidatesFor(`AND id=$2`, [cLong.id]))[0];
+      assert(
+        cLongPaused?.state === 'linked' &&
+          cLongPaused?.goal_id === gLong.id &&
+          cLongPaused?.reason_code === 'goal_paused' &&
+          new Date(cLongPaused.next_review_at).getTime() > pauseAt.getTime() &&
+          new Date(cLongPaused.review_deadline).getTime() > pauseAt.getTime(),
+        `M10 G2：Goal 暂停后候选应保持关联、保留 goal_paused 并推进复核：${JSON.stringify(cLongPaused)}`,
+      );
+      const pauseReviewAt = new Date(pauseAt.getTime() + 3600 * 1000);
+      const pauseReviewRes = await svc.reviewMotivationCandidateById(t, cLong.id, pauseReviewAt);
+      const cLongPausedReviewed = (await candidatesFor(`AND id=$2`, [cLong.id]))[0];
+      const pauseActions = Number((await db.query(
+        `SELECT count(*)::int AS n FROM action_requests WHERE tenant_id=$1 AND goal_id=$2`,
+        [t, gLong.id],
+      )).rows[0].n);
+      assert(
+        pauseReviewRes.status === 'reviewed' &&
+          cLongPausedReviewed?.state === 'linked' &&
+          cLongPausedReviewed?.reason_code === 'goal_paused' &&
+          new Date(cLongPausedReviewed.next_review_at).getTime() > pauseReviewAt.getTime() &&
+          pauseActions === 0 &&
+          Number((await db.query(
+            `SELECT count(*)::int AS n FROM goals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND title=$4`,
+            [t, a1, u1, 'M10 G1 无期限活跃目标'],
+          )).rows[0].n) === 1,
+        `M10 G2：暂停期复审不得恢复执行或新建 Goal，应保留 goal_paused：${JSON.stringify({ pauseReviewRes, cLongPausedReviewed, pauseActions })}`,
+      );
+      const resumeAt = new Date(pauseAt.getTime() + 2 * 3600 * 1000);
+      await db.query(
+        `UPDATE goals SET state='active', version=version+1, updated_at=$2 WHERE id=$1 AND tenant_id=$3`,
+        [gLong.id, resumeAt, t],
+      );
+      await applyMot(
+        await insertEvent(randomUUID(), 'goal.activated', gLong.id, { toState: 'active' }, { at: resumeAt }),
+        resumeAt,
+      );
+      const cLongResumed = (await candidatesFor(`AND id=$2`, [cLong.id]))[0];
+      assert(
+        cLongResumed?.state === 'linked' &&
+          cLongResumed?.reason_code === 'goal_linked' &&
+          new Date(cLongResumed.next_review_at).getTime() > resumeAt.getTime(),
+        `M10 G2：Goal 恢复激活后候选应回到 goal_linked：${JSON.stringify(cLongResumed)}`,
+      );
+      const budgetAt = new Date(resumeAt.getTime() + 3600 * 1000);
+      await db.query(
+        `UPDATE goals SET state='blocked', version=version+1, updated_at=$2 WHERE id=$1 AND tenant_id=$3`,
+        [gLong.id, budgetAt, t],
+      );
+      await applyMot(
+        await insertEvent(randomUUID(), 'goal.budget_exceeded', gLong.id, { reason: 'budget_exceeded' }, { at: budgetAt }),
+        budgetAt,
+      );
+      const cLongBudget = (await candidatesFor(`AND id=$2`, [cLong.id]))[0];
+      assert(
+        cLongBudget?.state === 'linked' &&
+          cLongBudget?.reason_code === 'goal_budget_exceeded' &&
+          new Date(cLongBudget.next_review_at).getTime() > budgetAt.getTime() &&
+          new Date(cLongBudget.review_deadline).getTime() > budgetAt.getTime(),
+        `M10 G2：预算阻塞候选应保持 linked、保留具体原因并推进复核：${JSON.stringify(cLongBudget)}`,
+      );
+      const reactivatedAt = new Date(budgetAt.getTime() + 3600 * 1000);
+      await db.query(
+        `UPDATE goals SET state='active', version=version+1, updated_at=$2 WHERE id=$1 AND tenant_id=$3`,
+        [gLong.id, reactivatedAt, t],
+      );
+      await applyMot(
+        await insertEvent(randomUUID(), 'goal.activated', gLong.id, { toState: 'active' }, { at: reactivatedAt }),
+        reactivatedAt,
+      );
+      const cLongReactivated = (await candidatesFor(`AND id=$2`, [cLong.id]))[0];
+      assert(
+        cLongReactivated?.state === 'linked' &&
+          cLongReactivated?.reason_code === 'goal_linked' &&
+          new Date(cLongReactivated.next_review_at).getTime() > reactivatedAt.getTime(),
+        `M10 G2：预算阻塞恢复激活后候选应回到 goal_linked：${JSON.stringify(cLongReactivated)}`,
+      );
+      const cancelAt = new Date(reactivatedAt.getTime() + 3600 * 1000);
+      await db.query(
+        `UPDATE goals SET state='cancelled', version=version+1, updated_at=$2 WHERE id=$1 AND tenant_id=$3`,
+        [gLong.id, cancelAt, t],
+      );
+      await applyMot(
+        await insertEvent(randomUUID(), 'goal.cancelled', gLong.id, { toState: 'cancelled' }, { at: cancelAt }),
+        cancelAt,
+      );
+      const cLongCancelled = (await candidatesFor(`AND id=$2`, [cLong.id]))[0];
+      assert(
+        cLongCancelled?.state === 'revoked' &&
+          cLongCancelled?.reason_code === 'goal_cancelled' &&
+          cLongCancelled?.goal_id === gLong.id,
+        `M10 G2：Goal 取消应关闭候选且不新建目标：${JSON.stringify(cLongCancelled)}`,
+      );
+
+      // Goal 删除 / 关联缺失：review 与 link 均记 goal_missing 且不重建。
+      const gDelReview = await goalMod.createUserGoal(t, a1, u1, { title: 'M10 G2 删除后复审目标', priority: 55 });
+      const cDelReview = await waitLinkedForGoal(gDelReview.id);
+      await db.query(`UPDATE goals SET deleted_at=$2, updated_at=$2 WHERE id=$1 AND tenant_id=$3`, [gDelReview.id, cancelAt, t]);
+      const delReviewRes = await svc.reviewMotivationCandidateById(
+        t,
+        cDelReview.id,
+        new Date(cancelAt.getTime() + 3600 * 1000),
+      );
+      assert(
+        delReviewRes.status === 'reviewed' &&
+          delReviewRes.reason === 'goal_missing' &&
+          delReviewRes.candidate?.state === 'revoked' &&
+          delReviewRes.candidate?.reason_code === 'goal_missing',
+        `M10 G2：目标删除后 review 应撤销候选并记 goal_missing：${JSON.stringify(delReviewRes)}`,
+      );
+      const gDelLink = await goalMod.createUserGoal(t, a1, u1, { title: 'M10 G2 删除后链接目标', priority: 55 });
+      const cDelLink = await waitLinkedForGoal(gDelLink.id);
+      await db.query(`UPDATE goals SET deleted_at=$2, updated_at=$2 WHERE id=$1 AND tenant_id=$3`, [gDelLink.id, cancelAt, t]);
+      const delLinkRes = await svc.runMotivationLinkJob(t, cDelLink.id, new Date(cancelAt.getTime() + 3600 * 1000));
+      const cDelLinkAfter = (await candidatesFor(`AND id=$2`, [cDelLink.id]))[0];
+      const delGoalCount = Number((await db.query(
+        `SELECT count(*)::int AS n FROM goals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND title=$4`,
+        [t, a1, u1, 'M10 G2 删除后链接目标'],
+      )).rows[0].n);
+      assert(
+        delLinkRes.status === 'skipped' &&
+          delLinkRes.reason === 'goal_missing' &&
+          cDelLinkAfter?.state === 'revoked' &&
+          cDelLinkAfter?.reason_code === 'goal_missing' &&
+          delGoalCount === 1,
+        `M10 G2：目标删除后 link 应记 goal_missing 且不重建 Goal：${JSON.stringify({ delLinkRes, cDelLinkAfter, delGoalCount })}`,
+      );
+      const gNoLink = await goalMod.createUserGoal(t, a1, u1, { title: 'M10 G2 关联缺失目标', priority: 55 });
+      const cNoLink = await waitLinkedForGoal(gNoLink.id);
+      await db.query(`UPDATE motivation_candidates SET goal_id=NULL, updated_at=$2 WHERE id=$1 AND tenant_id=$3`, [
+        cNoLink.id,
+        cancelAt,
+        t,
+      ]);
+      const noLinkReview = await svc.reviewMotivationCandidateById(
+        t,
+        cNoLink.id,
+        new Date(cancelAt.getTime() + 3600 * 1000),
+      );
+      assert(
+        noLinkReview.status === 'reviewed' &&
+          noLinkReview.reason === 'goal_missing' &&
+          noLinkReview.candidate?.state === 'revoked',
+        `M10 G2：linked 候选缺失 goal_id 时 review 应撤销候选：${JSON.stringify(noLinkReview)}`,
+      );
+
+      // 有明确 due_at 的活跃 Goal：按要求滚动复核，但不得伪造/顺延业务截止，也不得因候选截止判死。
+      const gDueAt = new Date(now.getTime() + 48 * 3600 * 1000);
+      const gDue = await goalMod.createUserGoal(t, a1, u1, {
+        title: 'M10 G2 有期限活跃目标',
+        dueAt: gDueAt.toISOString(),
+        priority: 55,
+      });
+      const cDue = await waitLinkedForGoal(gDue.id);
+      assert(
+        cDue?.state === 'linked' &&
+          cDue?.goal_id === gDue.id &&
+          Math.abs(new Date(cDue.review_deadline).getTime() - gDueAt.getTime()) < 1000 &&
+          new Date(cDue.next_review_at).getTime() < new Date(cDue.review_deadline).getTime(),
+        `M10 G2：有期限活跃 Goal 应使用 due_at 作为候选硬上限：${JSON.stringify({ cDue, gDueAt })}`,
+      );
+      const duePast = new Date(now.getTime() - 3600 * 1000);
+      await db.query(`UPDATE goals SET due_at=$2, version=version+1, updated_at=now() WHERE id=$1 AND tenant_id=$3`, [
+        gDue.id,
+        duePast,
+        t,
+      ]);
+      const dueReviewAt = new Date(now.getTime() + 25 * 3600 * 1000);
+      const dueReviewRes = await svc.reviewMotivationCandidateById(t, cDue.id, dueReviewAt);
+      const gDueAfter = (await db.query(`SELECT due_at FROM goals WHERE id=$1 AND tenant_id=$2`, [gDue.id, t])).rows[0];
+      assert(
+        dueReviewRes.status === 'reviewed' &&
+          dueReviewRes.reason === 'goal_due_pending' &&
+          dueReviewRes.candidate?.state === 'linked' &&
+          dueReviewRes.candidate?.reason_code === 'goal_due_pending' &&
+          new Date(dueReviewRes.candidate.next_review_at).getTime() > dueReviewAt.getTime() &&
+          new Date(dueReviewRes.candidate.review_deadline).getTime() > dueReviewAt.getTime() &&
+          new Date(gDueAfter.due_at).getTime() === duePast.getTime(),
+        `M10 G2：业务到期但 Goal 仍 active 时不得判死或改写业务 due_at：${JSON.stringify({ dueReviewRes, gDueAfter })}`,
+      );
+      await db.query(
+        `UPDATE goals SET state='expired', version=version+1, updated_at=$2 WHERE id=$1 AND tenant_id=$3`,
+        [gDue.id, dueReviewAt, t],
+      );
+      await applyMot(
+        await insertEvent(randomUUID(), 'goal.expired', gDue.id, { toState: 'expired' }, { at: dueReviewAt }),
+        dueReviewAt,
+      );
+      const cDueExpired = (await candidatesFor(`AND id=$2`, [cDue.id]))[0];
+      assert(
+        cDueExpired?.state === 'expired' && cDueExpired?.reason_code === 'goal_expired',
+        `M10 G2：明确到期 Goal 应关闭候选：${JSON.stringify(cDueExpired)}`,
       );
 
       // 3) interest_exploration：复用 planning 事务 helper，显式三字段 + linked 候选；重复跳过并审计；不写 interest_profiles。
@@ -4700,6 +5578,157 @@ async function main() {
     } finally {
       await poolMod.closePool().catch(() => undefined);
       await db.end();
+    }
+  }
+
+  // ---------- 5.15) D 补充修复：0032 全新空库、旧 0031 空值库清晰失败/回滚/补值重跑、无空值旧 0031 升级与幂等 ----------
+  {
+    const pgMod = await import('pg');
+    const PgClient = pgMod.Client ?? pgMod.default?.Client;
+    const baseUrl = process.env.DATABASE_URL;
+    let adminUrl = process.env.ADMIN_DATABASE_URL;
+    if (!adminUrl) {
+      const u = new URL(baseUrl);
+      u.pathname = '/postgres';
+      adminUrl = u.toString();
+    }
+    const admin = new PgClient({ connectionString: adminUrl });
+    await admin.connect();
+    const tmpDb = `m10_mig_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const tmpUrlObj = new URL(baseUrl);
+    tmpUrlObj.pathname = `/${tmpDb}`;
+    const tmpUrl = tmpUrlObj.toString();
+    const runMig = () =>
+      spawnSync(process.execPath, [join(root, 'apps/server/dist/db/migrate.js')], {
+        cwd: root,
+        env: { ...sharedEnv, DATABASE_URL: tmpUrl },
+        encoding: 'utf8',
+      });
+    const withTmp = async (fn) => {
+      const c = new PgClient({ connectionString: tmpUrl });
+      await c.connect();
+      try {
+        return await fn(c);
+      } finally {
+        await c.end();
+      }
+    };
+    const readState = () =>
+      withTmp(async (c) => ({
+        ledger: (await c.query(`SELECT version FROM schema_migrations WHERE version LIKE '0032%'`)).rows,
+        cols: (
+          await c.query(
+            `SELECT column_name, is_nullable FROM information_schema.columns
+             WHERE table_schema='public' AND table_name='motivation_candidates'
+               AND column_name IN ('next_review_at','review_deadline') ORDER BY column_name`,
+          )
+        ).rows,
+        nullRows: Number(
+          (await c.query(`SELECT count(*)::int AS n FROM motivation_candidates WHERE next_review_at IS NULL OR review_deadline IS NULL`)).rows[0].n,
+        ),
+      }));
+    try {
+      await admin.query(`CREATE DATABASE ${tmpDb}`);
+      const freshMig = runMig();
+      assert(freshMig.status === 0, `D：全新空库 0001–0032 迁移失败：${freshMig.stderr || freshMig.stdout}`);
+      const freshState = await readState();
+      assert(
+        freshState.ledger.length === 1 &&
+          freshState.cols.length === 2 &&
+          freshState.cols.every((c) => c.is_nullable === 'NO'),
+        `D：全新空库迁移后应记录 0032 且时间列 NOT NULL：${JSON.stringify(freshState)}`,
+      );
+      const nullCandId = randomUUID();
+      const nullTenantId = randomUUID();
+      const nullUserId = randomUUID();
+      const nullAgentId = randomUUID();
+      await withTmp(async (c) => {
+        // 模拟已应用旧版 0031（含可空列与一条空值候选），并移除 0032 台账以验证再次升级。
+        await c.query(`DELETE FROM schema_migrations WHERE version LIKE '0032%'`);
+        await c.query(
+          `ALTER TABLE motivation_candidates
+             ALTER COLUMN next_review_at DROP NOT NULL,
+             ALTER COLUMN review_deadline DROP NOT NULL`,
+        );
+        await c.query(`INSERT INTO tenants(id, name) VALUES ($1, 'D 旧 0031 空值库')`, [nullTenantId]);
+        await c.query(
+          `INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!m10_int','owner')`,
+          [nullUserId, nullTenantId, `m10_mig_${nullUserId.slice(0, 8)}`],
+        );
+        await c.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'D 旧伙伴')`, [nullAgentId, nullTenantId]);
+        await c.query(
+          `INSERT INTO motivation_candidates(id, tenant_id, agent_id, user_id, visibility_scope, motivation, initiated_by,
+             question, question_key, evidence_refs, evidence_version, stop_condition, state, priority,
+             next_review_at, review_deadline, reason_code)
+           VALUES ($1,$2,$3,$4,'private','user_request','user','D 旧空值候选','d-legacy-null',
+             '[]'::jsonb,'v1','D 停止条件','candidate',50,NULL,NULL,'legacy')`,
+          [nullCandId, nullTenantId, nullAgentId, nullUserId],
+        );
+      });
+      const failMig = runMig();
+      const failText = `${failMig.stdout || ''}\n${failMig.stderr || ''}`;
+      assert(
+        failMig.status !== 0 &&
+          failText.includes('0032') &&
+          failText.includes('空值') &&
+          failText.includes('未写入迁移台账'),
+        `D：旧 0031 空值库执行 0032 必须清晰失败并说明处理方法：${failText}`,
+      );
+      const afterFail = await readState();
+      assert(
+        afterFail.ledger.length === 0 &&
+          afterFail.cols.length === 2 &&
+          afterFail.cols.every((c) => c.is_nullable === 'YES') &&
+          afterFail.nullRows === 1,
+        `D：0032 失败后必须回滚、不写台账、不修改空值行：${JSON.stringify(afterFail)}`,
+      );
+      await withTmp(async (c) => {
+        await c.query(
+          `UPDATE motivation_candidates
+           SET next_review_at=now(), review_deadline=now() + interval '7 days'
+           WHERE id=$1 AND next_review_at IS NULL AND review_deadline IS NULL`,
+          [nullCandId],
+        );
+      });
+      const fixedMig = runMig();
+      assert(fixedMig.status === 0, `D：补值后重跑 0032 应成功：${fixedMig.stderr || fixedMig.stdout}`);
+      const afterFix = await readState();
+      assert(
+        afterFix.ledger.length === 1 &&
+          afterFix.cols.length === 2 &&
+          afterFix.cols.every((c) => c.is_nullable === 'NO') &&
+          afterFix.nullRows === 0,
+        `D：补值后重跑应成功收紧约束并记录 0032：${JSON.stringify(afterFix)}`,
+      );
+      const rerunMig = runMig();
+      assert(
+        rerunMig.status === 0 && /新应用 0 个迁移/.test(rerunMig.stdout),
+        `D：0032 重跑迁移应幂等为 0：${rerunMig.stdout || rerunMig.stderr}`,
+      );
+      // 旧 0031 无空值库升级：移除 0032 台账并恢复可空，已有行都有非空值，迁移应直接成功。
+      await withTmp(async (c) => {
+        await c.query(`DELETE FROM schema_migrations WHERE version LIKE '0032%'`);
+        await c.query(
+          `ALTER TABLE motivation_candidates
+             ALTER COLUMN next_review_at DROP NOT NULL,
+             ALTER COLUMN review_deadline DROP NOT NULL`,
+        );
+      });
+      const upgradeMig = runMig();
+      const afterUpgrade = await readState();
+      assert(
+        upgradeMig.status === 0 &&
+          afterUpgrade.ledger.length === 1 &&
+          afterUpgrade.cols.length === 2 &&
+          afterUpgrade.cols.every((c) => c.is_nullable === 'NO'),
+        `D：旧 0031 无空值库应可直接升级 0032：${upgradeMig.stdout || upgradeMig.stderr} ${JSON.stringify(afterUpgrade)}`,
+      );
+    } finally {
+      await admin
+        .query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND pid <> pg_backend_pid()`, [tmpDb])
+        .catch(() => undefined);
+      await admin.query(`DROP DATABASE IF EXISTS ${tmpDb}`).catch(() => undefined);
+      await admin.end();
     }
   }
 
