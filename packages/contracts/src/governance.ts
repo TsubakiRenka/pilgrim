@@ -103,6 +103,7 @@ export const exportTypes = [
   'observations',
   'knowledge',
   'external_sources',
+  'research',
 ] as const;
 export type ExportType = (typeof exportTypes)[number];
 

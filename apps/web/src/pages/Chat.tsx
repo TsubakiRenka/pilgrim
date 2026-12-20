@@ -18,11 +18,26 @@ interface MessageAttachment {
   url?: string;
   durationMs?: number;
 }
+interface CitationItem {
+  citationIndex: number;
+  knowledgeId: string;
+  evidenceId: string;
+  sourceId: string;
+  sourceTitle: string | null;
+  sourceType: string;
+  locator: string | null;
+  role: 'support' | 'refute';
+  knowledgeStatus: 'supported' | 'validated' | 'conflicted';
+  statement: string;
+  sourceUrl: string | null;
+}
 interface Message {
   id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
   meta?: Record<string, unknown>;
+  citations?: CitationItem[];
+  citationInvalidated?: boolean;
   createdAt?: string;
 }
 interface UploadedMedia {
@@ -346,6 +361,11 @@ export default function Chat() {
                 attachments={Array.isArray(m.meta?.attachments) ? (m.meta!.attachments as MessageAttachment[]) : []}
                 hasObservation={Array.isArray(m.meta?.observationRefs) && (m.meta!.observationRefs as unknown[]).length > 0}
                 proactive={m.meta?.proactive === true}
+                citations={m.role === 'assistant' ? (m.citations ?? []) : []}
+                citationInvalidated={
+                  m.role === 'assistant' &&
+                  (m.citationInvalidated === true || Boolean(m.meta?.citationInvalidatedAt))
+                }
               />
             ))}
             {pendingUser && <MessageBubble role="user" content={pendingUser} />}
@@ -466,6 +486,8 @@ function MessageBubble({
   proactive,
   attachments,
   hasObservation,
+  citations,
+  citationInvalidated,
 }: {
   id?: string;
   role: string;
@@ -474,6 +496,8 @@ function MessageBubble({
   proactive?: boolean;
   attachments?: MessageAttachment[];
   hasObservation?: boolean;
+  citations?: CitationItem[];
+  citationInvalidated?: boolean;
 }) {
   const isUser = role === 'user';
   const [ttsBusy, setTtsBusy] = useState(false);
@@ -595,6 +619,40 @@ function MessageBubble({
         )}
         {content}
         {streaming && <span className="ml-0.5 inline-block animate-pulse">▍</span>}
+        {!isUser && role === 'assistant' && citationInvalidated && !streaming && (
+          <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800">
+            参考来源已失效，原引用不再展示，请重新核验相关内容。
+          </div>
+        )}
+        {!isUser && role === 'assistant' && !citationInvalidated && citations && citations.length > 0 && !streaming && (
+          <details className="mt-2 rounded-lg border border-slate-200 bg-white/70 px-2.5 py-1.5 text-xs text-slate-700">
+            <summary className="cursor-pointer font-medium text-slate-700">参考来源（{citations.length}）</summary>
+            <ol className="mt-1.5 space-y-1.5">
+              {citations.map((c) => {
+                const safeUrl =
+                  c.sourceUrl && /^https?:\/\//i.test(c.sourceUrl) ? c.sourceUrl : null;
+                return (
+                  <li key={`${c.citationIndex}-${c.evidenceId}`} className="leading-snug">
+                    <span className="mr-1 text-slate-500">[{c.citationIndex}]</span>
+                    <Badge tone={c.role === 'support' ? 'green' : 'red'}>
+                      {c.role === 'support' ? '支持' : '反驳'}
+                    </Badge>{' '}
+                    <Badge tone={c.knowledgeStatus === 'conflicted' ? 'amber' : 'blue'}>{c.knowledgeStatus}</Badge>{' '}
+                    {safeUrl ? (
+                      <a href={safeUrl} target="_blank" rel="noreferrer noopener" className="text-indigo-600 underline">
+                        {c.sourceTitle || c.sourceType || '来源'}
+                      </a>
+                    ) : (
+                      <span className="font-medium">{c.sourceTitle || c.sourceType || '来源'}</span>
+                    )}
+                    {c.locator && <span className="ml-1 text-slate-500">（{c.locator}）</span>}
+                    <div className="mt-0.5 text-slate-600">{c.statement}</div>
+                  </li>
+                );
+              })}
+            </ol>
+          </details>
+        )}
         {!isUser && role === 'assistant' && id && !streaming && content.trim() && (
           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
             <button

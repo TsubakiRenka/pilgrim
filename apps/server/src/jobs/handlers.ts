@@ -53,6 +53,8 @@ import {
   behaviorActionEventMatches,
   runBehaviorDecideJob,
 } from '../domain/behavior-service.js';
+import { RESEARCH_RUN_JOB, runResearchJob } from '../knowledge/research-service.js';
+import { isValidResearchJobPayload } from '../domain/research-rules.js';
 
 interface ExtractPayload {
   conversationId?: string;
@@ -854,6 +856,19 @@ registerJobHandler(BEHAVIOR_DECIDE_JOB, async (job) => {
     throw new NonRetryableError('behavior.decide 缺少有效 candidateId');
   }
   await runBehaviorDecideJob(job.tenant_id, payload, clockNow());
+});
+
+// M12：研究问题 Job（固定四步；payload 仅允许 {questionId}；不注册自动研究调度）。
+registerJobHandler(RESEARCH_RUN_JOB, async (job) => {
+  const payload = job.payload ?? {};
+  if (!isValidResearchJobPayload(payload)) {
+    throw new NonRetryableError('research.run payload 仅允许 {questionId}');
+  }
+  await runResearchJob(job.tenant_id, payload, {
+    now: clockNow(),
+    correlationId: undefined,
+    jobId: job.id,
+  });
 });
 
 // M11：behavior-engine 事件消费者（只处理 action 终态/unknown 事件，不消费 behavior.* 自身事件）。

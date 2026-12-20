@@ -16,6 +16,7 @@ import opsRoutes from './routes-ops.js';
 import mediaRoutes from './routes-media.js';
 import pluginRoutes from './routes-plugins.js';
 import knowledgeRoutes from './routes-knowledge.js';
+import researchRoutes from './routes-research.js';
 import operationRoutes from './routes-operations.js';
 import channelRoutes from './routes-channels.js';
 import feedbackRoutes from './routes-feedback.js';
@@ -128,6 +129,7 @@ export async function buildApp() {
       await api.register(mediaRoutes);
       await api.register(pluginRoutes);
 await api.register(knowledgeRoutes);
+      await api.register(researchRoutes);
   await api.register(operationRoutes);
   await api.register(channelRoutes);
   await api.register(feedbackRoutes);

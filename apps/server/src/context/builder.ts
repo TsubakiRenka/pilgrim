@@ -25,6 +25,7 @@ export interface BuiltContext {
   totalTokenEstimate: number;
   selectedMemoryRefs: string[];
   selectedGoalRefs: string[];
+  selectedKnowledgeRefs: string[];
   sections: { name: string; tokenEstimate: number; budget: number }[];
   identitySnapshotRef: string;
   identityVersion: number;
@@ -131,7 +132,10 @@ export async function buildConversationContextLegacy(params: {
     trigger ? { createdAt: trigger.createdAt, id: trigger.id } : null,
   );
   const currentInputMsg = trigger;
-  const history = recentAll;
+  // M12：引用已失效的助手回复不得继续作为历史注入模型。
+  const history = recentAll.filter(
+    (m) => !(m.role === 'assistant' && (m.meta as Record<string, unknown> | undefined)?.citationInvalidatedAt),
+  );
   const triggerMeta = (trigger?.meta ?? {}) as Record<string, unknown>;
   const triggerMediaIds = Array.from(
     new Set([
@@ -516,7 +520,7 @@ export async function buildConversationContextLegacy(params: {
       totalTokenEstimate: total,
       selectedMemoryRefs,
       selectedGoalRefs,
-      ...(selectedKnowledgeRefs.length ? { selectedKnowledgeRefs } : {}),
+      selectedKnowledgeRefs,
       provenanceRefs,
       identitySnapshotRef,
       identityVersion,
@@ -526,6 +530,7 @@ export async function buildConversationContextLegacy(params: {
     totalTokenEstimate: total,
     selectedMemoryRefs,
     selectedGoalRefs,
+    selectedKnowledgeRefs,
     identitySnapshotRef,
     identityVersion,
     policyVersion,
@@ -551,6 +556,7 @@ export async function buildConversationContextLegacy(params: {
     totalTokenEstimate: total,
     selectedMemoryRefs,
     selectedGoalRefs,
+    selectedKnowledgeRefs,
     sections,
     identitySnapshotRef,
     identityVersion,

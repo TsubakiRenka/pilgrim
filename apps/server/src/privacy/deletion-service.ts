@@ -14,6 +14,7 @@ import {
   tombstoneAllMemoriesForUserInTx,
 } from '../domain/memory-service.js';
 import { recomputeAfterSourceDeletion } from '../knowledge/validation.js';
+import { invalidateKnowledgeDependentsInTx } from '../knowledge/research-service.js';
 
 const CATEGORIES = ['memory', 'conversation', 'observation', 'goal', 'knowledge', 'external_source'] as const;
 const ALLOWED_CATEGORIES = [...CATEGORIES, 'agent'] as const;
@@ -258,6 +259,11 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         behaviorDecisions: number;
         behaviorReservations: number;
         behaviorExecutions: number;
+        researchQuestions: number;
+        researchQuestionEvidence: number;
+        researchSteps: number;
+        messageCitations: number;
+        researchQuestionsStaled: number;
       } = {
         memories: 0,
         observations: 0,
@@ -282,6 +288,11 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         behaviorDecisions: 0,
         behaviorReservations: 0,
         behaviorExecutions: 0,
+        researchQuestions: 0,
+        researchQuestionEvidence: 0,
+        researchSteps: 0,
+        messageCitations: 0,
+        researchQuestionsStaled: 0,
       };
       const exportFiles: string[] = [];
       const nowIso = new Date().toISOString();
@@ -362,6 +373,25 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
              WHERE tenant_id=$1 AND agent_id=$2 AND deleted_at IS NULL`,
             [tenantId, aid],
           );
+          // M12：清除该伙伴的研究问题/证据/步骤/消息引用（按 agent 隔离）。
+          const resCnt = await client.query<{ q: number; e: number; s: number; c: number }>(
+            `SELECT
+               (SELECT count(*)::int FROM research_questions WHERE tenant_id=$1 AND agent_id=$2) AS q,
+               (SELECT count(*)::int FROM research_question_evidence qe
+                  JOIN research_questions q ON q.id=qe.question_id AND q.tenant_id=qe.tenant_id
+                 WHERE q.tenant_id=$1 AND q.agent_id=$2) AS e,
+               (SELECT count(*)::int FROM research_steps st
+                  JOIN research_questions q ON q.id=st.question_id AND q.tenant_id=st.tenant_id
+                 WHERE q.tenant_id=$1 AND q.agent_id=$2) AS s,
+               (SELECT count(*)::int FROM message_citations WHERE tenant_id=$1 AND agent_id=$2) AS c`,
+            [tenantId, aid],
+          );
+          counts.researchQuestions += Number(resCnt.rows[0]?.q ?? 0);
+          counts.researchQuestionEvidence += Number(resCnt.rows[0]?.e ?? 0);
+          counts.researchSteps += Number(resCnt.rows[0]?.s ?? 0);
+          counts.messageCitations += Number(resCnt.rows[0]?.c ?? 0);
+          await client.query(`DELETE FROM message_citations WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
+          await client.query(`DELETE FROM research_questions WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
           // 知识引擎：清除该伙伴的知识项与外部来源（含证据/关系/向量），避免残留 active 可检索内容。
           await client.query(
             `DELETE FROM knowledge_embeddings WHERE tenant_id=$1 AND knowledge_item_id IN
@@ -553,6 +583,13 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
           convIds = owned.rows.map((r) => r.id);
         }
         if (convIds.length > 0) {
+          // M12：会话消息的引用随会话删除一并清除。
+          const mcDel = await client.query(
+            `DELETE FROM message_citations WHERE tenant_id=$1 AND message_id IN
+               (SELECT id FROM messages WHERE tenant_id=$1 AND conversation_id = ANY($2::uuid[]))`,
+            [tenantId, convIds],
+          );
+          counts.messageCitations += mcDel.rowCount ?? 0;
           const msgs = await client.query(
             `UPDATE messages SET content='', meta='{}'::jsonb, deleted_at=now()
              WHERE tenant_id=$1 AND conversation_id = ANY($2::uuid[]) AND deleted_at IS NULL`,
@@ -737,6 +774,19 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
                ORDER BY id FOR UPDATE`,
               [tenantId, userId, ids],
             );
+        const affectedKnowledgeIds = targetRes.rows.map((r) => r.id);
+        if (affectedKnowledgeIds.length > 0) {
+          // M12：先按受影响知识收集并失效研究问题/消息引用，再删除知识证据。
+          const inv = await invalidateKnowledgeDependentsInTx(
+            client,
+            tenantId,
+            { knowledgeIds: affectedKnowledgeIds },
+            new Date(),
+            'evidence_invalidated',
+          );
+          counts.researchQuestionsStaled += inv.staledQuestionIds.length;
+          counts.messageCitations += inv.citationsDeleted;
+        }
         for (const kn of targetRes.rows) {
           await client.query(`DELETE FROM knowledge_embeddings WHERE tenant_id=$1 AND knowledge_item_id=$2`, [tenantId, kn.id]);
           await client.query(
@@ -877,6 +927,16 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
           );
           const affectedIds = affectedRes.rows.map((r) => r.knowledge_item_id);
           for (const kid of affectedIds) externalSourceAffectedKnowledgeIds.add(kid);
+          // M12：删除证据前先失效受影响研究问题与消息引用（并清空旧引用行）。
+          const invSrc = await invalidateKnowledgeDependentsInTx(
+            client,
+            tenantId,
+            { knowledgeIds: affectedIds, sourceIds },
+            new Date(),
+            'source_deleted',
+          );
+          counts.researchQuestionsStaled += invSrc.staledQuestionIds.length;
+          counts.messageCitations += invSrc.citationsDeleted;
           const removedEv = await client.query(
             `DELETE FROM knowledge_evidence WHERE tenant_id=$1 AND external_source_id = ANY($2::uuid[])`,
             [tenantId, sourceIds],
@@ -1122,6 +1182,25 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
           counts.internalStates += internalStateDelete.rowCount ?? 0;
         }
       } else if (accountLevelDeletion) {
+        // M12：账户级删除清空本人全部研究问题/证据/步骤/消息引用。
+        const resUser = await client.query<{ q: number; e: number; s: number; c: number }>(
+          `SELECT
+             (SELECT count(*)::int FROM research_questions WHERE tenant_id=$1 AND user_id=$2) AS q,
+             (SELECT count(*)::int FROM research_question_evidence qe
+                JOIN research_questions q ON q.id=qe.question_id AND q.tenant_id=qe.tenant_id
+               WHERE q.tenant_id=$1 AND q.user_id=$2) AS e,
+             (SELECT count(*)::int FROM research_steps st
+                JOIN research_questions q ON q.id=st.question_id AND q.tenant_id=st.tenant_id
+               WHERE q.tenant_id=$1 AND q.user_id=$2) AS s,
+             (SELECT count(*)::int FROM message_citations WHERE tenant_id=$1 AND user_id=$2) AS c`,
+          [tenantId, userId],
+        );
+        counts.researchQuestions += Number(resUser.rows[0]?.q ?? 0);
+        counts.researchQuestionEvidence += Number(resUser.rows[0]?.e ?? 0);
+        counts.researchSteps += Number(resUser.rows[0]?.s ?? 0);
+        counts.messageCitations += Number(resUser.rows[0]?.c ?? 0);
+        await client.query(`DELETE FROM message_citations WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+        await client.query(`DELETE FROM research_questions WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
         const internalStateDelete = await client.query(
           `DELETE FROM internal_states WHERE tenant_id=$1 AND user_id=$2`,
           [tenantId, userId],
@@ -1262,6 +1341,27 @@ export async function verifyNoRemaining(
           [tenantId, targetAgentIds],
         );
       }
+      // M12：四张研究/引用表在目标伙伴范围零残留。
+      await count(
+        `SELECT count(*)::int AS n FROM research_questions WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM message_citations WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM research_question_evidence qe
+         JOIN research_questions q ON q.id=qe.question_id AND q.tenant_id=qe.tenant_id
+         WHERE q.tenant_id=$1 AND q.agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM research_steps st
+         JOIN research_questions q ON q.id=st.question_id AND q.tenant_id=st.tenant_id
+         WHERE q.tenant_id=$1 AND q.agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
     }
   } else if (bulk && CATEGORIES.every((category) => types.includes(category))) {
     await count(
@@ -1284,6 +1384,21 @@ export async function verifyNoRemaining(
         [tenantId, userId],
       );
     }
+    // M12：账户级删除后四张研究/引用表按本人范围零残留。
+    await count(`SELECT count(*)::int AS n FROM research_questions WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+    await count(`SELECT count(*)::int AS n FROM message_citations WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+    await count(
+      `SELECT count(*)::int AS n FROM research_question_evidence qe
+       JOIN research_questions q ON q.id=qe.question_id AND q.tenant_id=qe.tenant_id
+       WHERE q.tenant_id=$1 AND q.user_id=$2`,
+      [tenantId, userId],
+    );
+    await count(
+      `SELECT count(*)::int AS n FROM research_steps st
+       JOIN research_questions q ON q.id=st.question_id AND q.tenant_id=st.tenant_id
+       WHERE q.tenant_id=$1 AND q.user_id=$2`,
+      [tenantId, userId],
+    );
   }
   if (types.includes('goal') && !types.includes('agent') && !(bulk && CATEGORIES.every((category) => types.includes(category)))) {
     if (bulk) {
@@ -1576,6 +1691,21 @@ export async function verifyNoRemaining(
          AND k.deleted_at IS NOT NULL`,
       scopeParams,
     ).catch(() => undefined);
+    // M12：已删知识不得再被消息引用或问题证据引用。
+    await count(
+      `SELECT count(*)::int AS n FROM message_citations mc
+       JOIN knowledge_items k ON k.id=mc.knowledge_item_id
+       WHERE mc.tenant_id=$1 AND (k.user_id=$2 OR k.owner_user_id=$2)${bulk ? '' : ' AND k.id = ANY($3::uuid[])'}
+         AND k.deleted_at IS NOT NULL`,
+      scopeParams,
+    );
+    await count(
+      `SELECT count(*)::int AS n FROM research_question_evidence qe
+       JOIN knowledge_items k ON k.id=qe.knowledge_item_id
+       WHERE qe.tenant_id=$1 AND (k.user_id=$2 OR k.owner_user_id=$2)${bulk ? '' : ' AND k.id = ANY($3::uuid[])'}
+         AND k.deleted_at IS NOT NULL`,
+      scopeParams,
+    );
   }
   if (types.includes('external_source')) {
     const scopeParams = bulk ? [tenantId, userId] : [tenantId, userId, ids];
@@ -1591,6 +1721,21 @@ export async function verifyNoRemaining(
       `SELECT count(*)::int AS n FROM knowledge_evidence e
        JOIN external_sources s ON s.id=e.external_source_id
        WHERE s.tenant_id=$1 AND s.owner_user_id=$2${bulk ? '' : ' AND s.id = ANY($3::uuid[])'}`,
+      scopeParams,
+    );
+    // M12：已删来源不得残留在消息引用或问题证据中。
+    await count(
+      `SELECT count(*)::int AS n FROM message_citations mc
+       JOIN external_sources s ON s.id=mc.external_source_id
+       WHERE s.tenant_id=$1 AND s.owner_user_id=$2${bulk ? '' : ' AND s.id = ANY($3::uuid[])'}
+         AND (s.deleted_at IS NOT NULL OR s.source_status = 'deleted')`,
+      scopeParams,
+    );
+    await count(
+      `SELECT count(*)::int AS n FROM research_question_evidence qe
+       JOIN external_sources s ON s.id=qe.external_source_id
+       WHERE s.tenant_id=$1 AND s.owner_user_id=$2${bulk ? '' : ' AND s.id = ANY($3::uuid[])'}
+         AND (s.deleted_at IS NOT NULL OR s.source_status = 'deleted')`,
       scopeParams,
     );
     if (externalSourceAffectedKnowledgeIds.size > 0) {

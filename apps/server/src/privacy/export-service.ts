@@ -19,6 +19,7 @@ export const EXPORT_TYPES = [
   'observations',
   'knowledge',
   'external_sources',
+  'research',
 ] as const;
 export type ExportType = (typeof EXPORT_TYPES)[number];
 
@@ -70,6 +71,11 @@ export function selectExportSections(
     out.knowledgeEvidence = sections.knowledgeEvidence ?? [];
   }
   if (want.has('external_sources')) out.externalSources = sections.externalSources ?? [];
+  if (want.has('research')) {
+    out.researchQuestions = sections.researchQuestions ?? [];
+    out.researchSteps = sections.researchSteps ?? [];
+    out.researchCitations = sections.researchCitations ?? [];
+  }
   return out;
 }
 
@@ -407,6 +413,52 @@ async function collectData(tenantId: string, userId: string, types: ExportType[]
         [tenantId, userId],
       ).then((r) => {
         sections.externalSources = r.rows;
+      }),
+    );
+  }
+  if (want.has('research')) {
+    tasks.push(
+      Promise.all([
+        query(
+          `SELECT id, agent_id, conversation_id, question, stop_condition, state, reason_code,
+                  conclusion, missing_evidence, remaining_questions, max_rounds, rounds_used,
+                  max_model_calls, model_calls_used, deadline_at, answered_at, version, created_at, updated_at
+             FROM research_questions
+            WHERE tenant_id=$1 AND user_id=$2
+            ORDER BY created_at`,
+          [tenantId, userId],
+        ),
+        query(
+          `SELECT st.question_id, count(*)::int AS step_count, max(st.created_at) AS last_step_at
+             FROM research_steps st
+             JOIN research_questions q ON q.id=st.question_id AND q.tenant_id=st.tenant_id
+            WHERE st.tenant_id=$1 AND q.user_id=$2
+            GROUP BY st.question_id
+            ORDER BY st.question_id`,
+          [tenantId, userId],
+        ),
+        query(
+          `SELECT 'question_citation' AS record_type, qe.question_id, qe.citation_index,
+                  qe.role, qe.knowledge_status, qe.knowledge_item_id, qe.knowledge_evidence_id,
+                  qe.external_source_id, qe.created_at
+             FROM research_question_evidence qe
+             JOIN research_questions q ON q.id=qe.question_id AND q.tenant_id=qe.tenant_id
+            WHERE qe.tenant_id=$1 AND q.user_id=$2 AND q.state NOT IN ('stale','expired','cancelled')
+           UNION ALL
+           SELECT 'message_citation' AS record_type, mc.question_id, mc.citation_index,
+                  mc.evidence_role AS role, mc.knowledge_status, mc.knowledge_item_id,
+                  mc.knowledge_evidence_id, mc.external_source_id, mc.created_at
+             FROM message_citations mc
+             JOIN messages m ON m.id=mc.message_id AND m.tenant_id=mc.tenant_id
+             JOIN conversations c ON c.id=m.conversation_id AND c.tenant_id=m.tenant_id
+            WHERE mc.tenant_id=$1 AND mc.user_id=$2 AND mc.invalidated_at IS NULL
+              AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND c.user_id=$2`,
+          [tenantId, userId],
+        ),
+      ]).then(([questions, steps, citations]) => {
+        sections.researchQuestions = questions.rows;
+        sections.researchSteps = steps.rows;
+        sections.researchCitations = citations.rows;
       }),
     );
   }

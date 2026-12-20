@@ -241,6 +241,7 @@ export async function persistCognitiveContextPackage(params: {
     totalTokenEstimate: snapshot.totalTokenEstimate,
     selectedMemoryRefs: snapshot.selectedRefs.memory,
     selectedGoalRefs: snapshot.selectedRefs.goals,
+    selectedKnowledgeRefs: snapshot.selectedRefs.knowledge,
     identitySnapshotRef: snapshot.identitySnapshotRef,
     identityVersion: snapshot.identityVersion,
     policyVersion: snapshot.policyVersion,
@@ -274,6 +275,7 @@ export interface BuiltUnifiedConversationContext {
   totalTokenEstimate: number;
   selectedMemoryRefs: string[];
   selectedGoalRefs: string[];
+  selectedKnowledgeRefs: string[];
   sections: ContextSectionMeta[];
   identitySnapshotRef: string;
   identityVersion: number;
@@ -311,7 +313,7 @@ export async function buildUnifiedConversationContext(params: {
   if (!trigger) {
     throw AppError.notFound('触发消息不存在或不属于当前会话/可见域');
   }
-  const history = await getRecentMessages(
+  const rawHistory = await getRecentMessages(
     params.tenantId,
     params.agentId,
     params.userId,
@@ -319,6 +321,10 @@ export async function buildUnifiedConversationContext(params: {
     60,
     params.visibility ?? null,
     { createdAt: trigger.createdAt, id: trigger.id },
+  );
+  // M12：引用已失效的助手回复不得继续作为事实/历史注入模型。
+  const history = rawHistory.filter(
+    (m) => !(m.role === 'assistant' && (m.meta as Record<string, unknown> | undefined)?.citationInvalidatedAt),
   );
   const anchor = await loadCognitiveAnchors(params.tenantId, params.agentId, params.userId);
   const triggerMeta = (trigger.meta ?? {}) as Record<string, unknown>;
@@ -845,6 +851,7 @@ export async function buildUnifiedConversationContext(params: {
     totalTokenEstimate: total,
     selectedMemoryRefs: selectedRefs.memory,
     selectedGoalRefs: selectedRefs.goals,
+    selectedKnowledgeRefs: selectedRefs.knowledge,
     sections,
     identitySnapshotRef: anchor.identity.id,
     identityVersion: anchor.identity.version,

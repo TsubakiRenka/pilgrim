@@ -20,6 +20,7 @@ import {
   type EvidenceLite,
 } from './validation.js';
 import { buildExtractionPrompt, parseExtractionOutput, type ExtractedCandidate } from './extract.js';
+import { invalidateKnowledgeDependentsInTx } from './research-service.js';
 
 const EMBEDDING_VERSION = '1';
 const EMBEDDING_DIMENSION = 1536;
@@ -632,6 +633,26 @@ export async function validateKnowledgeForJob(
           payload: { itemId: id, version: nextVersion, evidenceVersion: evidenceFingerprint },
         });
       }
+      // M12：仅当知识状态或有效证据摘要真实变化（或检测到冲突关系）时，使研究问题/消息引用失效。
+      if (target !== current || previousEvidenceDigest !== evidenceFingerprint) {
+        const affectedIds = [id];
+        // 冲突关系另一方同样属于受影响引用范围（可见域内已确认的 contradicts 对）。
+        const relPeer = await client.query<{ peer: string }>(
+          `SELECT CASE WHEN from_knowledge_id=$2 THEN to_knowledge_id ELSE from_knowledge_id END AS peer
+             FROM knowledge_relations
+            WHERE tenant_id=$1 AND relation_type='contradicts'
+              AND (from_knowledge_id=$2 OR to_knowledge_id=$2)`,
+          [tenantId, id],
+        );
+        for (const r of relPeer.rows) affectedIds.push(r.peer);
+        await invalidateKnowledgeDependentsInTx(
+          client,
+          tenantId,
+          { knowledgeIds: [...new Set(affectedIds)] },
+          new Date(),
+          'evidence_invalidated',
+        );
+      }
       if (!['retracted', 'archived', 'superseded'].includes(target)) toEmbed.push(id);
     }
     if (toEmbed.length > 0) {
@@ -994,6 +1015,8 @@ export async function performKnowledgeAction(
 
     let target: KnowledgeStatus = current;
     let eventType = '';
+    let evidenceDigestNext: string | null = null;
+    let evidenceChangedByAction = false;
     if (input.action === 'archive') {
       target = 'archived';
       eventType = 'knowledge.archived';
@@ -1001,16 +1024,31 @@ export async function performKnowledgeAction(
       target = 'retracted';
       eventType = 'knowledge.retracted';
     } else if (input.action === 'revalidate' || input.action === 'mark_conflict_resolved') {
-      const evRes = await client.query<{ evidence_role: string; independence_group: string | null; excerpt_hash: string | null }>(
-        `SELECT e.evidence_role, e.independence_group, e.excerpt_hash
+      const evRes = await client.query<{ id: string; external_source_id: string; evidence_role: string; independence_group: string | null; excerpt_hash: string | null }>(
+        `SELECT e.id, e.external_source_id, e.evidence_role, e.independence_group, e.excerpt_hash
          FROM knowledge_evidence e JOIN external_sources s ON s.id = e.external_source_id AND s.tenant_id=e.tenant_id
          WHERE e.tenant_id=$1 AND e.knowledge_item_id=$2
            AND s.deleted_at IS NULL AND s.source_status = 'available'
            AND (s.visibility_scope IN ('public','tenant')
                 OR (s.visibility_scope='agent' AND s.agent_id=$3)
-                OR (s.visibility_scope='user' AND s.owner_user_id=$4::uuid))`,
+                OR (s.visibility_scope='user' AND s.owner_user_id=$4::uuid))
+         ORDER BY e.id`,
         [tenantId, itemId, itemAgentId, userId],
       );
+      evidenceDigestNext = sha256Hex(
+        JSON.stringify(
+          evRes.rows.map((r) => [
+            r.id,
+            r.external_source_id,
+            r.evidence_role,
+            r.independence_group,
+            r.excerpt_hash,
+          ]),
+        ),
+      );
+      const previousDigest =
+        typeof item.evidence_digest === 'string' && item.evidence_digest.trim() ? item.evidence_digest.trim() : null;
+      evidenceChangedByAction = previousDigest !== evidenceDigestNext;
       const result = evaluateValidation(
         evRes.rows.map((r) => ({
           role: r.evidence_role as EvidenceLite['role'],
@@ -1038,10 +1076,12 @@ export async function performKnowledgeAction(
     const updated = await client.query(
       `UPDATE knowledge_items
        SET epistemic_status=$2, version=$3, last_validated_at=CASE WHEN $4 THEN now() ELSE last_validated_at END,
-           validation_rule_version=$5, updated_at=now()
+           validation_rule_version=$5,
+           evidence_digest=CASE WHEN $7::text IS NULL THEN evidence_digest ELSE $7 END,
+           updated_at=now()
        WHERE id=$1 AND tenant_id=$6
        RETURNING *`,
-      [itemId, target, nextVersion, input.action !== 'archive' && input.action !== 'retract', KNOWLEDGE_RULE_VERSION, tenantId],
+      [itemId, target, nextVersion, input.action !== 'archive' && input.action !== 'retract', KNOWLEDGE_RULE_VERSION, tenantId, evidenceDigestNext],
     );
     const corr = typeof correlationId === 'string' && /^[0-9a-f-]{36}$/i.test(correlationId) ? correlationId : null;
     await appendEvent(client, {
@@ -1077,6 +1117,15 @@ export async function performKnowledgeAction(
     if (input.action === 'retract' || input.action === 'archive') {
       // 防止撤回/归档知识继续被向量召回：删除 embedding（保留证据与关系供审计）。
       await client.query(`DELETE FROM knowledge_embeddings WHERE tenant_id=$1 AND knowledge_item_id=$2`, [tenantId, itemId]);
+    }
+    // M12：撤回/归档，或重算后状态/有效证据摘要变化时，使研究问题与消息引用失效；无变化重算不误伤。
+    if (
+      input.action === 'retract' ||
+      input.action === 'archive' ||
+      target !== current ||
+      evidenceChangedByAction
+    ) {
+      await invalidateKnowledgeDependentsInTx(client, tenantId, { knowledgeIds: [itemId] }, new Date(), 'evidence_invalidated');
     }
     if (input.action === 'revalidate' || input.action === 'mark_conflict_resolved') {
       await enqueueJob(client, {
