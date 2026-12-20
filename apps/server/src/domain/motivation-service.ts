@@ -1363,7 +1363,7 @@ async function handleActionFailed(
     [event.tenant_id, action.agent_id, userId, stopCondition],
   );
   const existing = existingRes.rows[0];
-  if (failureCount > MOTIVATION_STRATEGY_FAILURE_LIMIT) {
+  if (existing && failureCount > MOTIVATION_STRATEGY_FAILURE_LIMIT) {
     await writeAudit(client, {
       tenantId: event.tenant_id,
       actorType: 'system',

@@ -4370,15 +4370,15 @@ async function main() {
       const isoCandsAfter = await candidatesFor(`AND motivation='strategy_improvement' AND question LIKE '%m10.iso_tool%'`);
       assert(isoCandsAfter.length === 2, `M10：同一工具两个目标应各有一个候选，实际 ${isoCandsAfter.length}`);
 
-      // 5.2) P2-02：三条失败先全部入库，再按正序/逆序/重放消费，只产生一个候选且不自动重试原动作。
+      // 5.2) P2-02：三条及四条失败先全部入库，再按正序/逆序/重放消费，只产生一个候选且不自动重试原动作。
       const uBulk = randomUUID();
       await db.query(
         `INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,'!m10_int','member')`,
         [uBulk, t, `m10_bulk_${uBulk.slice(0, 8)}`],
       );
-      const runBulkFailures = async (toolName, order) => {
+      const runBulkFailures = async (toolName, order, failureCount = 3) => {
         const ids = [];
-        for (let i = 0; i < 3; i += 1) {
+        for (let i = 0; i < failureCount; i += 1) {
           const aid = randomUUID();
           ids.push(aid);
           await db.query(
@@ -4409,13 +4409,15 @@ async function main() {
           [t, uBulk, toolName],
         )).rows;
         assert(
-          actionRows.length === 3 && actionRows.every((r) => r.state === 'failed'),
+          actionRows.length === failureCount && actionRows.every((r) => r.state === 'failed'),
           `M10：策略候选不得自动重试或新增原动作：${JSON.stringify(actionRows)}`,
         );
       };
       await runBulkFailures('m10.bulkfwd', [0, 1, 2]);
       await runBulkFailures('m10.bulkrev', [2, 1, 0]);
       await runBulkFailures('m10.bulkreplay', [0, 0, 1, 2]);
+      await runBulkFailures('m10.bulk4fwd', [0, 1, 2, 3], 4);
+      await runBulkFailures('m10.bulk4rev', [3, 2, 1, 0], 4);
 
       // 5.3) P2-01：100 条阻塞 Goal 候选 + 1 条正常到期候选；复审阻塞项推进 next_review_at 且保留原因，不饿死后继。
       const tStarve = randomUUID();

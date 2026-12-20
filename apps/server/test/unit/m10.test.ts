@@ -341,6 +341,7 @@ describe('M10 动机引擎（纯规则 + 静态门禁）', () => {
     expect(service).toContain("s.source_status='available'");
     expect(service).toContain("ki.epistemic_status NOT IN ('retracted','archived','superseded')");
     expect(service).not.toContain('failureCount >= MOTIVATION_STRATEGY_FAILURE_LIMIT && !existing');
+    expect(service).toMatch(/if \(existing && failureCount > MOTIVATION_STRATEGY_FAILURE_LIMIT\)/);
     expect(service).toContain('preservedReason');
     expect(service).toMatch(/nextReviewAt:\s*next/);
     expect(service).toContain("candidate.reason_code === 'evidence_unresolved'");
