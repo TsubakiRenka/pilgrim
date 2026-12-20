@@ -5,10 +5,19 @@ import { parseMultipartSingle } from './multipart.js';
 import {
   deleteMedia,
   getOwnedMedia,
+  getOwnedMediaRef,
   listMedia,
   readOwnedMedia,
   storeMedia,
 } from '../media/media-service.js';
+import {
+  createMediaClaim,
+  deleteMediaClaim,
+  listMediaClaimsAndInferences,
+} from '../media/media-claims-service.js';
+import { getMediaImpact } from '../media/media-deletion-service.js';
+import { createMediaClaimSchema } from '@pilgrim/contracts';
+import { parse } from './validate.js';
 
 const RETENTION_CLASSES = ['ephemeral', 'session', 'standard', 'user_managed'] as const;
 
@@ -27,7 +36,13 @@ export default async function mediaRoutes(app: FastifyInstance): Promise<void> {
     if (!auth.agentId) throw new AppError('PARTNER_REQUIRED', '请先创建并选择一个伙伴');
     if (!Buffer.isBuffer(req.body)) throw AppError.validation('请以 multipart/form-data 上传单个文件');
     const file = parseMultipartSingle(req.body, req.headers['content-type']);
-    const q = (req.query ?? {}) as { retentionClass?: string; conversationId?: string };
+    const q = (req.query ?? {}) as {
+      retentionClass?: string;
+      conversationId?: string;
+      captureSource?: string;
+      capturePurpose?: string;
+      sourceChannel?: string;
+    };
     const retentionClass = q.retentionClass ?? 'session';
     if (!(RETENTION_CLASSES as readonly string[]).includes(retentionClass)) {
       throw AppError.validation('retentionClass 不合法');
@@ -40,7 +55,9 @@ export default async function mediaRoutes(app: FastifyInstance): Promise<void> {
       buffer: file.data,
       filename: file.filename,
       retentionClass: retentionClass as (typeof RETENTION_CLASSES)[number],
-      sourceChannel: 'web',
+      sourceChannel: q.sourceChannel ?? 'web',
+      captureSource: (q.captureSource ?? 'file') as 'file' | 'camera' | 'screen' | 'microphone',
+      capturePurpose: (q.capturePurpose ?? 'chat') as 'chat' | 'research' | 'record' | 'other',
       correlationId: req.correlationId ?? null,
     });
     reply.status(201);
@@ -59,11 +76,55 @@ export default async function mediaRoutes(app: FastifyInstance): Promise<void> {
     return reply.send(buffer);
   });
 
+  app.get('/media/:id/meta', async (req) => {
+    const auth = req.auth!;
+    if (!auth.agentId) throw new AppError('PARTNER_REQUIRED', '请先创建并选择一个伙伴');
+    const { id } = req.params as { id: string };
+    const media = await getOwnedMediaRef(auth.tenantId, auth.userId, id, auth.agentId);
+    const claims = await listMediaClaimsAndInferences(auth.tenantId, auth.agentId, auth.userId, id);
+    return { media, ...claims };
+  });
+
+  app.get('/media/:id/impact', async (req) => {
+    const auth = req.auth!;
+    if (!auth.agentId) throw new AppError('PARTNER_REQUIRED', '请先创建并选择一个伙伴');
+    const { id } = req.params as { id: string };
+    return { mediaId: id, ...(await getMediaImpact(auth.tenantId, auth.agentId, auth.userId, id)) };
+  });
+
+  app.get('/media/:id/claims', async (req) => {
+    const auth = req.auth!;
+    if (!auth.agentId) throw new AppError('PARTNER_REQUIRED', '请先创建并选择一个伙伴');
+    const { id } = req.params as { id: string };
+    return listMediaClaimsAndInferences(auth.tenantId, auth.agentId, auth.userId, id);
+  });
+
+  app.post('/media/:id/claims', async (req, reply) => {
+    const auth = req.auth!;
+    if (!auth.agentId) throw new AppError('PARTNER_REQUIRED', '请先创建并选择一个伙伴');
+    const { id } = req.params as { id: string };
+    const body = parse(createMediaClaimSchema, req.body);
+    const claim = await createMediaClaim(auth.tenantId, auth.agentId, auth.userId, id, {
+      text: body.text,
+      observationId: body.observationId ?? null,
+      correlationId: req.correlationId ?? null,
+    });
+    reply.status(201);
+    return { claim };
+  });
+
+  app.delete('/media/:id/claims/:claimId', async (req) => {
+    const auth = req.auth!;
+    if (!auth.agentId) throw new AppError('PARTNER_REQUIRED', '请先创建并选择一个伙伴');
+    const { id, claimId } = req.params as { id: string; claimId: string };
+    return deleteMediaClaim(auth.tenantId, auth.agentId, auth.userId, id, claimId);
+  });
+
   app.delete('/media/:id', async (req) => {
     const auth = req.auth!;
     if (!auth.agentId) throw new AppError('PARTNER_REQUIRED', '请先创建并选择一个伙伴');
     const { id } = req.params as { id: string };
     await getOwnedMedia(auth.tenantId, auth.userId, id, auth.agentId);
-    return deleteMedia(auth.tenantId, auth.userId, id, req.correlationId ?? null);
+    return deleteMedia(auth.tenantId, auth.userId, id, req.correlationId ?? null, auth.agentId);
   });
 }

@@ -307,6 +307,15 @@ registerJobHandler('media.cleanup', async (job) => {
   }
 });
 
+registerJobHandler('media.session_chunk', async (job) => {
+  const chunkId = typeof job.payload.chunkId === 'string' ? job.payload.chunkId : '';
+  if (!chunkId) throw new NonRetryableError('media.session_chunk 缺少 chunkId');
+  const { processMediaSessionChunk } = await import('../media/media-session-worker.js');
+  const result = await processMediaSessionChunk(chunkId);
+  if (result.outcome === 'discarded' && result.reason === 'already_processing') {
+    throw new Error('分片正在被其他 worker 处理');
+  }
+});
 registerJobHandler('ops.retention.dry_run', async (job) => {
   const { runRetention } = await import('../ops/retention-service.js');
   // 调度器只做 dry-run 统计（合法 SQL/规则回归检查）；真实删除仅 owner 通过 /ops/retention/run 显式触发。

@@ -26,6 +26,10 @@ export interface ChatAttachment {
   durationMs?: number;
   retentionClass: string;
   url: string;
+  captureSource?: string;
+  capturePurpose?: string;
+  consentScope?: string | null;
+  consentRef?: string | null;
 }
 
 export interface ProcessedChatMedia {
@@ -70,6 +74,41 @@ async function callTranscribeDirect(
   return { text: res.output.text, model: res.output.model ?? res.meta.model ?? null };
 }
 
+/** M15：供实时会话分片处理器复用同一能力网关/已启用插件实例路径。 */
+export async function analyzeMediaBuffer(
+  tenantId: string,
+  ctx: { agentId: string; userId: string; correlationId?: string | null },
+  modality: 'image' | 'audio',
+  mediaRef: MediaRef,
+  mimeType: string,
+  buffer: Buffer,
+): Promise<{ observationType: string; content: string; model: string | null }> {
+  const instance = await findEnabledInstanceByProvider(tenantId, (m) =>
+    modality === 'image'
+      ? m.kind === 'input_processor' && m.requires.capabilities.some((c) => c.key === 'vision.analyze')
+      : m.kind === 'input_processor' && m.requires.capabilities.some((c) => c.key === 'audio.transcribe'),
+  );
+  if (instance) {
+    const processed = await processWithInstance(tenantId, instance.instanceId, {
+      mediaRef,
+      modality,
+      hints: {},
+      actor: { userId: ctx.userId, agentId: ctx.agentId },
+    });
+    return {
+      observationType: processed.observationType,
+      content: processed.content,
+      model: processed.model ?? null,
+    };
+  }
+  if (modality === 'image') {
+    const direct = await callVisionDirect(tenantId, ctx, mimeType, buffer);
+    return { observationType: 'vision_description', content: direct.text, model: direct.model };
+  }
+  const direct = await callTranscribeDirect(tenantId, ctx, mimeType, buffer);
+  return { observationType: 'transcript', content: direct.text, model: direct.model };
+}
+
 async function persistObservation(input: {
   tenantId: string;
   agentId: string;
@@ -89,6 +128,32 @@ async function persistObservation(input: {
       ? `[图片理解|模型推断|基于 media:${input.mediaId}]`
       : `[语音转写|模型推断|基于 media:${input.mediaId}]`;
   await withTransaction(async (client) => {
+    // M15：提交前在事务内锁定媒体行并复检删除/同意，避免“删除先提交、迟到转写/视觉结果仍落库”。
+    const mediaGate = await client.query<{
+      deleted_at: Date | null;
+      consent_ref: string | null;
+      retention_class: string;
+    }>(
+      `SELECT deleted_at, consent_ref, retention_class FROM media_objects
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4 FOR SHARE`,
+      [input.mediaId, input.tenantId, input.agentId, input.userId],
+    );
+    const mediaRow = mediaGate.rows[0];
+    if (!mediaRow || mediaRow.deleted_at) {
+      throw new AppError('MEDIA_NOT_FOUND', '媒体已删除，迟到结果已丢弃');
+    }
+    const effectiveConsentRef = mediaRow.consent_ref ?? input.consentRef;
+    if (effectiveConsentRef) {
+      const consentOk = await client.query(
+        `SELECT id FROM consent_grants
+         WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > now()) FOR SHARE`,
+        [effectiveConsentRef, input.tenantId, input.userId],
+      );
+      if (!consentOk.rows[0]) {
+        throw new AppError('CONSENT_REQUIRED', '媒体同意已撤销，迟到结果已丢弃');
+      }
+    }
     await client.query(
       `INSERT INTO observations(
          id, tenant_id, agent_id, user_id, session_id, modality, observation_type, content,
@@ -108,7 +173,7 @@ async function persistObservation(input: {
         JSON.stringify({ text: input.text, mediaId: input.mediaId, model: input.model }),
         input.mediaId,
         input.retentionClass,
-        input.consentRef,
+        effectiveConsentRef,
         input.mediaId,
       ],
     );
@@ -157,6 +222,7 @@ export async function processChatMedia(
   conversationId: string,
   mediaIds: string[],
   correlationId?: string | null,
+  opts?: { beforePersist?: (mediaId: string) => Promise<void>; beforeRead?: (mediaId: string) => Promise<void> },
 ): Promise<ProcessedChatMedia> {
   const result: ProcessedChatMedia = {
     attachments: [],
@@ -182,6 +248,7 @@ export async function processChatMedia(
     let buffer: Buffer;
     let mimeType: string;
     try {
+      if (opts?.beforeRead) await opts.beforeRead(mediaId);
       const loaded = await readOwnedMedia(tenantId, userId, mediaId, agentId);
       row = loaded.row;
       buffer = loaded.buffer;
@@ -194,6 +261,10 @@ export async function processChatMedia(
         sha256: String(row.sha256),
         ...(row.duration_ms !== null && row.duration_ms !== undefined ? { durationMs: Number(row.duration_ms) } : {}),
         retentionClass: String(row.retention_class),
+        consentScope: String(row.kind) === 'image' ? 'media.image' : String(row.kind) === 'audio' ? 'media.audio' : null,
+        captureSource: row.capture_source ? String(row.capture_source) : 'file',
+        capturePurpose: row.capture_purpose ? String(row.capture_purpose) : 'chat',
+        consentRef: row.consent_ref ? String(row.consent_ref) : null,
         url: `/api/media/${mediaId}`,
       });
     } catch (err) {
@@ -266,6 +337,7 @@ export async function processChatMedia(
           out = { observationType: 'transcript', content: direct.text, model: direct.model };
         }
       }
+      if (opts?.beforePersist) await opts.beforePersist(mediaId);
       const obs = await persistObservation({
         tenantId,
         agentId,

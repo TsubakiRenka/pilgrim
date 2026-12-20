@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// 浏览器回归（Playwright + axe-core）：PWA 应用壳/离线、全导航路由、聊天发送、375px 移动端、无障碍扫描。
+// 浏览器回归（Playwright + axe-core）：PWA 应用壳/离线、全导航路由、聊天发送、375px 移动端、无障碍扫描、
+// M15 单次采集/权限拒绝/预览取消/上传失败降级/实时会话控件/媒体删除预览确认/按需 TTS 播放与停播（fake 多模态/TTS，非真实推理）。
 // 自包含启动：临时静态服务器（apps/web/dist + /api 反向代理）+ 真实 API（apps/server/dist/main.js）。
 // 需要真实隔离 PostgreSQL（已执行迁移）：
 //   DATABASE_URL=postgresql://... node scripts/e2e-browser.mjs
@@ -37,8 +38,9 @@ if (!process.env.DATABASE_URL) {
 
 const webDist = join(root, 'apps/web/dist');
 const serverEntry = join(root, 'apps/server/dist/main.js');
-if (!existsSync(join(webDist, 'index.html')) || !existsSync(serverEntry)) {
-  console.error('[e2e] 失败：缺少构建产物（apps/web/dist 或 apps/server/dist/main.js），请先执行 npm run build');
+const workerEntry = join(root, 'apps/server/dist/worker.js');
+if (!existsSync(join(webDist, 'index.html')) || !existsSync(serverEntry) || !existsSync(workerEntry)) {
+  console.error('[e2e] 失败：缺少构建产物（apps/web/dist 或 apps/server/dist/main.js/worker.js），请先执行 npm run build');
   process.exit(1);
 }
 
@@ -52,6 +54,7 @@ const dataDir = process.env.E2E_DATA_DIR || mkdtempSync(join(tmpdir(), 'companio
 const ownDataDir = !process.env.E2E_DATA_DIR;
 let apiLogs = '';
 let apiProc = null;
+let workerProc = null;
 let staticServer = null;
 let browser = null;
 
@@ -205,10 +208,11 @@ function cookieFromResponse(res) {
 }
 
 async function apiCall(apiBase, path, opts = {}) {
-  const headers = {};
+  const headers = { ...(opts.headers || {}) };
   if (opts.body !== undefined) headers['content-type'] = 'application/json';
   if (opts.cookie) headers.cookie = opts.cookie;
   if (opts.csrf) headers['x-csrf-token'] = opts.csrf;
+  if (opts.agentId) headers['x-agent-id'] = opts.agentId;
   const res = await fetch(`${apiBase}${path}`, {
     method: opts.method || 'GET',
     headers,
@@ -222,6 +226,62 @@ async function apiCall(apiBase, path, opts = {}) {
     data = text;
   }
   return { res, data, cookie: cookieFromResponse(res) };
+}
+
+async function apiUpload(apiBase, path, buf, filename, opts = {}) {
+  const form = new FormData();
+  form.append('file', new Blob([buf]), filename);
+  const headers = { ...(opts.headers || {}) };
+  if (opts.cookie) headers.cookie = opts.cookie;
+  if (opts.csrf) headers['x-csrf-token'] = opts.csrf;
+  if (opts.agentId) headers['x-agent-id'] = opts.agentId;
+  const res = await fetch(`${apiBase}${path}`, { method: 'POST', headers, body: form });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = text;
+  }
+  return { res, data };
+}
+
+function makeWavBuffer(ms = 500, sr = 8000) {
+  const samples = Math.max(1, Math.floor((sr * ms) / 1000));
+  const buf = Buffer.alloc(44 + samples * 2);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + samples * 2, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sr, 24);
+  buf.writeUInt32LE(sr * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(samples * 2, 40);
+  return buf;
+}
+
+function makeJpegBuffer() {
+  return Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x22), Buffer.from([0xff, 0xd9])]);
+}
+
+async function waitUntil(fn, timeoutMs = 15_000, intervalMs = 250) {
+  const deadline = Date.now() + timeoutMs;
+  let last;
+  while (Date.now() < deadline) {
+    try {
+      last = await fn();
+      if (last) return last;
+    } catch {
+      // retry
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  return last || false;
 }
 
 async function run() {
@@ -252,6 +312,28 @@ async function run() {
     apiLogs += d.toString();
     if (apiLogs.length > 40_000) apiLogs = apiLogs.slice(-40_000);
   });
+  // M15：分片转写/媒体处理/TTS 等后台任务由独立 worker 处理盘；与真实部署一致启动 worker。
+  workerProc = spawn(process.execPath, [workerEntry], {
+    cwd: root,
+    env: {
+      ...process.env,
+      NODE_ENV: 'test',
+      DATA_DIR: dataDir,
+      COOKIE_SECURE: 'false',
+      APP_MASTER_KEY: MASTER_KEY,
+      LOG_LEVEL: process.env.E2E_API_LOG_LEVEL || 'error',
+      SCHEDULER_TICK_SECONDS: '3600',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  workerProc.stdout.on('data', (d) => {
+    apiLogs += d.toString();
+    if (apiLogs.length > 40_000) apiLogs = apiLogs.slice(-40_000);
+  });
+  workerProc.stderr.on('data', (d) => {
+    apiLogs += d.toString();
+    if (apiLogs.length > 40_000) apiLogs = apiLogs.slice(-40_000);
+  });
   await waitHealth(apiBase);
   check('API /healthz 就绪', true);
 
@@ -278,17 +360,95 @@ async function run() {
     me = await apiCall(apiBase, '/api/auth/me', { cookie });
   }
   if (!me.res.ok || !me.data?.agent) throw new Error('API 账号缺少当前伙伴，无法继续 UI 验收');
+  const agentId = me.data.agent.id;
+  const conversationRes = await apiCall(apiBase, `/api/agents/${agentId}/conversation`, { cookie, agentId });
+  if (!conversationRes.res.ok || !conversationRes.data?.conversation?.id) {
+    throw new Error(`读取 E2E 会话失败：${conversationRes.res.status} ${JSON.stringify(conversationRes.data)}`);
+  }
+  const conversationId = conversationRes.data.conversation.id;
+
+  // M15 浏览器验收前置：授予媒体/模型同意，并配置 fake 多模态/TTS 连接与默认路由。
+  // 仅 Playwright fake 能力，不是真实 TTS/视觉/语音推理。
+  const e2eRunId = Date.now();
+  const consentRes = await apiCall(apiBase, '/api/consents', {
+    method: 'POST',
+    cookie,
+    csrf,
+    agentId,
+    body: {
+      scopes: ['media.audio', 'media.image', 'cloud.llm'],
+      purpose: 'M15 浏览器 E2E 验收同意',
+      dataCategories: [],
+      processingLocation: 'approved_cloud',
+      retentionClass: 'standard',
+    },
+  });
+  if (!consentRes.res.ok) throw new Error(`创建 M15 E2E 同意失败：${consentRes.res.status} ${JSON.stringify(consentRes.data)}`);
+  const fakeConnRes = await apiCall(apiBase, '/api/connections', {
+    method: 'POST',
+    cookie,
+    csrf,
+    agentId,
+    body: {
+      connectionKey: `e2e-m15-fake-${e2eRunId}`,
+      displayName: 'M15 E2E Fake 多模态/TTS',
+      kind: 'model_api',
+      adapter: 'fake',
+      authType: 'none',
+      declaredCapabilities: ['vision.analyze', 'audio.transcribe', 'audio.synthesize'],
+      config: { fakeAudioDelayMs: 250, fakeAudioDurationMs: 6000 },
+      dataPolicy: { processingLocation: 'local_only', allowPrivateNetwork: false },
+      enabled: true,
+    },
+  });
+  if (!fakeConnRes.res.ok || !fakeConnRes.data?.id) {
+    throw new Error(`创建 M15 E2E fake 连接失败：${fakeConnRes.res.status} ${JSON.stringify(fakeConnRes.data)}`);
+  }
+  const fakeConnId = fakeConnRes.data.id;
+  for (const [capabilityKey, primaryModel] of [
+    ['vision.analyze', 'fake-vision'],
+    ['audio.transcribe', 'fake-audio-transcribe'],
+    ['audio.synthesize', 'fake-audio-synthesize'],
+  ]) {
+    const routeRes = await apiCall(apiBase, '/api/capability-routes', {
+      method: 'POST',
+      cookie,
+      csrf,
+      agentId,
+      body: {
+        routeName: `M15 E2E ${capabilityKey} ${e2eRunId}`,
+        capabilityKey,
+        primaryConnectionId: fakeConnId,
+        primaryModel,
+        fallbackChain: [],
+        constraints: {},
+        isDefault: true,
+        enabled: true,
+      },
+    });
+    if (!routeRes.res.ok) throw new Error(`创建 M15 E2E 路由 ${capabilityKey} 失败：${routeRes.res.status} ${JSON.stringify(routeRes.data)}`);
+  }
 
   const { server, port: webPort } = await startStaticProxy(apiPort);
   staticServer = server;
   const webBase = `http://127.0.0.1:${webPort}`;
 
-  const launchOpts = { headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] };
+  const launchOpts = {
+    headless: true,
+    args: [
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      '--use-fake-device-for-media-stream',
+      '--use-fake-ui-for-media-stream',
+      '--autoplay-policy=no-user-gesture-required',
+    ],
+  };
   if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) {
     launchOpts.executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
   }
   browser = await chromium.launch(launchOpts);
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'zh-CN' });
+  await context.grantPermissions(['camera', 'microphone'], { origin: webBase }).catch(() => undefined);
   const page = await context.newPage();
   const pageErrors = [];
   const serverErrors = [];
@@ -532,6 +692,535 @@ async function run() {
     JSON.stringify(offlineState),
   );
 
+  // ---------- 6.5) M15 浏览器验收（Playwright mock/fake device；fake 多模态/TTS，非真实推理/TTS） ----------
+  const m15Report = { scenarios: [] };
+  const recordM15 = async (name, fn) => {
+    try {
+      const detail = await fn();
+      const ok = !!(detail && detail.ok);
+      check(name, ok, detail?.detail ?? '');
+      m15Report.scenarios.push({ name, ok, detail: detail?.detail ?? '' });
+    } catch (err) {
+      check(name, false, err instanceof Error ? err.message : String(err));
+      m15Report.scenarios.push({ name, ok: false, detail: String(err) });
+    }
+  };
+  const waitComposerReady = async (p) => {
+    const composer = p.locator('textarea[aria-label="输入消息"]');
+    await composer.waitFor({ timeout: 20_000 });
+    await p.waitForFunction(
+      () => {
+        const t = document.querySelector('textarea[aria-label="输入消息"]');
+        return !!t && !t.disabled;
+      },
+      null,
+      { timeout: 20_000 },
+    );
+    return composer;
+  };
+  const panelLoc = page.getByTestId('media-session-panel');
+  const waitPanelState = async (state, epoch = null) => {
+    await page.waitForFunction(
+      ({ state, epoch }) => {
+        const el = document.querySelector('[data-testid="media-session-panel"]');
+        if (!el) return false;
+        return (
+          el.getAttribute('data-session-state') === state &&
+          (epoch === null || el.getAttribute('data-session-epoch') === String(epoch))
+        );
+      },
+      { state, epoch },
+      { timeout: 20_000 },
+    );
+  };
+  const waitProcessedChunk = async (sessionId, epoch) =>
+    waitUntil(
+      async () => {
+        const r = await apiCall(apiBase, `/api/media/sessions/${sessionId}`, { cookie, agentId });
+        return (
+          r.res.ok &&
+          Array.isArray(r.data?.chunks) &&
+          r.data.chunks.some((c) => Number(c.epoch) === epoch && c.status === 'processed' && c.observationId)
+        );
+      },
+      25_000,
+      300,
+    );
+  const expressionOfEffect = (item) => {
+    const candidates = [item?.outputSummary, item?.output_summary, item?.outputSummary?.summary?.outputSummary, item?.output_summary?.summary?.outputSummary];
+    for (const candidate of candidates) {
+      if (candidate && typeof candidate === 'object' && typeof candidate.expression === 'string') return candidate.expression;
+    }
+    return null;
+  };
+  const latestEffectIs = async (expr, sinceIso = null) => {
+    const since = sinceIso ? `&since=${encodeURIComponent(sinceIso)}` : '';
+    const r = await apiCall(apiBase, `/api/actions/effects/latest?limit=5${since}`, { cookie, agentId });
+    const items = Array.isArray(r.data?.items) ? r.data.items : [];
+    return items.some((x) => expressionOfEffect(x) === expr);
+  };
+  const waitExpressionEffect = (expr, sinceIso = null, timeoutMs = 10_000) =>
+    waitUntil(() => latestEffectIs(expr, sinceIso), timeoutMs, 250);
+  const waitSpeakingAndPlaying = async () => {
+    await page.getByTestId('session-tts-audio').waitFor({ timeout: 12_000 });
+    const playing = await page
+      .waitForFunction(
+        () => {
+          const a = document.querySelector('[data-testid="session-tts-audio"]');
+          return !!a && !a.paused;
+        },
+        null,
+        { timeout: 10_000 },
+      )
+      .then(() => true)
+      .catch(() => false);
+    await page.getByTestId('speaking-status').waitFor({ timeout: 6000 });
+    return playing;
+  };
+  const waitPlaybackStopped = async () =>
+    page
+      .waitForFunction(
+        () =>
+          !document.querySelector('[data-testid="session-tts-audio"]') &&
+          !document.querySelector('[data-testid="speaking-status"]'),
+        null,
+        { timeout: 2500 },
+      )
+      .then(() => true)
+      .catch(() => false);
+  const audioUrlGone = async (src) => {
+    if (!src) return false;
+    const path = src.startsWith('/api') ? src : `/api${src}`;
+    const r = await apiCall(apiBase, path, { cookie, agentId });
+    return r.res.status === 404;
+  };
+
+  // 6.5.1 权限拒绝：独立 context + mock getUserMedia NotAllowedError；文件上传/文字聊天仍可用
+  await recordM15('M15 浏览器：摄像头/麦克风权限拒绝明确提示且文件上传/文字聊天仍可用', async () => {
+    const denyCtx = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'zh-CN' });
+    try {
+      await denyCtx.addCookies(await context.cookies());
+      await denyCtx.addInitScript(() => {
+        const deny = () => Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));
+        try {
+          Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: deny, configurable: true });
+          Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { value: deny, configurable: true });
+        } catch {
+          if (navigator.mediaDevices) {
+            navigator.mediaDevices.getUserMedia = deny;
+            navigator.mediaDevices.getDisplayMedia = deny;
+          }
+        }
+      });
+      const denyPage = await denyCtx.newPage();
+      denyPage.on('pageerror', (err) => pageErrors.push(`[deny] ${String(err?.message || err)}`));
+      await denyPage.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+      const dc = await waitComposerReady(denyPage);
+      await denyPage.getByTestId('capture-camera').click();
+      await denyPage.waitForFunction(
+        () => (document.querySelector('[data-testid="capture-note"]')?.textContent || '').includes('采集权限被取消或拒绝'),
+        null,
+        { timeout: 10_000 },
+      );
+      const cameraNote = (await denyPage.getByTestId('capture-note').textContent()) || '';
+      await denyPage.getByTestId('capture-mic').click();
+      await denyPage.waitForTimeout(500);
+      const micNote = (await denyPage.getByTestId('capture-note').textContent()) || '';
+      const pendingAfterDeny = await denyPage.getByTestId('capture-pending').count();
+      const denyInput = denyPage.locator('input[type="file"]').first();
+      await denyInput.setInputFiles({ name: 'e2e-fallback.jpg', mimeType: 'image/jpeg', buffer: makeJpegBuffer() });
+      await denyPage
+        .locator('button[aria-label^="移除附件"]')
+        .first()
+        .waitFor({ timeout: 15_000 });
+      const fileAttached = (await denyPage.locator('button[aria-label^="移除附件"]').count()) >= 1;
+      await denyPage.locator('button[aria-label^="移除附件"]').first().click();
+      const fallbackText = `E2E 权限拒绝后文字仍可用 ${Date.now()}`;
+      await dc.fill(fallbackText);
+      await dc.press('Enter');
+      await denyPage.getByText(fallbackText, { exact: false }).first().waitFor({ timeout: 20_000 });
+      const textVisible = await denyPage.getByText(fallbackText, { exact: false }).first().isVisible();
+      return {
+        ok:
+          cameraNote.includes('采集权限被取消或拒绝') &&
+          micNote.includes('采集权限被取消或拒绝') &&
+          pendingAfterDeny === 0 &&
+          fileAttached &&
+          textVisible,
+        detail: JSON.stringify({ cameraNote, micNote, pendingAfterDeny, fileAttached, textVisible }),
+      };
+    } finally {
+      await denyCtx.close().catch(() => undefined);
+    }
+  });
+
+  await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+  await waitComposerReady(page);
+
+  // 6.5.2 单次采集预览后取消：不产生任何上传请求
+  await recordM15('M15 浏览器：单次采集预览后取消不产生任何上传请求', async () => {
+    let uploadRequests = 0;
+    const reqListener = (req) => {
+      try {
+        const u = new URL(req.url());
+        if (req.method() === 'POST' && u.pathname === '/api/media') uploadRequests += 1;
+      } catch {
+        // ignore
+      }
+    };
+    page.on('request', reqListener);
+    try {
+      await page.getByTestId('capture-camera').click();
+      await page.getByTestId('capture-pending').waitFor({ timeout: 15_000 });
+      await page.getByAltText('采集预览').waitFor({ timeout: 5000 });
+      const beforeCancel = uploadRequests;
+      await page.getByTestId('capture-cancel').click();
+      await page.getByTestId('capture-pending').waitFor({ state: 'detached', timeout: 5000 });
+      await page.waitForTimeout(600);
+      const cancelNote = (await page.getByTestId('capture-note').textContent()) || '';
+      return {
+        ok: beforeCancel === 0 && uploadRequests === 0 && cancelNote.includes('已取消预览，未上传任何内容'),
+        detail: JSON.stringify({ beforeCancel, uploadRequests, cancelNote }),
+      };
+    } finally {
+      page.off('request', reqListener);
+    }
+  });
+
+  // 6.5.3 上传失败后文字消息仍可发送
+  await recordM15('M15 浏览器：媒体上传失败后文字消息仍可发送', async () => {
+    let failOnce = true;
+    const failHandler = async (route) => {
+      const req = route.request();
+      if (req.method() === 'POST' && failOnce) {
+        failOnce = false;
+        await route.abort('failed');
+        return;
+      }
+      await route.continue();
+    };
+    await page.route(/\/api\/media\?/, failHandler);
+    try {
+      await page.getByTestId('capture-camera').click();
+      await page.getByTestId('capture-pending').waitFor({ timeout: 15_000 });
+      await page.getByTestId('capture-confirm').click();
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="capture-note"]')?.textContent || '').includes('上传失败'),
+        null,
+        { timeout: 10_000 },
+      );
+      const failNote = (await page.getByTestId('capture-note').textContent()) || '';
+      await page.getByTestId('capture-cancel').click();
+      await page.getByTestId('capture-pending').waitFor({ state: 'detached', timeout: 5000 });
+      const text = `E2E 上传失败后文字仍可用 ${Date.now()}`;
+      await composer.fill(text);
+      await composer.press('Enter');
+      await page.getByText(text, { exact: false }).first().waitFor({ timeout: 20_000 });
+      const visible = await page.getByText(text, { exact: false }).first().isVisible();
+      return {
+        ok: failNote.includes('上传失败') && failNote.includes('不影响文字聊天') && visible,
+        detail: JSON.stringify({ failNote, visible }),
+      };
+    } finally {
+      await page.unroute(/\/api\/media\?/, failHandler).catch(() => undefined);
+    }
+  });
+
+  // 6.5.4 会话控件 + 停止采集不再发新分片 + 断线不自动重连
+  let m15SessionId = '';
+  await recordM15('M15 浏览器：会话暂停/恢复/结束/断线/重连控件行为与停止采集不再发送新分片', async () => {
+    const chunkRequests = [];
+    const chunkListener = (req) => {
+      try {
+        const u = new URL(req.url());
+        if (req.method() === 'POST' && /^\/api\/media\/sessions\/[^/]+\/chunks$/.test(u.pathname)) {
+          chunkRequests.push(Date.now());
+        }
+      } catch {
+        // ignore
+      }
+    };
+    page.on('request', chunkListener);
+    try {
+      const firstChunk = page.waitForRequest(
+        (req) => {
+          try {
+            const u = new URL(req.url());
+            return req.method() === 'POST' && /^\/api\/media\/sessions\/[^/]+\/chunks$/.test(u.pathname);
+          } catch {
+            return false;
+          }
+        },
+        { timeout: 12_000 },
+      );
+      await page.getByTestId('session-start-audio').click();
+      await waitPanelState('active', 1);
+      await firstChunk.catch(() => null);
+      await page.waitForTimeout(400);
+      await page.getByTestId('session-pause').click();
+      await waitPanelState('paused', 1);
+      await page.waitForTimeout(300);
+      const afterPauseSnap = chunkRequests.length;
+      await page.waitForTimeout(4200);
+      const afterPauseWait = chunkRequests.length;
+      const pausedText = (await panelLoc.textContent()) || '';
+      const captureStopped = !pausedText.includes('采集中');
+      await page.getByTestId('session-resume').click();
+      await waitPanelState('active', 2);
+      await page.getByTestId('session-disconnect').click();
+      await waitPanelState('disconnected', 2);
+      await page.waitForTimeout(2200);
+      const stillDisconnected = (await panelLoc.getAttribute('data-session-state')) === 'disconnected';
+      const reconnectVisible = await page.getByTestId('session-reconnect').isVisible();
+      await page.getByTestId('session-reconnect').click();
+      await waitPanelState('active', 3);
+      m15SessionId = (await panelLoc.getAttribute('data-session-id')) || '';
+      const finished = await (async () => {
+        // 结束按钮行为在 TTS 结束场景验证；此处确认按钮存在且状态为 active epoch3
+        return (await page.getByTestId('session-end').isVisible()) && !!m15SessionId;
+      })();
+      return {
+        ok:
+          afterPauseSnap === afterPauseWait &&
+          captureStopped &&
+          stillDisconnected &&
+          reconnectVisible &&
+          finished &&
+          chunkRequests.length >= 1,
+        detail: JSON.stringify({
+          afterPauseSnap,
+          afterPauseWait,
+          captureStopped,
+          stillDisconnected,
+          reconnectVisible,
+          chunkRequests: chunkRequests.length,
+          m15SessionId,
+        }),
+      };
+    } finally {
+      page.off('request', chunkListener);
+    }
+  });
+
+  // 6.5.5 按需 TTS + 说话/表情状态同步 + 暂停/打断/结束停播
+  await recordM15('M15 浏览器：TTS 播放与说话/表情状态同步（暂停/打断/结束立即停播）', async () => {
+    if (!m15SessionId) throw new Error('缺少前一步的活跃会话');
+    const ready3 = await waitProcessedChunk(m15SessionId, 3);
+    if (!ready3) throw new Error('epoch3 分片未处理完成');
+    await page.getByTestId('session-send-turn').click();
+    await page.getByTestId('session-reply').waitFor({ timeout: 20_000 });
+    await page.waitForFunction(
+      () => {
+        const el = document.querySelector('[data-testid="session-reply"]');
+        return !!el && (el.textContent || '').includes('模型回复') && !(el.textContent || '').includes('被丢弃');
+      },
+      null,
+      { timeout: 20_000 },
+    );
+    await page.getByTestId('session-tts-play').waitFor({ timeout: 10_000 });
+    const autoPlayedBeforeClick = await page.getByTestId('session-tts-audio').count();
+    const sinceHappy1 = new Date(Date.now() - 50).toISOString();
+    await page.getByTestId('session-tts-play').click();
+    const playing1 = await waitSpeakingAndPlaying();
+    const audioEl = page.getByTestId('session-tts-audio');
+    const ttsSrc1 = await audioEl.getAttribute('src');
+    const happyUi = await page
+      .locator('[data-testid="expression-status"]')
+      .filter({ hasText: '开心' })
+      .waitFor({ timeout: 6000 })
+      .then(() => true)
+      .catch(() => false);
+    const happyBackend = await waitExpressionEffect('happy', sinceHappy1);
+    // 暂停立即停播
+    const sinceCalm1 = new Date(Date.now() - 50).toISOString();
+    await page.getByTestId('session-pause').click();
+    await waitPanelState('paused', 3);
+    const pauseStopped = await waitPlaybackStopped();
+    const calmUiPause = await page
+      .locator('[data-testid="expression-status"]')
+      .filter({ hasText: '平静' })
+      .waitFor({ timeout: 6000 })
+      .then(() => true)
+      .catch(() => false);
+    const calmBackendPause = await waitExpressionEffect('calm', sinceCalm1);
+    const pauseAudio404 = await audioUrlGone(ttsSrc1);
+
+    // 恢复 epoch4 -> 新轮次 -> 播放中打断
+    await page.getByTestId('session-resume').click();
+    await waitPanelState('active', 4);
+    const ready4 = await waitProcessedChunk(m15SessionId, 4);
+    if (!ready4) throw new Error('epoch4 分片未处理完成');
+    await page.getByTestId('session-send-turn').click();
+    await page.waitForFunction(
+      () => {
+        const el = document.querySelector('[data-testid="session-reply"]');
+        return !!el && (el.textContent || '').includes('模型回复') && (el.textContent || '').includes('epoch 4');
+      },
+      null,
+      { timeout: 20_000 },
+    );
+    await page.getByTestId('session-tts-play').waitFor({ timeout: 10_000 });
+    await page.getByTestId('session-tts-play').click();
+    const playing2 = await waitSpeakingAndPlaying();
+    const ttsSrc2 = await page.getByTestId('session-tts-audio').getAttribute('src');
+    const sinceCalm2 = new Date(Date.now() - 50).toISOString();
+    await page.getByTestId('session-interrupt').click();
+    await page.waitForFunction(
+      () => (document.querySelector('[data-testid="media-session-panel"]')?.textContent || '').includes('已打断'),
+      null,
+      { timeout: 10_000 },
+    );
+    const interruptStopped = await waitPlaybackStopped();
+    const calmUiInterrupt = await page
+      .locator('[data-testid="expression-status"]')
+      .filter({ hasText: '平静' })
+      .waitFor({ timeout: 6000 })
+      .then(() => true)
+      .catch(() => false);
+    const calmBackendInterrupt = await waitExpressionEffect('calm', sinceCalm2);
+    const interruptAudio404 = await audioUrlGone(ttsSrc2);
+    const interruptActive = (await panelLoc.getAttribute('data-session-state')) === 'active';
+
+    // 同一轮再次显式点击播放 -> 结束立即停播
+    await page.getByTestId('session-tts-play').waitFor({ timeout: 10_000 });
+    await page.getByTestId('session-tts-play').click();
+    const playing3 = await waitSpeakingAndPlaying();
+    const ttsSrc3 = await page.getByTestId('session-tts-audio').getAttribute('src');
+    const sinceCalm3 = new Date(Date.now() - 50).toISOString();
+    await page.getByTestId('session-end').click();
+    await waitPanelState('ended', 4);
+    const endStopped = await waitPlaybackStopped();
+    const calmUiEnd = await page
+      .locator('[data-testid="expression-status"]')
+      .filter({ hasText: '平静' })
+      .waitFor({ timeout: 6000 })
+      .then(() => true)
+      .catch(() => false);
+    const calmBackendEnd = await waitExpressionEffect('calm', sinceCalm3);
+    const endAudio404 = await audioUrlGone(ttsSrc3);
+    const startButtonBack = await page.getByTestId('session-start-audio').isVisible();
+
+    return {
+      ok:
+        autoPlayedBeforeClick === 0 &&
+        playing1 &&
+        happyUi &&
+        happyBackend &&
+        pauseStopped &&
+        calmUiPause &&
+        calmBackendPause &&
+        pauseAudio404 &&
+        playing2 &&
+        interruptStopped &&
+        calmUiInterrupt &&
+        calmBackendInterrupt &&
+        interruptAudio404 &&
+        interruptActive &&
+        playing3 &&
+        endStopped &&
+        calmUiEnd &&
+        calmBackendEnd &&
+        endAudio404 &&
+        startButtonBack,
+      detail: JSON.stringify({
+        autoPlayedBeforeClick,
+        playing1,
+        happyUi,
+        happyBackend,
+        pauseStopped,
+        calmUiPause,
+        calmBackendPause,
+        pauseAudio404,
+        playing2,
+        interruptStopped,
+        calmUiInterrupt,
+        calmBackendInterrupt,
+        interruptAudio404,
+        interruptActive,
+        playing3,
+        endStopped,
+        calmUiEnd,
+        calmBackendEnd,
+        endAudio404,
+        startButtonBack,
+      }),
+    };
+  });
+
+  // 6.5.6 媒体删除影响预览与确认（Growth -> 媒体与设备）
+  await recordM15('M15 浏览器：删除媒体的影响预览与确认传播', async () => {
+    const up = await apiUpload(
+      apiBase,
+      '/api/media?retentionClass=user_managed&captureSource=file&capturePurpose=record&sourceChannel=web',
+      makeJpegBuffer(),
+      'e2e-delete.jpg',
+      { cookie, csrf, agentId },
+    );
+    if (up.res.status !== 201 || !up.data?.media?.mediaId) {
+      throw new Error(`删除夹具上传失败：${up.res.status} ${JSON.stringify(up.data)}`);
+    }
+    const deleteMediaId = up.data.media.mediaId;
+    await page.goto(`${webBase}/growth`, { waitUntil: 'domcontentloaded' });
+    await page.getByRole('button', { name: '媒体与设备', exact: true }).click();
+    const card = page.locator(`[data-testid="media-card"][data-media-id="${deleteMediaId}"]`);
+    await card.waitFor({ timeout: 15_000 });
+    await card.getByRole('button', { name: '删除（先看影响）', exact: true }).click();
+    await card.getByText('删除影响预览（不可逆）').waitFor({ timeout: 10_000 });
+    const metaBefore = await apiCall(apiBase, `/api/media/${deleteMediaId}/meta`, { cookie, agentId });
+    const stillExists = metaBefore.res.ok;
+    await card.getByRole('button', { name: '确认删除并传播', exact: true }).click();
+    await card.waitFor({ state: 'detached', timeout: 15_000 });
+    await page.waitForTimeout(500);
+    const metaAfter = await apiCall(apiBase, `/api/media/${deleteMediaId}/meta`, { cookie, agentId });
+    const fileAfter = await apiCall(apiBase, `/api/media/${deleteMediaId}`, { cookie, agentId });
+    const deleted = metaAfter.res.status === 404 && fileAfter.res.status === 404;
+    return { ok: stillExists && deleted, detail: JSON.stringify({ deleteMediaId, stillExists, metaAfter: metaAfter.res.status, fileAfter: fileAfter.res.status }) };
+  });
+
+  // 6.5.7 撤销（撤权）立即停播
+  await recordM15('M15 浏览器：TTS 播放中撤销媒体同意立即停播', async () => {
+    await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+    await waitComposerReady(page);
+    await page.getByTestId('session-start-audio').waitFor({ timeout: 10_000 });
+    await page.getByTestId('session-start-audio').click();
+    await waitPanelState('active', 1);
+    const sid = (await panelLoc.getAttribute('data-session-id')) || '';
+    const ready1 = await waitProcessedChunk(sid, 1);
+    if (!ready1) throw new Error('撤销场景 epoch1 分片未处理完成');
+    await page.getByTestId('session-send-turn').click();
+    await page.waitForFunction(
+      () => {
+        const el = document.querySelector('[data-testid="session-reply"]');
+        return !!el && (el.textContent || '').includes('模型回复');
+      },
+      null,
+      { timeout: 20_000 },
+    );
+    await page.getByTestId('session-tts-play').waitFor({ timeout: 10_000 });
+    await page.getByTestId('session-tts-play').click();
+    const playing = await waitSpeakingAndPlaying();
+    const ttsSrc = await page.getByTestId('session-tts-audio').getAttribute('src');
+    const sinceCalmRevoke = new Date(Date.now() - 50).toISOString();
+    await page.getByTestId('session-revoke').click();
+    await waitPanelState('revoked', 1);
+    const stopped = await waitPlaybackStopped();
+    const calmUi = await page
+      .locator('[data-testid="expression-status"]')
+      .filter({ hasText: '平静' })
+      .waitFor({ timeout: 6000 })
+      .then(() => true)
+      .catch(() => false);
+    const calmBackend = await waitExpressionEffect('calm', sinceCalmRevoke, 3000);
+    const audio404 = await audioUrlGone(ttsSrc);
+    const noteText = (await panelLoc.textContent()) || '';
+    // 撤销媒体同意后，服务端按既有 FIX-15 安全语义会取消依赖 cloud.llm 的未执行动作；
+    // 此时 UI 必须立即本地恢复普通表情（平静），不要求服务端再落一条 calm 表情动作。
+    return {
+      ok: playing && stopped && calmUi && audio404 && noteText.includes('已撤销'),
+      detail: JSON.stringify({ playing, stopped, calmUi, calmBackend, audio404, revokedNote: noteText.includes('已撤销') }),
+    };
+  });
+
   // ---------- 7) 页面异常/5xx 汇总 ----------
   check('无未捕获前端异常（pageerror）', pageErrors.length === 0, pageErrors.join(' | '));
   check('无 API 5xx 响应', serverErrors.length === 0, serverErrors.join(' | '));
@@ -548,6 +1237,7 @@ async function run() {
           mobileAxe,
           pageErrors,
           serverErrors,
+          m15: m15Report,
         },
         null,
         2,
@@ -576,6 +1266,11 @@ try {
     if (staticServer) await new Promise((r) => staticServer.close(() => r()));
   } catch {
     // ignore
+  }
+  if (workerProc && workerProc.exitCode === null) {
+    workerProc.kill('SIGTERM');
+    await new Promise((r) => setTimeout(r, 300));
+    if (workerProc.exitCode === null) workerProc.kill('SIGKILL');
   }
   if (apiProc && apiProc.exitCode === null) {
     apiProc.kill('SIGTERM');

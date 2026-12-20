@@ -12,3 +12,4 @@ export * from './operations.js';
 export * from './channels.js';
 export * from './preferences.js';
 export * from './proactive.js';
+export * from './media.js';

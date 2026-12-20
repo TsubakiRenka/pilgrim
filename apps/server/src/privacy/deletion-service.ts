@@ -205,6 +205,9 @@ async function deleteBehaviorCandidatesByWhere(
  */
 export async function propagateDeletion(deletionJobId: string): Promise<Record<string, unknown>> {
   let filesToUnlink: string[] = [];
+  let mediaPurgeIds: string[] = [];
+  let mediaChunkPaths: string[] = [];
+  let cleanupTenantId = '';
   let receipt: Record<string, unknown> = {};
   try {
     receipt = await withTransaction(async (client) => {
@@ -268,6 +271,13 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         researchSteps: number;
         messageCitations: number;
         researchQuestionsStaled: number;
+        mediaObjects: number;
+        mediaClaims: number;
+        mediaSessions: number;
+        mediaSessionChunks: number;
+        mediaSessionTurns: number;
+        deviceSimulators: number;
+        deviceSimulatorCommands: number;
       } = {
         memories: 0,
         observations: 0,
@@ -301,7 +311,19 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         researchSteps: 0,
         messageCitations: 0,
         researchQuestionsStaled: 0,
+        mediaObjects: 0,
+        mediaClaims: 0,
+        mediaSessions: 0,
+        mediaSessionChunks: 0,
+        mediaSessionTurns: 0,
+        deviceSimulators: 0,
+        deviceSimulatorCommands: 0,
       };
+      cleanupTenantId = tenantId;
+      const mediaPurgeIdsInner: string[] = [];
+      const mediaChunkPathsInner: string[] = [];
+      const sessionFilesToUnlinkInner: string[] = [];
+      const mediaSessionRoot = path.join(getConfig().DATA_DIR, 'media-sessions');
       const exportFiles: string[] = [];
       const nowIso = new Date().toISOString();
       const deletedObservationIds = new Set<string>();
@@ -364,11 +386,14 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
               [tenantId, convIds],
             );
             counts.conversations += convUpd.rowCount ?? 0;
-            await client.query(
+            const convMedia = await client.query<{ id: string }>(
               `UPDATE media_objects SET deleted_at=now()
-               WHERE tenant_id=$1 AND conversation_id = ANY($2::uuid[]) AND deleted_at IS NULL`,
+               WHERE tenant_id=$1 AND conversation_id = ANY($2::uuid[]) AND deleted_at IS NULL
+               RETURNING id`,
               [tenantId, convIds],
             );
+            counts.mediaObjects += convMedia.rows.length;
+            for (const r of convMedia.rows) mediaPurgeIdsInner.push(r.id);
           }
           const obs = await client.query(
             `UPDATE observations SET content='{}'::jsonb, deleted_at=now()
@@ -376,11 +401,37 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             [tenantId, aid],
           );
           counts.observations += obs.rowCount ?? 0;
-          await client.query(
+          const mObjs = await client.query<{ id: string; storage_path: string }>(
             `UPDATE media_objects SET deleted_at=now()
-             WHERE tenant_id=$1 AND agent_id=$2 AND deleted_at IS NULL`,
+             WHERE tenant_id=$1 AND agent_id=$2 AND deleted_at IS NULL
+             RETURNING id, storage_path`,
             [tenantId, aid],
           );
+          counts.mediaObjects += mObjs.rows.length;
+          for (const r of mObjs.rows) mediaPurgeIdsInner.push(r.id);
+          // M15：清理该伙伴媒体声明、实时会话分片/轮次与设备模拟器数据，并回收物理分片文件。
+          const mcAgentDel = await client.query(`DELETE FROM media_claims WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
+          counts.mediaClaims += mcAgentDel.rowCount ?? 0;
+          const chunkPathsAgent = await client.query<{ storage_path: string }>(
+            `SELECT storage_path FROM media_session_chunks
+             WHERE tenant_id=$1 AND agent_id=$2 AND storage_path <> ''`,
+            [tenantId, aid],
+          );
+          for (const r of chunkPathsAgent.rows) sessionFilesToUnlinkInner.push(path.join(mediaSessionRoot, r.storage_path));
+          const mtAgentDel = await client.query(`DELETE FROM media_session_turns WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
+          counts.mediaSessionTurns += mtAgentDel.rowCount ?? 0;
+          const mscAgentDel = await client.query(`DELETE FROM media_session_chunks WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
+          counts.mediaSessionChunks += mscAgentDel.rowCount ?? 0;
+          const msAgentDel = await client.query(`DELETE FROM media_sessions WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
+          counts.mediaSessions += msAgentDel.rowCount ?? 0;
+          const dscAgentDel = await client.query(
+            `DELETE FROM device_simulator_commands WHERE simulator_id IN
+               (SELECT id FROM device_simulators WHERE tenant_id=$1 AND agent_id=$2)`,
+            [tenantId, aid],
+          );
+          counts.deviceSimulatorCommands += dscAgentDel.rowCount ?? 0;
+          const dsAgentDel = await client.query(`DELETE FROM device_simulators WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
+          counts.deviceSimulators += dsAgentDel.rowCount ?? 0;
           // M12：清除该伙伴的研究问题/证据/步骤/消息引用（按 agent 隔离）。
           const resCnt = await client.query<{ q: number; e: number; s: number; c: number }>(
             `SELECT
@@ -691,14 +742,17 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
           );
           counts.observations += obs.rowCount ?? 0;
           for (const r of obs.rows) deletedObservationIds.add(r.id);
-          await client.query(
+          const convObsMedia = await client.query<{ id: string }>(
             `UPDATE media_objects SET deleted_at=now()
-             WHERE tenant_id=$1 AND id IN (
-               SELECT (raw_object_ref)::uuid FROM observations
-               WHERE tenant_id=$1 AND session_id = ANY($2::uuid[]) AND raw_object_ref IS NOT NULL
-             ) AND deleted_at IS NULL`,
+             WHERE tenant_id=$1 AND deleted_at IS NULL AND id IN (
+               SELECT raw_object_ref::uuid FROM observations
+               WHERE tenant_id=$1 AND session_id = ANY($2::uuid[])
+                 AND raw_object_ref ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+             ) RETURNING id`,
             [tenantId, convIds],
-          ).catch(() => undefined);
+          );
+          counts.mediaObjects += convObsMedia.rows.length;
+          for (const r of convObsMedia.rows) mediaPurgeIdsInner.push(r.id);
 
           const convs = await client.query(
             `UPDATE conversations SET title='[已删除]', deleted_at=now(), updated_at=now()
@@ -706,11 +760,14 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             [tenantId, userId, convIds],
           );
           counts.conversations += convs.rowCount ?? 0;
-          await client.query(
+          const convMedia = await client.query<{ id: string }>(
             `UPDATE media_objects SET deleted_at=now()
-             WHERE tenant_id=$1 AND user_id=$2 AND conversation_id = ANY($3::uuid[]) AND deleted_at IS NULL`,
+             WHERE tenant_id=$1 AND user_id=$2 AND conversation_id = ANY($3::uuid[]) AND deleted_at IS NULL
+             RETURNING id`,
             [tenantId, userId, convIds],
           );
+          counts.mediaObjects += convMedia.rows.length;
+          for (const r of convMedia.rows) mediaPurgeIdsInner.push(r.id);
           // v0.3 复核：会话删除传播到消息反馈/世界候选/注意力评估，避免残留派生内容。
           // M13：先拒绝引用待删反馈的 pending 偏好/记忆纠正提案，再删除反馈。
           await client.query(
@@ -1255,8 +1312,9 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         if (types.includes('observation') || bulk) exportCats.add('observations');
         if (types.includes('knowledge') || bulk) exportCats.add('knowledge');
         if (types.includes('external_source') || bulk) exportCats.add('external_sources');
+        if (types.includes('observation') || types.includes('conversation') || bulk) exportCats.add('media');
         if (bulk && hasAll) {
-          for (const c of ['profile', 'identity', 'memories', 'conversations', 'consents', 'goals', 'observations', 'knowledge', 'external_sources']) {
+          for (const c of ['profile', 'identity', 'memories', 'conversations', 'consents', 'goals', 'observations', 'knowledge', 'external_sources', 'media', 'contact_controls']) {
             exportCats.add(c);
           }
         }
@@ -1337,6 +1395,37 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         // M14：账户级删除清理本人全部联系控制行并计数。
         const ccUserDel = await client.query(`DELETE FROM contact_controls WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
         counts.contactControls += ccUserDel.rowCount ?? 0;
+        // M15：账户级删除清理本人媒体对象、声明、会话分片/轮次与设备模拟器（含幂等命令记录），并回收物理文件。
+        const mediaObjUser = await client.query<{ id: string; storage_path: string }>(
+          `UPDATE media_objects SET deleted_at=now()
+           WHERE tenant_id=$1 AND user_id=$2 AND deleted_at IS NULL
+           RETURNING id, storage_path`,
+          [tenantId, userId],
+        );
+        counts.mediaObjects += mediaObjUser.rows.length;
+        for (const r of mediaObjUser.rows) mediaPurgeIdsInner.push(r.id);
+        const mcUserDel = await client.query(`DELETE FROM media_claims WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+        counts.mediaClaims += mcUserDel.rowCount ?? 0;
+        const chunkPathsUser = await client.query<{ storage_path: string }>(
+          `SELECT storage_path FROM media_session_chunks
+           WHERE tenant_id=$1 AND user_id=$2 AND storage_path <> ''`,
+          [tenantId, userId],
+        );
+        for (const r of chunkPathsUser.rows) sessionFilesToUnlinkInner.push(path.join(mediaSessionRoot, r.storage_path));
+        const mtUserDel = await client.query(`DELETE FROM media_session_turns WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+        counts.mediaSessionTurns += mtUserDel.rowCount ?? 0;
+        const mscUserDel = await client.query(`DELETE FROM media_session_chunks WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+        counts.mediaSessionChunks += mscUserDel.rowCount ?? 0;
+        const msUserDel = await client.query(`DELETE FROM media_sessions WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+        counts.mediaSessions += msUserDel.rowCount ?? 0;
+        const dscUserDel = await client.query(
+          `DELETE FROM device_simulator_commands WHERE simulator_id IN
+             (SELECT id FROM device_simulators WHERE tenant_id=$1 AND user_id=$2)`,
+          [tenantId, userId],
+        );
+        counts.deviceSimulatorCommands += dscUserDel.rowCount ?? 0;
+        const dsUserDel = await client.query(`DELETE FROM device_simulators WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+        counts.deviceSimulators += dsUserDel.rowCount ?? 0;
         const internalStateDelete = await client.query(
           `DELETE FROM internal_states WHERE tenant_id=$1 AND user_id=$2`,
           [tenantId, userId],
@@ -1406,6 +1495,8 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
 
       // A6：导出文件物理删除移到事务提交后（见函数末尾），避免“DB 回滚但文件已删”。
       filesToUnlink = [...exportFiles];
+      mediaPurgeIds = [...mediaPurgeIdsInner];
+      mediaChunkPaths = [...sessionFilesToUnlinkInner];
       return camelRow(updated.rows[0] as Record<string, unknown>).receipt as Record<string, unknown>;
     });
   } catch (err) {
@@ -1424,6 +1515,21 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
     await unlink(path.join(dir, safe)).catch((err) => {
       console.warn('[deletion] 删除导出文件失败', safe, (err as Error).message);
     });
+  }
+  // M15：事务提交后物理清理会话分片文件与媒体对象文件。
+  for (const filePath of mediaChunkPaths) {
+    await unlink(filePath).catch((err) => {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        console.warn('[deletion] 删除媒体分片文件失败', path.basename(filePath), (err as Error).message);
+      }
+    });
+  }
+  if (cleanupTenantId && mediaPurgeIds.length > 0) {
+    const { purgeMediaObject } = await import('../media/media-service.js');
+    for (const mediaId of mediaPurgeIds) {
+      await purgeMediaObject(cleanupTenantId, mediaId).catch(() => undefined);
+    }
   }
   return receipt;
 }
@@ -1520,6 +1626,41 @@ export async function verifyNoRemaining(
         `SELECT count(*)::int AS n FROM contact_controls WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
         [tenantId, targetAgentIds],
       );
+      // M15：媒体声明/会话/分片/轮次与设备模拟器在目标伙伴范围零残留，且无未删除媒体对象。
+      await count(
+        `SELECT count(*)::int AS n FROM media_claims WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM media_sessions WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM media_session_chunks WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM media_session_turns WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
+      // M15 返工：会话 TTS 请求绑定表随轮次级联删除，目标范围零残留。
+      await count(
+        `SELECT count(*)::int AS n FROM media_session_tts_requests WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM device_simulators WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM device_simulator_commands WHERE simulator_id IN
+           (SELECT id FROM device_simulators WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[]))`,
+        [tenantId, targetAgentIds],
+      );
+      await count(
+        `SELECT count(*)::int AS n FROM media_objects WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[]) AND deleted_at IS NULL`,
+        [tenantId, targetAgentIds],
+      );
     }
   } else if (bulk && CATEGORIES.every((category) => types.includes(category))) {
     await count(
@@ -1583,6 +1724,21 @@ export async function verifyNoRemaining(
     // M14：账户级删除后联系控制零残留。
     await count(
       `SELECT count(*)::int AS n FROM contact_controls WHERE tenant_id=$1 AND user_id=$2`,
+      [tenantId, userId],
+    );
+    // M15：账户级删除后媒体声明/会话/分片/轮次、设备模拟器与未删除媒体对象零残留。
+    await count(`SELECT count(*)::int AS n FROM media_claims WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+    await count(`SELECT count(*)::int AS n FROM media_sessions WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+    await count(`SELECT count(*)::int AS n FROM media_session_chunks WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+    await count(`SELECT count(*)::int AS n FROM media_session_turns WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+    await count(`SELECT count(*)::int AS n FROM device_simulators WHERE tenant_id=$1 AND user_id=$2`, [tenantId, userId]);
+    await count(
+      `SELECT count(*)::int AS n FROM device_simulator_commands WHERE simulator_id IN
+         (SELECT id FROM device_simulators WHERE tenant_id=$1 AND user_id=$2)`,
+      [tenantId, userId],
+    );
+    await count(
+      `SELECT count(*)::int AS n FROM media_objects WHERE tenant_id=$1 AND user_id=$2 AND deleted_at IS NULL`,
       [tenantId, userId],
     );
   }

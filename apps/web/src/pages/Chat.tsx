@@ -4,6 +4,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, postSse, uploadFormData, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { Badge, Button, Empty, Spinner, StatusBadge } from '../components/ui';
+import { MediaCapturePanel } from '../components/MediaCapturePanel';
+import { MediaSessionPanel } from '../components/MediaSessionPanel';
 
 interface Conversation {
   id: string;
@@ -113,6 +115,8 @@ export default function Chat() {
   const [sendError, setSendError] = useState<string | null>(null);
   const [proposals, setProposals] = useState<ActionProposalNotice[]>([]);
   const [expressionEffect, setExpressionEffect] = useState<{ id: string; expression: string } | null>(null);
+  const [speakingMeta, setSpeakingMeta] = useState<{ sessionId: string; turnId: string; epoch: number } | null>(null);
+  const expressionSyncQueueRef = useRef<Promise<void>>(Promise.resolve());
   // Phase 6：轮询最近成功的 expression.play 动作结果，在 Web UI 显示伙伴表情/状态。
   const expressionEffects = useQuery({
     queryKey: ['expression-effects', agentId],
@@ -120,12 +124,21 @@ export default function Chat() {
     retry: false,
     refetchInterval: 8000,
     queryFn: () =>
-      api.get<{ items: { id: string; outputSummary?: { expression?: string } | null; output_summary?: { expression?: string } | null }[] }>(
-        '/actions/effects/latest?limit=1',
-      ),
+      api.get<{
+        items: {
+          id: string;
+          outputSummary?: { expression?: string; summary?: { outputSummary?: { expression?: string } } } | null;
+          output_summary?: { expression?: string; summary?: { outputSummary?: { expression?: string } } } | null;
+        }[];
+      }>('/actions/effects/latest?limit=1'),
   });
   const latestEffect = expressionEffects.data?.items?.[expressionEffects.data.items.length - 1];
-  const latestEffectExpr = latestEffect?.outputSummary?.expression ?? latestEffect?.output_summary?.expression ?? '';
+  const latestEffectExpr =
+    latestEffect?.outputSummary?.expression ??
+    latestEffect?.outputSummary?.summary?.outputSummary?.expression ??
+    latestEffect?.output_summary?.expression ??
+    latestEffect?.output_summary?.summary?.outputSummary?.expression ??
+    '';
   useEffect(() => {
     if (!latestEffect?.id || !latestEffectExpr) return;
     setExpressionEffect({ id: latestEffect.id, expression: latestEffectExpr });
@@ -186,6 +199,45 @@ export default function Chat() {
 
   const refreshConversation = async () => {
     await qc.invalidateQueries({ queryKey: ['conversation', agentId] });
+  };
+
+  // 语音播放与表情/说话状态同步：复用现有 expression.play 动作，不引入角色动画或音素级口型。
+  const syncExpressionPlay = (expression: 'happy' | 'calm') => {
+    setExpressionEffect({ id: `speaking-${expression}-${Date.now()}`, expression });
+    expressionSyncQueueRef.current = expressionSyncQueueRef.current.then(async () => {
+      try {
+        const proposed = await api.post<{
+          request: { id: string; state: string; argsHash?: string; version?: number };
+          policy: { decision: string };
+        }>('/actions/proposals', {
+          toolName: 'expression.play',
+          arguments: {
+            expression,
+            intensity: expression === 'happy' ? 0.8 : 0.4,
+            durationMs: 4000,
+          },
+          rationale: '语音播放与表情/说话状态同步',
+        });
+        if (proposed.request.state === 'denied') return;
+        let actionId = proposed.request.id;
+        if (proposed.request.state === 'proposed') {
+          const confirmed = await api.post<{ request?: { id?: string } }>(`/actions/${actionId}/confirm`, {
+            argsHash: proposed.request.argsHash ?? '',
+            expectedVersion: proposed.request.version ?? 1,
+          });
+          if (confirmed?.request?.id) actionId = confirmed.request.id;
+        }
+        await api.post(`/actions/${actionId}/execute`, {}, { 'Idempotency-Key': `expression-${actionId}` });
+        await qc.invalidateQueries({ queryKey: ['expression-effects', agentId] });
+      } catch {
+        /* 表情同步失败不阻断语音播放/停播 */
+      }
+    });
+  };
+
+  const handleVoiceChange = (speaking: boolean, meta?: { sessionId: string; turnId: string; epoch: number }) => {
+    setSpeakingMeta(speaking ? meta ?? null : null);
+    syncExpressionPlay(speaking ? 'happy' : 'calm');
   };
 
   const uploadFiles = async (files: FileList | null) => {
@@ -337,8 +389,19 @@ export default function Chat() {
           <Badge tone="blue">专属单对话</Badge>
         </div>
         <div className="flex gap-3 text-xs">
+          {speakingMeta && (
+            <span
+              data-testid="speaking-status"
+              aria-live="polite"
+              className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-700"
+              title="语音播放与表情/说话状态同步（expression.play；无角色动画资源，不做音素级口型）"
+            >
+              🔊 正在说话
+            </span>
+          )}
           {expressionEffect && (
             <span
+              data-testid="expression-status"
               aria-live="polite"
               className="rounded-full border border-indigo-100 bg-indigo-50 px-2.5 py-1 text-indigo-700"
               title="伙伴表情状态（expression.play）"
@@ -419,6 +482,17 @@ export default function Chat() {
       )}
 
       <div className="border-t border-slate-100 p-3">
+        <MediaCapturePanel
+          conversationId={conversationId}
+          disabled={busy || uploading}
+          onUploaded={(m) => {
+            setAttached((cur) => {
+              if (cur.some((x) => x.mediaId === m.mediaId) || cur.length >= 4) return cur;
+              return [...cur, m];
+            });
+          }}
+        />
+        <MediaSessionPanel conversationId={conversationId} onVoiceChange={handleVoiceChange} />
         {attached.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-2">
             {attached.map((a) => (
@@ -486,6 +560,49 @@ export default function Chat() {
         </div>
       </div>
     </div>
+  );
+}
+
+function MessageAttachmentView({ attachment }: { attachment: MessageAttachment }) {
+  const [unavailable, setUnavailable] = useState(false);
+  if (unavailable) {
+    return (
+      <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-500">
+        附件已删除或不可访问
+      </div>
+    );
+  }
+  if (attachment.kind === 'image') {
+    return (
+      <a href={`/api/media/${attachment.mediaId}`} target="_blank" rel="noreferrer">
+        <img
+          src={`/api/media/${attachment.mediaId}`}
+          alt="用户上传的图片"
+          className="max-h-56 max-w-full rounded-lg border border-white/20 object-contain"
+          onError={() => setUnavailable(true)}
+        />
+      </a>
+    );
+  }
+  if (attachment.kind === 'audio') {
+    return (
+      <audio
+        controls
+        src={`/api/media/${attachment.mediaId}`}
+        className="max-w-full"
+        onError={() => setUnavailable(true)}
+      />
+    );
+  }
+  return (
+    <a
+      href={`/api/media/${attachment.mediaId}`}
+      target="_blank"
+      rel="noreferrer"
+      className="underline underline-offset-2"
+    >
+      📎 查看附件
+    </a>
   );
 }
 
@@ -792,26 +909,7 @@ function MessageBubble({
           <div className="mb-2 space-y-1.5">
             {attachments.map((a) => (
               <div key={a.mediaId}>
-                {a.kind === 'image' ? (
-                  <a href={`/api/media/${a.mediaId}`} target="_blank" rel="noreferrer">
-                    <img
-                      src={`/api/media/${a.mediaId}`}
-                      alt="用户上传的图片"
-                      className="max-h-56 max-w-full rounded-lg border border-white/20 object-contain"
-                    />
-                  </a>
-                ) : a.kind === 'audio' ? (
-                  <audio controls src={`/api/media/${a.mediaId}`} className="max-w-full" />
-                ) : (
-                  <a
-                    href={`/api/media/${a.mediaId}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="underline underline-offset-2"
-                  >
-                    📎 查看附件
-                  </a>
-                )}
+                <MessageAttachmentView attachment={a} />
               </div>
             ))}
           </div>

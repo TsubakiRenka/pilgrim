@@ -5,6 +5,7 @@ import { api } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { Badge, Button, Card, Empty, PageHeader, Spinner, formatDate } from '../components/ui';
 import { ProactiveSettingsCard } from './System';
+import { MediaManager } from '../components/MediaManager';
 
 const LINKS = [
   { to: '/memories', title: '记忆卡', desc: '查看/编辑/置顶/遗忘记忆条目，理解来源与可见域。' },
@@ -404,7 +405,7 @@ function ContactControlsCard() {
 export default function Growth() {
   const { me } = useAuth();
   const isOwner = me?.user.role === 'owner';
-  const [tab, setTab] = useState<'overview' | 'timeline' | 'preferences'>('overview');
+  const [tab, setTab] = useState<'overview' | 'timeline' | 'preferences' | 'media'>('overview');
   const world = useQuery({
     queryKey: ['autonomy-world-entries'],
     queryFn: () => api.get<{ items: WorldEntry[] }>('/autonomy/world-entries'),
@@ -429,6 +430,7 @@ export default function Growth() {
               ['overview', '成长概览'],
               ['timeline', '成长时间线'],
               ['preferences', '偏好与修正'],
+              ['media', '媒体与设备'],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -451,6 +453,8 @@ export default function Growth() {
         <TimelinePanel />
       ) : tab === 'preferences' && isOwner ? (
         <PreferencesPanel />
+      ) : tab === 'media' && isOwner ? (
+        <MediaManager />
       ) : (
         <>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">

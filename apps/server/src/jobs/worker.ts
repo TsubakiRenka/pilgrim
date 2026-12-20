@@ -7,6 +7,7 @@ import { enqueueJob, backoffMs } from './queue.js';
 import { reconcileStaleExecutingActions } from '../actions/gateway.js';
 import { now as clockNow } from '../lib/clock.js';
 import { scanSchedulesForTenant, recordSchedulerError } from '../domain/scheduler-service.js';
+import { sweepMediaSessions } from '../media/media-session-service.js';
 
 export interface JobRow {
   id: string;
@@ -373,6 +374,10 @@ async function schedulerTick(): Promise<void> {
       // FIX-02：executing 超时对账，避免动作永久卡死。
       await reconcileStaleExecutingActions(t.id, cfg.ACTION_EXECUTING_TIMEOUT_SECONDS).catch((err) =>
         logger.warn('executing 动作对账失败', { tenantId: t.id, error: errorDetail(err) }),
+      );
+      // M15：媒体会话空闲断线/暂停超时/断线宽限/最大时长到期扫描。
+      await sweepMediaSessions(now, t.id).catch((err) =>
+        logger.warn('媒体会话扫描失败', { tenantId: t.id, error: errorDetail(err) }),
       );
     }
     await client.query(
