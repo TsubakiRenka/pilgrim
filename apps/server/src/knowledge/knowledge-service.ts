@@ -452,19 +452,35 @@ export async function validateKnowledgeForJob(
       if (['superseded', 'retracted', 'archived'].includes(current)) continue;
       const evRows = await client.query<{
         id: string;
+        external_source_id: string;
         evidence_role: string;
         independence_group: string | null;
         excerpt_hash: string | null;
       }>(
-        `SELECT e.id, e.evidence_role, e.independence_group, e.excerpt_hash
+        `SELECT e.id, e.external_source_id, e.evidence_role, e.independence_group, e.excerpt_hash
          FROM knowledge_evidence e JOIN external_sources s ON s.id = e.external_source_id AND s.tenant_id=e.tenant_id
          WHERE e.tenant_id=$1 AND e.knowledge_item_id=$2
            AND s.deleted_at IS NULL AND s.source_status = 'available'
            AND (s.visibility_scope IN ('public','tenant')
                 OR (s.visibility_scope='agent' AND s.agent_id=$3)
-                OR (s.visibility_scope='user' AND s.owner_user_id=$4::uuid))`,
+                OR (s.visibility_scope='user' AND s.owner_user_id=$4::uuid))
+         ORDER BY e.id`,
         [tenantId, id, itemAgentId, viewerId],
       );
+      const evidenceFingerprint = sha256Hex(
+        JSON.stringify(
+          evRows.rows.map((r) => [
+            r.id,
+            r.external_source_id,
+            r.evidence_role,
+            r.independence_group,
+            r.excerpt_hash,
+          ]),
+        ),
+      );
+      // 严格比较上一次保存的有效证据摘要；来源元数据 updated_at 变化不代表证据集合变化。
+      const previousEvidenceDigest =
+        typeof item.evidence_digest === 'string' && item.evidence_digest.trim() ? item.evidence_digest.trim() : null;
       const evidence: EvidenceLite[] = evRows.rows.map((r) => ({
         role: r.evidence_role as EvidenceLite['role'],
         independenceGroup: r.independence_group,
@@ -523,14 +539,16 @@ export async function validateKnowledgeForJob(
         }
       }
       // 已 validated 的旧数据也随证据重算：证据不足/冲突时可降级为 supported/conflicted/candidate/retracted。
+      let nextVersion = Number(item.version);
       if (target !== current) {
         changed++;
-        const nextVersion = Number(item.version) + 1;
+        nextVersion = Number(item.version) + 1;
         await client.query(
           `UPDATE knowledge_items
-           SET epistemic_status=$2, version=$3, last_validated_at=now(), validation_rule_version=$4, updated_at=now()
+           SET epistemic_status=$2, version=$3, last_validated_at=now(), validation_rule_version=$4,
+               evidence_digest=$6, updated_at=now()
            WHERE id=$1 AND tenant_id=$5`,
-          [id, target, nextVersion, KNOWLEDGE_RULE_VERSION, tenantId],
+          [id, target, nextVersion, KNOWLEDGE_RULE_VERSION, tenantId, evidenceFingerprint],
         );
         const eventType =
           target === 'supported'
@@ -559,6 +577,7 @@ export async function validateKnowledgeForJob(
             independentSupportCount: result.independentSupportCount,
             independentRefuteCount: result.independentRefuteCount,
             evidenceRefs: asStringArray(item.evidence_refs),
+            evidenceVersion: evidenceFingerprint,
             ruleVersion: KNOWLEDGE_RULE_VERSION,
           },
         });
@@ -580,10 +599,38 @@ export async function validateKnowledgeForJob(
         });
       } else {
         await client.query(
-          `UPDATE knowledge_items SET last_validated_at=now(), validation_rule_version=$2, updated_at=now()
-           WHERE id=$1 AND tenant_id=$3`,
-          [id, KNOWLEDGE_RULE_VERSION, tenantId],
+          `UPDATE knowledge_items SET last_validated_at=now(), validation_rule_version=$2,
+             evidence_digest=$3, updated_at=now()
+           WHERE id=$1 AND tenant_id=$4`,
+          [id, KNOWLEDGE_RULE_VERSION, evidenceFingerprint, tenantId],
         );
+      }
+      // 仅当有效证据集合摘要真实变化、或存在等待该知识证据的未决候选时通知；
+      // 后者覆盖“证据曾短暂不可用但期间未验证，恢复后摘要回到原值”的补证场景。
+      // 旧行无历史摘要时按已变化处理一次并写入基线。幂等键只由知识项与摘要组成，不含验证时间。
+      let hasUnresolvedMotivationCandidate = false;
+      if (target === 'conflicted' && target === current && previousEvidenceDigest === evidenceFingerprint) {
+        const pending = await client.query(
+          `SELECT 1 FROM motivation_candidates
+           WHERE tenant_id=$1 AND state IN ('candidate','deferred') AND reason_code='evidence_unresolved'
+             AND evidence_refs @> $2::jsonb LIMIT 1`,
+          [tenantId, JSON.stringify([`knowledge:${id}`])],
+        );
+        hasUnresolvedMotivationCandidate = (pending.rowCount ?? 0) > 0;
+      }
+      if (target === 'conflicted' && target === current && (previousEvidenceDigest !== evidenceFingerprint || hasUnresolvedMotivationCandidate)) {
+        await appendEvent(client, {
+          tenantId,
+          agentId: String(item.agent_id),
+          userId: (item.owner_user_id as string | null) ?? null,
+          correlationId,
+          eventType: 'knowledge.evidence_changed',
+          aggregateType: 'knowledge_item',
+          aggregateId: id,
+          aggregateVersion: nextVersion,
+          idempotencyKey: `knowledge-evidence:${id}:${evidenceFingerprint}`,
+          payload: { itemId: id, version: nextVersion, evidenceVersion: evidenceFingerprint },
+        });
       }
       if (!['retracted', 'archived', 'superseded'].includes(target)) toEmbed.push(id);
     }

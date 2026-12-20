@@ -95,6 +95,14 @@ describe('M10 动机引擎（纯规则 + 静态门禁）', () => {
       .filter((l) => !l.trim().startsWith('--'))
       .join('\n');
     expect(nonComment).not.toMatch(/DROP TABLE|DROP COLUMN/i);
+    const fixSql = read('apps/server/migrations/0032_motivation_review_constraints.sql');
+    expect(fixSql).toContain('DO $$');
+    expect(fixSql).toContain('next_review_at IS NULL OR review_deadline IS NULL');
+    expect(fixSql).toContain('rows_total');
+    expect(fixSql).toContain('RAISE EXCEPTION');
+    expect(fixSql).toContain('ALTER COLUMN next_review_at SET NOT NULL');
+    expect(fixSql).toContain('ALTER COLUMN review_deadline SET NOT NULL');
+    expect(fixSql).not.toMatch(/UPDATE\s+motivation_candidates|DELETE\s+FROM\s+motivation_candidates/i);
     const draft = read('apps/server/migrations/0028_contract_draft.sql');
     expect(draft.split('\n').every((l) => l.trim() === '' || l.trim().startsWith('--'))).toBe(true);
   });
@@ -254,6 +262,8 @@ describe('M10 动机引擎（纯规则 + 静态门禁）', () => {
     expect(service).toContain('actionGoalId');
     for (const ev of [
       'goal.proposed',
+      'goal.activated',
+      'goal.paused',
       'goal.completed',
       'goal.cancelled',
       'goal.abandoned',
@@ -261,6 +271,7 @@ describe('M10 动机引擎（纯规则 + 静态门禁）', () => {
       'goal.expired',
       'goal.blocked',
       'knowledge.conflicted',
+      'knowledge.evidence_changed',
       'knowledge.supported',
       'knowledge.validated',
       'knowledge.retracted',
@@ -354,5 +365,29 @@ describe('M10 动机引擎（纯规则 + 静态门禁）', () => {
     expect(planning).toContain('INTEREST_GOAL_SKIPPED');
     expect(planning).toContain('computeNextInterestReviewAt(now, countAfter, produced)');
     expect(planning).toContain('produced,');
+    expect(service).toContain('MOTIVATION_UNRESOLVED_HORIZON_MS');
+    expect(service).toContain('boundedNextReviewAt');
+    expect(service).toContain('knowledge.evidence_changed');
+    expect(service).toContain('handleKnowledgeEvidenceChanged');
+    expect(service).toContain('goal_due_pending');
+    expect(service).toContain('goal_missing');
+    expect(service).toContain('goal_paused');
+    expect(service).toContain('goal_pending');
+    expect(service).toContain("goalRow.state === 'proposed' || goalRow.state === 'evaluating'");
+    expect(service).toContain('candidate.review_deadline && new Date(candidate.review_deadline).getTime() <= now.getTime()');
+    expect(service).toContain("runMotivationLinkJob(\n  tenantId: string,\n  candidateId: string,\n  now: Date = new Date(),");
+    expect(service).not.toMatch(/candidate\.review_deadline,\s*\n\s*mapping\.motivation/);
+    const knowledge = serverSrc('knowledge/knowledge-service.ts');
+    expect(knowledge).toContain("eventType: 'knowledge.evidence_changed'");
+    expect(knowledge).toContain('evidence_digest');
+    expect(knowledge).toContain('previousEvidenceDigest !== evidenceFingerprint');
+    expect(knowledge).toContain('`knowledge-evidence:${id}:${evidenceFingerprint}`');
+    expect(knowledge).not.toContain('evidenceTouchedSinceLastValidation');
+    expect(knowledge).not.toContain('lastValidatedMs');
+    expect(knowledge).toContain('evidenceVersion: evidenceFingerprint');
+    const mig33 = read('apps/server/migrations/0033_knowledge_evidence_digest.sql');
+    expect(mig33).toContain('ADD COLUMN IF NOT EXISTS evidence_digest text');
+    expect(mig33).not.toMatch(/\bUPDATE\b|\bDELETE\b/i);
+    expect(serverSrc('jobs/handlers.ts')).toContain('runMotivationLinkJob(job.tenant_id, candidateId, clockNow())');
   });
 });
