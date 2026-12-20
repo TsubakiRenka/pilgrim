@@ -8,7 +8,8 @@ import { writeAudit } from '../lib/audit.js';
 
 export const GOAL_COLUMNS = `id, tenant_id, agent_id, user_id, origin, state, title, description,
   success_criteria, constraints, priority, resource_budget, evidence_refs,
-  dependency_goal_ids, due_at, next_plan_at, version, created_at, updated_at`;
+  dependency_goal_ids, due_at, next_plan_at, motivation, initiated_by, interest_refs,
+  version, created_at, updated_at`;
 
 export const INTEREST_COLUMNS = `id, tenant_id, agent_id, user_id, topic_key, display_name, state,
   affinity, curiosity, evidence_refs, exploration_count, last_explored_at,
@@ -208,8 +209,8 @@ export async function createUserGoal(
     const inserted = await client.query(
       `INSERT INTO goals(
          id, tenant_id, agent_id, user_id, origin, state, title, description,
-         priority, due_at, resource_budget
-       ) VALUES ($1,$2,$3,$4,'user_request','proposed',$5,$6,$7,$8,$9)
+         priority, due_at, resource_budget, motivation, initiated_by, interest_refs
+       ) VALUES ($1,$2,$3,$4,'user_request','proposed',$5,$6,$7,$8,$9,'user_request','user','[]'::jsonb)
        RETURNING ${GOAL_COLUMNS}`,
       [
         id,

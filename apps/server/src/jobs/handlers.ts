@@ -37,6 +37,16 @@ import {
   extractKnowledgeForJob,
   validateKnowledgeForJob,
 } from '../knowledge/knowledge-service.js';
+import {
+  MOTIVATION_EVENT_TYPE_SET,
+  MOTIVATION_EVALUATE_JOB,
+  MOTIVATION_LINK_JOB,
+  MOTIVATION_REVIEW_JOB,
+  applyMotivationEvent,
+  reviewMotivationCandidateById,
+  runMotivationEvaluateJob,
+  runMotivationLinkJob,
+} from '../domain/motivation-service.js';
 
 interface ExtractPayload {
   conversationId?: string;
@@ -750,4 +760,39 @@ registerJobHandler(INTERNAL_STATE_REVIEW_JOB, async (job) => {
     throw new NonRetryableError('internal_state.review 缺少有效的 stateId');
   }
   await reviewInternalStateById(job.tenant_id, stateId, clockNow());
+});
+
+// M10：动机引擎事件消费者（只做规则判断与数据库状态转换；不调用模型/Provider）。
+registerEventConsumer(
+  'motivation-engine',
+  (type) => MOTIVATION_EVENT_TYPE_SET.has(type),
+  async (client, event: EventRow) => {
+    await applyMotivationEvent(client, event, { now: clockNow() });
+  },
+);
+
+registerJobHandler(MOTIVATION_LINK_JOB, async (job) => {
+  const payload = job.payload as { candidateId?: unknown };
+  const candidateId = typeof payload.candidateId === 'string' ? payload.candidateId : '';
+  if (!isUuid(candidateId)) {
+    throw new NonRetryableError('motivation.link 缺少有效的 candidateId');
+  }
+  await runMotivationLinkJob(job.tenant_id, candidateId);
+});
+
+registerJobHandler(MOTIVATION_REVIEW_JOB, async (job) => {
+  const payload = job.payload as { candidateId?: unknown };
+  const candidateId = typeof payload.candidateId === 'string' ? payload.candidateId : '';
+  if (!isUuid(candidateId)) {
+    throw new NonRetryableError('motivation.review 缺少有效的 candidateId');
+  }
+  await reviewMotivationCandidateById(job.tenant_id, candidateId, clockNow());
+});
+
+registerJobHandler(MOTIVATION_EVALUATE_JOB, async (job) => {
+  const payload = (job.payload ?? {}) as Record<string, unknown>;
+  if (typeof payload.relationshipId !== 'string' || typeof payload.commitmentId !== 'string') {
+    throw new NonRetryableError('motivation.evaluate 缺少 relationshipId/commitmentId');
+  }
+  await runMotivationEvaluateJob(job.tenant_id, payload, clockNow());
 });

@@ -22,6 +22,14 @@ import { logger } from '../lib/logger.js';
 import { memoryDecaySchedule } from './memory-decay-service.js';
 import { extractExplorationUrl } from '../autonomy/exploration-service.js';
 import { INTERNAL_STATE_REVIEW_JOB } from './internal-state-service.js';
+import {
+  MOTIVATION_EVALUATE_JOB,
+  MOTIVATION_REVIEW_JOB,
+} from './motivation-service.js';
+import {
+  isDueWithinCommitmentWindow,
+  parseActiveCommitments,
+} from './motivation-rules.js';
 
 export type DbExecutor = pg.Pool | pg.PoolClient;
 
@@ -29,6 +37,8 @@ export interface SchedulerScanResult {
   dueInterests: number;
   dueGoals: number;
   dueInternalStates: number;
+  dueMotivationCandidates: number;
+  dueCommitments: number;
   proactiveCandidates: number;
   explorationCandidates: number;
   memoryDecayCandidates: number;
@@ -77,6 +87,8 @@ export async function scanSchedulesForTenant(
     dueInterests: 0,
     dueGoals: 0,
     dueInternalStates: 0,
+    dueMotivationCandidates: 0,
+    dueCommitments: 0,
     proactiveCandidates: 0,
     explorationCandidates: 0,
     memoryDecayCandidates: 0,
@@ -184,6 +196,86 @@ export async function scanSchedulesForTenant(
   } catch (err) {
     // 单个扫描节失败不使整租户扫描崩溃；记录结构化错误供 scheduler 错误观测。
     logger.warn('internal_state.review 扫描失败', {
+      tenantId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  // 2.6) M10：到期动机候选复审（过滤已归档/删除伙伴与停用用户；key 带 next_review_at 时间戳）。
+  try {
+    const dueCandidates = await db.query<{ id: string; next_review_at: Date }>(
+      `SELECT c.id, c.next_review_at
+       FROM motivation_candidates c
+       WHERE c.tenant_id=$1
+         AND c.state IN ('candidate','deferred','linked')
+         AND c.next_review_at IS NOT NULL AND c.next_review_at <= $2
+         AND EXISTS (
+           SELECT 1 FROM agents a
+           WHERE a.id=c.agent_id AND a.tenant_id=c.tenant_id
+             AND a.archived_at IS NULL AND a.deleted_at IS NULL
+         )
+         AND EXISTS (
+           SELECT 1 FROM users u
+           WHERE u.id=c.user_id AND u.tenant_id=c.tenant_id AND u.disabled_at IS NULL
+         )
+       ORDER BY c.next_review_at ASC
+       LIMIT 100`,
+      [tenantId, now],
+    );
+    result.dueMotivationCandidates = dueCandidates.rows.length;
+    for (const row of dueCandidates.rows) {
+      const triggerMs = new Date(row.next_review_at).getTime();
+      const ok = await enqueueJob(db, {
+        tenantId,
+        jobType: MOTIVATION_REVIEW_JOB,
+        idempotencyKey: `${MOTIVATION_REVIEW_JOB}:${row.id}:${triggerMs}`,
+        payload: { candidateId: row.id },
+        aggregateId: row.id,
+        partitionKey: `motivation:${row.id}`,
+        availableAt: now,
+      });
+      if (ok) result.enqueued += 1;
+    }
+  } catch (err) {
+    logger.warn('motivation.review 扫描失败', {
+      tenantId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  // 2.7) M10：扫描 active 关系中 24h 内到期的结构化约定（对象条目；旧字符串忽略）。
+  try {
+    const rels = await db.query<{ id: string; commitments: unknown }>(
+      `SELECT r.id, r.commitments
+       FROM relationship_states r
+       JOIN agents a ON a.id=r.agent_id AND a.tenant_id=r.tenant_id
+         AND a.archived_at IS NULL AND a.deleted_at IS NULL
+       JOIN users u ON u.id=r.user_id AND u.tenant_id=r.tenant_id AND u.disabled_at IS NULL
+       WHERE r.tenant_id=$1 AND r.status='active'
+         AND jsonb_typeof(r.commitments)='array' AND jsonb_array_length(r.commitments) > 0
+       ORDER BY r.updated_at DESC
+       LIMIT 500`,
+      [tenantId],
+    );
+    for (const rel of rels.rows) {
+      for (const commitment of parseActiveCommitments(rel.commitments)) {
+        if (!isDueWithinCommitmentWindow(commitment.dueAt, now)) continue;
+        result.dueCommitments += 1;
+        const dueIso = commitment.dueAt.toISOString();
+        const ok = await enqueueJob(db, {
+          tenantId,
+          jobType: MOTIVATION_EVALUATE_JOB,
+          idempotencyKey: `${MOTIVATION_EVALUATE_JOB}:${rel.id}:${commitment.id}:${commitment.dueAt.getTime()}`,
+          payload: { relationshipId: rel.id, commitmentId: commitment.id, dueAt: dueIso },
+          aggregateId: rel.id,
+          partitionKey: `motivation-rel:${rel.id}`,
+          availableAt: now,
+        });
+        if (ok) result.enqueued += 1;
+      }
+    }
+  } catch (err) {
+    logger.warn('motivation.evaluate 扫描失败', {
       tenantId,
       error: err instanceof Error ? err.message : String(err),
     });
@@ -373,6 +465,7 @@ export interface SchedulerStatus {
     dueInterests: number;
     dueGoals: number;
     dueInternalStates: number;
+    dueMotivationCandidates: number;
     proactiveEnabled: boolean;
     pendingJobs: number;
   };
@@ -414,7 +507,19 @@ export async function getSchedulerStatus(
              AND EXISTS (
                SELECT 1 FROM users u
                WHERE u.id=s.user_id AND u.tenant_id=s.tenant_id AND u.disabled_at IS NULL
-             )) AS due_internal_states`,
+             )) AS due_internal_states,
+         (SELECT count(*)::int FROM motivation_candidates c
+           WHERE c.tenant_id=$1 AND c.state IN ('candidate','deferred','linked')
+             AND c.next_review_at IS NOT NULL AND c.next_review_at <= $2
+             AND EXISTS (
+               SELECT 1 FROM agents a
+               WHERE a.id=c.agent_id AND a.tenant_id=c.tenant_id
+                 AND a.archived_at IS NULL AND a.deleted_at IS NULL
+             )
+             AND EXISTS (
+               SELECT 1 FROM users u
+               WHERE u.id=c.user_id AND u.tenant_id=c.tenant_id AND u.disabled_at IS NULL
+             )) AS due_motivation_candidates`,
       [tenantId, now],
     ),
     exec.query(
@@ -437,6 +542,19 @@ export async function getSchedulerStatus(
               SELECT 1 FROM users u
               WHERE u.id=s.user_id AND u.tenant_id=s.tenant_id AND u.disabled_at IS NULL
             )
+         UNION ALL
+         SELECT c.next_review_at AS t FROM motivation_candidates c
+          WHERE c.tenant_id=$1 AND c.state IN ('candidate','deferred','linked')
+            AND c.next_review_at IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM agents a
+              WHERE a.id=c.agent_id AND a.tenant_id=c.tenant_id
+                AND a.archived_at IS NULL AND a.deleted_at IS NULL
+            )
+            AND EXISTS (
+              SELECT 1 FROM users u
+              WHERE u.id=c.user_id AND u.tenant_id=c.tenant_id AND u.disabled_at IS NULL
+            )
        ) x`,
       [tenantId],
     ),
@@ -447,7 +565,12 @@ export async function getSchedulerStatus(
     [tenantId],
   );
   const state = stateRes.rows[0] as { last_tick_at?: Date | string | null; last_error?: string | null } | undefined;
-  const counts = countsRes.rows[0] as { due_interests?: number; due_goals?: number; due_internal_states?: number } | undefined;
+  const counts = countsRes.rows[0] as {
+    due_interests?: number;
+    due_goals?: number;
+    due_internal_states?: number;
+    due_motivation_candidates?: number;
+  } | undefined;
   const nextRow = nextRes.rows[0] as { next_due?: Date | string | null } | undefined;
   const pending = pendingRes.rows[0] as { cnt?: number } | undefined;
   const toIso = (v: unknown): string | null => {
@@ -463,6 +586,7 @@ export async function getSchedulerStatus(
       dueInterests: Number(counts?.due_interests ?? 0),
       dueGoals: Number(counts?.due_goals ?? 0),
       dueInternalStates: Number(counts?.due_internal_states ?? 0),
+      dueMotivationCandidates: Number(counts?.due_motivation_candidates ?? 0),
       proactiveEnabled: settings.enabled,
       pendingJobs: Number(pending?.cnt ?? 0),
     },

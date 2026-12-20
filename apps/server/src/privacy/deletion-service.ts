@@ -213,6 +213,7 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         attentionEvaluations: number;
         messageFeedback: number;
         internalStates: number;
+        motivationCandidates: number;
       } = {
         memories: 0,
         observations: 0,
@@ -232,6 +233,7 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
         attentionEvaluations: 0,
         messageFeedback: 0,
         internalStates: 0,
+        motivationCandidates: 0,
       };
       const exportFiles: string[] = [];
       const nowIso = new Date().toISOString();
@@ -353,6 +355,11 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             [tenantId, aid],
           );
           counts.contextPackages += ctx.rowCount ?? 0;
+          const motDel = await client.query(
+            `DELETE FROM motivation_candidates WHERE tenant_id=$1 AND agent_id=$2`,
+            [tenantId, aid],
+          );
+          counts.motivationCandidates += motDel.rowCount ?? 0;
           // v0.3 复核：世界候选/注意力评估/消息反馈/渠道插件实例数据随伙伴删除。
           const wEnt = await client.query(`DELETE FROM world_entries WHERE tenant_id=$1 AND agent_id=$2`, [tenantId, aid]);
           counts.worldEntries += wEnt.rowCount ?? 0;
@@ -611,6 +618,23 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
           );
           counts.goals += goals.rowCount ?? 0;
         }
+        if (bulk) {
+          const motGoalDel = await client.query(
+            `DELETE FROM motivation_candidates
+             WHERE tenant_id=$1 AND user_id=$2 AND (goal_id IS NOT NULL OR evidence_refs::text LIKE '%"goal:%')`,
+            [tenantId, userId],
+          );
+          counts.motivationCandidates += motGoalDel.rowCount ?? 0;
+        } else if (ids.length > 0) {
+          const goalTokens = ids.map((id) => `goal:${id}`);
+          const motGoalDel = await client.query(
+            `DELETE FROM motivation_candidates
+             WHERE tenant_id=$1 AND user_id=$2
+               AND (goal_id = ANY($3::uuid[]) OR evidence_refs ?| $4::text[])`,
+            [tenantId, userId, ids, goalTokens],
+          );
+          counts.motivationCandidates += motGoalDel.rowCount ?? 0;
+        }
       }
 
       // ---- 4.4) 知识项删除（tombstone + 删除向量/关系/证据 + 失效待审批提案）----
@@ -665,6 +689,15 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
             payload: { itemId: kn.id, reason: 'user_data_deleted' },
           });
           counts.knowledge += 1;
+        }
+        if (targetRes.rows.length > 0) {
+          const knowledgeTokens = targetRes.rows.map((r) => `knowledge:${r.id}`);
+          const motKnowDel = await client.query(
+            `DELETE FROM motivation_candidates
+             WHERE tenant_id=$1 AND user_id=$2 AND evidence_refs ?| $3::text[]`,
+            [tenantId, userId, knowledgeTokens],
+          );
+          counts.motivationCandidates += motKnowDel.rowCount ?? 0;
         }
       }
 
@@ -819,6 +852,15 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
               },
             });
           }
+          if (affectedIds.length > 0) {
+            const sourceKnowledgeTokens = affectedIds.map((kid) => `knowledge:${kid}`);
+            const motSrcDel = await client.query(
+              `DELETE FROM motivation_candidates
+               WHERE tenant_id=$1 AND user_id=$2 AND evidence_refs ?| $3::text[]`,
+              [tenantId, userId, sourceKnowledgeTokens],
+            );
+            counts.motivationCandidates += motSrcDel.rowCount ?? 0;
+          }
           // 更新探索记忆 source_refs：移除被删来源引用；若已无任何来源则转 retracted。
           const mems = await client.query<{ id: string; version: number; source_refs: unknown }>(
             `SELECT id, version, source_refs FROM memory_records
@@ -938,6 +980,11 @@ export async function propagateDeletion(deletionJobId: string): Promise<Record<s
           [tenantId, userId],
         );
         counts.internalStates += internalStateDelete.rowCount ?? 0;
+        const motDelete = await client.query(
+          `DELETE FROM motivation_candidates WHERE tenant_id=$1 AND user_id=$2`,
+          [tenantId, userId],
+        );
+        counts.motivationCandidates += motDelete.rowCount ?? 0;
       }
 
       // ---- 6) 完成前校验：范围内无遗漏（FIX-06）----
@@ -1040,12 +1087,52 @@ async function verifyNoRemaining(
          WHERE tenant_id=$1 AND user_id=$2 AND agent_id = ANY($3::uuid[])`,
         [tenantId, userId, targetAgentIds],
       );
+      await count(
+        `SELECT count(*)::int AS n FROM motivation_candidates
+         WHERE tenant_id=$1 AND agent_id = ANY($2::uuid[])`,
+        [tenantId, targetAgentIds],
+      );
     }
   } else if (bulk && CATEGORIES.every((category) => types.includes(category))) {
     await count(
       `SELECT count(*)::int AS n FROM internal_states WHERE tenant_id=$1 AND user_id=$2`,
       [tenantId, userId],
     );
+    await count(
+      `SELECT count(*)::int AS n FROM motivation_candidates WHERE tenant_id=$1 AND user_id=$2`,
+      [tenantId, userId],
+    );
+  }
+  if (types.includes('goal') && !types.includes('agent') && !(bulk && CATEGORIES.every((category) => types.includes(category)))) {
+    if (bulk) {
+      await count(
+        `SELECT count(*)::int AS n FROM motivation_candidates
+         WHERE tenant_id=$1 AND user_id=$2 AND (goal_id IS NOT NULL OR evidence_refs::text LIKE '%"goal:%')`,
+        [tenantId, userId],
+      );
+    } else if (ids.length > 0) {
+      await count(
+        `SELECT count(*)::int AS n FROM motivation_candidates
+         WHERE tenant_id=$1 AND user_id=$2
+           AND (goal_id = ANY($3::uuid[]) OR evidence_refs ?| $4::text[])`,
+        [tenantId, userId, ids, ids.map((id) => `goal:${id}`)],
+      );
+    }
+  }
+  if (types.includes('knowledge') && !types.includes('agent') && !(bulk && CATEGORIES.every((category) => types.includes(category)))) {
+    if (bulk) {
+      await count(
+        `SELECT count(*)::int AS n FROM motivation_candidates
+         WHERE tenant_id=$1 AND user_id=$2 AND evidence_refs::text LIKE '%"knowledge:%'`,
+        [tenantId, userId],
+      );
+    } else if (ids.length > 0) {
+      await count(
+        `SELECT count(*)::int AS n FROM motivation_candidates
+         WHERE tenant_id=$1 AND user_id=$2 AND evidence_refs ?| $3::text[]`,
+        [tenantId, userId, ids.map((id) => `knowledge:${id}`)],
+      );
+    }
   }
   if (types.includes('agent')) {
     if (targetAgentIds.length > 0) {

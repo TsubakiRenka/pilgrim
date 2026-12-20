@@ -7,6 +7,7 @@
  * - 每次执行后设置 next_plan_at / next_review_at 退避，避免空转循环。
  */
 import { z } from 'zod';
+import type pg from 'pg';
 import { query, withTransaction } from '../db/pool.js';
 import { now as clockNow } from '../lib/clock.js';
 import { newId, isUuid } from '../lib/ids.js';
@@ -32,6 +33,12 @@ import {
 import { getBudgetDefaults } from '../settings/proactive-service.js';
 import { proposeAction } from '../actions/gateway.js';
 import { getConfig } from '../config.js';
+import { upsertMotivationCandidateInTx } from './motivation-service.js';
+import {
+  buildQuestionKey,
+  defaultStopCondition,
+  normalizeQuestionText,
+} from './motivation-rules.js';
 import {
   buildUnifiedGoalPlanContext,
   buildUnifiedInterestReviewContext,
@@ -412,6 +419,166 @@ async function settleInterestReview(
 }
 
 /**
+ * M10：兴趣探索目标 + 关联候选在同一事务落库。
+ * 相同 scope/interest/问题已有活跃候选或活跃 Goal 时跳过新 Goal，并写审计 reasonCode=interest_duplicate。
+ */
+export async function createInterestExplorationGoalInTx(
+  client: pg.PoolClient,
+  input: {
+    tenantId: string;
+    agentId: string;
+    userId: string;
+    interestId: string;
+    jobId: string;
+    goalKey: string;
+    proposed: {
+      title: string;
+      description?: string;
+      successCriteria?: unknown[];
+      constraints?: unknown[];
+      priority?: number;
+      resourceBudget?: Record<string, unknown>;
+      evidenceRefs: string[];
+      rationale?: string;
+    };
+    now: Date;
+    correlationId?: string | null;
+  },
+): Promise<{ skipped: boolean; goalId?: string; candidateId?: string; reason?: string; existingGoalId?: string }> {
+  const question = normalizeQuestionText(input.proposed.title);
+  const questionKey = buildQuestionKey(question);
+  const existingCandidate = await client.query<{ id: string; goal_id: string | null }>(
+    `SELECT id, goal_id FROM motivation_candidates
+     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND visibility_scope='private' AND group_id IS NULL
+       AND motivation='interest_exploration' AND question_key=$4
+       AND state IN ('candidate','linked','deferred')
+     LIMIT 1`,
+    [input.tenantId, input.agentId, input.userId, questionKey],
+  );
+  const activeGoals = await client.query<{ id: string; title: string }>(
+    `SELECT id, title FROM goals
+     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL
+       AND state IN ('proposed','evaluating','active')
+       AND interest_refs @> $4::jsonb`,
+    [input.tenantId, input.agentId, input.userId, JSON.stringify([input.interestId])],
+  );
+  const duplicateGoal = activeGoals.rows.find((r) => normalizeQuestionText(r.title) === question);
+  const existingCandidateId = existingCandidate.rows[0]?.id ?? null;
+  const existingGoalId = existingCandidate.rows[0]?.goal_id ?? duplicateGoal?.id ?? null;
+  if (existingCandidateId || duplicateGoal) {
+    await writeAudit(client, {
+      tenantId: input.tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'interest_review',
+      action: 'motivation.interest_duplicate_skipped',
+      targetType: 'interest_profile',
+      targetId: input.interestId,
+      outcome: 'denied',
+      reasonCode: 'interest_duplicate',
+      correlationId: input.correlationId ?? null,
+      metadata: {
+        interestId: input.interestId,
+        jobId: input.jobId,
+        existingCandidateId,
+        existingGoalId,
+      },
+    });
+    return {
+      skipped: true,
+      reason: 'interest_duplicate',
+      candidateId: existingCandidateId ?? undefined,
+      existingGoalId: existingGoalId ?? undefined,
+    };
+  }
+
+  const goalId = newId();
+  const priority = input.proposed.priority ?? 0;
+  await client.query(
+    `INSERT INTO goals(
+       id, tenant_id, agent_id, user_id, origin, state, title, description,
+       success_criteria, constraints, priority, resource_budget, evidence_refs,
+       motivation, initiated_by, interest_refs, version, created_at, updated_at
+     ) VALUES ($1,$2,$3,$4,'curiosity','proposed',$5,$6,$7,$8,$9,$10,$11,
+               'interest_exploration','agent',$12::jsonb,1,$13,$13)`,
+    [
+      goalId,
+      input.tenantId,
+      input.agentId,
+      input.userId,
+      input.proposed.title,
+      input.proposed.description ?? '',
+      JSON.stringify(input.proposed.successCriteria ?? []),
+      JSON.stringify(input.proposed.constraints ?? []),
+      priority,
+      JSON.stringify(input.proposed.resourceBudget ?? {}),
+      JSON.stringify(input.proposed.evidenceRefs),
+      JSON.stringify([input.interestId]),
+      input.now,
+    ],
+  );
+  await appendEvent(client, {
+    tenantId: input.tenantId,
+    agentId: input.agentId,
+    userId: input.userId,
+    correlationId: input.correlationId ?? null,
+    eventType: 'goal.proposed',
+    aggregateType: 'goal',
+    aggregateId: goalId,
+    aggregateVersion: 1,
+    idempotencyKey: input.goalKey,
+    payload: {
+      origin: 'curiosity',
+      motivation: 'interest_exploration',
+      initiatedBy: 'agent',
+      sourceInterestId: input.interestId,
+      jobId: input.jobId,
+      evidenceRefs: input.proposed.evidenceRefs,
+      rationale: input.proposed.rationale ?? '',
+      priority,
+    },
+  });
+  await writeAudit(client, {
+    tenantId: input.tenantId,
+    actorType: 'agent_runtime',
+    actorId: 'interest_review',
+    action: 'goal.propose',
+    targetType: 'goal',
+    targetId: goalId,
+    outcome: 'success',
+    correlationId: input.correlationId ?? null,
+    metadata: {
+      origin: 'curiosity',
+      motivation: 'interest_exploration',
+      sourceInterestId: input.interestId,
+      jobId: input.jobId,
+      evidenceRefs: input.proposed.evidenceRefs,
+    },
+  });
+  const reviewDeadline = new Date(input.now.getTime() + 7 * 24 * 60 * 60 * 1000);
+  const cand = await upsertMotivationCandidateInTx(client, {
+    tenantId: input.tenantId,
+    agentId: input.agentId,
+    userId: input.userId,
+    motivation: 'interest_exploration',
+    initiatedBy: 'agent',
+    question,
+    stopCondition: defaultStopCondition('interest_exploration', input.interestId.slice(0, 24)),
+    evidenceRefs: [`goal:${goalId}`, `interest:${input.interestId}`],
+    evidenceVersionMeta: [input.interestId, goalId],
+    priority,
+    state: 'linked',
+    goalId,
+    triggerEventType: 'goal.proposed',
+    nextReviewAt: new Date(input.now.getTime() + 24 * 60 * 60 * 1000),
+    reviewDeadline,
+    reasonCode: 'goal_linked',
+    now: input.now,
+    enqueueLink: false,
+  });
+  return { skipped: false, goalId, candidateId: cand.row?.id };
+}
+
+/**
  * 兴趣复审主流程：只读上下文 → Provider 输出校验（evidence/预算/上限）→ 落 proposed Goal。
  * 无效输出不落任何 Goal，写失败审计并推进 next_review_at 退避。
  */
@@ -649,59 +816,18 @@ export async function runInterestReview(
           goalIds.push(String(existed.rows[0].aggregate_id));
           continue;
         }
-        const goalId = newId();
-        await client.query(
-          `INSERT INTO goals(
-             id, tenant_id, agent_id, user_id, origin, state, title, description,
-             success_criteria, constraints, priority, resource_budget, evidence_refs,
-             version, created_at, updated_at
-           ) VALUES ($1,$2,$3,$4,'curiosity','proposed',$5,$6,$7,$8,$9,$10,$11,1,$12,$12)`,
-          [
-            goalId,
-            tenantId,
-            agentId,
-            userId,
-            g.title,
-            g.description ?? '',
-            JSON.stringify(g.successCriteria ?? []),
-            JSON.stringify(g.constraints ?? []),
-            g.priority ?? 0,
-            JSON.stringify(g.resourceBudget ?? {}),
-            JSON.stringify(g.evidenceRefs),
-            now,
-          ],
-        );
-        await appendEvent(client, {
+        const created = await createInterestExplorationGoalInTx(client, {
           tenantId,
           agentId,
           userId,
+          interestId,
+          jobId,
+          goalKey,
+          proposed: g,
+          now,
           correlationId,
-          eventType: 'goal.proposed',
-          aggregateType: 'goal',
-          aggregateId: goalId,
-          aggregateVersion: 1,
-          idempotencyKey: goalKey,
-          payload: {
-            origin: 'curiosity',
-            sourceInterestId: interestId,
-            jobId,
-            evidenceRefs: g.evidenceRefs,
-            rationale: g.rationale ?? '',
-            priority: g.priority ?? 0,
-          },
         });
-        await writeAudit(client, {
-          tenantId,
-          actorType: 'agent_runtime',
-          actorId: 'interest_review',
-          action: 'goal.propose',
-          targetType: 'goal',
-          targetId: goalId,
-          outcome: 'success',
-          correlationId,
-          metadata: { origin: 'curiosity', sourceInterestId: interestId, jobId, evidenceRefs: g.evidenceRefs },
-        });
-        goalIds.push(goalId);
+        if (!created.skipped && created.goalId) goalIds.push(created.goalId);
       }
       const upd = await client.query(
         `UPDATE interest_profiles

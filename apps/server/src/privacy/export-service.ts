@@ -48,6 +48,7 @@ export function selectExportSections(
     out.channelIdentityBindings = sections.channelIdentityBindings ?? [];
     out.externalConversationRefs = sections.externalConversationRefs ?? [];
     out.internalStates = sections.internalStates ?? [];
+    out.motivationCandidates = sections.motivationCandidates ?? [];
   }
   if (want.has('identity')) out.identity = sections.identity ?? [];
   if (want.has('memories')) out.memories = sections.memories ?? [];
@@ -196,6 +197,20 @@ async function collectData(tenantId: string, userId: string, types: ExportType[]
         [tenantId, userId],
       ).then((r) => {
         sections.internalStates = r.rows;
+      }),
+    );
+    tasks.push(
+      query(
+        `SELECT id, tenant_id, agent_id, user_id, visibility_scope, group_id, motivation,
+                initiated_by, question, evidence_refs, evidence_version, stop_condition, state,
+                priority, goal_id, trigger_event_id, trigger_event_type, next_review_at,
+                review_deadline, reason_code, version, created_at, updated_at
+         FROM motivation_candidates
+         WHERE tenant_id=$1 AND user_id=$2
+         ORDER BY created_at ASC, id`,
+        [tenantId, userId],
+      ).then((r) => {
+        sections.motivationCandidates = r.rows;
       }),
     );
   }
