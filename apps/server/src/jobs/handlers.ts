@@ -777,7 +777,7 @@ registerJobHandler(MOTIVATION_LINK_JOB, async (job) => {
   if (!isUuid(candidateId)) {
     throw new NonRetryableError('motivation.link 缺少有效的 candidateId');
   }
-  await runMotivationLinkJob(job.tenant_id, candidateId);
+  await runMotivationLinkJob(job.tenant_id, candidateId, clockNow());
 });
 
 registerJobHandler(MOTIVATION_REVIEW_JOB, async (job) => {

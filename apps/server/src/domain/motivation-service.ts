@@ -839,7 +839,7 @@ export async function linkMotivationCandidateInTx(
         JSON.stringify([candidate.stop_condition]),
         candidate.priority,
         JSON.stringify(concreteEvidence),
-        candidate.review_deadline,
+        null,
         mapping.motivation,
         mapping.initiatedBy,
         JSON.stringify(mapping.interestRefs),
@@ -906,8 +906,12 @@ export async function linkMotivationCandidateInTx(
   return { status: 'linked', candidateId, goalId: linked.goal_id };
 }
 
-export async function runMotivationLinkJob(tenantId: string, candidateId: string): Promise<LinkResult> {
-  return withTransaction((client) => linkMotivationCandidateInTx(client, tenantId, candidateId, new Date()));
+export async function runMotivationLinkJob(
+  tenantId: string,
+  candidateId: string,
+  now: Date = new Date(),
+): Promise<LinkResult> {
+  return withTransaction((client) => linkMotivationCandidateInTx(client, tenantId, candidateId, now));
 }
 
 export interface EvaluateCommitmentPayload {
@@ -1016,12 +1020,21 @@ export async function reviewMotivationCandidateInTx(
   if (isTerminalMotivationState(candidate.state)) {
     return { status: 'skipped', changed: false, reason: 'terminal', candidate };
   }
+  if (candidate.state === 'linked' && !candidate.goal_id) {
+    const row = await transitionCandidateInTx(client, candidate, 'revoked', {
+      now,
+      reasonCode: 'goal_missing',
+      action: 'motivation.reviewed',
+    });
+    return { status: 'reviewed', changed: true, reason: 'goal_missing', candidate: row };
+  }
   if (candidate.state === 'linked' && candidate.goal_id) {
-    const goal = await client.query<{ state: string }>(
-      `SELECT state FROM goals WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND deleted_at IS NULL`,
+    const goal = await client.query<{ state: string; due_at: Date | null }>(
+      `SELECT state, due_at FROM goals WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND deleted_at IS NULL`,
       [candidate.goal_id, tenantId, candidate.agent_id],
     );
-    if (!goal.rows[0]) {
+    const goalRow = goal.rows[0];
+    if (!goalRow) {
       const row = await transitionCandidateInTx(client, candidate, 'revoked', {
         now,
         reasonCode: 'goal_missing',
@@ -1029,7 +1042,7 @@ export async function reviewMotivationCandidateInTx(
       });
       return { status: 'reviewed', changed: true, reason: 'goal_missing', candidate: row };
     }
-    const closed = await goalCloseForState(goal.rows[0].state);
+    const closed = await goalCloseForState(goalRow.state);
     if (closed) {
       const row = await transitionCandidateInTx(client, candidate, closed.toState, {
         now,
@@ -1038,18 +1051,56 @@ export async function reviewMotivationCandidateInTx(
       });
       return { status: 'reviewed', changed: true, reason: closed.reasonCode, candidate: row };
     }
-    if (goal.rows[0].state === 'blocked') {
+    const nowMs = now.getTime();
+    const dueAt = goalRow.due_at ? new Date(goalRow.due_at) : null;
+    const dueMs = dueAt ? dueAt.getTime() : null;
+    if (goalRow.state === 'blocked' || goalRow.state === 'paused') {
       const preservedReason =
-        candidate.reason_code && /(budget|blocked)/i.test(candidate.reason_code)
+        candidate.reason_code && /(budget|blocked|paused)/i.test(candidate.reason_code)
           ? candidate.reason_code
-          : 'goal_blocked';
-      const next = new Date(now.getTime() + MOTIVATION_REVIEW_WINDOW_MS);
+          : goalRow.state === 'blocked'
+            ? 'goal_blocked'
+            : 'goal_paused';
+      const next = new Date(nowMs + MOTIVATION_REVIEW_WINDOW_MS);
+      const rolling = dueMs === null || dueMs <= nowMs;
+      const nextDeadline = rolling ? next : dueAt!;
       const row = await touchCandidateReasonInTx(client, candidate, preservedReason, {
         now,
         nextReviewAt: next,
+        reviewDeadline: nextDeadline,
         action: 'motivation.reviewed',
       });
       return { status: 'reviewed', changed: row.version !== candidate.version, reason: preservedReason, candidate: row };
+    }
+    if (goalRow.state === 'active') {
+      if (dueMs === null) {
+        const next = new Date(nowMs + MOTIVATION_REVIEW_WINDOW_MS);
+        const row = await touchCandidateReasonInTx(client, candidate, 'goal_linked', {
+          now,
+          nextReviewAt: next,
+          reviewDeadline: next,
+          action: 'motivation.reviewed',
+        });
+        return { status: 'reviewed', changed: row.version !== candidate.version, reason: 'goal_linked', candidate: row };
+      }
+      if (dueMs <= nowMs) {
+        const next = new Date(nowMs + MOTIVATION_REVIEW_WINDOW_MS);
+        const row = await touchCandidateReasonInTx(client, candidate, 'goal_due_pending', {
+          now,
+          nextReviewAt: next,
+          reviewDeadline: next,
+          action: 'motivation.reviewed',
+        });
+        return { status: 'reviewed', changed: row.version !== candidate.version, reason: 'goal_due_pending', candidate: row };
+      }
+      const next = new Date(Math.min(nowMs + MOTIVATION_REVIEW_WINDOW_MS, dueMs));
+      const row = await touchCandidateReasonInTx(client, candidate, 'goal_linked', {
+        now,
+        nextReviewAt: next,
+        reviewDeadline: dueAt,
+        action: 'motivation.reviewed',
+      });
+      return { status: 'reviewed', changed: row.version !== candidate.version, reason: 'goal_linked', candidate: row };
     }
   }
   const due = !candidate.next_review_at || new Date(candidate.next_review_at).getTime() <= now.getTime();
@@ -1160,7 +1211,7 @@ export async function reviewMotivationCandidateInTx(
     return { status: 'reviewed', changed: true, reason: 'review_deadline', candidate: row };
   }
 
-  const next = new Date(now.getTime() + MOTIVATION_REVIEW_WINDOW_MS);
+  const next = boundedNextReviewAt(now, candidate.review_deadline);
   const row = await touchCandidateReasonInTx(client, candidate, candidate.reason_code ?? 'review_rescheduled', {
     now,
     nextReviewAt: next,
@@ -1206,7 +1257,15 @@ async function closeCandidatesByGoalStateInTx(
   const changed: MotivationCandidateRow[] = [];
   for (const c of rows.rows) {
     if (opts.preserveState) {
-      const row = await touchCandidateReasonInTx(client, c, opts.reasonCode, { now: opts.now, action: opts.action });
+      const next = boundedNextReviewAt(opts.now, c.review_deadline);
+      const nextDeadline =
+        c.review_deadline && new Date(c.review_deadline).getTime() > opts.now.getTime() ? c.review_deadline : next;
+      const row = await touchCandidateReasonInTx(client, c, opts.reasonCode, {
+        now: opts.now,
+        nextReviewAt: next,
+        reviewDeadline: nextDeadline,
+        action: opts.action,
+      });
       if (row.version !== c.version) changed.push(row);
     } else if (opts.toState) {
       const row = await transitionCandidateInTx(client, c, opts.toState, {
@@ -1268,9 +1327,13 @@ async function handleGoalProposed(
   if (existingByGoal.rows[0]) {
     return { handled: true, changed: false, action: 'already_linked_goal', candidateIds: [existingByGoal.rows[0].id] };
   }
-  const reviewDeadline = goal.due_at
-    ? new Date(goal.due_at)
-    : new Date(now.getTime() + MOTIVATION_REVIEW_WINDOW_MS);
+  const nowMs = now.getTime();
+  const dueMs = goal.due_at ? new Date(goal.due_at).getTime() : null;
+  const nextReviewAt =
+    dueMs !== null
+      ? new Date(Math.min(nowMs + MOTIVATION_REVIEW_WINDOW_MS, dueMs))
+      : new Date(nowMs + MOTIVATION_REVIEW_WINDOW_MS);
+  const reviewDeadline = dueMs !== null ? new Date(dueMs) : nextReviewAt;
   const question = buildUserRequestQuestion(goal.title);
   const res = await upsertMotivationCandidateInTx(client, {
     tenantId: event.tenant_id,
@@ -1288,7 +1351,7 @@ async function handleGoalProposed(
     goalId: goal.id,
     triggerEventId: event.event_id,
     triggerEventType: event.event_type,
-    nextReviewAt: reviewDeadline,
+    nextReviewAt: nextReviewAt,
     reviewDeadline,
     reasonCode: 'goal_linked',
     now,
@@ -1642,6 +1705,75 @@ async function handleRelationshipUpdated(
   return { handled: true, changed: changed.length > 0, action: 'commitments_reconciled', candidateIds: changed };
 }
 
+async function handleGoalPaused(
+  client: pg.PoolClient,
+  event: MotivationEventInput,
+  now: Date,
+): Promise<MotivationApplyResult> {
+  const rows = await client.query<MotivationCandidateRow>(
+    `SELECT ${CANDIDATE_COLUMNS} FROM motivation_candidates
+     WHERE tenant_id=$1 AND goal_id=$2 AND state='linked' FOR UPDATE`,
+    [event.tenant_id, event.aggregate_id],
+  );
+  const changed: string[] = [];
+  for (const c of rows.rows) {
+    const preservedReason =
+      c.reason_code && /(budget|blocked)/i.test(c.reason_code) ? c.reason_code : 'goal_paused';
+    const next = boundedNextReviewAt(now, c.review_deadline);
+    const nextDeadline =
+      c.review_deadline && new Date(c.review_deadline).getTime() > now.getTime() ? c.review_deadline : next;
+    const row = await touchCandidateReasonInTx(client, c, preservedReason, {
+      now,
+      nextReviewAt: next,
+      reviewDeadline: nextDeadline,
+      action: 'motivation.goal_paused',
+    });
+    if (row.version !== c.version) changed.push(row.id);
+  }
+  return { handled: true, changed: changed.length > 0, action: 'goal_paused', candidateIds: changed };
+}
+
+async function handleGoalActivated(
+  client: pg.PoolClient,
+  event: MotivationEventInput,
+  now: Date,
+): Promise<MotivationApplyResult> {
+  const goalRes = await client.query<{ due_at: Date | null }>(
+    `SELECT due_at FROM goals WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`,
+    [event.aggregate_id, event.tenant_id],
+  );
+  if (!goalRes.rows[0]) return { handled: true, changed: false, action: 'goal_not_found' };
+  const rows = await client.query<MotivationCandidateRow>(
+    `SELECT ${CANDIDATE_COLUMNS} FROM motivation_candidates
+     WHERE tenant_id=$1 AND goal_id=$2 AND state='linked' FOR UPDATE`,
+    [event.tenant_id, event.aggregate_id],
+  );
+  const dueAt = goalRes.rows[0].due_at ? new Date(goalRes.rows[0].due_at) : null;
+  const nowMs = now.getTime();
+  const dueMs = dueAt ? dueAt.getTime() : null;
+  const next =
+    dueMs !== null && dueMs > nowMs
+      ? new Date(Math.min(nowMs + MOTIVATION_REVIEW_WINDOW_MS, dueMs))
+      : new Date(nowMs + MOTIVATION_REVIEW_WINDOW_MS);
+  const nextDeadline =
+    dueMs !== null && dueMs > nowMs ? dueAt! : next;
+  const changed: string[] = [];
+  for (const c of rows.rows) {
+    if (!['goal_paused', 'goal_blocked', 'goal_budget_exceeded', 'goal_due_pending'].includes(c.reason_code ?? '')) {
+      continue;
+    }
+    const reason = dueMs !== null && dueMs <= nowMs ? 'goal_due_pending' : 'goal_linked';
+    const row = await touchCandidateReasonInTx(client, c, reason, {
+      now,
+      nextReviewAt: next,
+      reviewDeadline: nextDeadline,
+      action: 'motivation.goal_activated',
+    });
+    if (row.version !== c.version) changed.push(row.id);
+  }
+  return { handled: true, changed: changed.length > 0, action: 'goal_activated', candidateIds: changed };
+}
+
 /** 处理单个事件（由 inbox 消费者或集成测试调用）；不调用模型/Provider/外部网络。 */
 export async function applyMotivationEvent(
   client: pg.PoolClient,
@@ -1651,6 +1783,8 @@ export async function applyMotivationEvent(
   const now = opts.now ?? new Date();
   if (!MOTIVATION_EVENT_TYPE_SET.has(event.event_type)) return { handled: false, changed: false };
   if (event.event_type === 'goal.proposed') return handleGoalProposed(client, event, now);
+  if (event.event_type === 'goal.paused') return handleGoalPaused(client, event, now);
+  if (event.event_type === 'goal.activated') return handleGoalActivated(client, event, now);
   if (event.event_type.startsWith('goal.')) {
     const payload = asRecord(event.payload);
     if (event.event_type === 'goal.budget_exceeded' || (event.event_type === 'goal.blocked' && payload.reason === 'budget_exceeded')) {
