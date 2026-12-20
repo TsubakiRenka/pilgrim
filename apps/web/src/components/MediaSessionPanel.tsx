@@ -8,6 +8,7 @@ interface SessionDto {
   mode: 'audio' | 'video';
   state: string;
   epoch: number;
+  startedAt: string;
   expiresAt: string;
   endReason: string | null;
 }
@@ -94,6 +95,16 @@ const STATE_LABEL: Record<string, string> = {
   expired: '已过期',
 };
 
+const TIMER_VISIBLE_STATES = ['active', 'paused', 'disconnected'];
+
+function formatElapsed(startedAt: string, nowMs: number): string {
+  const startedMs = Date.parse(startedAt);
+  const elapsedSeconds = Number.isFinite(startedMs) ? Math.max(0, Math.floor((nowMs - startedMs) / 1000)) : 0;
+  const minutes = String(Math.floor(elapsedSeconds / 60)).padStart(2, '0');
+  const seconds = String(elapsedSeconds % 60).padStart(2, '0');
+  return `${minutes}:${seconds}`;
+}
+
 export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
   const [session, setSession] = useState<SessionDto | null>(null);
   const [detail, setDetail] = useState<DetailDto | null>(null);
@@ -101,6 +112,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
   const [lastReply, setLastReply] = useState<ReplyState | null>(null);
   const [busy, setBusy] = useState(false);
   const [capturing, setCapturing] = useState(false);
+  const [clockNow, setClockNow] = useState(() => Date.now());
 
   const sessionRef = useRef<SessionDto | null>(null);
   const stateRef = useRef<string | null>(null);
@@ -256,6 +268,14 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
     const t = window.setInterval(() => void refresh(id), 1500);
     return () => window.clearInterval(t);
   }, [session?.id]);
+
+  // 已进行时间：仅非终态显示并每秒按 startedAt 刷新；结束/卸载/切换会话时清理 interval。
+  useEffect(() => {
+    if (!session || !TIMER_VISIBLE_STATES.includes(session.state)) return;
+    setClockNow(Date.now());
+    const timer = window.setInterval(() => setClockNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [session?.id, session?.startedAt, session?.state]);
 
   // 显式点击“朗读本条回复”并拿到 TTS 媒体后播放；audioUrl 变化才触发，绝不自动播放。
   useEffect(() => {
@@ -671,6 +691,11 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
             <span className="rounded-full bg-white px-2 py-0.5 font-medium text-indigo-700">
               {session.mode === 'audio' ? '语音' : '视频'} · {STATE_LABEL[session.state] ?? session.state} · epoch {session.epoch}
             </span>
+            {TIMER_VISIBLE_STATES.includes(session.state) && (
+              <span data-testid="session-timer" className="tabular-nums text-slate-600">
+                已进行 {formatElapsed(session.startedAt, clockNow)}
+              </span>
+            )}
             <span className="text-slate-500">
               已处理 {processedCount} · 丢弃 {discardedCount}
               {capturing ? ' · 采集中' : ''}

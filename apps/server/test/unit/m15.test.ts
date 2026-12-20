@@ -223,6 +223,10 @@ describe('M15 前端采集纯逻辑', () => {
     expect(sessionPanel).toContain("document.visibilityState === 'hidden'");
     expect(sessionPanel).toContain("action: 'disconnect'");
     expect(sessionPanel).toContain('stopMedia()');
+    expect(sessionPanel).toContain('data-testid="session-timer"');
+    expect(sessionPanel).toContain('startedAt');
+    expect(sessionPanel).toContain('window.setInterval(() => setClockNow(Date.now()), 1000)');
+    expect(sessionPanel).toContain('window.clearInterval(timer)');
     const chatPage = read('apps/web/src/pages/Chat.tsx');
     expect(chatPage).toContain('附件已删除或不可访问');
   });

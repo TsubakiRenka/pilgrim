@@ -955,25 +955,43 @@ async function run() {
       );
       await page.getByTestId('session-start-audio').click();
       await waitPanelState('active', 1);
+      const timerLoc = page.getByTestId('session-timer');
+      await timerLoc.waitFor({ timeout: 5000 });
+      const parseTimerSeconds = (text) => {
+        const m = /(\d{2}):(\d{2})/.exec(text || '');
+        return m ? Number(m[1]) * 60 + Number(m[2]) : -1;
+      };
+      const timerStartSec = parseTimerSeconds((await timerLoc.textContent()) || '');
+      await page.waitForTimeout(1150);
+      const timerAfterSec = parseTimerSeconds((await timerLoc.textContent()) || '');
+      const timerAppearedAndAdvanced = timerStartSec >= 0 && timerAfterSec > timerStartSec;
       await firstChunk.catch(() => null);
       await page.waitForTimeout(400);
       await page.getByTestId('session-pause').click();
       await waitPanelState('paused', 1);
       await page.waitForTimeout(300);
+      const pausedTimerVisible = await timerLoc.isVisible().catch(() => false);
+      const pausedTimerStartSec = parseTimerSeconds((await timerLoc.textContent().catch(() => '')) || '');
       const afterPauseSnap = chunkRequests.length;
       await page.waitForTimeout(4200);
       const afterPauseWait = chunkRequests.length;
+      const pausedTimerEndSec = parseTimerSeconds((await timerLoc.textContent().catch(() => '')) || '');
+      // 非终态（active/paused/disconnected）按 startedAt 总时长继续刷新；结束/卸载才停止并隐藏。
+      const pausedTimerContinued = pausedTimerVisible && pausedTimerStartSec >= 0 && pausedTimerEndSec > pausedTimerStartSec;
       const pausedText = (await panelLoc.textContent()) || '';
       const captureStopped = !pausedText.includes('采集中');
       await page.getByTestId('session-resume').click();
       await waitPanelState('active', 2);
       await page.getByTestId('session-disconnect').click();
       await waitPanelState('disconnected', 2);
+      const disconnectedTimerVisible = await timerLoc.isVisible().catch(() => false);
       await page.waitForTimeout(2200);
       const stillDisconnected = (await panelLoc.getAttribute('data-session-state')) === 'disconnected';
+      const disconnectedTimerStillVisible = await timerLoc.isVisible().catch(() => false);
       const reconnectVisible = await page.getByTestId('session-reconnect').isVisible();
       await page.getByTestId('session-reconnect').click();
       await waitPanelState('active', 3);
+      const timerVisibleAfterReconnect = await timerLoc.isVisible().catch(() => false);
       m15SessionId = (await panelLoc.getAttribute('data-session-id')) || '';
       const finished = await (async () => {
         // 结束按钮行为在 TTS 结束场景验证；此处确认按钮存在且状态为 active epoch3
@@ -981,6 +999,11 @@ async function run() {
       })();
       return {
         ok:
+          timerAppearedAndAdvanced &&
+          pausedTimerContinued &&
+          disconnectedTimerVisible &&
+          disconnectedTimerStillVisible &&
+          timerVisibleAfterReconnect &&
           afterPauseSnap === afterPauseWait &&
           captureStopped &&
           stillDisconnected &&
@@ -988,6 +1011,16 @@ async function run() {
           finished &&
           chunkRequests.length >= 1,
         detail: JSON.stringify({
+          timerStartSec,
+          timerAfterSec,
+          timerAppearedAndAdvanced,
+          pausedTimerVisible,
+          pausedTimerStartSec,
+          pausedTimerEndSec,
+          pausedTimerContinued,
+          disconnectedTimerVisible,
+          disconnectedTimerStillVisible,
+          timerVisibleAfterReconnect,
           afterPauseSnap,
           afterPauseWait,
           captureStopped,
@@ -1099,6 +1132,16 @@ async function run() {
     const calmBackendEnd = await waitExpressionEffect('calm', sinceCalm3);
     const endAudio404 = await audioUrlGone(ttsSrc3);
     const startButtonBack = await page.getByTestId('session-start-audio').isVisible();
+    const timerHiddenAfterEnd = !(await page.getByTestId('session-timer').isVisible().catch(() => false));
+    await page.waitForTimeout(1100);
+    const timerStaysHiddenAfterEnd = !(await page.getByTestId('session-timer').isVisible().catch(() => false));
+    // 路由离开 Chat 会卸载 MediaSessionPanel（清理计时 interval），返回后不应出现残留计时器。
+    await page.goto(`${webBase}/settings`, { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(300);
+    const timerGoneAfterUnmount = (await page.getByTestId('session-timer').count()) === 0;
+    await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+    await waitComposerReady(page);
+    const timerAbsentAfterRemount = !(await page.getByTestId('session-timer').isVisible().catch(() => false));
 
     return {
       ok:
@@ -1121,7 +1164,11 @@ async function run() {
         calmUiEnd &&
         calmBackendEnd &&
         endAudio404 &&
-        startButtonBack,
+        startButtonBack &&
+        timerHiddenAfterEnd &&
+        timerStaysHiddenAfterEnd &&
+        timerGoneAfterUnmount &&
+        timerAbsentAfterRemount,
       detail: JSON.stringify({
         autoPlayedBeforeClick,
         playing1,
@@ -1143,6 +1190,10 @@ async function run() {
         calmBackendEnd,
         endAudio404,
         startButtonBack,
+        timerHiddenAfterEnd,
+        timerStaysHiddenAfterEnd,
+        timerGoneAfterUnmount,
+        timerAbsentAfterRemount,
       }),
     };
   });
