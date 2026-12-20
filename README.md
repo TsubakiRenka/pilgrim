@@ -7,7 +7,7 @@
 <p align="center">可私有化部署的 AI 伴侣系统 · 长期记忆 · 持续认知 · 个体演化</p>
 
 <p align="center">
-  <a href="#about">关于朝圣者</a> ·
+  <a href="#about">关于Pilgrim</a> ·
   <a href="#philosophy">核心理念</a> ·
   <a href="#architecture">技术架构</a> ·
   <a href="#development">开发进度</a> ·
@@ -27,13 +27,13 @@
 
 <a name="about"></a>
 
-## 关于朝圣者 · About
+## 关于Pilgrim · About
 
 当一次对话结束，一个 AI 的世界是否也随之停止？
 
 当模型被替换、设备被重启、时间不断向前，那些曾经共同经历的故事，又该何去何从？
 
-**pilgrim（朝圣者）** 是一个面向长期陪伴、持续认知、个体演化与未来具身智能的私有化 AI 伴侣系统。
+**Pilgrim** 是一个面向长期陪伴、持续认知、个体演化与未来具身智能的私有化 AI 伴侣系统。
 
 我们希望她能陪你度过两张照片之间的那一整年。
 
