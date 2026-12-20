@@ -17,6 +17,9 @@ deploy/secrets/
 data/
 deploy/data/
 
+# 本地发布镜像打包产物（切勿提交）
+release/
+
 # 日志
 *.log
 logs/

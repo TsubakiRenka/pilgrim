@@ -1,0 +1,21 @@
+# 使用已加载的预构建镜像部署（不修改默认 compose.yaml 的源码构建方式）。
+# 用法：
+#   PILGRIM_IMAGE_TAG=0.1.0-abc1234 docker compose \
+#     -f deploy/compose.yaml -f deploy/compose.prebuilt.yaml \
+#     --env-file deploy/.env up -d --no-build
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    pull_policy: never
+  api:
+    build: !reset null
+    image: pilgrim-app:${PILGRIM_IMAGE_TAG:?请设置 PILGRIM_IMAGE_TAG}
+    pull_policy: never
+  worker:
+    build: !reset null
+    image: pilgrim-app:${PILGRIM_IMAGE_TAG:?请设置 PILGRIM_IMAGE_TAG}
+    pull_policy: never
+  caddy:
+    build: !reset null
+    image: pilgrim-web:${PILGRIM_IMAGE_TAG:?请设置 PILGRIM_IMAGE_TAG}
+    pull_policy: never
