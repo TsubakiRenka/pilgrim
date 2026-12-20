@@ -962,7 +962,19 @@ async function run() {
         return m ? Number(m[1]) * 60 + Number(m[2]) : -1;
       };
       const timerStartSec = parseTimerSeconds((await timerLoc.textContent()) || '');
-      await page.waitForTimeout(1150);
+      await page.waitForTimeout(1100);
+      await page
+        .waitForFunction(
+          (startSec) => {
+            const el = document.querySelector('[data-testid="session-timer"]');
+            const m = /(\d{2}):(\d{2})/.exec(el?.textContent || '');
+            const sec = m ? Number(m[1]) * 60 + Number(m[2]) : -1;
+            return sec > startSec;
+          },
+          timerStartSec,
+          { timeout: 5000 },
+        )
+        .catch(() => undefined);
       const timerAfterSec = parseTimerSeconds((await timerLoc.textContent()) || '');
       const timerAppearedAndAdvanced = timerStartSec >= 0 && timerAfterSec > timerStartSec;
       await firstChunk.catch(() => null);

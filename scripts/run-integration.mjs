@@ -10697,7 +10697,16 @@ async function main() {
       const simCross = await apiCall('GET', `/device-simulators/${simId}/commands`, undefined, aOther.AH);
       assert(simCross.status === 404, `M15：其他伙伴可读取模拟器命令：${simCross.status}`);
       const simAudit = await db.query(`SELECT metadata_redacted AS metadata FROM audit_records WHERE tenant_id=$1 AND action='device.simulator.command' AND metadata_redacted->>'simulatorId'=$2 ORDER BY created_at DESC LIMIT 1`, [t, simId]);
-      assert(simAudit.rows[0]?.metadata?.simulated === true && !JSON.stringify(simAudit.rows[0].metadata).includes('55'), `M15：模拟器审计异常：${JSON.stringify(simAudit.rows[0])}`);
+      const simMeta = simAudit.rows[0]?.metadata;
+      const simAuditLeaksPayload =
+        !simMeta ||
+        simMeta.simulated !== true ||
+        simMeta.simulatorId !== simId ||
+        simMeta.action !== 'set_volume' ||
+        Object.prototype.hasOwnProperty.call(simMeta, 'level') ||
+        Object.prototype.hasOwnProperty.call(simMeta, 'payload') ||
+        Object.values(simMeta).some((v) => v === 55 || v === '55');
+      assert(!simAuditLeaksPayload, `M15：模拟器审计异常：${JSON.stringify(simAudit.rows[0])}`);
 
       // 5) 媒体删除传播：观察/世界/记忆/来源/证据/知识/上下文包/声明/研究引用清理 + 物理文件删除 + 幂等审计事件
       const worldId = randomUUID();
