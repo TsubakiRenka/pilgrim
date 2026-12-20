@@ -122,7 +122,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
     >
       {activeAgents.length > 0 && (
         <>
-          <div className="px-2 py-1 text-[11px] font-medium uppercase tracking-wide text-slate-400">切换伙伴</div>
+          <div className="px-2 py-1 text-[11px] font-medium uppercase tracking-wide text-slate-600">切换伙伴</div>
           {activeAgents.map((a) => (
             <button
               key={a.id}
@@ -283,7 +283,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                 {me?.agent?.tagline || 'pilgrim · 本地优先陪伴'}
               </div>
             </div>
-            <span className="text-xs text-slate-400">{switchingId ? '…' : menuOpen ? '▴' : '▾'}</span>
+            <span className="text-xs text-slate-600">{switchingId ? '…' : menuOpen ? '▴' : '▾'}</span>
           </button>
           {menuOpen && (
             <>
@@ -336,7 +336,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         </nav>
 
         <nav aria-label={`${currentZone.label}二级导航`} className="mt-4 flex-1 overflow-y-auto border-t border-slate-100 px-3 py-3">
-          <div className="px-2 pb-1.5 text-[11px] font-medium uppercase tracking-wider text-slate-400">
+          <div className="px-2 pb-1.5 text-[11px] font-medium uppercase tracking-wider text-slate-600">
             {currentZone.label}
           </div>
           <div className="space-y-0.5">

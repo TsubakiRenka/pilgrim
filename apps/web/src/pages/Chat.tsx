@@ -687,7 +687,7 @@ export default function Chat() {
           <button
             type="button"
             data-testid="toggle-media-session"
-            aria-label="语音或视频会话"
+            aria-label="语音/视频会话"
             aria-expanded={showMediaSession}
             onClick={() => {
               setShowMediaSession((v) => !v);
@@ -803,7 +803,7 @@ export default function Chat() {
                     {loadingOlder ? '加载更早消息…' : '加载更早的消息'}
                   </button>
                 ) : (
-                  <span className="text-[11px] text-slate-400">已到最早的消息</span>
+                  <span className="text-[11px] text-slate-600">已到最早的消息</span>
                 )}
               </div>
             )}
@@ -926,7 +926,7 @@ export default function Chat() {
               <button type="button" role="menuitem" onClick={() => { setShowAddMenu(false); fileInputRef.current?.click(); }} className="flex min-h-[44px] w-full items-center gap-2 rounded-xl px-3 text-left hover:bg-slate-50">📎 文件</button>
               <button type="button" role="menuitem" onClick={() => { setShowAddMenu(false); fileInputRef.current?.click(); }} className="flex min-h-[44px] w-full items-center gap-2 rounded-xl px-3 text-left hover:bg-slate-50">🖼 图片</button>
               <button type="button" role="menuitem" data-testid="chat-open-capture" onClick={() => { setShowAddMenu(false); setShowCapture(true); }} className="flex min-h-[44px] w-full items-center gap-2 rounded-xl px-3 text-left hover:bg-slate-50">📷 拍照 / 截图 / 单次录音</button>
-              <div className="px-3 py-1 text-[11px] text-slate-400">采集内容先预览，确认后才上传，取消零上传；单次录音最长 60 秒。</div>
+              <div className="px-3 py-1 text-[11px] text-slate-600">采集内容先预览，确认后才上传，取消零上传；单次录音最长 60 秒。</div>
             </div>
           )}
           <button

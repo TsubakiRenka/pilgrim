@@ -87,7 +87,7 @@ export async function createMediaClaim(
          id, tenant_id, agent_id, user_id, modality, observation_type, content,
          provenance_type, source_ref, observed_at, privacy_scope,
          provenance_source, provenance_processing, epistemic_status, visibility_scope, owner_user_id, raw_object_ref
-       ) VALUES ($1,$2,$3,$4,'text',$5,$6,'user_assertion',$7,now(),'private',
+       ) VALUES ($1,$2,$3,$4,'text',$5,$6,'user_assertion',$7,now(),'agent_local',
                  'user_input','["user_confirmed"]'::jsonb,'asserted','private',$4,$8)`,
       [
         assertionObservationId,

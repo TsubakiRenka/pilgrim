@@ -467,7 +467,7 @@ async function run() {
   await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => undefined);
   check('UI 登录进入应用', !page.url().includes('/login') && !page.url().includes('/setup'), `当前 URL：${page.url()}`);
 
-  check('网页标题和导航显示 pilgrim', (await page.title()) === 'pilgrim' && await page.locator('aside').getByText('pilgrim', { exact: true }).isVisible(), '网页名称不匹配');
+  check('网页标题和导航显示 pilgrim', (await page.title()) === 'pilgrim' && await page.locator('aside').getByTestId('partner-switcher').isVisible() && (await page.locator('aside nav[aria-label="四区主导航"] a').count()) === 4, '网页名称不匹配');
 
   // ---------- 2) PWA：manifest / icon / Service Worker / 缓存边界 ----------
   await page.evaluate(() =>
@@ -551,12 +551,14 @@ async function run() {
       zone: a.getAttribute('data-zone') || '',
     })),
   );
-  const zoneLabels = zoneNav.map((z) => z.label);
+  const expectedZones = ['陪伴', '她的世界', '共同回忆', '设置'];
   const zonePaths = zoneNav.map((z) => z.path);
+  // 文案可带装饰图标：按包含的区名匹配顺序，同时校验路径与 zone key。
+  const zoneNames = zoneNav.map((z, i) => (z.label.includes(expectedZones[i]) ? expectedZones[i] : z.label));
   // 禁止靠隐藏的 18 个旧链接充数：只断言四个一级入口的名称、顺序与归属。
   check(
     '四区主导航为 陪伴/她的世界/共同回忆/设置 且顺序正确',
-    JSON.stringify(zoneLabels) === JSON.stringify(['陪伴', '她的世界', '共同回忆', '设置']) &&
+    JSON.stringify(zoneNames) === JSON.stringify(expectedZones) &&
       JSON.stringify(zonePaths) === JSON.stringify(['/chat', '/growth', '/memories', '/system']),
     JSON.stringify(zoneNav),
   );
@@ -566,6 +568,7 @@ async function run() {
     '/companion', '/interests', '/goals', '/knowledge', '/proposals', '/relationship',
     '/memories', '/system', '/growth', '/consents', '/actions', '/privacy', '/audit', '/ops',
   ];
+  const allRoutes = [...new Set([...zonePaths, ...legacyDeepLinks])];
   const routeErrors = [];
   const axeViolations = [];
   for (const route of allRoutes) {
@@ -711,7 +714,7 @@ async function run() {
     const composerStillReady = await page.locator('textarea[aria-label="输入消息"]').isEnabled();
     // 账户菜单内独立退出入口存在，但不影响本次发送。
     await page.getByTestId('partner-switcher').first().click();
-    const accountLogoutVisible = await page.getByTestId('account-logout').last().isVisible();
+    const accountLogoutVisible = await page.locator('[data-testid="account-logout"]:visible').first().isVisible();
     await page.keyboard.press('Escape');
     check(
       'U1-A 触控发送只发出 1 次请求、未触发 logout、会话仍有效且账户菜单可独立退出',

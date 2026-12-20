@@ -48,6 +48,7 @@ describe('M15.1 迁移与契约', () => {
     expect(m).toContain('request_fingerprint');
     expect(m).toContain('through_seq');
     expect(m).toContain('observation_refs');
+    expect(m).toContain('reason_code text');
     expect(m).toContain('turn_id');
     expect(m).toContain("claim_kind");
     expect(m).toContain('supersedes_observation_id');

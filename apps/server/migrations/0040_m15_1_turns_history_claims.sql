@@ -8,7 +8,8 @@ ALTER TABLE media_session_turns
   ADD COLUMN IF NOT EXISTS request_fingerprint text,
   ADD COLUMN IF NOT EXISTS through_seq integer,
   ADD COLUMN IF NOT EXISTS input_kind text,
-  ADD COLUMN IF NOT EXISTS observation_refs jsonb NOT NULL DEFAULT '[]'::jsonb;
+  ADD COLUMN IF NOT EXISTS observation_refs jsonb NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS reason_code text;
 
 ALTER TABLE media_session_chunks
   ADD COLUMN IF NOT EXISTS turn_id uuid REFERENCES media_session_turns(id) ON DELETE SET NULL;

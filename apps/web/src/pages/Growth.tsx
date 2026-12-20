@@ -107,12 +107,12 @@ function WorldSummary() {
               {c.rows.map((r) => (
                 <li key={r.id} className="rounded-lg bg-slate-50/80 px-2.5 py-2">
                   <div className="line-clamp-2 break-words text-slate-700">{r.text}</div>
-                  <div className="mt-0.5 text-[11px] text-slate-400">{r.meta}</div>
+                  <div className="mt-0.5 text-[11px] text-slate-600">{r.meta}</div>
                 </li>
               ))}
             </ul>
           ) : (
-            <div className="py-3 text-xs text-slate-400">{c.empty}</div>
+            <div className="py-3 text-xs text-slate-600">{c.empty}</div>
           )}
         </Card>
       ))}

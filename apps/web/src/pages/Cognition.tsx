@@ -317,7 +317,7 @@ export function Memories() {
                   <a href={`/chat${m.sourceMessageId ? `?messageId=${encodeURIComponent(String(m.sourceMessageId))}` : ''}`} className="text-sky-700 underline">
                     查看原对话
                   </a>
-                  {m.sourceMessageId && <span className="ml-2 text-slate-400">来源消息 {String(m.sourceMessageId).slice(0, 8)}</span>}
+                  {m.sourceMessageId && <span className="ml-2 text-slate-600">来源消息 {String(m.sourceMessageId).slice(0, 8)}</span>}
                 </div>
               )}
             </Card>

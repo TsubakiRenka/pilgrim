@@ -9588,7 +9588,14 @@ async function main() {
         await insEvidence(k, s1, 'supports', `m14-${key}-g1`);
         await insEvidence(k, s2, 'refutes', `m14-${key}-g2`);
       } else {
-        const s1 = await insSource('i1');
+        // M15.1：第 2 步会从授权来源抽取可验证片段；不足场景必须使用与问题无关的来源，避免被新证据补齐。
+        const s1 = randomUUID();
+        await db.query(
+          `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type,
+             canonical_url, title, summary, permitted_excerpt, visibility_scope, source_status, deleted_at)
+           VALUES ($1,$2,$3,$4,'user','web',$5,$6,$7,$8,'agent','available',NULL)`,
+          [s1, t, agentId, u, `https://example.com/m14/${key}/unrelated`, '无关的园艺资料', '与本问题无关的摘要', '只讨论浇水与土壤。'],
+        );
         const k = await insKnowledge('i', 'candidate', `M14 ${key} 只有候选线索。`);
         await insEvidence(k, s1, 'supports', `m14-${key}-g1`);
       }
