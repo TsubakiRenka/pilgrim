@@ -109,7 +109,13 @@ export function messageProvenanceInfo(message: { role: string; content?: string;
       isInferredTranscript: false,
     };
   }
-  if (meta.inputProvenance === 'model_inference' || meta.epistemicStatus === 'inferred') {
+  if (
+    meta.inputProvenance === 'agent_inference' ||
+    meta.inputProvenance === 'model_inference' ||
+    meta.epistemicStatus === 'inferred' ||
+    Boolean(meta.transcriptionOf) ||
+    meta.inputKind === 'transcript'
+  ) {
     return {
       label: 'AI识别/转写结果（模型推断，未经用户确认，不是用户明确陈述）',
       isUserStatement: false,

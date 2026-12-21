@@ -126,9 +126,17 @@ export function Login() {
   });
 
   useEffect(() => {
-    if (me) navigate(safeNext(params.get('next')), { replace: true });
-    else if (status.data && !status.data.initialized)
+    if (me) {
+      // applySession 会立刻刷新 me；这里与 submit 使用同一落点，避免无伙伴成员被默认 next=/chat 抢先跳走。
+      const target = me.agent
+        ? safeNext(params.get('next'))
+        : me.user.role === 'owner'
+          ? '/partners?onboarding=1'
+          : '/system';
+      navigate(target, { replace: true });
+    } else if (status.data && !status.data.initialized) {
       navigate('/setup', { replace: true });
+    }
   }, [me, status.data, navigate, params]);
 
   const submit = async (e: React.FormEvent) => {
@@ -139,7 +147,8 @@ export function Login() {
       const data = await api.post<AuthPayload>('/auth/login', { username, password });
       applySession(data);
       if (!data.agent) {
-        navigate('/partners?onboarding=1', { replace: true });
+        // 成员没有创建伙伴权限，不能引导到 owner-only 的 /partners 引导页。
+        navigate(data.user.role === 'owner' ? '/partners?onboarding=1' : '/system', { replace: true });
         return;
       }
       const next = safeNext(params.get('next'));

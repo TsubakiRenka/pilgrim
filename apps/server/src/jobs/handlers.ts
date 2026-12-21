@@ -138,7 +138,8 @@ registerJobHandler('memory.extract', async (job) => {
      WHERE m.conversation_id=$1 AND m.tenant_id=$2 AND m.deleted_at IS NULL${visSql}
        AND m.role IN ('user', 'assistant')
        AND COALESCE((m.meta->>'synthetic')::boolean, false) = false
-       AND COALESCE(m.meta->>'inputProvenance', '') <> 'system_context'
+       AND COALESCE((m.meta->>'skipMemoryExtract')::boolean, false) = false
+       AND COALESCE(m.meta->>'inputProvenance', '') NOT IN ('system_context', 'agent_inference')
        AND (m.created_at, m.id) <= ($4::timestamptz, $5::uuid)
      ORDER BY m.created_at DESC, m.id DESC LIMIT 12`,
     [payload.conversationId, job.tenant_id, visParam, conv.created_at, payload.assistantMessageId],

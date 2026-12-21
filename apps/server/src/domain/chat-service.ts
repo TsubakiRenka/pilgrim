@@ -782,6 +782,7 @@ export async function recordAssistantMessageInTx(
         ...(input.selectedPreferenceRefs?.length
           ? { selectedPreferenceRefs: input.selectedPreferenceRefs }
           : {}),
+        ...(input.skipMemoryExtract ? { skipMemoryExtract: true } : {}),
         ...(input.extraMeta ?? {}),
       }),
       input.replyToMessageId,

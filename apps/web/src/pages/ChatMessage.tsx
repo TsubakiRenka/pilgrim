@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
+import { useAuth } from '../auth/auth';
 import { Badge, Button } from '../components/ui';
 
 export interface MessageAttachment {
@@ -108,6 +109,13 @@ export function MessageBubble({
   conversationId?: string | null;
 }) {
   const isUser = role === 'user';
+  const { me } = useAuth();
+  const isOwner = me?.user.role === 'owner';
+  const knowledgeStatusLabel: Record<string, string> = {
+    supported: '有证据支持',
+    validated: '已核验',
+    conflicted: '存在冲突',
+  };
   const [ttsBusy, setTtsBusy] = useState(false);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [ttsError, setTtsError] = useState<string | null>(null);
@@ -437,15 +445,17 @@ export function MessageBubble({
               </div>
             </details>
             <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                disabled={contactBusy !== null}
-                onClick={() => void submitContactControl('pause_all')}
-                className="rounded border border-violet-300 px-1.5 py-0.5 text-violet-700 hover:bg-violet-50 disabled:opacity-50"
-              >
-                {contactBusy === 'pause_all' ? '暂停中…' : '暂停主动提醒'}
-              </button>
-              {proactiveContext?.topicKey && (
+              {isOwner && (
+                <button
+                  type="button"
+                  disabled={contactBusy !== null}
+                  onClick={() => void submitContactControl('pause_all')}
+                  className="rounded border border-violet-300 px-1.5 py-0.5 text-violet-700 hover:bg-violet-50 disabled:opacity-50"
+                >
+                  {contactBusy === 'pause_all' ? '暂停中…' : '暂停主动提醒'}
+                </button>
+              )}
+              {isOwner && proactiveContext?.topicKey && (
                 <button
                   type="button"
                   disabled={contactBusy !== null}
@@ -485,7 +495,7 @@ export function MessageBubble({
                     <Badge tone={c.role === 'support' ? 'green' : 'red'}>
                       {c.role === 'support' ? '支持' : '反驳'}
                     </Badge>{' '}
-                    <Badge tone={c.knowledgeStatus === 'conflicted' ? 'amber' : 'blue'}>{c.knowledgeStatus}</Badge>{' '}
+                    <Badge tone={c.knowledgeStatus === 'conflicted' ? 'amber' : 'blue'}>{knowledgeStatusLabel[c.knowledgeStatus] ?? '证据状态未知'}</Badge>{' '}
                     {safeUrl ? (
                       <a href={safeUrl} target="_blank" rel="noreferrer noopener" className="text-indigo-600 underline">
                         {c.sourceTitle || c.sourceType || '来源'}

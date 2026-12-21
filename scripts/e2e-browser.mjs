@@ -802,10 +802,20 @@ async function run() {
         menuBox.x + menuBox.width <= 375 + 1 &&
         menuBox.y + menuBox.height <= 667 + 1;
       await touchPage.keyboard.press('Escape');
+      if ((await touchPage.locator('[data-testid="account-logout"]:visible').count()) > 0) {
+        await touchPage.getByTestId('partner-switcher').first().tap();
+      }
+      await touchPage.getByTestId('partner-switcher').first().tap();
+      await logoutVisible.waitFor({ timeout: 5000 });
+      // 遮罩必须移出带 backdrop-blur 的 header 才能覆盖整页：点击菜单外区域（页面中部左侧）应关闭菜单。
+      await touchPage.touchscreen.tap(4, 300);
+      await touchPage.waitForTimeout(250);
+      const menuClosedOutside = (await touchPage.locator('[data-testid="account-logout"]:visible').count()) === 0;
+      const pathAfterOutsideTap = await touchPage.evaluate(() => window.location.pathname);
       check(
-        'U1-A 真实触控发送只发出 1 次请求、未触发 logout、会话仍有效且移动账户菜单在视口内可操作',
-        hitCheck.ok && mobileSendRequests === 1 && mobileLogoutRequests === 0 && composerStillReady && menuInViewport,
-        JSON.stringify({ hitCheck, mobileSendRequests, mobileLogoutRequests, composerStillReady, menuInViewport, menuBox }),
+        'U1-A 真实触控发送只发出 1 次请求、未触发 logout、会话仍有效且移动账户菜单在视口内可操作，点击外部可关闭',
+        hitCheck.ok && mobileSendRequests === 1 && mobileLogoutRequests === 0 && composerStillReady && menuInViewport && menuClosedOutside && pathAfterOutsideTap.startsWith('/chat'),
+        JSON.stringify({ hitCheck, mobileSendRequests, mobileLogoutRequests, composerStillReady, menuInViewport, menuBox, menuClosedOutside, pathAfterOutsideTap }),
       );
     } finally {
       touchPage.off('request', u1aReq);
@@ -1128,6 +1138,30 @@ async function run() {
     } finally {
       await page.unroute(/\/api\/media\?/, failHandler).catch(() => undefined);
     }
+  });
+
+  // 6.5.3b 单次采集面板与实时会话面板互斥（避免两套 getUserMedia 同时占用摄像头/麦克风）
+  await recordM15('U1 浏览器：单次采集面板与实时会话面板互斥', async () => {
+    await openCapturePanel(page);
+    const captureOpen = await page.getByTestId('capture-camera').isVisible();
+    await page.getByTestId('toggle-media-session').click();
+    await page.getByTestId('media-session-panel').waitFor({ timeout: 10_000 });
+    await page.waitForTimeout(200);
+    const captureHidden = (await page.getByTestId('capture-camera').count()) === 0;
+    await page.getByTestId('toggle-media-session').click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="media-session-panel"]'));
+    await openCapturePanel(page);
+    const captureBack = await page.getByTestId('capture-camera').isVisible();
+    await page.getByTestId('toggle-media-session').click();
+    await page.getByTestId('media-session-panel').waitFor({ timeout: 10_000 });
+    await page.waitForTimeout(200);
+    const captureHiddenAgain = (await page.getByTestId('capture-camera').count()) === 0;
+    await page.getByTestId('toggle-media-session').click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="media-session-panel"]'));
+    return {
+      ok: captureOpen && captureHidden && captureBack && captureHiddenAgain,
+      detail: JSON.stringify({ captureOpen, captureHidden, captureBack, captureHiddenAgain }),
+    };
   });
 
   // 6.5.4 会话控件 + 停止采集不再发新分片 + 断线不自动重连
@@ -1525,15 +1559,18 @@ async function run() {
     const readScroll = () =>
       page.evaluate(() => {
         const sc = document.querySelector('[data-testid="message-scroll"]');
-        const texts = [...document.querySelectorAll('[data-message-id]')].map((el) => (el.textContent || '').match(/T03 消息 (\d+)/)?.[1]).filter(Boolean).map(Number);
+        const bubbles = [...document.querySelectorAll('[data-message-id]')];
+        const texts = bubbles.map((el) => (el.textContent || '').match(/T03 消息 (\d+)/)?.[1]).filter(Boolean).map(Number);
         return {
           path: window.location.pathname,
           count: texts.length,
+          bubbleCount: bubbles.length,
           texts,
           first: texts[0] ?? null,
           last: texts[texts.length - 1] ?? null,
           has135: (document.body.innerText || '').includes('T03 消息 135'),
           has136: (document.body.innerText || '').includes('T03 消息 136'),
+          has001: (document.body.innerText || '').includes('T03 消息 001'),
           scrollTop: sc?.scrollTop ?? 0,
           scrollHeight: sc?.scrollHeight ?? 0,
           clientHeight: sc?.clientHeight ?? 0,
@@ -1563,31 +1600,61 @@ async function run() {
     await t03Composer.press('Enter');
     await page.getByText(t03Send, { exact: false }).first().waitFor({ timeout: 15_000 });
     await page.waitForFunction(
-      () => (document.body.innerText || '').includes('T03 消息 137') && (document.body.innerText || '').includes('T03 消息 136'),
+      () => {
+        const texts = [...document.querySelectorAll('[data-message-id]')]
+          .map((el) => (el.textContent || '').match(/T03 消息 (\d+)/)?.[1])
+          .filter(Boolean)
+          .map(Number);
+        const present = new Set(texts);
+        return present.has(136) && present.has(137) && present.has(235);
+      },
+      null,
+      { timeout: 25_000 },
+    );
+    await page.waitForTimeout(500);
+    const afterSend = await readScroll();
+    const missingBridge = [];
+    const presentAfterSend = new Set(afterSend.texts);
+    for (let i = 36; i <= 235; i += 1) if (!presentAfterSend.has(i)) missingBridge.push(i);
+    const strictlyAscendingAfterSend = afterSend.texts.every((v, i) => i === 0 || v > afterSend.texts[i - 1]);
+    const bridgeOk = missingBridge.length === 0 && afterSend.bubbleCount >= 202 && strictlyAscendingAfterSend && afterSend.nearBottom;
+
+    // 继续上翻 1..35：验证 olderCursor 未被桥接破坏，最终 1..235 完整无缺口且总气泡数 >= 236。
+    await page.evaluate(() => document.querySelector('[data-testid="load-older-messages"]')?.click());
+    await page.waitForFunction(
+      () => {
+        const texts = [...document.querySelectorAll('[data-message-id]')]
+          .map((el) => (el.textContent || '').match(/T03 消息 (\d+)/)?.[1])
+          .filter(Boolean)
+          .map(Number);
+        return texts.length >= 235 && texts.includes(1);
+      },
       null,
       { timeout: 20_000 },
     );
-    await page.waitForTimeout(800);
-    const afterSend = await readScroll();
-    const missing = [];
-    const present = new Set(afterSend.texts);
-    for (let i = 36; i <= 235; i += 1) if (!present.has(i)) missing.push(i);
-    const strictlyAscending = afterSend.texts.every((v, i) => i === 0 || v > afterSend.texts[i - 1]);
-    const gapBridged = missing.length === 0 && strictlyAscending && afterSend.nearBottom;
-    const ok = initialWindowOk && olderLoaded && scrollPreserved && gapBridged;
+    await page.waitForTimeout(400);
+    const afterAllOlder = await readScroll();
+    const missingAll = [];
+    const presentAll = new Set(afterAllOlder.texts);
+    for (let i = 1; i <= 235; i += 1) if (!presentAll.has(i)) missingAll.push(i);
+    const strictlyAscendingAll = afterAllOlder.texts.every((v, i) => i === 0 || v > afterAllOlder.texts[i - 1]);
+    const fullHistoryOk = missingAll.length === 0 && afterAllOlder.bubbleCount >= 236 && strictlyAscendingAll;
+    const ok = initialWindowOk && olderLoaded && scrollPreserved && bridgeOk && fullHistoryOk;
     return {
       ok,
       detail: JSON.stringify({
         t03Id,
         initialWindowOk,
-        initial: { count: initial.count, first: initial.first, last: initial.last, has135: initial.has135, nearBottom: initial.nearBottom },
+        initial: { count: initial.count, bubbleCount: initial.bubbleCount, first: initial.first, last: initial.last, has135: initial.has135, nearBottom: initial.nearBottom },
         olderLoaded,
-        afterOlder: { count: afterOlder.count, first: afterOlder.first, last: afterOlder.last, has136: afterOlder.has136 },
+        afterOlder: { count: afterOlder.count, bubbleCount: afterOlder.bubbleCount, first: afterOlder.first, last: afterOlder.last, has136: afterOlder.has136 },
         scrollPreserved,
         scrollBefore: { top: beforeOlder.scrollTop, height: beforeOlder.scrollHeight },
         scrollAfter: { top: afterOlder.scrollTop, height: afterOlder.scrollHeight },
-        gapBridged,
-        afterSend: { count: afterSend.count, first: afterSend.first, last: afterSend.last, missing, strictlyAscending, nearBottom: afterSend.nearBottom },
+        bridgeOk,
+        afterSend: { count: afterSend.count, bubbleCount: afterSend.bubbleCount, first: afterSend.first, last: afterSend.last, missingBridge, strictlyAscendingAfterSend, nearBottom: afterSend.nearBottom },
+        fullHistoryOk,
+        afterAllOlder: { count: afterAllOlder.count, bubbleCount: afterAllOlder.bubbleCount, first: afterAllOlder.first, last: afterAllOlder.last, missingAll, strictlyAscendingAll },
       }),
     };
   });
@@ -1601,6 +1668,7 @@ async function run() {
     const db = new PgClient({ connectionString: process.env.DATABASE_URL });
     await db.connect();
     const memberName = 'e2e_member';
+    const noAgentMemberName = 'e2e_member_noagent';
     const memberPassword = 'MemberTest123!';
     try {
       const owner = (await db.query('SELECT tenant_id FROM users WHERE lower(username)=lower($1)', [USERNAME])).rows[0];
@@ -1610,6 +1678,15 @@ async function run() {
         await db.query('UPDATE users SET password_hash=$1, role=$2, disabled_at=NULL WHERE id=$3', [hashPassword(memberPassword), 'member', existing.rows[0].id]);
       } else {
         await db.query('INSERT INTO users (id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,$5)', [randomUUID(), owner.tenant_id, memberName, hashPassword(memberPassword), 'member']);
+      }
+      // 独立空租户成员：没有任何伙伴时登录应落到 /system，而不是 owner-only 的 /partners 引导页。
+      const noAgentTenant = randomUUID();
+      await db.query('INSERT INTO tenants(id, name) VALUES ($1, $2)', [noAgentTenant, 'E2E 无伙伴成员租户']);
+      const existingNoAgent = await db.query('SELECT id FROM users WHERE lower(username)=lower($1)', [noAgentMemberName]);
+      if (existingNoAgent.rowCount > 0) {
+        await db.query('UPDATE users SET tenant_id=$1, password_hash=$2, role=$3, disabled_at=NULL WHERE id=$4', [noAgentTenant, hashPassword(memberPassword), 'member', existingNoAgent.rows[0].id]);
+      } else {
+        await db.query('INSERT INTO users (id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,$5)', [randomUUID(), noAgentTenant, noAgentMemberName, hashPassword(memberPassword), 'member']);
       }
     } finally {
       await db.end();
@@ -1622,6 +1699,7 @@ async function run() {
       await mp.getByLabel('密码').fill(memberPassword);
       await mp.getByRole('button', { name: '登录', exact: true }).click();
       await mp.waitForURL((u) => !u.pathname.startsWith('/login') && !u.pathname.startsWith('/setup'), { timeout: 20_000 });
+      const memberLandingPath = await mp.evaluate(() => window.location.pathname);
       await mp.goto(`${webBase}/system`, { waitUntil: 'domcontentloaded' });
       await mp.getByTestId('member-settings-note').waitFor({ timeout: 15_000 });
       const memberNote = await mp.getByTestId('member-settings-note').isVisible();
@@ -1649,11 +1727,30 @@ async function run() {
         consentsReadonly &&
         knowledgeReadonly &&
         todosPath === '/todos';
-      return { ok, detail: JSON.stringify({ memberNote, ownerLinks, settingsDenied, partnersDenied, consentsReadonly, knowledgeReadonly, todosPath }) };
+      return { ok, detail: JSON.stringify({ memberNote, memberLandingPath, ownerLinks, settingsDenied, partnersDenied, consentsReadonly, knowledgeReadonly, todosPath }) };
     } finally {
       await memberCtx.close().catch(() => undefined);
     }
   });
+
+  // 6.7b 无伙伴成员（独立空租户）登录后不得被引导到 owner-only /partners
+  {
+    const noAgentCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, locale: 'zh-CN' });
+    const np = await noAgentCtx.newPage();
+    try {
+      await np.goto(`${webBase}/login`, { waitUntil: 'domcontentloaded' });
+      await np.getByLabel('用户名').fill('e2e_member_noagent');
+      await np.getByLabel('密码').fill('MemberTest123!');
+      await np.getByRole('button', { name: '登录', exact: true }).click();
+      await np.waitForURL((u) => !u.pathname.startsWith('/login') && !u.pathname.startsWith('/setup'), { timeout: 20_000 });
+      await np.waitForTimeout(300);
+      const landing = await np.evaluate(() => window.location.pathname);
+      const partnerDenied = landing === '/partners';
+      check('U1-U7 浏览器：无伙伴成员登录落到 /system 而非 owner-only /partners', landing === '/system' && !partnerDenied, JSON.stringify({ landing }));
+    } finally {
+      await noAgentCtx.close().catch(() => undefined);
+    }
+  }
 
   // 6.8 账户菜单退出入口（桌面）
   {

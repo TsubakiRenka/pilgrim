@@ -441,9 +441,17 @@ export async function propagateMediaDependenciesInTx(
     'transcriptionOf',
     'mediaFailures',
     'sourceRef',
-    'synthetic',
-    'mediaDerived',
   ]);
+  const sanitizeMeta = (meta: Record<string, unknown>): Record<string, unknown> => {
+    const cleaned: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(meta)) {
+      if (sensitiveKeys.has(k)) continue;
+      const json = JSON.stringify(v ?? null);
+      if (dep.tokens.some((t) => json.includes(t))) continue;
+      cleaned[k] = v;
+    }
+    return cleaned;
+  };
   for (const row of msgRows.rows) {
     const meta = (row.meta && typeof row.meta === 'object' ? row.meta : {}) as Record<string, unknown>;
     const metaText = JSON.stringify(meta);
@@ -472,30 +480,27 @@ export async function propagateMediaDependenciesInTx(
         prov === 'model_inference' ||
         prov === 'system_context' ||
         row.role === 'system' ||
+        (row.role === 'assistant' && hasRef) ||
         (dep.observationTexts.length > 0 &&
           dep.observationTexts.some((t) => content.trim() === t || content.includes(t))) ||
         (isPlaceholderText && hasRef));
 
     if (derivedFromMedia) {
+      // 清正文但保留 synthetic/inputProvenance/skipMemoryExtract 等语义标记：
+      // 被删掉的纯图 system placeholder 仍须被历史列表按 role=system AND meta.synthetic=true 隐藏。
+      const cleaned = sanitizeMeta(meta);
+      cleaned.mediaDeleted = true;
+      cleaned.sourceChannel = cleaned.sourceChannel ?? 'web';
       await client.query(
         `UPDATE messages
             SET content='[媒体内容已删除]',
-                meta = jsonb_build_object(
-                  'mediaDeleted', true,
-                  'sourceChannel', COALESCE(meta->>'sourceChannel', 'web')
-                )
+                meta = $3::jsonb
           WHERE id=$1 AND tenant_id=$2`,
-        [row.id, tenantId],
+        [row.id, tenantId, JSON.stringify(cleaned)],
       );
       counts.messagesRedacted += 1;
     } else {
-      const cleaned: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(meta)) {
-        if (sensitiveKeys.has(k)) continue;
-        const json = JSON.stringify(v ?? null);
-        if (dep.tokens.some((t) => json.includes(t))) continue;
-        cleaned[k] = v;
-      }
+      const cleaned = sanitizeMeta(meta);
       await client.query(
         `UPDATE messages SET meta=$2::jsonb WHERE id=$1 AND tenant_id=$3`,
         [row.id, JSON.stringify(cleaned), tenantId],

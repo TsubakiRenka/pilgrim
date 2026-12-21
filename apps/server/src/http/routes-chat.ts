@@ -364,8 +364,9 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       if (processed?.transcriptionOf) {
         effectiveProvenance = 'agent_inference';
         inputKind = 'transcript';
-        // 语音转写已作为媒体观察落库；避免再写一条重复的文本观察，也不标记为用户明确陈述。
-        skipObservationForUser = processed.observations.length > 0;
+        // 语音转写是模型推断输入：不再写重复文本观察，既不是用户明确陈述，也不得自动进入记忆提取。
+        skipObservationForUser = true;
+        skipMemoryExtractForTurn = true;
       } else if (processed) {
         effectiveProvenance = 'system_context';
         inputKind = 'placeholder';
@@ -591,6 +592,10 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     let assistantMessageId: string | null = null;
     let savedDuplicate = false;
     let assistantCitations: unknown[] = [];
+    const existingMediaIds = Array.isArray(((existingUserMsg?.meta ?? {}) as Record<string, unknown>).mediaIds)
+      ? ((((existingUserMsg?.meta ?? {}) as Record<string, unknown>).mediaIds as unknown[]).map(String))
+      : [];
+    const replyMediaIds = Array.from(new Set([...mediaIds, ...existingMediaIds]));
     if (full.trim() && usage) {
       try {
         const saved = await recordAssistantMessage({
@@ -611,6 +616,9 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           selectedKnowledgeRefs: context.selectedKnowledgeRefs ?? [],
           selectedPreferenceRefs: context.selectedPreferenceRefs ?? [],
           ...(skipMemoryExtractForTurn ? { skipMemoryExtract: true } : {}),
+          ...(replyMediaIds.length > 0
+            ? { extraMeta: { mediaIds: replyMediaIds, mediaDerived: true } }
+            : {}),
         });
         assistantMessageId = saved.id || null;
         savedDuplicate = saved.duplicate;

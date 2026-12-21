@@ -986,7 +986,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
         <div className="mt-2 space-y-2">
           <div className="flex flex-wrap items-center gap-2">
             <span className="rounded-full bg-white px-2 py-0.5 font-medium text-indigo-700">
-              {session.mode === 'audio' ? '语音' : '视频'} · {STATE_LABEL[session.state] ?? session.state} · 第 {session.epoch} 段会话
+              {session.mode === 'audio' ? '语音' : '视频'} · {STATE_LABEL[session.state] ?? session.state} · 第 {session.epoch} 轮会话
             </span>
             {TIMER_VISIBLE_STATES.includes(session.state) && (
               <span data-testid="session-timer"
@@ -997,7 +997,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
               </span>
             )}
             <span className="text-slate-500">
-              已理解 {processedCount} 段 · 已忽略 {discardedCount} 段
+              已理解 {processedCount} 条 · 已忽略 {discardedCount} 条
               {capturing ? ' · 采集中' : ''}
             </span>
             <div className="ml-auto flex flex-wrap gap-1.5">
@@ -1123,9 +1123,9 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                           ? 'bg-rose-100 text-rose-700'
                           : 'bg-white text-slate-600'
                   }`}
-                  title={`第 ${c.epoch} 段会话 · 第 ${c.seq} 条语音 · ${statusLabel}`}
+                  title={`第 ${c.epoch} 轮会话 · 第 ${c.seq} 条语音 · ${statusLabel}`}
                 >
-                  第{c.epoch}段·{c.seq} {statusLabel}
+                  第{c.epoch}轮·{c.seq} {statusLabel}
                 </span>
                 );
               })}
@@ -1188,7 +1188,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                 <span className="rounded bg-white px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">模型回复</span>
                 {lastReply.turnId && (
                   <span className="text-[11px] text-slate-500">
-                    绑定第 {lastReply.epoch} 段会话 · 回复轮次 {lastReply.turnId.slice(0, 8)}
+                    绑定第 {lastReply.epoch} 轮会话 · 已生成回复
                   </span>
                 )}
                 {canSpeakReply && !replySpeaking && (
@@ -1250,7 +1250,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                 />
               )}
               {lastReply.turnId && session && lastReply.epoch !== session.epoch && (
-                <div className="mt-1 text-[11px] text-amber-700">上一段会话的语音结果已失效，迟到语音不会播放。</div>
+                <div className="mt-1 text-[11px] text-amber-700">上一轮会话的语音结果已失效，迟到语音不会播放。</div>
               )}
             </div>
           )}

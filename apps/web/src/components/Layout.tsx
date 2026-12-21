@@ -249,18 +249,20 @@ export default function Layout({ children }: { children: React.ReactNode }) {
             </span>
           )}
         </Link>
-        {menuOpen && (
-          <>
-            <button
-              type="button"
-              aria-label="关闭菜单"
-              className="fixed inset-0 z-40 cursor-default"
-              onClick={() => setMenuOpen(false)}
-            />
-            <div className="fixed inset-x-3 top-[62px] z-50 md:hidden">{accountMenu}</div>
-          </>
-        )}
-      </header>
+        </header>
+      {/* 移动端菜单与遮罩必须作为 header 的兄弟节点：header 带 backdrop-blur，会成为 fixed 子元素的包含块，
+          导致遮罩只覆盖 header、点击页面其余区域关不掉菜单。 */}
+      {menuOpen && (
+        <div className="md:hidden">
+          <button
+            type="button"
+            aria-label="关闭菜单"
+            className="fixed inset-0 z-40 cursor-default"
+            onClick={() => setMenuOpen(false)}
+          />
+          <div className="fixed inset-x-3 top-[62px] z-50">{accountMenu}</div>
+        </div>
+      )}
 
       <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200/80 bg-white/85 backdrop-blur md:flex">
         <div className="relative px-3 pt-4">

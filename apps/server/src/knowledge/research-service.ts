@@ -807,10 +807,14 @@ async function extractResearchSourceEvidence(params: {
   question: string;
   terms: string[];
   existingKnowledgeIds: string[];
-}): Promise<{ matchedSources: number; extractedEvidence: number; newKnowledgeIds: string[] }> {
-  if (params.terms.length === 0) return { matchedSources: 0, extractedEvidence: 0, newKnowledgeIds: [] };
+  client: pg.PoolClient;
+}): Promise<{ matchedSources: number; extractedEvidence: number; newKnowledgeIds: string[]; touchedKnowledgeIds: string[] }> {
+  if (params.terms.length === 0) {
+    return { matchedSources: 0, extractedEvidence: 0, newKnowledgeIds: [], touchedKnowledgeIds: [] };
+  }
   const patterns = params.terms.map((t) => `%${t}%`);
-  return withTransaction(async (client) => {
+  const client = params.client;
+  {
     const src = await client.query<{
       id: string; title: string | null; summary: string | null; permitted_excerpt: string | null;
       canonical_url: string | null; content_hash: string | null; visibility_scope: string;
@@ -836,6 +840,7 @@ async function extractResearchSourceEvidence(params: {
       const existing = await client.query<{ id: string }>(
         `SELECT id FROM knowledge_items
           WHERE tenant_id=$1 AND agent_id=$2 AND dedupe_key=$3 AND deleted_at IS NULL
+            AND epistemic_status NOT IN ('retracted','archived','superseded')
             AND (visibility_scope IN ('public','tenant')
                  OR (visibility_scope='agent' AND agent_id=$2)
                  OR (visibility_scope='user' AND owner_user_id=$4))
@@ -961,12 +966,18 @@ async function extractResearchSourceEvidence(params: {
         `UPDATE knowledge_items
             SET epistemic_status = CASE WHEN epistemic_status='validated' AND $2='supported' THEN 'validated' ELSE $2 END,
                 last_validated_at = now(), updated_at = now()
-          WHERE id=$1 AND tenant_id=$3`,
+          WHERE id=$1 AND tenant_id=$3
+            AND epistemic_status NOT IN ('retracted','archived','superseded')`,
         [knowledgeId, nextStatus, params.tenantId],
       );
     }
-    return { matchedSources: src.rowCount ?? 0, extractedEvidence, newKnowledgeIds };
-  });
+    return {
+      matchedSources: src.rowCount ?? 0,
+      extractedEvidence,
+      newKnowledgeIds,
+      touchedKnowledgeIds: [...touchedKnowledgeIds],
+    };
+  }
 }
 export async function runResearchJob(
   tenantId: string,
@@ -1075,6 +1086,10 @@ async function executeResearchRun(
   const runId = claim.runId;
   const steps: StepRecord[] = [];
 
+  // M15.1 复核修复：抽取、证据校验、模型调用与最终 CAS 写入必须处于同一个 run 事务。
+  // 任何未捕获异常/模型调用异常/CAS 失败都会回滚本轮抽取出的知识、证据与步骤，避免孤立写入。
+  try {
+    return await withTransaction(async (client) => {
   // Step 1: search_knowledge（只读库 + 可选 embedding 路由；不调用研究模型）
   const kb = await retrieveKnowledge({
     tenantId,
@@ -1101,7 +1116,7 @@ async function executeResearchRun(
   const terms = buildSourceSearchTerms(q.question, 10);
   let matchedSources = 0;
   let extractedEvidence = 0;
-  let usableItemsNow = usableItems;
+  let usableItemsNow: Array<{ id: string }> = usableItems;
   let candidateCountNow = candidateCount;
   if (terms.length > 0) {
     const extraction = await extractResearchSourceEvidence({
@@ -1111,21 +1126,24 @@ async function executeResearchRun(
       question: q.question,
       terms,
       existingKnowledgeIds: usableItems.map((i) => i.id),
+      client,
     });
     matchedSources = extraction.matchedSources;
     extractedEvidence = extraction.extractedEvidence;
     if (extractedEvidence > 0) {
-      const refreshed = await retrieveKnowledge({
-        tenantId,
-        agentId: q.agent_id,
-        userId: q.user_id,
-        query: q.question,
-        taskType: 'research',
-        limit: 10,
-        tokenBudget: 5000,
-      });
-      usableItemsNow = refreshed.items.filter((i) => RESEARCH_CITABLE_KNOWLEDGE_STATUSES.has(i.epistemicStatus));
-      candidateCountNow = refreshed.items.filter((i) => i.epistemicStatus === 'candidate').length;
+      // 同一事务内读取新写入的知识（尚未提交，不能经连接池重查，否则看不到本轮抽取结果）。
+      const candidateIds = Array.from(new Set([...usableItems.map((i) => i.id), ...extraction.touchedKnowledgeIds]));
+      if (candidateIds.length > 0) {
+        const refreshed = await client.query<{ id: string; epistemic_status: string }>(
+          `SELECT id, epistemic_status FROM knowledge_items
+            WHERE tenant_id=$1 AND id = ANY($2::uuid[]) AND deleted_at IS NULL`,
+          [tenantId, candidateIds],
+        );
+        usableItemsNow = refreshed.rows
+          .filter((i) => RESEARCH_CITABLE_KNOWLEDGE_STATUSES.has(i.epistemic_status))
+          .map((i) => ({ id: i.id }));
+        candidateCountNow = refreshed.rows.filter((i) => i.epistemic_status === 'candidate').length;
+      }
     }
   }
   steps.push({
@@ -1141,6 +1159,7 @@ async function executeResearchRun(
   // Step 3: evaluate_evidence（实时证据校验 + 独立组 + 冲突关系）
   const live = await resolveLiveCitations(tenantId, q.agent_id, q.user_id, usableItemsNow.map((i) => i.id), {
     max: RESEARCH_MAX_QUESTION_CITATIONS,
+    executor: client,
   });
   const noUsable = usableItemsNow.length === 0;
   const effectiveOutcome = noUsable && candidateCountNow > 0 ? 'no_evidence' : live.outcome;
@@ -1200,8 +1219,8 @@ async function executeResearchRun(
       citations: [],
     };
   } else {
-    // Step 4: 仅 sufficient 分支：独立事务原子预留 model_calls_used 后调用能力网关一次
-    const reserve = await withTransaction(async (client) => {
+    // Step 4: 仅 sufficient 分支：在当前 run 事务内锁问题行并预留 model_calls_used 后调用能力网关一次。
+    const reserve = await (async () => {
       const r = await client.query<QuestionRow>(
         `SELECT * FROM research_questions WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
         [questionId, tenantId],
@@ -1220,23 +1239,6 @@ async function executeResearchRun(
       });
       if (!budget.ok) {
         if (budget.reasonCode === 'deadline_exceeded') {
-          await client.query(
-            `UPDATE research_questions
-                SET state='expired', reason_code='deadline_exceeded', conclusion=NULL,
-                    missing_evidence=NULL, remaining_questions='[]'::jsonb, answered_at=NULL,
-                    version=version+1, updated_at=$2
-              WHERE id=$1`,
-            [row.id, now],
-          );
-          await client.query(`DELETE FROM research_question_evidence WHERE tenant_id=$1 AND question_id=$2`, [
-            tenantId,
-            row.id,
-          ]);
-          await audit(client, tenantId, null, 'research.question_expired', row.id, {
-            questionId: row.id,
-            state: 'expired',
-            reasonCode: 'deadline_exceeded',
-          }, correlationId);
           return { kind: 'expired' as const };
         }
         return { kind: 'budget' as const };
@@ -1248,10 +1250,10 @@ async function executeResearchRun(
         [row.id, now],
       );
       return { kind: 'reserved' as const, version: updated.rows[0]!.version };
-    });
+    })();
 
     if (reserve.kind === 'stale' || reserve.kind === 'expired') {
-      return { skipped: true, reason: reserve.kind };
+      throw new ResearchRollbackSignal(reserve.kind);
     }
 
     if (reserve.kind === 'budget') {
@@ -1372,86 +1374,99 @@ async function executeResearchRun(
     }
   }
 
-  return withTransaction(async (client) => {
-    const r = await client.query<QuestionRow>(
-      `SELECT * FROM research_questions WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
-      [questionId, tenantId],
-    );
-    const row = r.rows[0];
-    if (
-      !row ||
-      row.state !== 'researching' ||
-      row.version !== expectedVersion ||
-      row.rounds_used !== claim.roundsUsed
-    ) {
-      return { skipped: true, reason: 'cas_lost' };
+  const r = await client.query<QuestionRow>(
+    `SELECT * FROM research_questions WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
+    [questionId, tenantId],
+  );
+  const row = r.rows[0];
+  if (
+    !row ||
+    row.state !== 'researching' ||
+    row.version !== expectedVersion ||
+    row.rounds_used !== claim.roundsUsed
+  ) {
+    // CAS 失败必须回滚，不能把本轮抽取的知识/证据留在库里形成孤立数据。
+    throw new ResearchRollbackSignal('cas_lost');
+  }
+  await upsertSteps(client, tenantId, row.id, runId, steps);
+  if (finalOutcome.state === 'answered' || finalOutcome.state === 'conflicted') {
+    await replaceQuestionEvidence(client, tenantId, row.id, finalOutcome.citations);
+  } else {
+    await client.query(`DELETE FROM research_question_evidence WHERE tenant_id=$1 AND question_id=$2`, [
+      tenantId,
+      row.id,
+    ]);
+  }
+  const updated = await client.query<QuestionRow>(
+    `UPDATE research_questions
+        SET state=$2, reason_code=$3, conclusion=$4, missing_evidence=$5,
+            remaining_questions=$6::jsonb, answered_at=$7, version=version+1, updated_at=$8,
+            next_review_at = CASE
+              WHEN $2 IN ('answered','conflicted') THEN $8::timestamptz + interval '7 days'
+              WHEN $2 = 'insufficient' THEN $8::timestamptz + interval '1 day'
+              ELSE NULL
+            END
+      WHERE id=$1 RETURNING *`,
+    [
+      row.id,
+      finalOutcome.state,
+      finalOutcome.reasonCode,
+      finalOutcome.conclusion,
+      finalOutcome.missingEvidence,
+      JSON.stringify(finalOutcome.remainingQuestions),
+      finalOutcome.state === 'answered' ? now : null,
+      now,
+    ],
+  );
+  const action =
+    finalOutcome.state === 'answered'
+      ? 'research.question_answered'
+      : finalOutcome.state === 'conflicted'
+        ? 'research.question_conflicted'
+        : 'research.question_insufficient';
+  await audit(client, tenantId, null, action, row.id, {
+    questionId: row.id,
+    state: finalOutcome.state,
+    reasonCode: finalOutcome.reasonCode,
+    roundsUsed: row.rounds_used,
+    modelCallsUsed: row.model_calls_used,
+    citationCount: finalOutcome.citations.length,
+  }, correlationId);
+  // M14：仅 answered / conflicted 终态在同一事务写研究完成领域事件；payload 不含问题/结论/证据正文。
+  if (finalOutcome.state === 'answered' || finalOutcome.state === 'conflicted') {
+    const updatedRow = updated.rows[0]!;
+    await appendEvent(client, {
+      tenantId,
+      agentId: row.agent_id,
+      userId: row.user_id,
+      correlationId,
+      eventType: 'research.question_completed',
+      aggregateType: 'research_question',
+      aggregateId: row.id,
+      aggregateVersion: updatedRow.version,
+      idempotencyKey: `research:question-completed:${row.id}:v${updatedRow.version}:${finalOutcome.state}`,
+      payload: {
+        questionId: row.id,
+        state: finalOutcome.state,
+        version: updatedRow.version,
+      },
+    });
+  }
+  return { question: researchQuestionDto(updated.rows[0]!), runId, steps: steps.length };
+    });
+  } catch (err) {
+    if (err instanceof ResearchRollbackSignal) {
+      return { skipped: true, reason: err.reason };
     }
-    await upsertSteps(client, tenantId, row.id, runId, steps);
-    if (finalOutcome.state === 'answered' || finalOutcome.state === 'conflicted') {
-      await replaceQuestionEvidence(client, tenantId, row.id, finalOutcome.citations);
-    } else {
-      await client.query(`DELETE FROM research_question_evidence WHERE tenant_id=$1 AND question_id=$2`, [
-        tenantId,
-        row.id,
-      ]);
-    }
-    const updated = await client.query<QuestionRow>(
-      `UPDATE research_questions
-          SET state=$2, reason_code=$3, conclusion=$4, missing_evidence=$5,
-              remaining_questions=$6::jsonb, answered_at=$7, version=version+1, updated_at=$8,
-              next_review_at = CASE
-                WHEN $2 IN ('answered','conflicted') THEN $8::timestamptz + interval '7 days'
-                WHEN $2 = 'insufficient' THEN $8::timestamptz + interval '1 day'
-                ELSE NULL
-              END
-        WHERE id=$1 RETURNING *`,
-      [
-        row.id,
-        finalOutcome.state,
-        finalOutcome.reasonCode,
-        finalOutcome.conclusion,
-        finalOutcome.missingEvidence,
-        JSON.stringify(finalOutcome.remainingQuestions),
-        finalOutcome.state === 'answered' ? now : null,
-        now,
-      ],
-    );
-    const action =
-      finalOutcome.state === 'answered'
-        ? 'research.question_answered'
-        : finalOutcome.state === 'conflicted'
-          ? 'research.question_conflicted'
-          : 'research.question_insufficient';
-    await audit(client, tenantId, null, action, row.id, {
-      questionId: row.id,
-      state: finalOutcome.state,
-      reasonCode: finalOutcome.reasonCode,
-      roundsUsed: row.rounds_used,
-      modelCallsUsed: row.model_calls_used,
-      citationCount: finalOutcome.citations.length,
-    }, correlationId);
-    // M14：仅 answered / conflicted 终态在同一事务写研究完成领域事件；payload 不含问题/结论/证据正文。
-    if (finalOutcome.state === 'answered' || finalOutcome.state === 'conflicted') {
-      const updatedRow = updated.rows[0]!;
-      await appendEvent(client, {
-        tenantId,
-        agentId: row.agent_id,
-        userId: row.user_id,
-        correlationId,
-        eventType: 'research.question_completed',
-        aggregateType: 'research_question',
-        aggregateId: row.id,
-        aggregateVersion: updatedRow.version,
-        idempotencyKey: `research:question-completed:${row.id}:v${updatedRow.version}:${finalOutcome.state}`,
-        payload: {
-          questionId: row.id,
-          state: finalOutcome.state,
-          version: updatedRow.version,
-        },
-      });
-    }
-    return { question: researchQuestionDto(updated.rows[0]!), runId, steps: steps.length };
-  });
+    throw err;
+  }
+}
+
+class ResearchRollbackSignal extends Error {
+  constructor(public readonly reason: string) {
+    super(reason);
+    this.name = 'ResearchRollbackSignal';
+  }
 }
 
 // ---------------------------------------------------------------------------

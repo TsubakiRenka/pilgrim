@@ -814,7 +814,7 @@ export default function Chat() {
   if (me && !agentId) {
     return (
       <div className="rounded-2xl border border-slate-200 bg-white p-6">
-        <Empty text="还没有伙伴，请先在「设置 → 伙伴管理」创建伙伴。" />
+        <Empty text={isOwner ? '还没有伙伴，请先在「设置 → 伙伴管理」创建伙伴。' : '当前账号尚未绑定伙伴，请联系所有者为你配置后再开始聊天。'} />
       </div>
     );
   }
@@ -885,8 +885,9 @@ export default function Chat() {
             aria-label="语音/视频会话"
             aria-expanded={showMediaSession}
             onClick={() => {
-              setShowMediaSession((v) => !v);
               closeMenus();
+              if (!showMediaSession) setShowCapture(false);
+              setShowMediaSession((v) => !v);
             }}
             className={`flex min-h-[44px] items-center gap-1 rounded-xl border px-2.5 text-slate-600 hover:bg-slate-50 ${showMediaSession ? 'border-sky-200 bg-sky-50 text-sky-800' : 'border-slate-200 bg-white'}`}
           >
@@ -1191,7 +1192,7 @@ export default function Chat() {
             <div role="menu" aria-label="添加内容" className="absolute bottom-[calc(100%+8px)] left-0 z-30 w-64 rounded-2xl border border-slate-200 bg-white p-1.5 text-sm shadow-xl">
               <button type="button" role="menuitem" onClick={() => { setShowAddMenu(false); fileInputRef.current?.click(); }} className="flex min-h-[44px] w-full items-center gap-2 rounded-xl px-3 text-left hover:bg-slate-50">📎 文件</button>
               <button type="button" role="menuitem" onClick={() => { setShowAddMenu(false); fileInputRef.current?.click(); }} className="flex min-h-[44px] w-full items-center gap-2 rounded-xl px-3 text-left hover:bg-slate-50">🖼 图片</button>
-              <button type="button" role="menuitem" data-testid="chat-open-capture" onClick={() => { setShowAddMenu(false); setShowCapture(true); }} className="flex min-h-[44px] w-full items-center gap-2 rounded-xl px-3 text-left hover:bg-slate-50">📷 拍照 / 截图 / 单次录音</button>
+              <button type="button" role="menuitem" data-testid="chat-open-capture" onClick={() => { setShowAddMenu(false); setShowMediaSession(false); setShowCapture(true); }} className="flex min-h-[44px] w-full items-center gap-2 rounded-xl px-3 text-left hover:bg-slate-50">📷 拍照 / 截图 / 单次录音</button>
               <div className="px-3 py-1 text-[11px] text-slate-600">采集内容先预览，确认后才上传，取消零上传；单次录音最长 60 秒。</div>
             </div>
           )}
@@ -1200,7 +1201,7 @@ export default function Chat() {
             data-testid="chat-mic-button"
             aria-label="单次录音（先预览，最长 60 秒）"
             disabled={!conversationId || switching || busy || uploading || pendingUploads.length > 0 || attached.length >= 4}
-            onClick={() => { setShowCapture(true); setCaptureSignal((n) => n + 1); closeMenus(); }}
+            onClick={() => { setShowMediaSession(false); setShowCapture(true); setCaptureSignal((n) => n + 1); closeMenus(); }}
             className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl border border-slate-300 text-slate-600 hover:bg-slate-50 disabled:opacity-50"
           >
             🎙

@@ -88,7 +88,7 @@ function WorldSummary() {
       title: '当前关注',
       to: '/growth',
       empty: '暂无最近关注的事',
-      rows: (attention.data?.items ?? []).slice(0, 3).map((a) => ({ id: a.id, text: a.attention_reason ?? '近期互动', meta: formatDate(a.attention_evaluated_at) })),
+      rows: (attention.data?.items ?? []).slice(0, 3).map((a) => ({ id: a.id, text: ATTENTION_LABEL[a.attention_reason ?? 'baseline'] ?? '近期互动', meta: formatDate(a.attention_evaluated_at) })),
     },
     {
       key: 'goals',
@@ -640,7 +640,7 @@ export default function Growth() {
                       {MODALITY_LABEL[o.modality ?? 'text'] ?? '文字对话'} · {ATTENTION_LABEL[o.attention_reason ?? 'baseline'] ?? '日常关注'}
                     </span>
                     <Badge tone={(o.attention_score ?? 0) >= 0.75 ? 'green' : 'gray'}>
-                      显著度 {(o.attention_score ?? 0).toFixed(2)}
+                      关注度 {(o.attention_score ?? 0).toFixed(2)}
                     </Badge>
                   </li>
                 ))}

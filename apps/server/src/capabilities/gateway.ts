@@ -634,6 +634,7 @@ async function recordCapabilityUsage(args: {
   inputTokensFallback?: number;
   outputTokensFallback?: number;
   reservationId?: string | null;
+  forceUnknownCost?: boolean;
 }): Promise<{ cost: number | null; costKnown: boolean; costCurrency: string | null; priceVersion: string | null }> {
   const { tenantId, ctx, capabilityKey, meta, usage, conn } = args;
   const inputTokens = Math.max(0, Math.floor(usage.inputTokens || args.inputTokensFallback || 0));
@@ -648,14 +649,22 @@ async function recordCapabilityUsage(args: {
       : typeof (inputData.audio as Record<string, unknown> | undefined)?.durationSeconds === 'number'
         ? Number((inputData.audio as Record<string, unknown>).durationSeconds)
         : undefined;
-  const costInfo = computeUsageCost(extractPricing(conn.config), {
-    capabilityKey,
-    inputTokens,
-    outputTokens,
-    imageCount: capabilityKey === 'vision.analyze' ? 1 : undefined,
-    audioSeconds: capabilityKey === 'audio.transcribe' ? audioSeconds : undefined,
-    characters: capabilityKey === 'audio.synthesize' ? String(inputData.text ?? '').length : undefined,
-  });
+  const pricing = extractPricing(conn.config);
+  const costInfo = args.forceUnknownCost
+    ? {
+        cost: null,
+        costKnown: false,
+        costCurrency: pricing?.currency ?? null,
+        priceVersion: pricing?.version ?? null,
+      }
+    : computeUsageCost(pricing, {
+        capabilityKey,
+        inputTokens,
+        outputTokens,
+        imageCount: capabilityKey === 'vision.analyze' ? 1 : undefined,
+        audioSeconds: capabilityKey === 'audio.transcribe' ? audioSeconds : undefined,
+        characters: capabilityKey === 'audio.synthesize' ? String(inputData.text ?? '').length : undefined,
+      });
   const insertSql = `INSERT INTO usage_records(
          id, tenant_id, agent_id, user_id, provider_id, connection_id, capability_key,
          model, task_type, input_tokens, output_tokens, total_tokens, latency_ms, usage_estimated,
@@ -829,12 +838,41 @@ async function reserveDailyBudget(
     await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2, 0))`, [tenantId, day]);
     const spentRes = await client.query<{ spent: number }>(
       `SELECT COALESCE(sum(CASE
-           WHEN cost_known=true AND cost IS NOT NULL THEN cost
+           WHEN u.cost_known=true AND u.cost IS NOT NULL THEN u.cost
            ELSE $2::numeric
          END),0)::float8 AS spent
-         FROM usage_records
-        WHERE tenant_id=$1
-          AND created_at >= (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')`,
+         FROM usage_records u
+         LEFT JOIN connections c ON c.id = u.connection_id AND c.tenant_id = u.tenant_id
+        WHERE u.tenant_id=$1
+          AND u.created_at >= (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+          AND NOT (
+            COALESCE(c.adapter, '') = 'fake'
+            OR COALESCE(c.data_policy->>'processingLocation', c.data_policy->>'processing_location', '') = 'local_only'
+            OR (
+              c.config->'pricing'->>'version' IS NOT NULL
+              AND c.config->'pricing'->>'currency' IS NOT NULL
+              AND CASE u.capability_key
+                WHEN 'llm.chat' THEN
+                  jsonb_typeof(c.config->'pricing'->'inputPer1k') = 'number'
+                  AND (c.config->'pricing'->>'inputPer1k')::numeric = 0
+                  AND jsonb_typeof(c.config->'pricing'->'outputPer1k') = 'number'
+                  AND (c.config->'pricing'->>'outputPer1k')::numeric = 0
+                WHEN 'embedding' THEN
+                  jsonb_typeof(c.config->'pricing'->'inputPer1k') = 'number'
+                  AND (c.config->'pricing'->>'inputPer1k')::numeric = 0
+                WHEN 'vision.analyze' THEN
+                  jsonb_typeof(c.config->'pricing'->'perImage') = 'number'
+                  AND (c.config->'pricing'->>'perImage')::numeric = 0
+                WHEN 'audio.transcribe' THEN
+                  jsonb_typeof(c.config->'pricing'->'perAudioSecond') = 'number'
+                  AND (c.config->'pricing'->>'perAudioSecond')::numeric = 0
+                WHEN 'audio.synthesize' THEN
+                  jsonb_typeof(c.config->'pricing'->'perCharacter') = 'number'
+                  AND (c.config->'pricing'->>'perCharacter')::numeric = 0
+                ELSE false
+              END
+            )
+          )`,
       [tenantId, unknownReserve],
     );
     const reservedRes = await client.query<{ reserved: number }>(
@@ -1046,6 +1084,9 @@ export async function callCapability<T = unknown>(
               latencyMs: Date.now() - started,
               inputData: effectiveInput,
               reservationId,
+              // 模型已返回但输出校验/解析失败：按“未知成本”保守结算为 settled_unknown，
+              // 不能以 0 tokens 误算为 0 美元从而绕过预算。
+              forceUnknownCost: true,
             });
           } catch {
             // 保持 reserved 保守占用
@@ -1337,6 +1378,35 @@ export async function streamChatCapability(
           }
           yield { type: 'error', code: appErr.code, message: appErr.message, retryable: appErr.retryable };
           return;
+        } finally {
+          // 消费者提前退出（routes-chat abort/断开 break）不会进入 catch，但会触发 generator.return()
+          // 并执行 finally：此刻必须结算或释放仍挂着的预留，避免占用预算直到 UTC 日切。
+          if (reservationId && conn) {
+            try {
+              const inTok = estimateTokensFromText(JSON.stringify(args.messages));
+              const outTok = streamedText ? estimateTokensFromText(streamedText) : 0;
+              await recordCapabilityUsage({
+                tenantId,
+                ctx,
+                capabilityKey: 'llm.chat',
+                meta,
+                conn,
+                usage: {
+                  inputTokens: inTok,
+                  outputTokens: outTok,
+                  totalTokens: inTok + outTok,
+                  estimated: true,
+                },
+                latencyMs: Date.now() - startedAt,
+                inputData: { messages: args.messages },
+                reservationId,
+                forceUnknownCost: !emittedDelta,
+              });
+              reservationId = null;
+            } catch {
+              // 结算失败时保留 reserved 继续保守占用，优先保证不逃逸预算统计。
+            }
+          }
         }
       } catch (err) {
         await releaseBudgetReservation(reservationId);

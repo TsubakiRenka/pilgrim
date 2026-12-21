@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 /**
- * 在真实 PostgreSQL 临时库上从 0001–0039 旧 schema 升级到 0040，验证：
- * - 旧轮次所有状态（pending/generating/completed/failed/interrupted/discarded）覆盖的 processed 片段均绑定 turn_id；
- * - 无轮次覆盖的旧 processed 片段被隔离到 quarantine 轮次，升级后不会被新代码再次领取；
- * - 旧 pending/generating 轮次结算为 failed，旧 active 会话结算为 expired；
- * - 请求台账、预算预留表、usage_records 新列、research_questions.next_review_at 存在且约束生效。
+ * 真实 PostgreSQL 升级测试：
+ * A) 全新旧库：0001–0039 → 0040 → 0041（完整旧片段回填/隔离/结算/台账/预算表）；
+ * B) 已应用旧版 0040 的库（scripts/fixtures/legacy-0040.sql，schema_migrations 记录 0040）→ 0041：
+ *    模拟旧 0040 缺少 request 台账/预算预留表/budget_reservation_id/完整结算与隔离，验证 0041 能补齐且不重复消费。
  *
  * 用法：DATABASE_URL=postgres://... node scripts/test-migration-0040-upgrade.mjs
  * 需要数据库用户具备 CREATEDB 权限（测试结束会删除临时库）。
@@ -18,65 +17,78 @@ import pg from 'pg';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const migrationsDir = path.join(repoRoot, 'apps', 'server', 'migrations');
+const legacy0040Path = path.join(__dirname, 'fixtures', 'legacy-0040.sql');
 const adminUrl = process.env.DATABASE_URL;
 if (!adminUrl) {
   console.error('缺少 DATABASE_URL 环境变量');
   process.exit(2);
 }
 
-const testDbName = `pilgrim_upgrade_test_${crypto.randomBytes(5).toString('hex')}`;
-const admin = new pg.Client({ connectionString: adminUrl });
-await admin.connect();
-let testClient = null;
-let failed = false;
+const files = fs
+  .readdirSync(migrationsDir)
+  .filter((f) => f.endsWith('.sql') && !f.endsWith('_draft.sql') && !f.endsWith('.draft.sql'))
+  .sort();
+const before = files.filter((f) => f < '0040');
+const m0040 = files.find((f) => f.startsWith('0040'));
+const m0041 = files.find((f) => f.startsWith('0041'));
+if (!m0040 || !m0041) throw new Error('找不到 0040/0041 迁移文件');
 
 function assert(cond, message) {
   if (!cond) throw new Error(`断言失败：${message}`);
 }
 
-try {
-  await admin.query(`CREATE DATABASE "${testDbName}"`);
-  const testUrl = new URL(adminUrl);
-  testUrl.pathname = `/${testDbName}`;
-  testClient = new pg.Client({ connectionString: testUrl.toString() });
-  await testClient.connect();
-
-  const files = fs
-    .readdirSync(migrationsDir)
-    .filter((f) => f.endsWith('.sql'))
-    .sort();
-  const before = files.filter((f) => f < '0040');
-  const m0040 = files.find((f) => f.startsWith('0040'));
-  assert(m0040, '找不到 0040 迁移文件');
-  for (const file of before) {
-    const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
-    await testClient.query(sql);
+async function withTempDb(label, fn) {
+  const dbName = `pilgrim_upgrade_${label}_${crypto.randomBytes(4).toString('hex')}`;
+  const admin = new pg.Client({ connectionString: adminUrl });
+  await admin.connect();
+  let client = null;
+  try {
+    await admin.query(`CREATE DATABASE "${dbName}"`);
+    const testUrl = new URL(adminUrl);
+    testUrl.pathname = `/${dbName}`;
+    client = new pg.Client({ connectionString: testUrl.toString() });
+    await client.connect();
+    const result = await fn(client);
+    return { database: dbName, ...result };
+  } finally {
+    if (client) await client.end().catch(() => {});
+    try {
+      await admin.query(
+        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND pid <> pg_backend_pid()`,
+        [dbName],
+      );
+      await admin.query(`DROP DATABASE IF EXISTS "${dbName}"`);
+    } catch (err) {
+      console.error(`清理临时升级测试库 ${dbName} 失败：`, err);
+    }
+    await admin.end().catch(() => {});
   }
+}
 
-  const ids = {
-    tenant: crypto.randomUUID(),
-    user: crypto.randomUUID(),
-    agent: crypto.randomUUID(),
-    conversation: crypto.randomUUID(),
-    sessionLegacy: crypto.randomUUID(),
-    sessionActive: crypto.randomUUID(),
-  };
-  await testClient.query(`INSERT INTO tenants(id,name) VALUES ($1,'upgrade-test')`, [ids.tenant]);
-  await testClient.query(
+async function applyBaseThrough0039(client) {
+  await client.query(`CREATE TABLE IF NOT EXISTS schema_migrations (
+    version text PRIMARY KEY,
+    applied_at timestamptz NOT NULL DEFAULT now()
+  )`);
+  for (const file of before) {
+    await client.query(fs.readFileSync(path.join(migrationsDir, file), 'utf8'));
+    await client.query(`INSERT INTO schema_migrations(version) VALUES ($1)`, [file]);
+  }
+}
+
+async function seedLegacyRows(client, ids) {
+  await client.query(`INSERT INTO tenants(id,name) VALUES ($1,'upgrade-test')`, [ids.tenant]);
+  await client.query(
     `INSERT INTO users(id,tenant_id,username,password_hash,role) VALUES ($1,$2,'owner','x','owner')`,
     [ids.user, ids.tenant],
   );
-  await testClient.query(`INSERT INTO agents(id,tenant_id,name) VALUES ($1,$2,'伙伴')`, [
-    ids.agent,
-    ids.tenant,
-  ]);
-  await testClient.query(
+  await client.query(`INSERT INTO agents(id,tenant_id,name) VALUES ($1,$2,'伙伴')`, [ids.agent, ids.tenant]);
+  await client.query(
     `INSERT INTO conversations(id,tenant_id,agent_id,user_id,title) VALUES ($1,$2,$3,$4,'旧会话')`,
     [ids.conversation, ids.tenant, ids.agent, ids.user],
   );
-
   const insertSession = async (id, state, epoch = 1) => {
-    await testClient.query(
+    await client.query(
       `INSERT INTO media_sessions(id,tenant_id,agent_id,user_id,conversation_id,mode,state,epoch,
          audio_consent_ref,expires_at)
        VALUES ($1,$2,$3,$4,$5,'audio',$6,$7,$8, now() + interval '1 day')`,
@@ -87,7 +99,6 @@ try {
   await insertSession(ids.sessionActive, 'active');
 
   const turnStates = ['pending', 'generating', 'completed', 'failed', 'interrupted', 'discarded'];
-  // completed 轮次覆盖 seq 1..2，与 generating 的 seq 1 重叠；其 created_at 更早，应确定性赢得重叠片段。
   const turnRanges = {
     pending: [0, 0],
     generating: [1, 1],
@@ -102,7 +113,7 @@ try {
     const id = crypto.randomUUID();
     turnIds[state] = id;
     const [fromSeq, toSeq] = turnRanges[state];
-    await testClient.query(
+    await client.query(
       `INSERT INTO media_session_turns(id,session_id,tenant_id,agent_id,user_id,epoch,state,from_seq,to_seq,created_at)
        VALUES ($1,$2,$3,$4,$5,1,$6,$7,$8,$9)`,
       [
@@ -118,15 +129,14 @@ try {
       ],
     );
   }
-  const activeTurn = crypto.randomUUID();
-  turnIds.activePending = activeTurn;
-  await testClient.query(
+  turnIds.activePending = crypto.randomUUID();
+  await client.query(
     `INSERT INTO media_session_turns(id,session_id,tenant_id,agent_id,user_id,epoch,state,from_seq,to_seq)
      VALUES ($1,$2,$3,$4,$5,1,'pending',0,0)`,
-    [activeTurn, ids.sessionActive, ids.tenant, ids.agent, ids.user],
+    [turnIds.activePending, ids.sessionActive, ids.tenant, ids.agent, ids.user],
   );
   for (let s = 0; s <= 7; s += 1) {
-    await testClient.query(
+    await client.query(
       `INSERT INTO media_session_chunks(id,session_id,tenant_id,agent_id,user_id,epoch,seq,kind,mime,size_bytes,sha256,status)
        VALUES ($1,$2,$3,$4,$5,1,$6,'audio','audio/webm',1024,$7,$8)`,
       [
@@ -141,24 +151,34 @@ try {
       ],
     );
   }
-  await testClient.query(
+  await client.query(
     `INSERT INTO media_session_chunks(id,session_id,tenant_id,agent_id,user_id,epoch,seq,kind,mime,size_bytes,sha256,status)
      VALUES ($1,$2,$3,$4,$5,1,0,'audio','audio/webm',1024,'sha-active-0','processed')`,
     [crypto.randomUUID(), ids.sessionActive, ids.tenant, ids.agent, ids.user],
   );
+  return turnIds;
+}
 
-  await testClient.query(fs.readFileSync(path.join(migrationsDir, m0040), 'utf8'));
+function makeIds() {
+  return {
+    tenant: crypto.randomUUID(),
+    user: crypto.randomUUID(),
+    agent: crypto.randomUUID(),
+    conversation: crypto.randomUUID(),
+    sessionLegacy: crypto.randomUUID(),
+    sessionActive: crypto.randomUUID(),
+  };
+}
 
-  const unbound = await testClient.query(
+async function verifyUpgradedSchema(client, ids, turnIds, label) {
+  const unbound = await client.query(
     `SELECT count(*)::int AS cnt FROM media_session_chunks
      WHERE session_id = ANY($1::uuid[]) AND status='processed' AND turn_id IS NULL`,
     [[ids.sessionLegacy, ids.sessionActive]],
   );
-  assert(unbound.rows[0].cnt === 0, '升级后仍有 processed 片段 turn_id IS NULL');
-
-  const chunkRows = await testClient.query(
-    `SELECT seq, turn_id, status FROM media_session_chunks
-     WHERE session_id=$1 ORDER BY seq`,
+  assert(unbound.rows[0].cnt === 0, `${label}: 升级后仍有 processed 片段 turn_id IS NULL`);
+  const chunkRows = await client.query(
+    `SELECT seq, turn_id, status FROM media_session_chunks WHERE session_id=$1 ORDER BY seq`,
     [ids.sessionLegacy],
   );
   const bySeq = Object.fromEntries(chunkRows.rows.map((r) => [r.seq, r]));
@@ -173,44 +193,40 @@ try {
   for (const [seq, expected] of Object.entries(expectedOwner)) {
     assert(
       bySeq[seq].turn_id === expected,
-      `seq=${seq} 应绑定到期望轮次 ${expected}，实际 ${bySeq[seq].turn_id}`,
+      `${label}: seq=${seq} 应绑定到期望轮次 ${expected}，实际 ${bySeq[seq].turn_id}`,
     );
   }
-  assert(bySeq[1].turn_id === turnIds.completed, '重叠片段应确定性归属最早 completed 轮次');
-  assert(bySeq[6].turn_id && bySeq[6].turn_id !== turnIds.completed, '未覆盖 processed 应进入隔离轮次');
-  const quarantine = await testClient.query(
-    `SELECT state, reason_code FROM media_session_turns WHERE id=$1`,
-    [bySeq[6].turn_id],
-  );
+  assert(bySeq[6].turn_id && bySeq[6].turn_id !== turnIds.completed, `${label}: 未覆盖 processed 应进入隔离轮次`);
+  const quarantine = await client.query(`SELECT state, reason_code FROM media_session_turns WHERE id=$1`, [
+    bySeq[6].turn_id,
+  ]);
   assert(
-    quarantine.rows[0]?.state === 'discarded' &&
-      quarantine.rows[0]?.reason_code === 'legacy_consumed_quarantine',
-    '隔离轮次状态/原因不符',
+    quarantine.rows[0]?.state === 'discarded' && quarantine.rows[0]?.reason_code === 'legacy_consumed_quarantine',
+    `${label}: 隔离轮次状态/原因不符`,
   );
-  assert(bySeq[7].status === 'received' && bySeq[7].turn_id === null, 'received 片段不应被绑定');
+  assert(bySeq[7].status === 'received' && bySeq[7].turn_id === null, `${label}: received 片段不应被绑定`);
 
-  const settledTurns = await testClient.query(
-    `SELECT id, state, reason_code, completion_at FROM media_session_turns
+  const settledTurns = await client.query(
+    `SELECT id, state, reason_code, completion_at, interrupted_at FROM media_session_turns
      WHERE id = ANY($1::uuid[])`,
-    [[turnIds.pending, turnIds.generating, activeTurn]],
+    [[turnIds.pending, turnIds.generating, turnIds.activePending]],
   );
   for (const row of settledTurns.rows) {
-    assert(row.state === 'failed', `轮次 ${row.id} 应结算为 failed，实际 ${row.state}`);
-    assert(row.reason_code === 'upgrade_interrupted', `轮次 ${row.id} reason_code 应为 upgrade_interrupted`);
-    assert(row.completion_at != null, `轮次 ${row.id} completion_at 应写入`);
+    assert(row.state === 'failed', `${label}: 轮次 ${row.id} 应结算为 failed，实际 ${row.state}`);
+    assert(row.reason_code === 'upgrade_interrupted', `${label}: 轮次 ${row.id} reason_code 应为 upgrade_interrupted，实际 ${row.reason_code}`);
+    assert(row.completion_at != null && row.interrupted_at != null, `${label}: 轮次 ${row.id} 结算时间应写入`);
   }
-  const activeSession = await testClient.query(
-    `SELECT state, end_reason, ended_at FROM media_sessions WHERE id=$1`,
-    [ids.sessionActive],
-  );
+  const activeSession = await client.query(`SELECT state, end_reason, ended_at FROM media_sessions WHERE id=$1`, [
+    ids.sessionActive,
+  ]);
   assert(
     activeSession.rows[0].state === 'expired' &&
       activeSession.rows[0].end_reason === 'upgrade_stop' &&
       activeSession.rows[0].ended_at != null,
-    'active 会话应结算为 expired/upgrade_stop',
+    `${label}: active 会话应结算为 expired/upgrade_stop`,
   );
 
-  await testClient.query(
+  await client.query(
     `INSERT INTO media_session_turn_requests(
        id,tenant_id,session_id,request_id,request_fingerprint,epoch,through_seq,result_kind)
      VALUES ($1,$2,$3,'req-ledger','fp',1,0,'empty')`,
@@ -218,7 +234,7 @@ try {
   );
   let uniqueViolated = false;
   try {
-    await testClient.query(
+    await client.query(
       `INSERT INTO media_session_turn_requests(
          id,tenant_id,session_id,request_id,request_fingerprint,epoch,through_seq,result_kind)
        VALUES ($1,$2,$3,'req-ledger','fp',1,0,'empty')`,
@@ -227,41 +243,88 @@ try {
   } catch (err) {
     uniqueViolated = err?.code === '23505';
   }
-  assert(uniqueViolated, '请求台账 (session_id, request_id) 唯一约束未生效');
-
-  const budget = await testClient.query(
+  assert(uniqueViolated, `${label}: 请求台账 (session_id, request_id) 唯一约束未生效`);
+  const budget = await client.query(
     `INSERT INTO usage_budget_reservations(
        id,tenant_id,budget_day,capability_key,reserved_usd,status)
      VALUES ($1,$2,CURRENT_DATE,'llm.chat',0.05,'reserved') RETURNING id`,
     [crypto.randomUUID(), ids.tenant],
   );
-  const usageCols = await testClient.query(
+  assert(budget.rows[0].id, `${label}: 预算预留表插入失败`);
+  const usageCols = await client.query(
     `SELECT column_name FROM information_schema.columns
      WHERE table_name='usage_records' AND column_name IN ('correlation_id','budget_reservation_id')`,
   );
-  assert(usageCols.rows.length === 2, 'usage_records 缺少 correlation_id/budget_reservation_id');
-  const researchCols = await testClient.query(
+  assert(usageCols.rows.length === 2, `${label}: usage_records 缺少 correlation_id/budget_reservation_id`);
+  const researchCols = await client.query(
     `SELECT 1 FROM information_schema.columns
      WHERE table_name='research_questions' AND column_name='next_review_at'`,
   );
-  assert(researchCols.rows.length === 1, 'research_questions 缺少 next_review_at');
-  assert(budget.rows[0].id, '预算预留表插入失败');
+  assert(researchCols.rows.length === 1, `${label}: research_questions 缺少 next_review_at`);
+  return { processedBound: true, settled: settledTurns.rowCount, quarantine: 1 };
+}
+
+let failed = false;
+try {
+  const fresh = await withTempDb('fresh', async (client) => {
+    await applyBaseThrough0039(client);
+    const ids = makeIds();
+    const turnIds = await seedLegacyRows(client, ids);
+    await client.query(fs.readFileSync(path.join(migrationsDir, m0040), 'utf8'));
+    await client.query(`INSERT INTO schema_migrations(version) VALUES ($1)`, [m0040]);
+    await client.query(fs.readFileSync(path.join(migrationsDir, m0041), 'utf8'));
+    await client.query(`INSERT INTO schema_migrations(version) VALUES ($1)`, [m0041]);
+    return verifyUpgradedSchema(client, ids, turnIds, 'fresh-0001-0039');
+  });
+
+  const legacy = await withTempDb('legacy0040', async (client) => {
+    await applyBaseThrough0039(client);
+    const ids = makeIds();
+    const turnIds = await seedLegacyRows(client, ids);
+    // 模拟：环境已应用旧版 0040（schema_migrations 已有 0040），升级时只会执行 0041。
+    await client.query(fs.readFileSync(legacy0040Path, 'utf8'));
+    await client.query(`INSERT INTO schema_migrations(version) VALUES ($1)`, [m0040]);
+    const pendingBefore = await client.query(
+      `SELECT version FROM schema_migrations WHERE version LIKE '004%' ORDER BY version`,
+    );
+    assert(
+      pendingBefore.rows.length === 1 && pendingBefore.rows[0].version === m0040,
+      'legacy0040: schema_migrations 应只记录 0040',
+    );
+    let ledgerMissingBefore = false;
+    try {
+      await client.query(`SELECT 1 FROM media_session_turn_requests LIMIT 1`);
+    } catch (err) {
+      ledgerMissingBefore = err?.code === '42P01';
+    }
+    assert(ledgerMissingBefore, 'legacy0040: 夹具应缺少 media_session_turn_requests');
+    await client.query(fs.readFileSync(path.join(migrationsDir, m0041), 'utf8'));
+    await client.query(`INSERT INTO schema_migrations(version) VALUES ($1)`, [m0041]);
+    const appliedAfter = await client.query(
+      `SELECT version FROM schema_migrations WHERE version LIKE '004%' ORDER BY version`,
+    );
+    assert(
+      appliedAfter.rows.length === 2 && appliedAfter.rows[1].version === m0041,
+      'legacy0040: 迁移台账应保留 0040 并新增 0041',
+    );
+    const result = await verifyUpgradedSchema(client, ids, turnIds, 'legacy-0040-applied');
+    return { ...result, legacyLedgerMissingBefore: true };
+  });
 
   console.log(
     JSON.stringify(
       {
         ok: true,
-        database: testDbName,
-        migrationsApplied: before.length + 1,
-        legacyTurnsChecked: turnStates.length,
-        quarantinedChunks: 1,
+        migrationsApplied: before.length + 2,
+        fresh,
+        legacy0040: legacy,
         checks: [
-          'processed chunks all bound',
-          'pending/generating settled to failed/upgrade_interrupted',
+          'fresh 0001-0039 -> 0040 -> 0041',
+          'legacy applied 0040 -> 0041 compatible tables/columns/settlement',
+          'processed chunks all bound / uncovered quarantined (both cases)',
+          'pending + preflight-settled turns reason_code=upgrade_interrupted',
           'active session expired/upgrade_stop',
-          'request ledger unique constraint',
-          'budget reservation table + usage_records columns',
-          'research_questions.next_review_at',
+          'request ledger unique + budget reservation table + next_review_at',
         ],
       },
       null,
@@ -270,19 +333,7 @@ try {
   );
 } catch (err) {
   failed = true;
-  console.error('0040 升级测试失败：', err);
-  process.exitCode = 1;
+  console.error('0040/0041 升级测试失败：', err);
 } finally {
-  if (testClient) await testClient.end().catch(() => {});
-  try {
-    await admin.query(
-      `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND pid <> pg_backend_pid()`,
-      [testDbName],
-    );
-    await admin.query(`DROP DATABASE IF EXISTS "${testDbName}"`);
-  } catch (err) {
-    console.error('清理临时升级测试库失败：', err);
-  }
-  await admin.end().catch(() => {});
   if (failed) process.exitCode = 1;
 }

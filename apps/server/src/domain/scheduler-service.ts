@@ -17,7 +17,7 @@ import {
   localDayRangeUtc,
 } from '../lib/time.js';
 import { computeProactiveWindow } from './proactive-service.js';
-import { query as poolQuery } from '../db/pool.js';
+import { query as poolQuery, withTransaction } from '../db/pool.js';
 import { logger } from '../lib/logger.js';
 import { memoryDecaySchedule } from './memory-decay-service.js';
 import { extractExplorationUrl } from '../autonomy/exploration-service.js';
@@ -545,42 +545,43 @@ export async function scanSchedulesForTenant(
       const triggerMs = new Date(row.next_review_at).getTime();
       const idempotencyKey = `research.review:${row.id}:${triggerMs}`;
       const deadlineAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
-      const reopened = await db.query<{ id: string }>(
-        `UPDATE research_questions
-            SET state='open', rounds_used=0, model_calls_used=0,
-                deadline_at=$3, next_review_at=NULL, reason_code='scheduled_review', updated_at=$2
-          WHERE id=$1 AND tenant_id=$4
-            AND state IN ('answered','conflicted','insufficient')
-            AND next_review_at = $5
-          RETURNING id`,
-        [row.id, now, deadlineAt, tenantId, row.next_review_at],
-      );
-      if (!reopened.rows[0]) continue;
       try {
-        const ok = await enqueueJob(db, {
-          tenantId,
-          jobType: 'research.run',
-          idempotencyKey,
-          payload: { questionId: row.id },
-          aggregateId: row.id,
-          partitionKey: `research:${row.id}`,
-          availableAt: now,
+        // 重开问题与入队必须在同一事务：enqueueJob 返回 false 或抛错时整体回滚，
+        // 问题保持原终态与 next_review_at，下一轮 tick 仍会被扫描并重试。
+        const outcome = await withTransaction(async (client) => {
+          const reopened = await client.query<{ id: string }>(
+            `UPDATE research_questions
+                SET state='open', rounds_used=0, model_calls_used=0,
+                    deadline_at=$3, next_review_at=NULL, reason_code='scheduled_review', updated_at=$2
+              WHERE id=$1 AND tenant_id=$4
+                AND state IN ('answered','conflicted','insufficient')
+                AND next_review_at = $5
+              RETURNING id`,
+            [row.id, now, deadlineAt, tenantId, row.next_review_at],
+          );
+          if (!reopened.rows[0]) return { enqueued: false, skipped: true };
+          const ok = await enqueueJob(client, {
+            tenantId,
+            jobType: 'research.run',
+            idempotencyKey,
+            payload: { questionId: row.id },
+            aggregateId: row.id,
+            partitionKey: `research:${row.id}`,
+            availableAt: now,
+          });
+          if (!ok) {
+            throw new Error(`research review job idempotency conflict: ${idempotencyKey}`);
+          }
+          return { enqueued: true, skipped: false };
         });
-        if (ok) {
-          result.enqueued += 1;
-        } else {
-          // 已有同一到期周期的 Job（幂等键命中）：保持问题为 open，让既有 Job 继续处理，避免退回到期状态重复空转。
-          logger.warn('研究复审入队命中既有幂等键', { tenantId, questionId: row.id, idempotencyKey });
-        }
+        if (outcome.enqueued) result.enqueued += 1;
       } catch (err) {
-        // 入队失败时恢复原状态与 next_review_at，下一轮 tick 可重试，避免问题永久停在 open。
-        await db.query(
-          `UPDATE research_questions
-              SET state=$2, next_review_at=$3, reason_code=$4, updated_at=now()
-            WHERE id=$1 AND tenant_id=$5 AND state='open' AND rounds_used=0`,
-          [row.id, row.state, row.next_review_at, row.reason_code, tenantId],
-        );
-        throw err;
+        logger.warn('研究复审重开/入队失败，事务已回滚，等待下一轮登记重试', {
+          tenantId,
+          questionId: row.id,
+          idempotencyKey,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     }
   } catch (err) {

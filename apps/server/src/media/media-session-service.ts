@@ -755,6 +755,11 @@ export async function uploadMediaSessionChunk(
       if (TERMINAL_STATES.has(session.state)) {
         throw new AppError('MEDIA_SESSION_TERMINAL', '会话已结束，不再接收分片');
       }
+      // 未清理的过期会话也不能再接收新分片：先提交 expired 终态，再在事务外拒绝。
+      if (new Date(session.expires_at).getTime() <= now.getTime()) {
+        await markSessionTerminalInTx(client, session, 'expired', 'max_duration', now);
+        return { expired: true as const };
+      }
       if (session.state !== 'active') {
         throw new AppError('MEDIA_SESSION_INVALID_ACTION', `会话处于 ${session.state}，暂不接收分片`);
       }
@@ -879,6 +884,9 @@ export async function uploadMediaSessionChunk(
       });
       return { chunk: chunkDto(inserted.rows[0]!), duplicate: false };
     });
+    if ('expired' in result) {
+      throw new AppError('MEDIA_SESSION_TERMINAL', '会话已超过最大时长');
+    }
     return result;
   } catch (err) {
     if (writtenPath && !duplicate) await unlink(writtenPath).catch(() => undefined);
@@ -1080,30 +1088,10 @@ export async function submitMediaSessionTurn(
 
   const prepared: Prepared = await withTransaction(async (client): Promise<Prepared> => {
     const session = await loadOwnedSession(client, tenantId, agentId, userId, sessionId, true);
-    if (TERMINAL_STATES.has(session.state)) throw new AppError('MEDIA_SESSION_TERMINAL', '会话已结束');
-    if (session.state !== 'active') throw new AppError('MEDIA_SESSION_INVALID_ACTION', `会话处于 ${session.state}，无法发送本段`);
-    if (new Date(session.expires_at).getTime() <= now.getTime()) {
-      // 先提交 expired 终态，再在事务外抛错（避免事务回滚把终态一并回滚）。
-      await markSessionTerminalInTx(client, session, 'expired', 'max_duration', now);
-      return {
-        kind: 'reject',
-        error: new AppError('MEDIA_SESSION_TERMINAL', '会话已超过最大时长'),
-        cleanup: true,
-      };
-    }
-    try {
-      await assertSessionConsents(client, session);
-    } catch (err) {
-      await markSessionTerminalInTx(client, session, 'revoked', 'consent_revoked', now);
-      return {
-        kind: 'reject',
-        error: err instanceof AppError ? err : new AppError('CONSENT_REQUIRED', '媒体处理同意已撤销或失效'),
-        cleanup: true,
-      };
-    }
     const epoch = Number(session.epoch);
 
-    // 幂等台账优先：同一 (session_id, request_id) 只允许一条回执，包含空提交回执与重试映射。
+    // 幂等台账优先于终态/过期/同意校验：已完成请求在会话结束后重放时，
+    // 必须返回既有回执（或旧代次/指纹冲突），而不是被会话终态短路成错误。
     if (requestId) {
       const ledger = await client.query<{
         request_id: string;
@@ -1161,6 +1149,28 @@ export async function submitMediaSessionTurn(
         }
         throw AppError.conflict('IDEMPOTENCY_CONFLICT', '幂等回执对应的轮次已不可用');
       }
+    }
+
+    if (TERMINAL_STATES.has(session.state)) throw new AppError('MEDIA_SESSION_TERMINAL', '会话已结束');
+    if (session.state !== 'active') throw new AppError('MEDIA_SESSION_INVALID_ACTION', `会话处于 ${session.state}，无法发送本段`);
+    if (new Date(session.expires_at).getTime() <= now.getTime()) {
+      // 先提交 expired 终态，再在事务外抛错（避免事务回滚把终态一并回滚）。
+      await markSessionTerminalInTx(client, session, 'expired', 'max_duration', now);
+      return {
+        kind: 'reject',
+        error: new AppError('MEDIA_SESSION_TERMINAL', '会话已超过最大时长'),
+        cleanup: true,
+      };
+    }
+    try {
+      await assertSessionConsents(client, session);
+    } catch (err) {
+      await markSessionTerminalInTx(client, session, 'revoked', 'consent_revoked', now);
+      return {
+        kind: 'reject',
+        error: err instanceof AppError ? err : new AppError('CONSENT_REQUIRED', '媒体处理同意已撤销或失效'),
+        cleanup: true,
+      };
     }
 
     const persistEmptyReceipt = async (throughSeqValue: number) => {
@@ -1674,6 +1684,10 @@ export async function submitMediaSessionTurn(
         source: 'media_session',
         inferenceLabel: '模型回复',
         observationRefs: observationMeta,
+        mediaDerived: true,
+        ...(Array.from(new Set(observations.map((o) => o.mediaId).filter(Boolean))).length > 0
+          ? { mediaIds: Array.from(new Set(observations.map((o) => o.mediaId).filter(Boolean))) }
+          : {}),
       },
       // 纯画面占位没有用户明确陈述，不触发记忆提取，避免把画面占位/模型推断写成用户事实。
       skipMemoryExtract: !isTranscript,

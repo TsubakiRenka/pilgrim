@@ -913,7 +913,7 @@ function ResearchTab({ readOnly = false }: { readOnly?: boolean }) {
                         <li key={`${c.citationIndex}-${c.statement}`}>
                           <span className="text-gray-500">[{c.citationIndex}]</span>{' '}
                           <Badge tone={c.role === 'support' ? 'green' : 'red'}>{c.role === 'support' ? '支持' : '反驳'}</Badge>{' '}
-                          <Badge tone={c.knowledgeStatus === 'conflicted' ? 'amber' : 'blue'}>{c.knowledgeStatus}</Badge>{' '}
+                          <Badge tone={c.knowledgeStatus === 'conflicted' ? 'amber' : 'blue'}>{{ supported: '有证据支持', validated: '已核验', conflicted: '存在冲突' }[c.knowledgeStatus] ?? '证据状态未知'}</Badge>{' '}
                           {c.sourceUrl && /^https?:\/\//i.test(c.sourceUrl) ? (
                             <a href={c.sourceUrl} target="_blank" rel="noreferrer noopener" className="text-indigo-600 underline">
                               {c.sourceTitle || c.sourceType}

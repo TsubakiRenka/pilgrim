@@ -54,6 +54,12 @@ nav a,
 [role='menuitemradio'] {
   min-height: 44px !important;
 }
+a[href] {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px !important;
+  min-width: 44px !important;
+}
 
 /* 默认样式与减少动效：尊重系统偏好，关闭非必要动画/过渡。 */
 @media (prefers-reduced-motion: reduce) {

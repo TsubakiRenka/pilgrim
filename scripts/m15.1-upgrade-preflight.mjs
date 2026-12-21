@@ -11,7 +11,7 @@
  *   1) 将仍处于 active/paused/disconnected 的旧媒体会话结算为 expired（end_reason=upgrade_stop）；
  *   2) 将 pending/generating 的旧轮次结算为 failed（completion_at/interrupted_at=now()）；
  *   3) 输出结算计数。--dry-run 只统计并回滚，不落库。
- * 0040 迁移内部仍会做同样的幂等兜底结算与 processed 片段完整回填/隔离。
+ * 0040/0041 迁移内部仍会做同样的幂等兜底结算与 processed 片段完整回填/隔离；0041 负责兼容旧版 0040 库。
  */
 import pg from 'pg';
 
@@ -36,6 +36,12 @@ try {
     `SELECT count(*)::int AS cnt FROM media_session_turns
      WHERE state IN ('pending','generating')`,
   );
+  // 旧版 0040 可能尚未包含 reason_code 列；此时先结算状态，随后 0041 会补列并补写 upgrade_interrupted。
+  const reasonCol = await client.query(
+    `SELECT 1 FROM information_schema.columns
+      WHERE table_schema=current_schema() AND table_name='media_session_turns' AND column_name='reason_code'`,
+  );
+  const hasReasonCode = (reasonCol.rowCount ?? 0) > 0;
   if (!dryRun) {
     await client.query(
       `UPDATE media_sessions
@@ -44,10 +50,16 @@ try {
        WHERE state IN ('active','paused','disconnected')`,
     );
     await client.query(
-      `UPDATE media_session_turns
-       SET state='failed', completion_at=COALESCE(completion_at,now()),
-           interrupted_at=COALESCE(interrupted_at,now())
-       WHERE state IN ('pending','generating')`,
+      hasReasonCode
+        ? `UPDATE media_session_turns
+           SET state='failed', reason_code=COALESCE(reason_code,'upgrade_interrupted'),
+               completion_at=COALESCE(completion_at,now()),
+               interrupted_at=COALESCE(interrupted_at,now())
+           WHERE state IN ('pending','generating')`
+        : `UPDATE media_session_turns
+           SET state='failed', completion_at=COALESCE(completion_at,now()),
+               interrupted_at=COALESCE(interrupted_at,now())
+           WHERE state IN ('pending','generating')`,
     );
     await client.query('COMMIT');
   } else {
@@ -59,7 +71,7 @@ try {
         mode: dryRun ? 'dry-run' : 'apply',
         settledSessions: sessions.rows[0]?.cnt ?? 0,
         settledTurns: turns.rows[0]?.cnt ?? 0,
-        next: dryRun ? '确认已停采后使用 --apply 执行，再运行数据库迁移（0040）' : '现在可以执行 0040 迁移',
+        next: dryRun ? '确认已停采后使用 --apply 执行，再运行数据库迁移（0040、0041）' : '现在可以执行 0040/0041 迁移',
       },
       null,
       2,
