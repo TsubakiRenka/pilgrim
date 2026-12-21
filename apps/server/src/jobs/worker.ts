@@ -19,6 +19,8 @@ export interface JobRow {
   status: string;
   attempts: number;
   max_attempts: number;
+  correlation_id?: string | null;
+  root_id?: string | null;
 }
 
 export interface JobContext {
@@ -114,15 +116,16 @@ async function dispatchOutbox(workerId: string): Promise<void> {
   for (let i = 0; i < 20; i++) {
     const client = await pool.connect();
     let row:
-      | { id: string; tenant_id: string; event_id: string; topic: string; attempts: number }
+      | { id: string; tenant_id: string; event_id: string; topic: string; attempts: number; correlation_id: string | null }
       | undefined;
     try {
       await client.query('BEGIN');
-      const res = await client.query<{ id: string; tenant_id: string; event_id: string; topic: string; attempts: number }>(
-        `SELECT id, tenant_id, event_id, topic, attempts FROM outbox
-         WHERE status='pending' AND available_at <= now()
-         ORDER BY available_at
-         FOR UPDATE SKIP LOCKED LIMIT 1`,
+      const res = await client.query<{ id: string; tenant_id: string; event_id: string; topic: string; attempts: number; correlation_id: string | null }>(
+        `SELECT o.id, o.tenant_id, o.event_id, o.topic, o.attempts, e.correlation_id
+           FROM outbox o JOIN events e ON e.event_id = o.event_id
+          WHERE o.status='pending' AND o.available_at <= now()
+          ORDER BY o.available_at
+          FOR UPDATE SKIP LOCKED LIMIT 1`,
       );
       row = res.rows[0];
       if (!row) {
@@ -134,6 +137,7 @@ async function dispatchOutbox(workerId: string): Promise<void> {
         jobType: 'event.process',
         idempotencyKey: `event:default:${row.event_id as string}`,
         payload: { eventId: row.event_id, consumerName: 'default' },
+        correlationId: row.correlation_id ?? null,
       });
       const upd = await client.query(
         `UPDATE outbox SET status='published', published_at=now(),
@@ -273,6 +277,9 @@ async function processOneJob(workerId: string): Promise<boolean> {
   try {
     const handler = jobHandlers.get(job.job_type);
     if (!handler) throw new NonRetryableError(`未注册的任务类型: ${job.job_type}`);
+    // 旧任务/显式 payload 关联：持久化根优先，缺省使用任务自身 id，重启接续保持一致。
+    const payloadCorr = typeof job.payload?.correlationId === 'string' ? job.payload.correlationId : null;
+    if (!job.correlation_id) job.correlation_id = payloadCorr ?? job.id;
     await handler(job, { heartbeat, isLeaseValid: () => leaseValid });
     if (!leaseValid) {
       logger.warn('job 租约已丢失，跳过成功写回（fencing）', { jobId: job.id, type: job.job_type });

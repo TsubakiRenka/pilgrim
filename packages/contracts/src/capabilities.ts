@@ -52,6 +52,8 @@ export const connectionPricingSchema = z
     version: z.string().trim().min(1).max(60),
     currency: z.string().trim().min(1).max(12),
     inputPer1k: z.number().min(0).optional(),
+    /** B1：缓存命中输入单价（每 1k tokens）；输入总量已包含缓存输入时按分段计价，避免重复累加。 */
+    cachedInputPer1k: z.number().min(0).optional(),
     outputPer1k: z.number().min(0).optional(),
     perImage: z.number().min(0).optional(),
     perAudioSecond: z.number().min(0).optional(),

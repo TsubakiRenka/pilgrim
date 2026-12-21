@@ -32,6 +32,8 @@ export const tokenUsageSchema = z.object({
   outputTokens: z.number().int().min(0),
   totalTokens: z.number().int().min(0),
   estimated: z.boolean(),
+  /** 供应商回传的缓存命中输入 Token（已包含在 inputTokens 内）。 */
+  cacheInputTokens: z.number().int().min(0).optional(),
 });
 export type TokenUsage = z.infer<typeof tokenUsageSchema>;
 

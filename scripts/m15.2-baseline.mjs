@@ -228,6 +228,7 @@ try {
     'apps/server/migrations/0016_usage_cost.sql',
     'apps/server/migrations/0040_m15_1_turns_history_claims.sql',
     'apps/server/migrations/0041_m15_1_compat_repair.sql',
+    'apps/server/migrations/0045_m15_2_cost_accounting_budget.sql',
   ];
   const migrationText = migrationFiles.map(read).join('\n');
   const usageBlock = Array.from(
@@ -241,13 +242,30 @@ try {
   const hasReservationTable = /CREATE TABLE IF NOT EXISTS usage_budget_reservations/.test(migrationText);
   const gatewaySource = read('apps/server/src/capabilities/gateway.ts');
   const hasReleaseOnAbort = /releaseBudgetReservation\(reservationId\)/.test(gatewaySource);
-  const status = hasCallId && hasAttemptId ? (hasReservationTable ? 'partial' : 'fail') : 'missing';
+  const ledgerSource = read('apps/server/src/capabilities/budget-ledger.ts');
+  const migrationNamesB12 = readdirSync(join(root, 'apps/server/migrations'));
+  const migration0045Exists = migrationNamesB12.some((f) => f.startsWith('0045_'));
+  const migrationTest0045Exists = existsSync(join(root, 'scripts/test-migration-0045-upgrade.mjs'));
+  const verifyB12 = /test-migration-0045-upgrade\.mjs/.test(read('scripts/verify.sh'));
+  const ciB12 = /test-migration-0045-upgrade\.mjs/.test(read('.github/workflows/ci.yml'));
+  const hasLedgerReserve = /reserveBudgetForAttempt/.test(ledgerSource);
+  const hasUnknownPriceGuard = /PRICE_NOT_CONFIGURED/.test(ledgerSource);
+  const hasAttemptUnique = /usage_records_attempt_unique|attempt_id/.test(readFileSync(join(root, 'apps/server/migrations/0045_m15_2_cost_accounting_budget.sql'), 'utf8'));
+  const status = hasCallId && hasAttemptId && hasReservationTable && migration0045Exists && migrationTest0045Exists && verifyB12 && ciB12 && hasLedgerReserve && hasUnknownPriceGuard && hasAttemptUnique ? 'pass' : 'partial';
   add('B1-B2', '全操作 callId/attemptId 记账与调用前预留、返回后结算/释放', status, {
     usageRecordsHasCorrelationId: hasCorrelationId,
     usageRecordsHasCallId: hasCallId,
     usageRecordsHasAttemptId: hasAttemptId,
     budgetReservationTableExists: hasReservationTable,
     gatewayHasReservationReleaseSource: hasReleaseOnAbort,
+    migration0045Exists,
+    migrationTest0045Exists,
+    verifyHasMigration0045: verifyB12,
+    ciHasMigration0045: ciB12,
+    budgetLedgerHasReserve: hasLedgerReserve,
+    budgetLedgerHasUnknownPriceGuard: hasUnknownPriceGuard,
+    githubActionsReadable: false,
+    evidenceBoundary: '真实 PostgreSQL 隔离库 + fake/local provider 集成通过；真实模型/真实容器未验证，Actions 未能读取',
   });
 }
 
@@ -407,16 +425,18 @@ try {
   const m0042Exists = migrationNames.some((f) => f.startsWith('0042_'));
   const m0043Exists = migrationNames.some((f) => f.startsWith('0043_'));
   const m0044Exists = migrationNames.some((f) => f.startsWith('0044_'));
+  const m0045Exists = migrationNames.some((f) => f.startsWith('0045_'));
   const verifySh = read('scripts/verify.sh');
   const ci = read('.github/workflows/ci.yml');
-  const status = m0042Exists && m0043Exists && m0044Exists ? 'partial' : 'missing';
+  const status = m0042Exists && m0043Exists && m0044Exists && m0045Exists ? 'partial' : 'missing';
   add('E', 'M15.2 迁移/升级回退/组合回归/验收记录与 CI 接入', status, {
     nextMigration0042Exists: m0042Exists,
     nextMigration0043Exists: m0043Exists,
     nextMigration0044Exists: m0044Exists,
+    nextMigration0045Exists: m0045Exists,
     migration0041Unmodified: /0041/.test(migrations),
-    verifyHasMigrationUpgradeTests: /test-migration-0042-upgrade\.mjs/.test(verifySh) && /test-migration-0043-upgrade\.mjs/.test(verifySh) && /test-migration-0044-upgrade\.mjs/.test(verifySh),
-    ciHasM152Step: /m15\.2/i.test(ci) && /test-migration-0042-upgrade\.mjs/.test(ci) && /test-migration-0043-upgrade\.mjs/.test(ci) && /test-migration-0044-upgrade\.mjs/.test(ci),
+    verifyHasMigrationUpgradeTests: /test-migration-0042-upgrade\.mjs/.test(verifySh) && /test-migration-0043-upgrade\.mjs/.test(verifySh) && /test-migration-0044-upgrade\.mjs/.test(verifySh) && /test-migration-0045-upgrade\.mjs/.test(verifySh),
+    ciHasM152Step: /m15\.2/i.test(ci) && /test-migration-0042-upgrade\.mjs/.test(ci) && /test-migration-0043-upgrade\.mjs/.test(ci) && /test-migration-0044-upgrade\.mjs/.test(ci) && /test-migration-0045-upgrade\.mjs/.test(ci),
     githubActionsReadable: false,
     progressDocExists: (() => {
       try {
@@ -439,7 +459,7 @@ const summary = {
 const result = {
   generatedAt: new Date().toISOString(),
   branchBaselineCommit: '4bed584',
-  m15_2NextMigration: '0044 (current latest; 0042/0043/0044 created)',
+  m15_2NextMigration: '0045 (current latest; 0042/0043/0044/0045 created)',
   note: '基线探针只读仓库源码/构建产物与纯函数，不连接数据库、不调用模型。',
   summary,
   checks,

@@ -12,6 +12,8 @@ export interface Usage {
   outputTokens: number;
   totalTokens: number;
   estimated: boolean;
+  /** 供应商回传的缓存命中输入 Token（已包含在 inputTokens 内）。 */
+  cacheInputTokens?: number;
 }
 export type StreamChunk =
   | { type: 'delta'; text: string }
@@ -439,11 +441,13 @@ class OpenAiCompatibleLlm implements LlmPort {
             }
             if (choice?.finish_reason) finishReason = choice.finish_reason;
             if (json.usage) {
+              const cached = Number(json.usage.prompt_tokens_details?.cached_tokens ?? 0);
               usage = {
                 inputTokens: json.usage.prompt_tokens ?? 0,
                 outputTokens: json.usage.completion_tokens ?? 0,
                 totalTokens: json.usage.total_tokens ?? 0,
                 estimated: false,
+                ...(Number.isFinite(cached) && cached > 0 ? { cacheInputTokens: Math.min(cached, json.usage.prompt_tokens ?? cached) } : {}),
               };
             }
           } catch {
@@ -502,15 +506,24 @@ class OpenAiCompatibleLlm implements LlmPort {
       }
       const json = (await res.json()) as {
         choices?: { message?: { content?: string }; finish_reason?: string }[];
-        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+          prompt_tokens_details?: { cached_tokens?: number };
+        };
       };
       const text = json.choices?.[0]?.message?.content ?? '';
+      const cachedTokens = Number(json.usage?.prompt_tokens_details?.cached_tokens ?? 0);
       const usage: Usage = json.usage
         ? {
             inputTokens: json.usage.prompt_tokens ?? 0,
             outputTokens: json.usage.completion_tokens ?? 0,
             totalTokens: json.usage.total_tokens ?? 0,
             estimated: false,
+            ...(Number.isFinite(cachedTokens) && cachedTokens > 0
+              ? { cacheInputTokens: Math.min(cachedTokens, json.usage.prompt_tokens ?? cachedTokens) }
+              : {}),
           }
         : (() => {
             const outputTokens = estimateTokens(text);

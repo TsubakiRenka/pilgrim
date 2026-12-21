@@ -167,7 +167,7 @@ registerJobHandler('memory.extract', async (job) => {
         taskType: 'memory_extraction',
         usageTaskType: 'memory_extraction',
         source: 'memory.extract',
-        correlationId: null,
+        correlationId: job.correlation_id ?? job.id,
       },
       {
         taskType: 'memory_extraction',
@@ -238,7 +238,7 @@ registerJobHandler('memory.embed', async (job) => {
         taskType: 'embedding',
         usageTaskType: 'embedding',
         source: 'memory.embed',
-        correlationId: null,
+        correlationId: job.correlation_id ?? job.id,
       },
       row.content,
     );
@@ -523,7 +523,7 @@ registerJobHandler('memory.decay.daily', async (job) => {
   const res = await runMemoryDecayIfDue(job.tenant_id, p.agentId, p.userId, {
     now,
     trigger: 'job',
-    correlationId: null,
+    correlationId: job.correlation_id ?? job.id,
   });
   logger.info('每日记忆衰减任务完成', {
     jobId: job.id,
@@ -903,7 +903,7 @@ registerJobHandler(RESEARCH_RUN_JOB, async (job) => {
   }
   await runResearchJob(job.tenant_id, payload, {
     now: clockNow(),
-    correlationId: undefined,
+    correlationId: job.correlation_id ?? job.id,
     jobId: job.id,
   });
 });

@@ -282,6 +282,53 @@ export async function getUsage(tenantId: string, days = 30) {
       ORDER BY calls DESC LIMIT 200`,
     [tenantId, safeDays],
   );
+  const extraRes = await query(
+    `SELECT
+       (SELECT count(*)::int FROM usage_records
+         WHERE tenant_id=$1 AND created_at >= now() - make_interval(days => $2) AND cost_known=false) AS unknown_cost_calls,
+       (SELECT count(*)::int FROM usage_records
+         WHERE tenant_id=$1 AND created_at >= now() - make_interval(days => $2) AND result_status='pending_reconcile') AS pending_reconcile_calls,
+       (SELECT COALESCE(sum(reserved_usd),0)::float8 FROM usage_budget_reservations
+         WHERE tenant_id=$1 AND status='reserved') AS reserved_usd,
+       (SELECT COALESCE(sum(reserved_usd),0)::float8 FROM usage_budget_reservations
+         WHERE tenant_id=$1 AND status='pending_reconcile') AS pending_reconcile_usd,
+       (SELECT count(*)::int FROM usage_records
+         WHERE tenant_id=$1 AND created_at >= now() - make_interval(days => $2) AND cache_input_tokens IS NOT NULL) AS cached_calls`,
+    [tenantId, safeDays],
+  );
+  const modelRes = await query(
+    `SELECT model, capability_key, count(*)::int AS calls,
+            COALESCE(sum(COALESCE(cost, estimated_cost, 0)),0)::float8 AS cost,
+            count(*) FILTER (WHERE cost_known=false)::int AS unknown_cost_calls
+       FROM usage_records
+      WHERE tenant_id=$1 AND created_at >= now() - make_interval(days => $2)
+      GROUP BY model, capability_key ORDER BY calls DESC LIMIT 50`,
+    [tenantId, safeDays],
+  );
+  const agentRes = await query(
+    `SELECT agent_id, count(*)::int AS calls,
+            COALESCE(sum(COALESCE(cost, estimated_cost, 0)),0)::float8 AS cost,
+            count(*) FILTER (WHERE cost_known=false)::int AS unknown_cost_calls
+       FROM usage_records
+      WHERE tenant_id=$1 AND created_at >= now() - make_interval(days => $2)
+      GROUP BY agent_id ORDER BY calls DESC LIMIT 50`,
+    [tenantId, safeDays],
+  );
+  const pluginRes = await query(
+    `SELECT plugin_instance_id, count(*)::int AS calls,
+            COALESCE(sum(COALESCE(cost, estimated_cost, 0)),0)::float8 AS cost,
+            count(*) FILTER (WHERE cost_known=false)::int AS unknown_cost_calls
+       FROM usage_records
+      WHERE tenant_id=$1 AND created_at >= now() - make_interval(days => $2) AND plugin_instance_id IS NOT NULL
+      GROUP BY plugin_instance_id ORDER BY calls DESC LIMIT 50`,
+    [tenantId, safeDays],
+  );
+  const incidentRes = await query(
+    `SELECT id, reservation_id, attempt_id, kind, details, created_at
+       FROM usage_budget_incidents WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT 30`,
+    [tenantId],
+  );
+  const extra = extraRes.rows[0] ?? {};
   const total = rows.reduce(
     (acc, r) => {
       acc.inputTokens += Number(r.input_tokens);
@@ -296,13 +343,48 @@ export async function getUsage(tenantId: string, days = 30) {
     { inputTokens: 0, outputTokens: 0, totalTokens: 0, calls: 0, estimatedCost: 0, estimatedCostOnly: 0, providerActualCost: 0 },
   );
   return {
-    total,
+    total: {
+      ...total,
+      unknownCostCalls: Number(extra.unknown_cost_calls ?? 0),
+      pendingReconcileCalls: Number(extra.pending_reconcile_calls ?? 0),
+      reservedUsd: Number(extra.reserved_usd ?? 0),
+      pendingReconcileUsd: Number(extra.pending_reconcile_usd ?? 0),
+      cachedCalls: Number(extra.cached_calls ?? 0),
+    },
     daily: rows.map((r) => ({
       day: (r.day as Date).toISOString().slice(0, 10),
       inputTokens: Number(r.input_tokens),
       outputTokens: Number(r.output_tokens),
       totalTokens: Number(r.total_tokens),
       calls: Number(r.calls),
+      estimatedCost: Number(r.estimated_cost ?? 0),
+    })),
+    byModel: modelRes.rows.map((r) => ({
+      model: r.model ?? 'unknown',
+      capabilityKey: r.capability_key ?? 'unknown',
+      calls: Number(r.calls),
+      cost: Number(r.cost ?? 0),
+      unknownCostCalls: Number(r.unknown_cost_calls ?? 0),
+    })),
+    byAgent: agentRes.rows.map((r) => ({
+      agentId: r.agent_id ?? null,
+      calls: Number(r.calls),
+      cost: Number(r.cost ?? 0),
+      unknownCostCalls: Number(r.unknown_cost_calls ?? 0),
+    })),
+    byPluginInstance: pluginRes.rows.map((r) => ({
+      pluginInstanceId: r.plugin_instance_id,
+      calls: Number(r.calls),
+      cost: Number(r.cost ?? 0),
+      unknownCostCalls: Number(r.unknown_cost_calls ?? 0),
+    })),
+    incidents: incidentRes.rows.map((r) => ({
+      id: r.id,
+      reservationId: r.reservation_id ?? null,
+      attemptId: r.attempt_id ?? null,
+      kind: r.kind,
+      details: r.details ?? {},
+      createdAt: r.created_at,
     })),
     breakdown: breakdownRes.rows.map((r) => ({
       capabilityKey: r.capability_key ?? 'unknown',

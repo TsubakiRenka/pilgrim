@@ -1,6 +1,12 @@
 import { readFile } from 'node:fs/promises';
 import type { FastifyInstance } from 'fastify';
-import { createExportSchema } from '@pilgrim/contracts';
+import { createExportSchema, upsertBudgetLimitSchema, reconcileUsageSchema } from '@pilgrim/contracts';
+import {
+  listBudgetLimits,
+  upsertBudgetLimit,
+  deleteBudgetLimit,
+  reconcileUsageAttempt,
+} from '../capabilities/budget-ledger.js';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
 import {
   getStats,
@@ -118,6 +124,36 @@ export default async function opsRoutes(app: FastifyInstance): Promise<void> {
     requireOwner(req);
     const q = (req.query ?? {}) as { days?: string };
     return getUsage(req.auth!.tenantId, q.days ? Number(q.days) : 30);
+  });
+
+  // B2：多作用域预算限额与迟到回执对账（owner）。
+  app.get('/usage/budgets', async (req) => {
+    requireOwner(req);
+    return { items: await listBudgetLimits(req.auth!.tenantId) };
+  });
+
+  app.put('/usage/budgets', async (req) => {
+    requireOwner(req);
+    const body = parse(upsertBudgetLimitSchema, req.body ?? {});
+    return upsertBudgetLimit(req.auth!.tenantId, body);
+  });
+
+  app.delete('/usage/budgets/:id', async (req) => {
+    requireOwner(req);
+    const { id } = req.params as { id: string };
+    await deleteBudgetLimit(req.auth!.tenantId, id);
+    return { ok: true };
+  });
+
+  app.post('/usage/reconcile', async (req) => {
+    requireOwner(req);
+    const body = parse(reconcileUsageSchema, req.body ?? {});
+    return reconcileUsageAttempt(req.auth!.tenantId, body.attemptId, {
+      actualCost: body.actualCost ?? null,
+      costKnown: body.costKnown,
+      currency: body.currency,
+      note: body.note,
+    });
   });
 
   // ---- 数据导出（M5 / FIX-14/19）----

@@ -27,11 +27,12 @@ node --check plugins/first-party/voice-output/dist/index.js
 
 if [[ -n "${DATABASE_URL:-}" ]]; then
   if [[ "${VERIFY_SKIP_MIGRATION_UPGRADE_TEST:-0}" != "1" ]]; then
-    echo "==> M15.1/M15.2 迁移升级兼容测试（fresh / legacy 0040 / preflight / 0042 路由三态 / 0043 目标规划时机 / 0044 插件生命周期额度）"
+    echo "==> M15.1/M15.2 迁移升级兼容测试（fresh / legacy 0040 / preflight / 0042 路由三态 / 0043 目标规划时机 / 0044 插件生命周期额度 / 0045 调用归属与预算）"
     node scripts/test-migration-0040-upgrade.mjs
     node scripts/test-migration-0042-upgrade.mjs
     node scripts/test-migration-0043-upgrade.mjs
     node scripts/test-migration-0044-upgrade.mjs
+    node scripts/test-migration-0045-upgrade.mjs
   else
     echo "==> 迁移升级兼容测试已由调用方步骤单独执行（跳过重复执行）"
   fi

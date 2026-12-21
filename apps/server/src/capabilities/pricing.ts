@@ -7,6 +7,8 @@ export interface UsageCostBasis {
   imageCount?: number;
   audioSeconds?: number;
   characters?: number;
+  /** 总输入 Token 中命中缓存的部分（已包含在 inputTokens 内）。 */
+  cacheInputTokens?: number;
 }
 
 export interface UsageCostResult {
@@ -37,7 +39,11 @@ export function computeUsageCost(
       if (!need(pricing.inputPer1k) || !need(pricing.outputPer1k)) return unknown;
       const inTok = Math.max(0, basis.inputTokens ?? 0);
       const outTok = Math.max(0, basis.outputTokens ?? 0);
-      total = (inTok / 1000) * pricing.inputPer1k! + (outTok / 1000) * pricing.outputPer1k!;
+      const cachedTok = Math.min(inTok, Math.max(0, basis.cacheInputTokens ?? 0));
+      if (cachedTok > 0 && !need(pricing.cachedInputPer1k)) return unknown;
+      const uncachedTok = inTok - cachedTok;
+      const cachedCost = cachedTok > 0 ? (cachedTok / 1000) * pricing.cachedInputPer1k! : 0;
+      total = (uncachedTok / 1000) * pricing.inputPer1k! + cachedCost + (outTok / 1000) * pricing.outputPer1k!;
       break;
     }
     case 'embedding': {

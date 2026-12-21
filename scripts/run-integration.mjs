@@ -11907,6 +11907,208 @@ async function main() {
         await pluginMod.stopInstance(String(builtinWeb.instance.id)).catch(() => undefined);
       }
 
+      // 9.10 M15.2 B1/B2 调用归属、并发预算、缓存输入分段计价、未知结果对账、后台保留量（真实 PostgreSQL）
+      {
+        const gwMod = await mod('apps/server/dist/capabilities/gateway.js');
+        const ledgerMod = await mod('apps/server/dist/capabilities/budget-ledger.js');
+        const pricingMod = await mod('apps/server/dist/capabilities/pricing.js');
+        const queueMod = await mod('apps/server/dist/jobs/queue.js');
+        const mig0045 = await db.query(`SELECT version FROM schema_migrations WHERE version LIKE '0045%'`);
+        assert(mig0045.rows.some((r) => String(r.version).startsWith('0045')), `M15.2 B1/B2：迁移 0045 未应用：${JSON.stringify(mig0045.rows)}`);
+
+        // 缓存输入已含在总输入内：只对未缓存部分按 inputPer1k、缓存部分按 cachedInputPer1k 计费，禁止重复累加。
+        const cachedCost = pricingMod.computeUsageCost(
+          { version: 'v1', currency: 'USD', inputPer1k: 1, cachedInputPer1k: 0.25, outputPer1k: 2 },
+          { capabilityKey: 'llm.chat', inputTokens: 1000, cacheInputTokens: 400, outputTokens: 500 },
+        );
+        assert(cachedCost.costKnown === true && Math.abs(cachedCost.cost - 1.7) < 1e-9, `M15.2 B1：缓存输入分段计价错误：${JSON.stringify(cachedCost)}`);
+
+        const T8 = randomUUID(), U8 = randomUUID(), A8 = randomUUID();
+        const G8 = randomUUID(), MS8 = randomUUID(), PL8 = randomUUID();
+        await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M15.2 B1/B2 预算账本租户')`, [T8]);
+        await db.query(`INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,'owner')`, [U8, T8, `m152_ledger_${U8.slice(0, 8)}`, 'x']);
+        await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M15.2 预算伙伴')`, [A8, T8]);
+        await insertConsent(T8, U8, ['cloud.llm']);
+        const mkConn8 = async (key, adapter, config, dataPolicy, caps) => {
+          const id = randomUUID();
+          await db.query(
+            `INSERT INTO connections(id, tenant_id, connection_key, display_name, adapter, base_url, declared_capabilities, config, data_policy)
+             VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9::jsonb)`,
+            [id, T8, key, `M15.2 预算 ${key}`, adapter, adapter === 'fake' ? null : 'http://127.0.0.1:9/v1', JSON.stringify(caps), JSON.stringify(config), JSON.stringify(dataPolicy)],
+          );
+          return id;
+        };
+        const fakeConn8 = await mkConn8('m152-fake', 'fake', {}, { processingLocation: 'approved_cloud' }, ['llm.chat']);
+        const fakeRoute8 = randomUUID();
+        await db.query(
+          `INSERT INTO capability_routes(id, tenant_id, route_name, capability_key, primary_connection_id, primary_model, is_default, enabled)
+           VALUES ($1,$2,'m152-fake-route','llm.chat',$3,'fake-llm',false,true)`,
+          [fakeRoute8, T8, fakeConn8],
+        );
+        const paidConn8 = await mkConn8('m152-paid-vision', 'openai_compatible', { pricing: { version: 'v1', currency: 'USD', perImage: 0.08 } }, { processingLocation: 'approved_cloud', allowPrivateNetwork: true }, ['vision.analyze']);
+        const conn8 = {
+          id: paidConn8,
+          adapter: 'openai_compatible',
+          config: { pricing: { version: 'v1', currency: 'USD', perImage: 0.08 } },
+          data_policy: { processingLocation: 'approved_cloud' },
+        };
+        // 9.10.1 全操作 callId/attemptId 持久化 + 同 attemptId 重复回执不生成第二笔用量
+        const corr8 = randomUUID();
+        const fixedCall = randomUUID();
+        const fixedAttempt = randomUUID();
+        const fakeCall = await gwMod.callCapability(
+          T8,
+          { agentId: A8, userId: U8, taskType: 'conversation', source: 'chat', routeId: fakeRoute8, correlationId: corr8, callId: fixedCall, attemptId: fixedAttempt },
+          'llm.chat',
+          { messages: [{ role: 'user', content: 'B1 调用归属' }] },
+        );
+        assert(fakeCall.meta.callId === fixedCall && fakeCall.meta.attemptId === fixedAttempt, `M15.2 B1：返回 meta 缺少 callId/attemptId：${JSON.stringify({ c: fakeCall.meta.callId, a: fakeCall.meta.attemptId })}`);
+        const usageRow8 = (await db.query(
+          `SELECT call_id, attempt_id, correlation_id, result_status, measurement_source, source FROM usage_records WHERE tenant_id=$1 AND attempt_id=$2`,
+          [T8, fixedAttempt],
+        )).rows;
+        assert(usageRow8.length === 1 && usageRow8[0].call_id === fixedCall && usageRow8[0].correlation_id === corr8 && usageRow8[0].source === 'chat' && usageRow8[0].result_status === 'succeeded', `M15.2 B1：usage_records 归属字段异常：${JSON.stringify(usageRow8)}`);
+        const dupReceipt = await gwMod.callCapability(
+          T8,
+          { agentId: A8, userId: U8, taskType: 'conversation', source: 'chat', routeId: fakeRoute8, correlationId: corr8, callId: fixedCall, attemptId: fixedAttempt },
+          'llm.chat',
+          { messages: [{ role: 'user', content: 'B1 重复回执' }] },
+        );
+        assert(dupReceipt.meta.attemptId === fixedAttempt, 'M15.2 B1：固定 attemptId 未保留');
+        assert(Number((await db.query(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1 AND attempt_id=$2`, [T8, fixedAttempt])).rows[0].n) === 1, 'M15.2 B1：同一 attemptId 重复回执写入了第二笔用量');
+
+        // 9.10.2 Job 关联根持久化（用户操作根 / 独立任务自身根）
+        const jobOwn = randomUUID();
+        const ownRootKey = `m152-root-own-${randomUUID()}`;
+        await queueMod.enqueueJob(db, { tenantId: T8, jobType: 'm152.root.probe', idempotencyKey: ownRootKey, payload: { probe: true } });
+        const jobOwnRow = (await db.query(`SELECT id, correlation_id, root_id FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [T8, ownRootKey])).rows[0];
+        assert(jobOwnRow && jobOwnRow.correlation_id === jobOwnRow.id && jobOwnRow.root_id === jobOwnRow.id, `M15.2 B1：独立任务未持久化自身根标识：${JSON.stringify(jobOwnRow)}`);
+        const inheritedKey = `m152-root-inherit-${randomUUID()}`;
+        await queueMod.enqueueJob(db, { tenantId: T8, jobType: 'm152.root.probe', idempotencyKey: inheritedKey, payload: { correlationId: corr8 } });
+        const jobInherited = (await db.query(`SELECT correlation_id, root_id FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [T8, inheritedKey])).rows[0];
+        assert(jobInherited?.correlation_id === corr8 && jobInherited?.root_id === corr8, `M15.2 B1：任务未继承用户操作 correlationId：${JSON.stringify(jobInherited)}`);
+
+        // 9.10.3 多作用域限额同时生效 + 并发只剩一个可用（0.10 限额，两个 Worker 各请求 0.08）
+        const limitIds = [];
+        for (const [scopeType, scopeId] of [
+          ['tenant', T8],
+          ['agent', A8],
+          ['user', U8],
+          ['task_category', 'vision.analyze'],
+          ['goal', G8],
+          ['media_session', MS8],
+          ['plugin_instance', PL8],
+          ['call', '*'],
+        ]) {
+          const row = await ledgerMod.upsertBudgetLimit(T8, {
+            scopeType,
+            scopeId,
+            period: scopeType === 'call' ? 'call' : 'day',
+            limitUsd: 0.1,
+            currency: 'USD',
+            timezone: 'Asia/Shanghai',
+            hardCap: true,
+            reserveForForegroundUsd: 0,
+            enabled: true,
+          });
+          limitIds.push(row.id);
+        }
+        const listedLimits = await ledgerMod.listBudgetLimits(T8);
+        assert(listedLimits.length === 8 && listedLimits.some((l) => l.scopeType === 'goal' && l.timezone === 'Asia/Shanghai'), `M15.2 B2：预算限额列表异常：${JSON.stringify(listedLimits)}`);
+        const ctxBase8 = {
+          agentId: A8,
+          userId: U8,
+          taskType: 'vision.analyze',
+          source: 'chat',
+          priorityClass: 'foreground',
+          correlationId: corr8,
+          goalId: G8,
+          mediaSessionId: MS8,
+          pluginInstanceId: PL8,
+        };
+        const mkReserve = (attemptId, conn = conn8) =>
+          ledgerMod.reserveBudgetForAttempt({
+            tenantId: T8,
+            ctx: ctxBase8,
+            capabilityKey: 'vision.analyze',
+            conn,
+            input: { imageCount: 1 },
+            callId: randomUUID(),
+            attemptId,
+          });
+        const mkConnView = (perImage) => ({
+          id: paidConn8,
+          adapter: 'openai_compatible',
+          config: { pricing: { version: 'v1', currency: 'USD', perImage } },
+          data_policy: { processingLocation: 'approved_cloud' },
+        });
+        const conn40 = mkConnView(0.04);
+        const conn20 = mkConnView(0.02);
+        const a8a = randomUUID(), a8b = randomUUID();
+        const concurrent8 = await Promise.allSettled([mkReserve(a8a), mkReserve(a8b)]);
+        const ok8 = concurrent8.filter((r) => r.status === 'fulfilled' && r.value);
+        const fail8 = concurrent8.filter((r) => r.status === 'rejected');
+        assert(ok8.length === 1 && fail8.length === 1 && fail8[0].reason?.code === 'BUDGET_EXCEEDED', `M15.2 B2：并发预算未按原子性只放行一个：${JSON.stringify(concurrent8.map((r) => (r.status === 'fulfilled' ? 'ok' : r.reason?.code)))}`);
+        const winner8 = ok8[0].value;
+        const winnerAttempt = winner8.attemptId;
+        const scopesRecorded = Number((await db.query(`SELECT count(*)::int AS n FROM usage_budget_reservation_limits WHERE reservation_id=$1`, [winner8.id])).rows[0].n);
+        assert(scopesRecorded === 8, `M15.2 B2：预留未同时登记全部适用限额：${scopesRecorded}`);
+        const loserAttempt = winnerAttempt === a8a ? a8b : a8a;
+        // 结算 0.05（低于预留 0.08）：释放差额；重复相同回执幂等，只留一笔 usage
+        const rec1 = await ledgerMod.reconcileUsageAttempt(T8, winnerAttempt, { actualCost: 0.05, costKnown: true, currency: 'USD' });
+        const rec1Again = await ledgerMod.reconcileUsageAttempt(T8, winnerAttempt, { actualCost: 0.05, costKnown: true, currency: 'USD' });
+        assert(rec1.changed === true && rec1.reservationStatus === 'settled' && rec1Again.changed === false && Number((await db.query(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1 AND attempt_id=$2`, [T8, winnerAttempt])).rows[0].n) === 1, `M15.2 B2：重复对账未保持幂等：${JSON.stringify({ rec1, rec1Again })}`);
+        // 已用 0.05，新请求 0.04 允许；另一个 0.04 并发只有一个成功（剩 0.05 空间）
+        const a8c = randomUUID(), a8d = randomUUID();
+        const round2 = await Promise.allSettled([mkReserve(a8c, conn40), mkReserve(a8d, conn40)]);
+        assert(round2.filter((r) => r.status === 'fulfilled' && r.value).length === 1 && round2.some((r) => r.status === 'rejected' && r.reason?.code === 'BUDGET_EXCEEDED'), `M15.2 B2：并发余量 0.05 未只放行一个 0.04：${JSON.stringify(round2.map((r) => (r.status === 'fulfilled' ? r.value?.reservedUsd : r.reason?.code)))}`);
+        const winner2 = round2.find((r) => r.status === 'fulfilled' && r.value).value;
+        // 未知外部结果：pending_reconcile 保留预留金额，期间新请求被阻止；迟到回执只补差/结清
+        await ledgerMod.settleBudgetReservation({ reservationId: winner2.id, actualCost: null, costKnown: false, pendingReconcile: true });
+        const pendingRow = (await db.query(`SELECT status FROM usage_budget_reservations WHERE id=$1`, [winner2.id])).rows[0];
+        assert(pendingRow?.status === 'pending_reconcile', `M15.2 B2：未知外部结果未保留 pending_reconcile：${JSON.stringify(pendingRow)}`);
+        const blockedWhilePending = await mkReserve(randomUUID(), conn40).then(() => null).catch((e) => e);
+        assert(blockedWhilePending?.code === 'BUDGET_EXCEEDED', `M15.2 B2：pending_reconcile 占用期间仍放行新预算：${JSON.stringify(blockedWhilePending?.code)}`);
+        const lateReceipt = await ledgerMod.reconcileUsageAttempt(T8, winner2.attemptId, { actualCost: 0.04, costKnown: true, currency: 'USD' });
+        assert(lateReceipt.changed === true && lateReceipt.reservationStatus === 'settled', `M15.2 B2：迟到回执未结清：${JSON.stringify(lateReceipt)}`);
+        // 已用 0.09；清空余量：0.02 被拒（0.09+0.02>0.10）
+        const tooMuch = await mkReserve(randomUUID(), conn20).then(() => null).catch((e) => e);
+        assert(tooMuch?.code === 'BUDGET_EXCEEDED', `M15.2 B2：超出限额未拒绝：${JSON.stringify(tooMuch?.code)}`);
+        // 删除限额
+        for (const id of limitIds) await ledgerMod.deleteBudgetLimit(T8, id);
+        assert((await ledgerMod.listBudgetLimits(T8)).length === 0, 'M15.2 B2：删除预算限额失败');
+        // 9.10.4 后台不得占用前台保留量
+        await ledgerMod.upsertBudgetLimit(T8, {
+          scopeType: 'tenant', scopeId: T8, period: 'day', limitUsd: 0.3, currency: 'USD', hardCap: true,
+          reserveForForegroundUsd: 0.15, enabled: true,
+        });
+        const conn70 = { id: paidConn8, adapter: 'openai_compatible', config: { pricing: { version: 'v1', currency: 'USD', perImage: 0.16 } }, data_policy: { processingLocation: 'approved_cloud' } };
+        const bgErr = await ledgerMod.reserveBudgetForAttempt({
+          tenantId: T8, ctx: { ...ctxBase8, priorityClass: 'background' }, capabilityKey: 'vision.analyze', conn: conn70, input: { imageCount: 1 }, callId: randomUUID(), attemptId: randomUUID(),
+        }).then(() => null).catch((e) => e);
+        assert(bgErr?.code === 'BUDGET_EXCEEDED' && bgErr.details?.foregroundReserved === true, `M15.2 B2：后台任务占用了前台保留预算：${JSON.stringify({ code: bgErr?.code, details: bgErr?.details })}`);
+        const fgRes = await ledgerMod.reserveBudgetForAttempt({
+          tenantId: T8, ctx: { ...ctxBase8, priorityClass: 'foreground' }, capabilityKey: 'vision.analyze', conn: conn70, input: { imageCount: 1 }, callId: randomUUID(), attemptId: randomUUID(),
+        });
+        assert(fgRes && Math.abs(fgRes.reservedUsd - 0.16) < 1e-9, `M15.2 B2：前台预算被后台保留误伤：${JSON.stringify(fgRes)}`);
+        await ledgerMod.releaseBudgetReservation(fgRes.id, 'test_cleanup');
+
+        // 9.10.5 硬金额上限 + 缺价格：进入待配置价格（PRICE_NOT_CONFIGURED），不按 0 放行
+        const T9 = randomUUID();
+        await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M15.2 B2 未知价格租户')`, [T9]);
+        await ledgerMod.upsertBudgetLimit(T9, {
+          scopeType: 'tenant', scopeId: T9, period: 'day', limitUsd: 1, currency: 'USD', timezone: 'UTC', hardCap: true, enabled: true,
+        });
+        const connNoPrice = { id: randomUUID(), adapter: 'openai_compatible', config: {}, data_policy: { processingLocation: 'approved_cloud' } };
+        const priceErr = await ledgerMod.reserveBudgetForAttempt({
+          tenantId: T9, ctx: { taskType: 'llm.chat', priorityClass: 'foreground' }, capabilityKey: 'llm.chat', conn: connNoPrice,
+          input: { messages: [{ role: 'user', content: 'no price' }] }, callId: randomUUID(), attemptId: randomUUID(),
+        }).then(() => null).catch((e) => e);
+        assert(priceErr?.code === 'PRICE_NOT_CONFIGURED' && /price_not_configured/.test(String(priceErr?.details?.reason ?? '')), `M15.2 B2：硬上限下缺价格未进入待配置价格：${JSON.stringify({ code: priceErr?.code, details: priceErr?.details })}`);
+        const incidents9 = await db.query(`SELECT kind FROM usage_budget_incidents WHERE tenant_id=$1`, [T9]);
+        assert(incidents9.rows.some((r) => r.kind === 'unknown_price'), 'M15.2 B2：缺价格拒绝未写核算事件');
+      }
+
       // 清理隔离租户的 consent 引用不影响断言（删除保留 consent_grants 属于既有隐私策略）
     } finally {
       await poolMod.closePool().catch(() => undefined);

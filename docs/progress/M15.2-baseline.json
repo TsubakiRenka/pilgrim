@@ -1,14 +1,14 @@
 {
-  "generatedAt": "2026-12-21T20:43:19.255Z",
+  "generatedAt": "2026-12-21T21:41:08.561Z",
   "branchBaselineCommit": "4bed584",
-  "m15_2NextMigration": "0044 (current latest; 0042/0043/0044 created)",
+  "m15_2NextMigration": "0045 (current latest; 0042/0043/0044/0045 created)",
   "note": "基线探针只读仓库源码/构建产物与纯函数，不连接数据库、不调用模型。",
   "summary": {
     "total": 12,
-    "pass": 5,
+    "pass": 6,
     "partial": 1,
     "fail": 0,
-    "missing": 6
+    "missing": 5
   },
   "checks": [
     {
@@ -162,13 +162,21 @@
     {
       "id": "B1-B2",
       "title": "全操作 callId/attemptId 记账与调用前预留、返回后结算/释放",
-      "status": "missing",
+      "status": "pass",
       "evidence": {
         "usageRecordsHasCorrelationId": true,
-        "usageRecordsHasCallId": false,
-        "usageRecordsHasAttemptId": false,
+        "usageRecordsHasCallId": true,
+        "usageRecordsHasAttemptId": true,
         "budgetReservationTableExists": true,
-        "gatewayHasReservationReleaseSource": true
+        "gatewayHasReservationReleaseSource": true,
+        "migration0045Exists": true,
+        "migrationTest0045Exists": true,
+        "verifyHasMigration0045": true,
+        "ciHasMigration0045": true,
+        "budgetLedgerHasReserve": true,
+        "budgetLedgerHasUnknownPriceGuard": true,
+        "githubActionsReadable": false,
+        "evidenceBoundary": "真实 PostgreSQL 隔离库 + fake/local provider 集成通过；真实模型/真实容器未验证，Actions 未能读取"
       }
     },
     {
@@ -300,6 +308,7 @@
         "nextMigration0042Exists": true,
         "nextMigration0043Exists": true,
         "nextMigration0044Exists": true,
+        "nextMigration0045Exists": true,
         "migration0041Unmodified": true,
         "verifyHasMigrationUpgradeTests": true,
         "ciHasM152Step": true,

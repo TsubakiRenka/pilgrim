@@ -13,8 +13,15 @@ import {
   extractPricing,
   type ConnectionRecord,
 } from '../connections/connection-service.js';
-import { getConfig } from '../config.js';
 import { getCapabilityDescriptor, estimateTokensFromText, type TokenUsage } from './registry.js';
+import {
+  budgetExempt,
+  estimateBudgetReserve,
+  releaseBudgetReservation,
+  reserveBudgetForAttempt,
+  settleReservationInTx,
+} from './budget-ledger.js';
+export { budgetExempt, estimateBudgetReserve } from './budget-ledger.js';
 import { getLlm, type ChatMessage, type StreamChunk } from '../llm/gateway.js';
 import type { ResolvedProvider } from '../settings/provider-service.js';
 import { getCapabilityRouteRow, type CapabilityRouteRecord } from '../capability-routes/route-service.js';
@@ -31,9 +38,16 @@ export interface CapabilityCallContext {
   source?: string;
   goalId?: string | null;
   pluginInstanceId?: string | null;
+  mediaSessionId?: string | null;
   routeId?: string | null;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** B1：调用方显式传入逻辑调用 ID（缺省由网关生成）。 */
+  callId?: string | null;
+  /** B1：重试/恢复时固定 attemptId（缺省每次真实尝试生成新值）。 */
+  attemptId?: string | null;
+  /** B2：前台/后台优先级；后台不得占用前台保留预算。 */
+  priorityClass?: 'foreground' | 'background';
 }
 
 export interface CapabilityCallMeta {
@@ -45,6 +59,8 @@ export interface CapabilityCallMeta {
   taskType: string | null;
   routeId: string | null;
   fallbackUsed: boolean;
+  callId?: string;
+  attemptId?: string;
   cost?: number | null;
   costKnown?: boolean;
   costCurrency?: string | null;
@@ -638,11 +654,16 @@ async function recordCapabilityUsage(args: {
   outputTokensFallback?: number;
   reservationId?: string | null;
   forceUnknownCost?: boolean;
+  pendingReconcile?: boolean;
+  callId: string;
+  attemptId: string;
+  failure?: boolean;
 }): Promise<{ cost: number | null; costKnown: boolean; costCurrency: string | null; priceVersion: string | null }> {
   const { tenantId, ctx, capabilityKey, meta, usage, conn } = args;
   const inputTokens = Math.max(0, Math.floor(usage.inputTokens || args.inputTokensFallback || 0));
   const outputTokens = Math.max(0, Math.floor(usage.outputTokens || args.outputTokensFallback || 0));
   const totalTokens = Math.max(inputTokens + outputTokens, Math.floor(usage.totalTokens || 0));
+  const cachedInputTokens = Math.min(inputTokens, Math.max(0, Math.floor(usage.cacheInputTokens ?? 0)));
   const taskType =
     ctx.usageTaskType ?? ctx.taskType ?? (capabilityKey === 'llm.chat' ? 'conversation' : capabilityKey);
   const inputData = args.inputData ?? {};
@@ -652,8 +673,13 @@ async function recordCapabilityUsage(args: {
       : typeof (inputData.audio as Record<string, unknown> | undefined)?.durationSeconds === 'number'
         ? Number((inputData.audio as Record<string, unknown>).durationSeconds)
         : undefined;
+  const imageCount =
+    capabilityKey === 'vision.analyze'
+      ? Math.max(1, Math.ceil(typeof inputData.imageCount === 'number' ? inputData.imageCount : 1))
+      : undefined;
+  const ttsCharacters = capabilityKey === 'audio.synthesize' ? String(inputData.text ?? '').length : undefined;
   const pricing = extractPricing(conn.config);
-  const costInfo = args.forceUnknownCost
+  const costInfo = args.forceUnknownCost || args.pendingReconcile
     ? {
         cost: null,
         costKnown: false,
@@ -664,16 +690,24 @@ async function recordCapabilityUsage(args: {
         capabilityKey,
         inputTokens,
         outputTokens,
-        imageCount: capabilityKey === 'vision.analyze' ? 1 : undefined,
+        cacheInputTokens: cachedInputTokens > 0 ? cachedInputTokens : undefined,
+        imageCount,
         audioSeconds: capabilityKey === 'audio.transcribe' ? audioSeconds : undefined,
-        characters: capabilityKey === 'audio.synthesize' ? String(inputData.text ?? '').length : undefined,
+        characters: ttsCharacters,
       });
+  const measurementSource = usage.estimated ? 'estimated' : 'provider';
+  const resultStatus = args.pendingReconcile ? 'pending_reconcile' : args.failure ? 'failed' : 'succeeded';
   const insertSql = `INSERT INTO usage_records(
          id, tenant_id, agent_id, user_id, provider_id, connection_id, capability_key,
          model, task_type, input_tokens, output_tokens, total_tokens, latency_ms, usage_estimated,
-         cost, cost_currency, price_version, cost_known, correlation_id, budget_reservation_id, plugin_instance_id
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`;
-  const usageValues = [
+         cost, cost_currency, price_version, cost_known, correlation_id, budget_reservation_id, plugin_instance_id,
+         call_id, attempt_id, goal_id, media_session_id, route_id, source,
+         cache_input_tokens, image_count, audio_seconds, tts_characters, measurement_source, result_status
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,
+                 $22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33)
+       ON CONFLICT (tenant_id, attempt_id) WHERE attempt_id IS NOT NULL DO NOTHING
+       RETURNING id`;
+  const values = [
     newId(),
     tenantId,
     ctx.agentId ?? null,
@@ -692,231 +726,51 @@ async function recordCapabilityUsage(args: {
     costInfo.costCurrency,
     costInfo.priceVersion,
     costInfo.costKnown,
-    ctx.correlationId ?? null,
-  ];
-  const valuesWithReservation = (reservationId: string | null) => [
-    ...usageValues,
-    reservationId,
+    ctx.correlationId ?? args.callId,
+    args.reservationId ?? null,
     ctx.pluginInstanceId ?? null,
+    args.callId,
+    args.attemptId,
+    ctx.goalId ?? null,
+    ctx.mediaSessionId ?? null,
+    meta.routeId ?? ctx.routeId ?? null,
+    ctx.source ?? null,
+    cachedInputTokens > 0 ? cachedInputTokens : null,
+    imageCount ?? null,
+    audioSeconds ?? null,
+    ttsCharacters ?? null,
+    measurementSource,
+    resultStatus,
   ];
   try {
-    if (args.reservationId) {
-      // 记账与预留结算同事务提交：成功则 settled（实际成本）或 settled_unknown（保留保守占用）；
-      // 失败时事务回滚、预留保持 reserved 继续计入预算（保守），避免漏记成本。
-      await withTransaction(async (client) => {
-        await client.query(insertSql, valuesWithReservation(args.reservationId ?? null));
-        await client.query(
-          `UPDATE usage_budget_reservations
-              SET status=$2, final_cost=$3, settled_at=now()
-            WHERE id=$1 AND status='reserved'`,
-          [
-            args.reservationId,
-            costInfo.costKnown ? 'settled' : 'settled_unknown',
-            costInfo.costKnown ? costInfo.cost : null,
-          ],
-        );
-      });
-    } else {
-      await query(insertSql, valuesWithReservation(null));
-    }
+    await withTransaction(async (client) => {
+      // 同一 attemptId 只允许写入一笔用量并只结算一次（重复回执/重投不产生第二笔费用）。
+      const inserted = await client.query(insertSql, values);
+      if ((inserted.rowCount ?? 0) > 0 && args.reservationId) {
+        await settleReservationInTx(client, {
+          reservationId: args.reservationId,
+          actualCost: costInfo.cost,
+          costKnown: costInfo.costKnown,
+          pendingReconcile: args.pendingReconcile === true,
+        });
+      }
+    });
   } catch {
-    // 用量落库失败不影响已完成的模型调用结果；若存在 reservationId，则预留保持 reserved 由预算继续保守占用。
+    // 用量落库失败不影响已完成的模型调用结果；若存在 reservationId，则预留保持 reserved/pending 由预算继续保守占用。
   }
   return costInfo;
 }
 
-function roundUsd6(value: number): number {
-  return Math.round(value * 1_000_000) / 1_000_000;
-}
-
-function budgetExempt(conn: ConnectionRecord, capabilityKey: string): boolean {
-  if (conn.adapter === 'fake') return true;
-  const policy = (conn.data_policy ?? {}) as Record<string, unknown>;
-  const location = String(policy.processingLocation ?? policy.processing_location ?? '');
-  if (location === 'local_only') return true;
-  const pricing = extractPricing(conn.config);
-  if (!pricing || !pricing.version || !pricing.currency) return false;
-  const zero = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v === 0;
-  switch (capabilityKey) {
-    case 'llm.chat':
-      return zero(pricing.inputPer1k) && zero(pricing.outputPer1k);
-    case 'embedding':
-      return zero(pricing.inputPer1k);
-    case 'vision.analyze':
-      return zero(pricing.perImage);
-    case 'audio.transcribe':
-      return zero(pricing.perAudioSecond);
-    case 'audio.synthesize':
-      return zero(pricing.perCharacter);
-    default:
-      return false;
+function isUnknownExternalOutcome(err: AppError): boolean {
+  if (err.code === 'PROVIDER_TIMEOUT' || err.code === 'UNKNOWN_EXTERNAL_OUTCOME' || err.code === 'EXPIRED' || err.code === 'CAPABILITY_CANCELLED') {
+    return true;
   }
-}
-
-/** 估算候选调用需要预留的预算上限；缺价格/缺计费量时退回保守 unknown 预留，绝不按 0 处理。 */
-export function estimateBudgetReserve(
-  conn: ConnectionRecord,
-  capabilityKey: string,
-  input: unknown,
-): { reserveUsd: number; pricingKnown: boolean } {
-  const unknownReserve = getConfig().PAID_UNKNOWN_COST_RESERVE_USD;
-  const fallback = { reserveUsd: unknownReserve, pricingKnown: false };
-  const pricing = extractPricing(conn.config);
-  if (!pricing || !pricing.version || !pricing.currency) return fallback;
-  const data = (input ?? {}) as Record<string, unknown>;
-  const positiveNum = (v: unknown): number | null =>
-    typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
-  try {
-    switch (capabilityKey) {
-      case 'llm.chat': {
-        if (typeof pricing.inputPer1k !== 'number' || typeof pricing.outputPer1k !== 'number') return fallback;
-        const inTokens = Math.max(1, estimateTokensFromText(JSON.stringify(data.messages ?? data)).valueOf());
-        const maxOut = positiveNum(data.maxOutputTokens) ?? 1024;
-        return {
-          reserveUsd: roundUsd6((inTokens / 1000) * pricing.inputPer1k + (maxOut / 1000) * pricing.outputPer1k),
-          pricingKnown: true,
-        };
-      }
-      case 'embedding': {
-        if (typeof pricing.inputPer1k !== 'number') return fallback;
-        const text = Array.isArray(data.texts) ? data.texts.map(String).join(' ') : String(data.text ?? '');
-        const tokens = Math.max(1, estimateTokensFromText(text).valueOf());
-        return { reserveUsd: roundUsd6((tokens / 1000) * pricing.inputPer1k), pricingKnown: true };
-      }
-      case 'vision.analyze': {
-        if (typeof pricing.perImage !== 'number') return fallback;
-        const count = Math.max(1, Math.ceil(positiveNum(data.imageCount) ?? 1));
-        return { reserveUsd: roundUsd6(count * pricing.perImage), pricingKnown: true };
-      }
-      case 'audio.transcribe': {
-        if (typeof pricing.perAudioSecond !== 'number') return fallback;
-        const audio = data.audio && typeof data.audio === 'object' ? (data.audio as Record<string, unknown>) : null;
-        const seconds = positiveNum(data.durationSeconds) ?? positiveNum(audio?.durationSeconds);
-        if (seconds === null) return fallback;
-        return { reserveUsd: roundUsd6(seconds * pricing.perAudioSecond), pricingKnown: true };
-      }
-      case 'audio.synthesize': {
-        if (typeof pricing.perCharacter !== 'number') return fallback;
-        if (typeof data.text !== 'string') return fallback;
-        return { reserveUsd: roundUsd6(data.text.length * pricing.perCharacter), pricingKnown: true };
-      }
-      default:
-        return fallback;
-    }
-  } catch {
-    return fallback;
+  if (err.code === 'PROVIDER_UNAVAILABLE') {
+    const causeCode = (err.cause as { code?: string } | undefined)?.code;
+    // 明确的连接拒绝/域名不存在说明请求未送达供应商：可判定未发送并释放预留。
+    return causeCode !== 'ECONNREFUSED' && causeCode !== 'ENOTFOUND';
   }
-}
-
-async function releaseBudgetReservation(reservationId: string | null): Promise<void> {
-  if (!reservationId) return;
-  try {
-    await query(
-      `UPDATE usage_budget_reservations SET status='released', settled_at=now()
-        WHERE id=$1 AND status='reserved'`,
-      [reservationId],
-    );
-  } catch {
-    // 释放失败时保持 reserved 继续保守占用预算，后续不再影响正确性。
-  }
-}
-
-/**
- * 原子预算预留：短事务 + advisory lock(tenant, UTC day) 串行化同租户当日预算检查与预留。
- * 免费/fake/本地能力直接放行不占预算；付费调用按候选估算预留（价格未知按保守配置），
- * 已结算 known 成本 + 历史 unknown 调用保守成本 + 活跃预留 不得超过日预算。
- */
-async function reserveDailyBudget(
-  tenantId: string,
-  capabilityKey: string,
-  conn: ConnectionRecord,
-  input: unknown,
-): Promise<string | null> {
-  const budget = getConfig().PAID_DAILY_BUDGET_USD;
-  if (!Number.isFinite(budget) || budget <= 0) return null;
-  if (budgetExempt(conn, capabilityKey)) return null;
-  const unknownReserve = getConfig().PAID_UNKNOWN_COST_RESERVE_USD;
-  const estimate = estimateBudgetReserve(conn, capabilityKey, input);
-  const reserveUsd = Math.max(0, estimate.reserveUsd);
-  return withTransaction(async (client) => {
-    const dayRes = await client.query<{ day: string }>(
-      `SELECT (now() AT TIME ZONE 'UTC')::date::text AS day`,
-    );
-    const day = dayRes.rows[0]!.day;
-    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2, 0))`, [tenantId, day]);
-    const spentRes = await client.query<{ spent: number }>(
-      `SELECT COALESCE(sum(CASE
-           WHEN u.cost_known=true AND u.cost IS NOT NULL THEN u.cost
-           ELSE $2::numeric
-         END),0)::float8 AS spent
-         FROM usage_records u
-         LEFT JOIN connections c ON c.id = u.connection_id AND c.tenant_id = u.tenant_id
-        WHERE u.tenant_id=$1
-          AND u.created_at >= (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
-          AND NOT (
-            COALESCE(c.adapter, '') = 'fake'
-            OR COALESCE(c.data_policy->>'processingLocation', c.data_policy->>'processing_location', '') = 'local_only'
-            OR (
-              c.config->'pricing'->>'version' IS NOT NULL
-              AND c.config->'pricing'->>'currency' IS NOT NULL
-              AND CASE u.capability_key
-                WHEN 'llm.chat' THEN
-                  jsonb_typeof(c.config->'pricing'->'inputPer1k') = 'number'
-                  AND (c.config->'pricing'->>'inputPer1k')::numeric = 0
-                  AND jsonb_typeof(c.config->'pricing'->'outputPer1k') = 'number'
-                  AND (c.config->'pricing'->>'outputPer1k')::numeric = 0
-                WHEN 'embedding' THEN
-                  jsonb_typeof(c.config->'pricing'->'inputPer1k') = 'number'
-                  AND (c.config->'pricing'->>'inputPer1k')::numeric = 0
-                WHEN 'vision.analyze' THEN
-                  jsonb_typeof(c.config->'pricing'->'perImage') = 'number'
-                  AND (c.config->'pricing'->>'perImage')::numeric = 0
-                WHEN 'audio.transcribe' THEN
-                  jsonb_typeof(c.config->'pricing'->'perAudioSecond') = 'number'
-                  AND (c.config->'pricing'->>'perAudioSecond')::numeric = 0
-                WHEN 'audio.synthesize' THEN
-                  jsonb_typeof(c.config->'pricing'->'perCharacter') = 'number'
-                  AND (c.config->'pricing'->>'perCharacter')::numeric = 0
-                ELSE false
-              END
-            )
-          )`,
-      [tenantId, unknownReserve],
-    );
-    const reservedRes = await client.query<{ reserved: number }>(
-      `SELECT COALESCE(sum(reserved_usd),0)::float8 AS reserved
-         FROM usage_budget_reservations
-        WHERE tenant_id=$1 AND budget_day=$2::date AND status='reserved'`,
-      [tenantId, day],
-    );
-    const spent = Number(spentRes.rows[0]?.spent ?? 0);
-    const reserved = Number(reservedRes.rows[0]?.reserved ?? 0);
-    if (spent + reserved + reserveUsd > budget + 1e-9) {
-      throw new AppError(
-        'BUDGET_EXCEEDED',
-        `今日付费能力预算不足（已用 $${spent.toFixed(4)}，进行中预留 $${reserved.toFixed(4)}，本次需预留 $${reserveUsd.toFixed(4)}，日预算 $${budget.toFixed(2)}）。`,
-        {
-          details: {
-            capabilityKey,
-            spent,
-            reserved,
-            requested: reserveUsd,
-            budget,
-            pricingKnown: estimate.pricingKnown,
-            unknownReserve,
-          },
-        },
-      );
-    }
-    const id = newId();
-    await client.query(
-      `INSERT INTO usage_budget_reservations(
-         id, tenant_id, budget_day, connection_id, capability_key, reserved_usd, status
-       ) VALUES ($1,$2,$3::date,$4,$5,$6,'reserved')`,
-      [id, tenantId, day, conn.id, capabilityKey, reserveUsd],
-    );
-    return id;
-  });
+  return false;
 }
 function extractUsage(output: unknown): TokenUsage {
   if (output && typeof output === 'object') {
@@ -926,7 +780,17 @@ function extractUsage(output: unknown): TokenUsage {
       const inputTokens = Number(row.inputTokens ?? 0) || 0;
       const outputTokens = Number(row.outputTokens ?? 0) || 0;
       const totalTokens = Number(row.totalTokens ?? 0) || inputTokens + outputTokens;
-      return { inputTokens, outputTokens, totalTokens, estimated: row.estimated !== false };
+      const cacheInputTokens =
+        typeof row.cacheInputTokens === 'number' && Number.isFinite(row.cacheInputTokens) && row.cacheInputTokens >= 0
+          ? Math.min(inputTokens, Math.floor(row.cacheInputTokens))
+          : undefined;
+      return {
+        inputTokens,
+        outputTokens,
+        totalTokens,
+        estimated: row.estimated !== false,
+        ...(cacheInputTokens !== undefined ? { cacheInputTokens } : {}),
+      };
     }
   }
   return { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimated: true };
@@ -976,9 +840,11 @@ export async function callCapability<T = unknown>(
       ? Number((route.constraints as Record<string, unknown>).timeoutMs)
       : undefined) ??
     desc.timeoutMs;
+  const callId = ctx.callId ?? newId();
   let lastErr: AppError | null = null;
   for (let i = 0; i < candidates.length; i++) {
     const candidate = candidates[i]!;
+    const attemptId = ctx.attemptId && candidates.length === 1 ? ctx.attemptId : newId();
     let conn: ConnectionRecord | null = null;
     let reservationId: string | null = null;
     let adapterInvoked = false;
@@ -986,6 +852,7 @@ export async function callCapability<T = unknown>(
     let effectiveInput: Record<string, unknown> = {};
     try {
       conn = await checkCandidate(tenantId, ctx, route, capabilityKey, candidate);
+      if (ctx.signal?.aborted) throw new AppError('EXPIRED', '生成已取消');
       const constraints = (route.constraints ?? {}) as Record<string, unknown>;
       const routeParams = candidate.params ?? {};
       const mergedParams: Record<string, unknown> = {
@@ -1007,8 +874,17 @@ export async function callCapability<T = unknown>(
         candidate.model ??
         (typeof routeParams.model === 'string' && routeParams.model.trim() ? routeParams.model.trim() : null);
       const model = normalizeModel(conn, capabilityKey, candidateModel);
-      // 按候选检查预算：付费候选超预算抛 BUDGET_EXCEEDED 可回退到后续免费/本地候选；免费/本地直接放行。
-      reservationId = await reserveDailyBudget(tenantId, capabilityKey, conn, effectiveInput);
+      // 按候选检查全部适用预算：付费候选超预算抛 BUDGET_EXCEEDED 可回退到后续免费/本地候选；免费/本地直接放行。
+      const reservation = await reserveBudgetForAttempt({
+        tenantId,
+        ctx: { ...ctx, callId },
+        capabilityKey,
+        conn,
+        input: effectiveInput,
+        callId,
+        attemptId,
+      });
+      reservationId = reservation?.id ?? null;
       started = Date.now();
       adapterInvoked = true;
       const rawOutput = await invokeAdapter(
@@ -1036,6 +912,8 @@ export async function callCapability<T = unknown>(
         taskType: ctx.taskType ?? null,
         routeId: route.id,
         fallbackUsed: i > 0,
+        callId,
+        attemptId,
       };
       const usage = extractUsage(output);
       let costInfo: { cost: number | null; costKnown: boolean; costCurrency: string | null; priceVersion: string | null } = {
@@ -1057,6 +935,8 @@ export async function callCapability<T = unknown>(
           inputTokensFallback: estimateTokensFromText(JSON.stringify(parsedInput.data)).valueOf(),
           outputTokensFallback: estimateTokensFromText(JSON.stringify(output)).valueOf(),
           reservationId,
+          callId,
+          attemptId,
         });
         reservationId = null;
         meta.cost = costInfo.cost;
@@ -1069,9 +949,21 @@ export async function callCapability<T = unknown>(
       }
       return { output, meta };
     } catch (err) {
+      const appErr =
+        err instanceof AppError
+          ? err
+          : new AppError('PROVIDER_UNAVAILABLE', err instanceof Error ? err.message : '能力调用失败', { retryable: true });
       if (reservationId) {
-        if (adapterInvoked && conn) {
-          // 模型已返回但后续校验/处理失败：仍按估算结算，避免已产生费用逃逸预算统计。
+        const causeCode = (appErr.cause as { code?: string } | undefined)?.code;
+        const knownNotSent =
+          appErr.code === 'POLICY_DENIED' ||
+          appErr.code === 'CAPABILITY_INPUT_INVALID' ||
+          appErr.code === 'CONSENT_REQUIRED' ||
+          (appErr.code === 'PROVIDER_UNAVAILABLE' && (causeCode === 'ECONNREFUSED' || causeCode === 'ENOTFOUND'));
+        if (adapterInvoked && conn && !knownNotSent) {
+          const pendingReconcile = isUnknownExternalOutcome(appErr);
+          // 外部结果未知：保留 pending_reconcile 占用等待对账；模型已返回但输出非法：settled_unknown。
+          // 两种情况都不能按 0 美元结算或盲目重发。
           try {
             await recordCapabilityUsage({
               tenantId,
@@ -1086,28 +978,29 @@ export async function callCapability<T = unknown>(
                 taskType: ctx.taskType ?? null,
                 routeId: route.id,
                 fallbackUsed: i > 0,
+                callId,
+                attemptId,
               },
               conn,
               usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimated: true },
               latencyMs: Date.now() - started,
               inputData: effectiveInput,
               reservationId,
-              // 模型已返回但输出校验/解析失败：按“未知成本”保守结算为 settled_unknown，
-              // 不能以 0 tokens 误算为 0 美元从而绕过预算。
               forceUnknownCost: true,
+              pendingReconcile,
+              failure: true,
+              callId,
+              attemptId,
             });
           } catch {
-            // 保持 reserved 保守占用
+            // 保持 reserved/pending 保守占用
           }
         } else {
-          await releaseBudgetReservation(reservationId);
+          // 明确未发送/本地前置校验失败：释放预留，不记为已花费。
+          await releaseBudgetReservation(reservationId, knownNotSent ? 'not_sent' : 'before_invoke');
         }
         reservationId = null;
       }
-      const appErr =
-        err instanceof AppError
-          ? err
-          : new AppError('PROVIDER_UNAVAILABLE', err instanceof Error ? err.message : '能力调用失败', { retryable: true });
       lastErr = appErr;
       await auditAttemptFailure(tenantId, ctx, capabilityKey, route, conn, candidate, appErr, i);
       const canFallback = i < candidates.length - 1 && isFallbackAllowedError(appErr);
@@ -1253,6 +1146,7 @@ export async function streamChatCapability(
       ? Number((route.constraints as Record<string, unknown>).timeoutMs)
       : undefined) ??
     desc.timeoutMs;
+  const callId = ctx.callId ?? newId();
   let currentMeta: CapabilityCallMeta | null = null;
   let currentConn: ConnectionRecord | null = null;
 
@@ -1260,10 +1154,12 @@ export async function streamChatCapability(
     let lastErr: AppError | null = null;
     for (let i = 0; i < candidates.length; i++) {
       const candidate = candidates[i]!;
+      const attemptId = ctx.attemptId && candidates.length === 1 ? ctx.attemptId : newId();
       let conn: ConnectionRecord | null = null;
       let reservationId: string | null = null;
       try {
         conn = await checkCandidate(tenantId, ctx, route, 'llm.chat', candidate);
+        if (ctx.signal?.aborted || args.signal?.aborted) throw new AppError('EXPIRED', '生成已取消');
         const constraints = (route.constraints ?? {}) as Record<string, unknown>;
         const routeParams = candidate.params ?? {};
         const candidateModel =
@@ -1287,13 +1183,24 @@ export async function streamChatCapability(
           taskType,
           routeId: route.id,
           fallbackUsed: i > 0,
+          callId,
+          attemptId,
         };
         currentMeta = meta;
         currentConn = conn;
-        reservationId = await reserveDailyBudget(tenantId, 'llm.chat', conn, {
-          messages: args.messages,
-          ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+        const reservation = await reserveBudgetForAttempt({
+          tenantId,
+          ctx: { ...ctx, callId },
+          capabilityKey: 'llm.chat',
+          conn,
+          input: {
+            messages: args.messages,
+            ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+          },
+          callId,
+          attemptId,
         });
+        reservationId = reservation?.id ?? null;
         const provider = toResolvedProvider(conn, 'llm.chat', model);
         const llm = getLlm(provider);
         let emittedDelta = false;
@@ -1333,6 +1240,8 @@ export async function streamChatCapability(
                 latencyMs: Date.now() - startedAt,
                 inputData: { messages: args.messages },
                 reservationId,
+                callId,
+                attemptId,
               });
               reservationId = null;
               finalMeta.cost = costInfo.cost;
@@ -1372,13 +1281,45 @@ export async function streamChatCapability(
                 latencyMs: Date.now() - startedAt,
                 inputData: { messages: args.messages },
                 reservationId,
+                callId,
+                attemptId,
+                failure: true,
               });
             } catch {
               /* 估算用量落库失败时预留保持 reserved 保守占用，不覆盖原始流错误 */
             }
             reservationId = null;
           } else {
-            await releaseBudgetReservation(reservationId);
+            const causeCode = (appErr.cause as { code?: string } | undefined)?.code;
+            const knownNotSent =
+              appErr.code === 'POLICY_DENIED' ||
+              appErr.code === 'CAPABILITY_INPUT_INVALID' ||
+              appErr.code === 'CONSENT_REQUIRED' ||
+              (appErr.code === 'PROVIDER_UNAVAILABLE' && (causeCode === 'ECONNREFUSED' || causeCode === 'ENOTFOUND'));
+            if (conn && !knownNotSent) {
+              try {
+                await recordCapabilityUsage({
+                  tenantId,
+                  ctx,
+                  capabilityKey: 'llm.chat',
+                  meta,
+                  conn,
+                  usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimated: true },
+                  latencyMs: Date.now() - startedAt,
+                  inputData: { messages: args.messages },
+                  reservationId,
+                  forceUnknownCost: true,
+                  pendingReconcile: isUnknownExternalOutcome(appErr),
+                  failure: true,
+                  callId,
+                  attemptId,
+                });
+              } catch {
+                /* 保持占用 */
+              }
+            } else {
+              await releaseBudgetReservation(reservationId, 'not_sent');
+            }
             reservationId = null;
           }
           if (!emittedDelta && i < candidates.length - 1 && appErr.retryable) {
@@ -1409,6 +1350,10 @@ export async function streamChatCapability(
                 inputData: { messages: args.messages },
                 reservationId,
                 forceUnknownCost: !emittedDelta,
+                pendingReconcile: !emittedDelta,
+                failure: true,
+                callId,
+                attemptId,
               });
               reservationId = null;
             } catch {
