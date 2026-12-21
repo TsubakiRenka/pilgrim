@@ -50,6 +50,8 @@ const axeSource = readFileSync(require.resolve('axe-core/axe.min.js'), 'utf8');
 const USERNAME = process.env.E2E_USERNAME || 'owner';
 const PASSWORD = process.env.E2E_PASSWORD || 'IntegrationTest123!';
 const MASTER_KEY = process.env.APP_MASTER_KEY || 'dGVzdC1tYXN0ZXIta2V5LTMyLWJ5dGVzLXN1cmUhISE=';
+// A4 动态 import 服务端插件管理器直接校验外部边界配置；与子进程 API/worker 使用同一测试主密钥，避免 CI 未导出 APP_MASTER_KEY 时误报。
+process.env.APP_MASTER_KEY = MASTER_KEY;
 const dataDir = process.env.E2E_DATA_DIR || mkdtempSync(join(tmpdir(), 'companion-e2e-'));
 const ownDataDir = !process.env.E2E_DATA_DIR;
 let apiLogs = '';
@@ -2093,6 +2095,8 @@ async function run() {
       return r.data?.items ?? [];
     };
     const before = await mediaCount();
+    let cloudLlmPrevRoute = null;
+    let cloudLlmTenantId = null;
     let mediaAttempts = 0;
     const reqListener = (req) => {
       try {
@@ -2159,6 +2163,7 @@ async function run() {
       const afterAudio = { media: await mediaCount(), consents: await consentList() };
       check('A1 界面授权 media.audio 后自动完成采集上传，无需重录', afterAudio.media === before + 2 && afterAudio.consents.some((c) => c.active && Array.isArray(c.scopes) && c.scopes.includes('media.audio') && c.processingLocation === 'local_only'), JSON.stringify({ media: afterAudio.media, consents: afterAudio.consents.map((c) => ({ scopes: c.scopes, loc: c.processingLocation, active: c.active })) }));
       // 将当前默认 llm.chat 路由切到已批准云端的 fake 连接（仅本隔离 E2E 库），以真实触发“云端处理需 cloud.llm 同意”。
+      // 保存原默认路由，测试结束在 finally 中恢复，避免污染后续浏览器场景。
       {
         const pgModCloud = await import('pg');
         const PgClientCloud = pgModCloud.Client ?? pgModCloud.default?.Client;
@@ -2166,6 +2171,14 @@ async function run() {
         await dbCloud.connect();
         try {
           const ownerRow = (await dbCloud.query(`SELECT id, tenant_id FROM users WHERE lower(username)=lower($1)`, [USERNAME])).rows[0];
+          cloudLlmTenantId = ownerRow.tenant_id;
+          cloudLlmPrevRoute = (await dbCloud.query(
+            `SELECT primary_connection_id, primary_model, fallback_chain
+             FROM capability_routes
+             WHERE tenant_id=$1 AND capability_key='llm.chat' AND is_default=true AND enabled=true
+             LIMIT 1`,
+            [ownerRow.tenant_id],
+          )).rows[0] ?? null;
           const cloudConn = (await import('node:crypto')).randomUUID();
           await dbCloud.query(
             `INSERT INTO connections(id, tenant_id, connection_key, display_name, adapter, declared_capabilities, config, data_policy)
@@ -2254,10 +2267,690 @@ async function run() {
       return { ok: true, detail: '零预置授权、拒绝保留、授权续传、撤权重拦、过期拒绝与账号级同意均通过（fake 模型/假媒体设备，非真实模型效果）' };
     } finally {
       page.off('request', reqListener);
+      if (cloudLlmPrevRoute && cloudLlmTenantId) {
+        const pgModRestore = await import('pg');
+        const PgClientRestore = pgModRestore.Client ?? pgModRestore.default?.Client;
+        const dbRestore = new PgClientRestore({ connectionString: process.env.DATABASE_URL });
+        await dbRestore.connect();
+        try {
+          await dbRestore.query(
+            `UPDATE capability_routes
+             SET primary_connection_id=$2, primary_model=$3, fallback_chain=$4::jsonb, updated_at=now()
+             WHERE tenant_id=$1 AND capability_key='llm.chat' AND is_default=true AND enabled=true`,
+            [cloudLlmTenantId, cloudLlmPrevRoute.primary_connection_id, cloudLlmPrevRoute.primary_model, JSON.stringify(cloudLlmPrevRoute.fallback_chain ?? [])],
+          );
+        } finally {
+          await dbRestore.end();
+        }
+      }
     }
   });
 
-  // 6.9 账户菜单退出入口（桌面）
+  // 6.9 D 浏览器 E2E：形象包预览→导入（不自动绑定）→单选绑定→聊天立绘→恢复默认头像
+  await recordM15('D 浏览器：形象包预览/导入不自动绑定/点击绑定立绘/切回默认头像', async () => {
+    const pgMod = await import('pg');
+    const PgClient = pgMod.Client ?? pgMod.default?.Client;
+    const dbD = new PgClient({ connectionString: process.env.DATABASE_URL });
+    await dbD.connect();
+    const ts = Date.now();
+    const version = `1.0.0-e2e.${ts}`;
+    const packName = '八表情示例 E2E';
+    let packId = null;
+    try {
+      const ownerRow = (await dbD.query(
+        `SELECT id, tenant_id FROM users WHERE lower(username)=lower($1)`,
+        [USERNAME],
+      )).rows[0];
+      if (!ownerRow) throw new Error('D：未找到 E2E 所有者');
+      const T = ownerRow.tenant_id;
+      const U = ownerRow.id;
+      // 前置清理：回到默认头像，避免上轮失败残留影响 previous_pack_id 断言。
+      await dbD.query(`DELETE FROM agent_appearance_bindings WHERE tenant_id=$1 AND agent_id=$2`, [T, agentId]);
+      await dbD.query(
+        `DELETE FROM user_character_display_prefs WHERE tenant_id=$1 AND user_id=$2 AND agent_id=$3`,
+        [T, U, agentId],
+      );
+      const detailBefore = await apiCall(apiBase, `/api/agents/${agentId}`, { cookie });
+      const relationshipBefore = await apiCall(apiBase, '/api/relationship', { cookie, agentId });
+      if (!detailBefore.res.ok) throw new Error(`D：读取伙伴详情失败 ${detailBefore.res.status} ${JSON.stringify(detailBefore.data)}`);
+      if (!relationshipBefore.res.ok) throw new Error(`D：读取关系失败 ${relationshipBefore.res.status} ${JSON.stringify(relationshipBefore.data)}`);
+      const partnerName = String(detailBefore.data?.name ?? '');
+
+      const makeStoredZip = (files) => {
+        const localParts = [];
+        const centralParts = [];
+        let offset = 0;
+        const names = Object.keys(files);
+        for (const name of names) {
+          const data = Buffer.isBuffer(files[name]) ? files[name] : Buffer.from(String(files[name]), 'utf8');
+          const nameBuf = Buffer.from(name, 'utf8');
+          const local = Buffer.alloc(30);
+          local.writeUInt32LE(0x04034b50, 0);
+          local.writeUInt16LE(20, 4);
+          local.writeUInt32LE(data.length, 18);
+          local.writeUInt32LE(data.length, 22);
+          local.writeUInt16LE(nameBuf.length, 26);
+          localParts.push(local, nameBuf, data);
+          const cd = Buffer.alloc(46);
+          cd.writeUInt32LE(0x02014b50, 0);
+          cd.writeUInt16LE(20, 4);
+          cd.writeUInt16LE(20, 6);
+          cd.writeUInt32LE(data.length, 20);
+          cd.writeUInt32LE(data.length, 24);
+          cd.writeUInt16LE(nameBuf.length, 28);
+          cd.writeUInt32LE(offset, 42);
+          centralParts.push(cd, nameBuf);
+          offset += 30 + nameBuf.length + data.length;
+        }
+        const central = Buffer.concat(centralParts);
+        const end = Buffer.alloc(22);
+        end.writeUInt32LE(0x06054b50, 0);
+        end.writeUInt16LE(names.length, 8);
+        end.writeUInt16LE(names.length, 10);
+        end.writeUInt32LE(central.length, 12);
+        end.writeUInt32LE(offset, 16);
+        return Buffer.concat([...localParts, central, end]);
+      };
+      const fixtureDir = join(root, 'characters/examples/sprites-demo');
+      const rawManifest = JSON.parse(readFileSync(join(fixtureDir, 'character.json'), 'utf8'));
+      rawManifest.version = version;
+      rawManifest.name = packName;
+      const zipFiles = { 'character.json': Buffer.from(JSON.stringify(rawManifest), 'utf8') };
+      for (const rel of [
+        'illustrations/calm.png',
+        'expressions/calm.png',
+        'expressions/happy.png',
+        'expressions/smile.png',
+        'expressions/thinking.png',
+        'expressions/surprised.png',
+        'expressions/sad.png',
+        'expressions/apologetic.png',
+        'expressions/excited.png',
+        'expressions/speaking.png',
+        'avatar.png',
+        'preview.png',
+        'LICENSE.txt',
+        'mapping.json',
+        'voice.json',
+      ]) {
+        zipFiles[rel] = readFileSync(join(fixtureDir, rel));
+      }
+      const zipBuf = makeStoredZip(zipFiles);
+
+      await page.goto(`${webBase}/partners`, { waitUntil: 'domcontentloaded' });
+      await page.getByText('我的伙伴', { exact: true }).waitFor({ timeout: 15_000 });
+      await page.getByRole('button', { name: '形象与声音', exact: true }).click();
+      await page.getByTestId('character-pack-file').waitFor({ timeout: 15_000 });
+      await page.getByTestId('character-fallback-avatar').waitFor({ timeout: 15_000 });
+      check('D 浏览器：导入前当前伙伴显示默认头像回退', (await page.getByTestId('character-stage').count()) === 0, '存在未清理的立绘绑定');
+
+      await page.getByTestId('character-pack-file').setInputFiles({
+        name: `sprite-demo-e2e-${ts}.zip`,
+        mimeType: 'application/zip',
+        buffer: zipBuf,
+      });
+      await page.getByRole('button', { name: '预览', exact: true }).click();
+      await page.getByText(`预览通过：${packName} v${version}`, { exact: false }).waitFor({ timeout: 15_000 });
+      const appearanceAfterPreview = await apiCall(apiBase, `/api/characters/agents/${agentId}/appearance`, { cookie, agentId });
+      check(
+        'D 浏览器：点击预览通过且仍为默认头像（不自动绑定/导入）',
+        appearanceAfterPreview.res.ok && appearanceAfterPreview.data?.appearance === null &&
+          (await page.getByTestId('character-fallback-avatar').isVisible()),
+        JSON.stringify({ status: appearanceAfterPreview.res.status, appearance: appearanceAfterPreview.data?.appearance }),
+      );
+
+      await page.getByRole('button', { name: '导入（不自动绑定）', exact: true }).click();
+      await page.getByText('形象包已导入（尚未应用到伙伴）', { exact: false }).waitFor({ timeout: 15_000 });
+      const packRow = (await dbD.query(
+        `SELECT id, pack_key, version, name, renderer FROM character_packs
+         WHERE tenant_id=$1 AND pack_key='sprite-demo' AND version=$2 AND deleted_at IS NULL`,
+        [T, version],
+      )).rows[0];
+      packId = packRow?.id ?? null;
+      const appearanceAfterImport = await apiCall(apiBase, `/api/characters/agents/${agentId}/appearance`, { cookie, agentId });
+      check(
+        'D 浏览器：点击导入后数据库有形象包记录且未绑定到伙伴',
+        !!packRow && packRow.name === packName && packRow.renderer === 'sprite' &&
+          appearanceAfterImport.data?.appearance === null,
+        JSON.stringify({ packRow, appearance: appearanceAfterImport.data?.appearance }),
+      );
+      if (!packId) throw new Error('D：导入后未找到形象包记录，无法继续绑定');
+
+      await page.locator('label').filter({ hasText: version }).locator('input[name="pack"]').check();
+      await page.getByRole('button', { name: `应用到当前伙伴（${partnerName}）`, exact: true }).click();
+      await page.getByText('已应用到当前伙伴；对话、人格版本、记忆与关系不变', { exact: false }).waitFor({ timeout: 15_000 });
+      await page.getByTestId('character-stage').waitFor({ timeout: 10_000 });
+      await page.waitForFunction(() => {
+        const img = document.querySelector('[data-testid="character-image"]');
+        return !!img && img.complete && img.naturalWidth > 0;
+      }, null, { timeout: 10_000 });
+      const bindingRow = (await dbD.query(
+        `SELECT pack_id, previous_pack_id, visible, updated_by FROM agent_appearance_bindings
+         WHERE tenant_id=$1 AND agent_id=$2`,
+        [T, agentId],
+      )).rows[0];
+      const appearanceAfterBind = await apiCall(apiBase, `/api/characters/agents/${agentId}/appearance`, { cookie, agentId });
+      const stageAfterBind = await page.getByTestId('character-stage').evaluate((el) => ({
+        renderer: el.getAttribute('data-renderer'),
+        resolvedVia: el.getAttribute('data-resolved-via'),
+        imageLoaded: (() => {
+          const img = el.querySelector('[data-testid="character-image"]');
+          return !!img && img.complete && img.naturalWidth > 0;
+        })(),
+      }));
+      check(
+        'D 浏览器：点击绑定后数据库/接口/页面立绘一致且 previous_pack_id 为空',
+        bindingRow?.pack_id === packId && bindingRow?.previous_pack_id === null && bindingRow?.visible === true &&
+          appearanceAfterBind.data?.appearance?.packId === packId &&
+          stageAfterBind.renderer === 'sprite' && stageAfterBind.resolvedVia === 'expression' && stageAfterBind.imageLoaded,
+        JSON.stringify({ bindingRow, appearance: appearanceAfterBind.data?.appearance?.packId, stageAfterBind }),
+      );
+
+      const detailAfterBind = await apiCall(apiBase, `/api/agents/${agentId}`, { cookie });
+      const relationshipAfterBind = await apiCall(apiBase, '/api/relationship', { cookie, agentId });
+      check(
+        'D 浏览器：绑定外观不改人格版本/记忆数/目标数/关系版本',
+        detailAfterBind.data?.persona?.version === detailBefore.data?.persona?.version &&
+          detailAfterBind.data?.counts?.memories === detailBefore.data?.counts?.memories &&
+          detailAfterBind.data?.counts?.goals === detailBefore.data?.counts?.goals &&
+          relationshipAfterBind.data?.version === relationshipBefore.data?.version,
+        JSON.stringify({
+          before: { persona: detailBefore.data?.persona?.version, counts: detailBefore.data?.counts, rel: relationshipBefore.data?.version },
+          after: { persona: detailAfterBind.data?.persona?.version, counts: detailAfterBind.data?.counts, rel: relationshipAfterBind.data?.version },
+        }),
+      );
+
+      await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+      await waitComposerReady(page);
+      await page.getByTestId('toggle-character-stage').click();
+      await page.getByTestId('character-stage').waitFor({ timeout: 15_000 });
+      await page.waitForFunction(() => {
+        const img = document.querySelector('[data-testid="character-image"]');
+        return !!img && img.complete && img.naturalWidth > 0;
+      }, null, { timeout: 10_000 });
+      const chatStage = await page.getByTestId('character-stage').evaluate((el) => ({
+        renderer: el.getAttribute('data-renderer'),
+        hasImage: !!el.querySelector('[data-testid="character-image"]'),
+        fallbackVisible: !!document.querySelector('[data-testid="character-fallback-avatar"]'),
+      }));
+      check('D 浏览器：聊天页点击立绘开关后显示已绑定形象而非默认头像', chatStage.renderer === 'sprite' && chatStage.hasImage && !chatStage.fallbackVisible, JSON.stringify(chatStage));
+
+      await page.goto(`${webBase}/partners`, { waitUntil: 'domcontentloaded' });
+      await page.getByText('我的伙伴', { exact: true }).waitFor({ timeout: 15_000 });
+      await page.getByRole('button', { name: '形象与声音', exact: true }).click();
+      await page.getByText(`当前：${packName} v${version}`, { exact: false }).waitFor({ timeout: 15_000 });
+      await page.getByRole('button', { name: '恢复默认头像', exact: true }).click();
+      await page.getByText('已恢复默认头像', { exact: false }).waitFor({ timeout: 15_000 });
+      await page.getByTestId('character-fallback-avatar').waitFor({ timeout: 10_000 });
+      const remainingBinding = Number((await dbD.query(
+        `SELECT count(*)::int AS n FROM agent_appearance_bindings WHERE tenant_id=$1 AND agent_id=$2`,
+        [T, agentId],
+      )).rows[0].n);
+      const appearanceAfterClear = await apiCall(apiBase, `/api/characters/agents/${agentId}/appearance`, { cookie, agentId });
+      check(
+        'D 浏览器：点击恢复默认头像后绑定行删除、接口为空且页面回退默认头像',
+        remainingBinding === 0 && appearanceAfterClear.data?.appearance === null && (await page.getByTestId('character-stage').count()) === 0,
+        JSON.stringify({ remainingBinding, appearance: appearanceAfterClear.data?.appearance }),
+      );
+
+      await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+      await waitComposerReady(page);
+      await page.getByTestId('toggle-character-stage').click();
+      await page.getByTestId('character-fallback-avatar').waitFor({ timeout: 10_000 });
+      const chatAfterClear = {
+        fallbackVisible: await page.getByTestId('character-fallback-avatar').isVisible(),
+        stageCount: await page.getByTestId('character-stage').count(),
+      };
+      const detailAfterClear = await apiCall(apiBase, `/api/agents/${agentId}`, { cookie });
+      const relationshipAfterClear = await apiCall(apiBase, '/api/relationship', { cookie, agentId });
+      check(
+        'D 浏览器：恢复默认后聊天页回退头像且人格/记忆/目标/关系仍不变',
+        chatAfterClear.fallbackVisible && chatAfterClear.stageCount === 0 &&
+          detailAfterClear.data?.persona?.version === detailBefore.data?.persona?.version &&
+          detailAfterClear.data?.counts?.memories === detailBefore.data?.counts?.memories &&
+          detailAfterClear.data?.counts?.goals === detailBefore.data?.counts?.goals &&
+          relationshipAfterClear.data?.version === relationshipBefore.data?.version,
+        JSON.stringify({ chatAfterClear, before: { persona: detailBefore.data?.persona?.version, counts: detailBefore.data?.counts }, after: { persona: detailAfterClear.data?.persona?.version, counts: detailAfterClear.data?.counts } }),
+      );
+      return { ok: true, detail: '预览不绑定、导入入库、单选绑定显示立绘、聊天页展示、恢复默认头像与元数据不变均通过（本地示例包/Chromium 真实点击，非真实模型/TTS）' };
+    } finally {
+      if (packId) {
+        await apiCall(apiBase, `/api/characters/packs/${packId}`, { method: 'DELETE', cookie, csrf, agentId }).catch(() => undefined);
+      }
+      await dbD.end().catch(() => undefined);
+    }
+  });
+
+  // 6.10 A2 浏览器 E2E：目标创建（只记录不误触发）→界面改期触发一次规划→界面手动重试
+  await recordM15('A2 浏览器：目标创建只记录不误触发/界面改期立即规划/手动重试', async () => {
+    const pgMod = await import('pg');
+    const PgClient = pgMod.Client ?? pgMod.default?.Client;
+    const dbA2 = new PgClient({ connectionString: process.env.DATABASE_URL });
+    await dbA2.connect();
+    const ts = Date.now();
+    const title = `A2 E2E 目标 ${ts}`;
+    let goalId = null;
+    try {
+      const ownerRow = (await dbA2.query(
+        `SELECT id, tenant_id FROM users WHERE lower(username)=lower($1)`,
+        [USERNAME],
+      )).rows[0];
+      if (!ownerRow) throw new Error('A2：未找到 E2E 所有者');
+      const T = ownerRow.tenant_id;
+      const datetimeLocal = (minutesFromNow) => {
+        const d = new Date(Date.now() + minutesFromNow * 60_000);
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      };
+      const getGoal = async () => {
+        const r = await apiCall(apiBase, '/api/goals', { cookie, agentId });
+        return (r.data?.items ?? []).find((g) => g.title === title) ?? null;
+      };
+      const getJobRows = async () => {
+        if (!goalId) return [];
+        return (await dbA2.query(
+          `SELECT id, status, payload, available_at FROM jobs
+           WHERE tenant_id=$1 AND job_type='goal.plan' AND aggregate_id=$2
+           ORDER BY created_at ASC`,
+          [T, goalId],
+        )).rows;
+      };
+
+      await page.goto(`${webBase}/goals`, { waitUntil: 'domcontentloaded' });
+      await page.getByRole('button', { name: '新建目标', exact: true }).waitFor({ timeout: 15_000 });
+      await page.getByPlaceholder('例如：完成本周胶片整理').fill(title);
+      await page.getByTestId('goal-planning-mode').selectOption('record');
+      await page.getByTestId('goal-due-at').fill(datetimeLocal(120));
+      const hintText = await page.getByTestId('goal-planning-hint').innerText();
+      check('A2 浏览器：创建表单选择只记录时提示不自行执行（即使填写截止时间）', hintText.includes('只记录') && hintText.includes('不会触发模型调用'), hintText.slice(0, 400));
+      await page.getByRole('button', { name: '新建目标', exact: true }).click();
+      await page.getByText(title, { exact: true }).waitFor({ timeout: 15_000 });
+      const createdGoal = await waitUntil(async () => {
+        const g = await getGoal();
+        return g || false;
+      }, 15_000, 300);
+      goalId = createdGoal?.id ?? null;
+      if (!goalId) throw new Error('A2：界面创建目标后列表 API 未找到目标');
+      const jobsAfterCreate = await getJobRows();
+      const uiGoalCardText = await page.getByLabel(`改期模式 ${title}`).locator('xpath=ancestor::div[contains(@class,"rounded-xl")][1]').innerText().catch(() => '');
+      check(
+        'A2 浏览器：点击新建“只记录”目标入库且零规划任务、零 nextPlanAt、不误触发',
+        createdGoal.state === 'active' && createdGoal.planningMode === 'record' &&
+          createdGoal.nextPlanAt == null && Number(createdGoal.planVersion ?? 1) === 1 &&
+          Number(createdGoal.planAttempt ?? 0) === 0 && jobsAfterCreate.length === 0 &&
+          uiGoalCardText.includes('仅记录，不会自行规划或执行'),
+        JSON.stringify({ createdGoal, jobsAfterCreate, uiGoalCardText: uiGoalCardText.slice(0, 300) }),
+      );
+
+      await page.getByLabel(`改期模式 ${title}`).selectOption('now');
+      await page.getByLabel(`改期模式 ${title}`).locator('xpath=following::button[normalize-space()="保存改期"][1]').click();
+      const scheduledGoal = await waitUntil(async () => {
+        const g = await getGoal();
+        return g && Number(g.planVersion) >= 2 && g.planningMode === 'now_once' ? g : false;
+      }, 15_000, 300);
+      if (!scheduledGoal) throw new Error('A2：改期保存后目标 planVersion/planningMode 未更新');
+      const jobsAfterSchedule = await waitUntil(async () => {
+        const rows = await getJobRows();
+        return rows.some((r) => Number(r.payload?.planVersion) === Number(scheduledGoal.planVersion)) ? rows : false;
+      }, 15_000, 300);
+      const scheduleJob = (jobsAfterSchedule || []).find((r) => Number(r.payload?.planVersion) === Number(scheduledGoal.planVersion));
+      const scheduleAudit = await apiCall(apiBase, '/api/audit?action=goal.schedule.update&limit=100', { cookie });
+      const scheduleAuditHit = (scheduleAudit.data?.items ?? []).find((a) => a.targetId === goalId);
+      await page.getByText('计划版本：v2', { exact: false }).first().waitFor({ timeout: 15_000 }).catch(() => undefined);
+      check(
+        'A2 浏览器：点击保存改期后生成 v2 规划任务与 goal.schedule.update 审计，页面刷新为现在规划一次',
+        scheduledGoal.planningMode === 'now_once' && Number(scheduledGoal.planVersion) === 2 &&
+          !!scheduleJob && scheduleJob.payload?.manualRetry !== true &&
+          !!scheduleAuditHit && await page.getByText('规划时机：现在规划一次', { exact: false }).first().isVisible(),
+        JSON.stringify({ scheduledGoal: { planVersion: scheduledGoal.planVersion, planningMode: scheduledGoal.planningMode, nextPlanAt: scheduledGoal.nextPlanAt }, scheduleJob: scheduleJob ? { status: scheduleJob.status, payload: scheduleJob.payload } : null, scheduleAuditHit: !!scheduleAuditHit }),
+      );
+      await waitUntil(async () => {
+        const rows = await getJobRows();
+        const job = rows.find((r) => Number(r.payload?.planVersion) === 2);
+        return job && ['succeeded', 'failed', 'dead', 'cancelled', 'expired'].includes(job.status) ? job : false;
+      }, 25_000, 400);
+      await page.getByText(`改期模式 ${title}`, { exact: false }).first().waitFor({ timeout: 10_000 }).catch(() => undefined);
+
+      await page.getByLabel(`改期模式 ${title}`).locator('xpath=following::button[normalize-space()="手动重试规划"][1]').click();
+      const retryJob = await waitUntil(async () => {
+        const rows = await getJobRows();
+        return rows.find((r) => r.payload?.manualRetry === true) || false;
+      }, 15_000, 300);
+      const goalAfterRetry = await waitUntil(async () => {
+        const g = await getGoal();
+        return g && Number(g.planAttempt) >= 1 ? g : false;
+      }, 15_000, 300);
+      const retryAudit = await apiCall(apiBase, '/api/audit?action=goal.plan.retry&limit=100', { cookie });
+      const retryAuditHit = (retryAudit.data?.items ?? []).find((a) => a.targetId === goalId);
+      check(
+        'A2 浏览器：点击手动重试规划生成 manualRetry 重试任务、目标 planAttempt 递增并写审计',
+        !!retryJob && Number(retryJob.payload?.planVersion) === 2 &&
+          Number(retryJob.payload?.attempt) >= 1 &&
+          !!goalAfterRetry && Number(goalAfterRetry.planAttempt) >= Number(retryJob.payload?.attempt) &&
+          !!retryAuditHit,
+        JSON.stringify({ retryJob: retryJob ? { status: retryJob.status, payload: retryJob.payload } : null, goalAfterRetry: goalAfterRetry ? { planAttempt: goalAfterRetry.planAttempt, planVersion: goalAfterRetry.planVersion } : null, retryAuditHit: !!retryAuditHit }),
+      );
+      const finalJobs = await getJobRows();
+      const finalGoal = await getGoal();
+      return { ok: true, detail: `只记录零任务；改期 v2 任务 status=${finalJobs.find((r) => Number(r.payload?.planVersion) === 2 && !r.payload?.manualRetry)?.status ?? 'unknown'}；重试 attempt=${retryJob?.payload?.attempt ?? 'unknown'} manualRetry=true 任务 status=${retryJob?.status ?? 'unknown'}；目标 planVersion=${finalGoal?.planVersion} planAttempt=${finalGoal?.planAttempt}（fake 模型，非真实模型效果）` };
+    } finally {
+      await dbA2.end().catch(() => undefined);
+    }
+  });
+
+  // 6.11 A1 浏览器补充 E2E：通过伙伴菜单真实点击切换，验证账号级同意保留、草稿/附件不串伙伴
+  await recordM15('A1 浏览器：伙伴菜单真实点击切换（授权保留、草稿/附件不串伙伴）', async () => {
+    const ts = Date.now();
+    const secondName = `A1 切换验收伙伴 ${ts}`;
+    let secondId = null;
+    try {
+      const originalMe = await apiCall(apiBase, '/api/auth/me', { cookie });
+      const originalAgentId = originalMe.data?.agent?.id;
+      if (!originalAgentId) throw new Error('A1 切换：当前无活跃伙伴');
+      const created = await apiCall(apiBase, '/api/agents', {
+        method: 'POST',
+        cookie,
+        csrf,
+        body: { name: secondName, tagline: 'A1 浏览器切换与隔离验收' },
+      });
+      if (!created.res.ok || !created.data?.id) throw new Error(`A1 切换：创建第二伙伴失败 ${created.res.status} ${JSON.stringify(created.data)}`);
+      secondId = created.data.id;
+      await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+      await waitComposerReady(page);
+      // 先在本伙伴上传一个附件并填写草稿，作为切换隔离的真实浏览器状态。
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+      await page.getByTestId('chat-file-input').setInputFiles({ name: 'a1-switch-attachment.png', mimeType: 'image/png', buffer: png });
+      await page.getByTestId('upload-preview').waitFor({ timeout: 10_000 });
+      await page.getByTestId('confirm-upload').click();
+      await page.waitForFunction(() => !!document.querySelector('[aria-label^="移除附件"]'), null, { timeout: 15_000 });
+      const draftText = `A1 切换前草稿 ${ts}`;
+      await page.getByLabel('输入消息').fill(draftText);
+      await page.locator('[data-testid="partner-switcher"]:visible').first().click();
+      await page.getByRole('menuitemradio').filter({ hasText: secondName }).click();
+      await page.waitForFunction((name) => {
+        const els = [...document.querySelectorAll('[data-testid="partner-switcher"]')].filter((el) => el.offsetParent !== null);
+        return els.some((el) => (el.innerText || '').includes(name));
+      }, secondName, { timeout: 15_000 });
+      await waitComposerReady(page);
+      await page.waitForFunction(() => {
+        const t = document.querySelector('textarea[aria-label="输入消息"]');
+        return !!t && t.value === '';
+      }, null, { timeout: 15_000 });
+      const meSecond = await apiCall(apiBase, '/api/auth/me', { cookie });
+      const prefSecond = (await (async () => {
+        const pgMod = await import('pg');
+        const PgClient = pgMod.Client ?? pgMod.default?.Client;
+        const dbA1Switch = new PgClient({ connectionString: process.env.DATABASE_URL });
+        await dbA1Switch.connect();
+        try {
+          const owner = (await dbA1Switch.query(`SELECT id, tenant_id FROM users WHERE lower(username)=lower($1)`, [USERNAME])).rows[0];
+          return (await dbA1Switch.query(
+            `SELECT active_agent_id FROM user_agent_preferences WHERE tenant_id=$1 AND user_id=$2`,
+            [owner.tenant_id, owner.id],
+          )).rows[0]?.active_agent_id ?? null;
+        } finally {
+          await dbA1Switch.end();
+        }
+      })());
+      const consentsAfterSwitch = await apiCall(apiBase, '/api/consents', { cookie, agentId: secondId });
+      const activeScopes = (consentsAfterSwitch.data?.items ?? [])
+        .filter((c) => c.active)
+        .flatMap((c) => (Array.isArray(c.scopes) ? c.scopes : []));
+      const activateAudit = await apiCall(apiBase, '/api/audit?action=agent.activate&limit=100', { cookie });
+      const activateHit = (activateAudit.data?.items ?? []).some((a) => a.targetId === secondId);
+      const switchState = {
+        meAgentId: meSecond.data?.agent?.id,
+        pref: prefSecond,
+        attachments: await page.locator('[aria-label^="移除附件"]').count(),
+        draft: await page.getByLabel('输入消息').inputValue(),
+        activeScopes,
+        activateHit,
+      };
+      check(
+        'A1 浏览器：点击侧栏伙伴菜单切到新伙伴后活跃会话切换、原草稿/附件不串、账号级授权保留并写激活审计',
+        switchState.meAgentId === secondId && switchState.pref === secondId &&
+          switchState.attachments === 0 && switchState.draft === '' &&
+          activeScopes.includes('media.image') && activeScopes.includes('media.audio') && switchState.activateHit,
+        JSON.stringify(switchState),
+      );
+
+      // 再切回原伙伴，保持后续收尾场景回到初始活跃伙伴。
+      await page.locator('[data-testid="partner-switcher"]:visible').first().click();
+      await page.getByRole('menuitemradio').filter({ hasText: String(originalMe.data?.agent?.name ?? '') }).click();
+      await page.waitForFunction((name) => {
+        const els = [...document.querySelectorAll('[data-testid="partner-switcher"]')].filter((el) => el.offsetParent !== null);
+        return els.some((el) => (el.innerText || '').includes(name));
+      }, String(originalMe.data?.agent?.name ?? ''), { timeout: 15_000 });
+      await waitComposerReady(page);
+      const meBack = await apiCall(apiBase, '/api/auth/me', { cookie });
+      const backState = {
+        meAgentId: meBack.data?.agent?.id,
+        attachments: await page.locator('[aria-label^="移除附件"]').count(),
+        draft: await page.getByLabel('输入消息').inputValue(),
+      };
+      check(
+        'A1 浏览器：点击伙伴菜单切回原伙伴后活跃会话恢复，且按伙伴隔离的草稿/附件在 A 槽位保留',
+        backState.meAgentId === originalAgentId && backState.attachments === 1 && backState.draft === draftText,
+        JSON.stringify({ ...backState, expectedDraft: draftText }),
+      );
+      return { ok: true, detail: '真实点击伙伴菜单双向切换、用户偏好活跃伙伴、授权保留、草稿/附件不串 B 且切回 A 恢复、激活审计均通过（本地 fake 模型/假媒体，非真实模型效果）' };
+    } finally {
+      if (secondId) {
+        await apiCall(apiBase, `/api/agents/${secondId}/archive`, { method: 'POST', cookie, csrf, body: {} }).catch(() => undefined);
+      }
+    }
+  });
+
+  // 6.12 A1 浏览器补充 E2E：仅本地授权下本地视觉不可用，候选云端被同意校验拦截，绝不静默调用云端
+  await recordM15('A1 浏览器：本地视觉不可用不静默迁云端（云端同意拦截/零云端调用/零推断）', async () => {
+    const pgMod = await import('pg');
+    const PgClient = pgMod.Client ?? pgMod.default?.Client;
+    const dbA1Local = new PgClient({ connectionString: process.env.DATABASE_URL });
+    await dbA1Local.connect();
+    const ts = Date.now();
+    const localKey = `a1-local-unavailable-vision-${ts}`;
+    const cloudKey = `a1-cloud-vision-blocked-${ts}`;
+    let previousRoute = null;
+    let previousLlmRoute = null;
+    let tenantId = null;
+    try {
+      const ownerRow = (await dbA1Local.query(
+        `SELECT id, tenant_id FROM users WHERE lower(username)=lower($1)`,
+        [USERNAME],
+      )).rows[0];
+      if (!ownerRow) throw new Error('A1 本地失败：未找到 E2E 所有者');
+      tenantId = ownerRow.tenant_id;
+      const uid = ownerRow.id;
+      const consentsBefore = await apiCall(apiBase, '/api/consents', { cookie, agentId });
+      const activeConsentList = (consentsBefore.data?.items ?? []).filter((c) => c.active);
+      const hasCloudVision = activeConsentList.some((c) => Array.isArray(c.scopes) && c.scopes.includes('cloud.vision'));
+      if (hasCloudVision) throw new Error('A1 本地失败：测试前置要求不存在有效的 cloud.vision 授权');
+      if (!activeConsentList.some((c) => Array.isArray(c.scopes) && c.scopes.includes('media.image') && c.processingLocation === 'local_only')) {
+        throw new Error('A1 本地失败：测试前置要求存在仅本地的 media.image 有效授权');
+      }
+
+      const localConnRes = await apiCall(apiBase, '/api/connections', {
+        method: 'POST',
+        cookie,
+        csrf,
+        agentId,
+        body: {
+          connectionKey: localKey,
+          displayName: 'A1 本地视觉不可用（E2E 夹具）',
+          kind: 'model_api',
+          adapter: 'fake',
+          authType: 'none',
+          declaredCapabilities: ['vision.analyze'],
+          config: {},
+          dataPolicy: { processingLocation: 'local_only', allowPrivateNetwork: false },
+          enabled: false,
+        },
+      });
+      if (!localConnRes.res.ok || !localConnRes.data?.id) throw new Error(`A1 本地失败：创建本地连接失败 ${localConnRes.res.status} ${JSON.stringify(localConnRes.data)}`);
+      const localConnId = localConnRes.data.id;
+      const cloudConnRes = await apiCall(apiBase, '/api/connections', {
+        method: 'POST',
+        cookie,
+        csrf,
+        agentId,
+        body: {
+          connectionKey: cloudKey,
+          displayName: 'A1 候选云端视觉（E2E 夹具）',
+          kind: 'model_api',
+          adapter: 'fake',
+          authType: 'none',
+          declaredCapabilities: ['vision.analyze'],
+          config: {},
+          dataPolicy: { processingLocation: 'approved_cloud', allowPrivateNetwork: false },
+          enabled: true,
+        },
+      });
+      if (!cloudConnRes.res.ok || !cloudConnRes.data?.id) throw new Error(`A1 本地失败：创建云端候选连接失败 ${cloudConnRes.res.status} ${JSON.stringify(cloudConnRes.data)}`);
+      const cloudConnId = cloudConnRes.data.id;
+      // 为本次发送单独固定本地 fake LLM 路由，避免上一轮失败/旧库遗留的云端默认路由触发 cloud.llm 同意卡而影响视觉失败路径。
+      const localLlmRes = await apiCall(apiBase, '/api/connections', {
+        method: 'POST',
+        cookie,
+        csrf,
+        agentId,
+        body: {
+          connectionKey: `a1-local-llm-${ts}`,
+          displayName: 'A1 本地 Fake LLM（E2E 夹具）',
+          kind: 'model_api',
+          adapter: 'fake',
+          authType: 'none',
+          declaredCapabilities: ['llm.chat'],
+          config: {},
+          dataPolicy: { processingLocation: 'local_only', allowPrivateNetwork: false },
+          enabled: true,
+        },
+      });
+      if (!localLlmRes.res.ok || !localLlmRes.data?.id) throw new Error(`A1 本地失败：创建本地 LLM 连接失败 ${localLlmRes.res.status} ${JSON.stringify(localLlmRes.data)}`);
+      const localLlmId = localLlmRes.data.id;
+      previousLlmRoute = (await dbA1Local.query(
+        `SELECT primary_connection_id, primary_model, fallback_chain
+         FROM capability_routes
+         WHERE tenant_id=$1 AND capability_key='llm.chat' AND is_default=true AND enabled=true
+         LIMIT 1`,
+        [tenantId],
+      )).rows[0] ?? null;
+      await dbA1Local.query(
+        `UPDATE capability_routes
+         SET primary_connection_id=$2, primary_model='fake-llm-local', fallback_chain='[]'::jsonb, updated_at=now()
+         WHERE tenant_id=$1 AND capability_key='llm.chat' AND is_default=true AND enabled=true`,
+        [tenantId, localLlmId],
+      );
+      previousRoute = (await dbA1Local.query(
+        `SELECT primary_connection_id, primary_model, fallback_chain
+         FROM capability_routes
+         WHERE tenant_id=$1 AND capability_key='vision.analyze' AND is_default=true AND enabled=true
+         LIMIT 1`,
+        [tenantId],
+      )).rows[0] ?? null;
+      if (!previousRoute) throw new Error('A1 本地失败：未找到默认 vision.analyze 路由，无法保存恢复状态');
+      await dbA1Local.query('UPDATE connections SET enabled=false WHERE id=$1', [localConnId]);
+      await dbA1Local.query(
+        `UPDATE capability_routes
+         SET primary_connection_id=$2, primary_model='local-unavailable-vision', fallback_chain=$3::jsonb, updated_at=now()
+         WHERE tenant_id=$1 AND capability_key='vision.analyze' AND is_default=true AND enabled=true`,
+        [tenantId, localConnId, JSON.stringify([{ connectionId: cloudConnId, model: 'fake-vision' }])],
+      );
+
+      await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+      await waitComposerReady(page);
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+      await page.getByTestId('chat-file-input').setInputFiles({ name: 'a1-local-fail.png', mimeType: 'image/png', buffer: png });
+      await page.getByTestId('upload-preview').waitFor({ timeout: 10_000 });
+      await page.getByTestId('confirm-upload').click();
+      await page.waitForFunction(() => !!document.querySelector('[aria-label^="移除附件"]'), null, { timeout: 15_000 });
+      const mediaRow = (await dbA1Local.query(
+        `SELECT id FROM media_objects WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 ORDER BY created_at DESC LIMIT 1`,
+        [tenantId, agentId, uid],
+      )).rows[0];
+      if (!mediaRow?.id) throw new Error('A1 本地失败：上传后未找到媒体记录');
+      const mediaId = mediaRow.id;
+      const usageCloudBefore = Number((await dbA1Local.query(
+        `SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1 AND connection_id=$2`,
+        [tenantId, cloudConnId],
+      )).rows[0].n);
+      const usageLocalBefore = Number((await dbA1Local.query(
+        `SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1 AND connection_id=$2`,
+        [tenantId, localConnId],
+      )).rows[0].n);
+      const startedAt = new Date();
+      const message = `A1 本地视觉失败不得静默迁云端 ${ts}`;
+      await page.getByLabel('输入消息').fill(message);
+      await page.getByTestId('send-message').click();
+      await page.getByRole('alert').filter({ hasText: '部分附件未能理解' }).waitFor({ timeout: 20_000 });
+      const alertText = await page.getByRole('alert').filter({ hasText: '部分附件未能理解' }).first().innerText();
+      await page.waitForFunction(() => !document.querySelector('[data-testid="stop-generation"]'), null, { timeout: 30_000 }).catch(() => undefined);
+      await page.waitForTimeout(500);
+      const uiAfter = await page.evaluate(() => ({
+        hasMessage: document.body.innerText.includes('A1 本地视觉失败不得静默迁云端'),
+        hasAlert: document.body.innerText.includes('部分附件未能理解'),
+      }));
+      check(
+        'A1 本地失败：界面明确提示部分附件未能理解且含云端同意要求，消息未卡死',
+        alertText.includes('部分附件未能理解') && alertText.includes('cloud.vision') && uiAfter.hasMessage && uiAfter.hasAlert,
+        JSON.stringify({ alertText: alertText.slice(0, 500), uiAfter }),
+      );
+
+      const usageCloudAfter = Number((await dbA1Local.query(
+        `SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1 AND connection_id=$2`,
+        [tenantId, cloudConnId],
+      )).rows[0].n);
+      const usageLocalAfter = Number((await dbA1Local.query(
+        `SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1 AND connection_id=$2`,
+        [tenantId, localConnId],
+      )).rows[0].n);
+      const observationsCount = Number((await dbA1Local.query(
+        `SELECT count(*)::int AS n FROM observations WHERE tenant_id=$1 AND source_ref::text=$2`,
+        [tenantId, mediaId],
+      )).rows[0].n);
+      const failedAudits = (await dbA1Local.query(
+        `SELECT outcome, reason_code, metadata_redacted
+         FROM audit_records
+         WHERE tenant_id=$1 AND action='capability.call.failed' AND created_at >= $2
+         ORDER BY created_at ASC`,
+        [tenantId, startedAt],
+      )).rows;
+      const localAttempt = failedAudits.find((r) => r.metadata_redacted?.connectionId === localConnId && Number(r.metadata_redacted?.attempt) === 1);
+      const cloudAttempt = failedAudits.find((r) => r.metadata_redacted?.connectionId === cloudConnId && Number(r.metadata_redacted?.attempt) === 2);
+      const consentsAfter = await apiCall(apiBase, '/api/consents', { cookie, agentId });
+      const cloudVisionStillNone = !(consentsAfter.data?.items ?? []).some((c) => c.active && Array.isArray(c.scopes) && c.scopes.includes('cloud.vision'));
+      check(
+        'A1 本地失败：网关先记录本地 CONNECTION_DISABLED，再对云端候选以 CONSENT_REQUIRED 拦截，零云端用量/零观测/无 cloud.vision 授权',
+        usageCloudAfter === usageCloudBefore && usageLocalAfter === usageLocalBefore &&
+          observationsCount === 0 && cloudVisionStillNone &&
+          localAttempt?.reason_code === 'CONNECTION_DISABLED' && cloudAttempt?.reason_code === 'CONSENT_REQUIRED',
+        JSON.stringify({
+          usageCloudBefore, usageCloudAfter, usageLocalBefore, usageLocalAfter, observationsCount, cloudVisionStillNone,
+          failedAudits: failedAudits.map((r) => ({ outcome: r.outcome, reasonCode: r.reason_code, connectionKey: r.metadata_redacted?.connectionKey, attempt: r.metadata_redacted?.attempt, retryable: r.metadata_redacted?.retryable })),
+        }),
+      );
+      return { ok: true, detail: `本地视觉候选不可用后尝试云端候选时被 cloud.vision 同意校验拦截（本地 CONNECTION_DISABLED；云端 CONSENT_REQUIRED；usage 云端增量 0；观察 0）；仅本地 fake/夹具连接，不代表真实视觉模型效果` };
+    } finally {
+      if (previousRoute && tenantId) {
+        await dbA1Local.query(
+          `UPDATE capability_routes
+           SET primary_connection_id=$2, primary_model=$3, fallback_chain=$4::jsonb, updated_at=now()
+           WHERE tenant_id=$1 AND capability_key='vision.analyze' AND is_default=true AND enabled=true`,
+          [tenantId, previousRoute.primary_connection_id, previousRoute.primary_model, JSON.stringify(previousRoute.fallback_chain ?? [])],
+        ).catch(() => undefined);
+      }
+      if (previousLlmRoute && tenantId) {
+        await dbA1Local.query(
+          `UPDATE capability_routes
+           SET primary_connection_id=$2, primary_model=$3, fallback_chain=$4::jsonb, updated_at=now()
+           WHERE tenant_id=$1 AND capability_key='llm.chat' AND is_default=true AND enabled=true`,
+          [tenantId, previousLlmRoute.primary_connection_id, previousLlmRoute.primary_model, JSON.stringify(previousLlmRoute.fallback_chain ?? [])],
+        ).catch(() => undefined);
+      }
+      await dbA1Local.end().catch(() => undefined);
+    }
+  });
+
+  // 6.13 账户菜单退出入口（桌面）
   {
     await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
     await waitComposerReady(page);

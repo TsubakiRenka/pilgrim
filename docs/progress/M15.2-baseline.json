@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-21T22:47:57.300Z",
+  "generatedAt": "2026-12-21T23:21:05.160Z",
   "branchBaselineCommit": "4bed584",
   "m15_2NextMigration": "0047 (current latest; 0042-0047 created)",
   "note": "基线探针只读仓库源码/构建产物与纯函数，不连接数据库、不调用模型。",
@@ -339,7 +339,7 @@
             "exists": true
           }
         ],
-        "evidenceBoundary": "静态示例 ZIP、资源校验与迁移脚本；真实浏览器动画/导入点击 E2E 仍待补证"
+        "evidenceBoundary": "静态示例 ZIP、资源校验、迁移脚本与 Chromium 合成包真实点击（预览不绑定/导入/单选绑定/聊天立绘/恢复默认头像，85 项 E2E 失败 0）；真实渲染器动画、真实 TTS 与真实模型效果未验证"
       }
     },
     {
@@ -357,7 +357,7 @@
         "verifyHasMigrationUpgradeTests": true,
         "ciHasM152Step": true,
         "githubActionsReadable": false,
-        "evidenceBoundary": "本轮本地/VM 已实跑旧库升级；Actions 结果未能读取，缺失最终云端证据",
+        "evidenceBoundary": "本轮本地/VM 已实跑旧库升级与全新库 85 项 Chromium E2E（失败 0）；CI 已补 build:contracts 与 E2E APP_MASTER_KEY 注入；Actions 真实结果仍未能读取，缺失最终云端证据",
         "progressDocExists": true
       }
     }
