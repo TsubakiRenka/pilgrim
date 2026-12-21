@@ -54,6 +54,7 @@ import {
   runBehaviorDecideJob,
 } from '../domain/behavior-service.js';
 import { RESEARCH_RUN_JOB, runResearchJob } from '../knowledge/research-service.js';
+import { handleMemoryExtractJob } from './memory-extract-handler.js';
 import { handleResearchQuestionCompletedInTx } from '../domain/proactive-share-service.js';
 import { isValidResearchJobPayload } from '../domain/research-rules.js';
 
@@ -95,124 +96,7 @@ export function parseMemories(text: string): { content: string; memoryType: stri
   }
 }
 
-registerJobHandler('memory.extract', async (job) => {
-  const payload = job.payload as ExtractPayload;
-  if (!payload.conversationId || !payload.assistantMessageId) {
-    throw new NonRetryableError('memory.extract 缺少 conversationId/assistantMessageId');
-  }
-
-  // 幂等：同一助手消息只提取一次（at-least-once 重投时跳过）。
-  const existing = await query(
-    `SELECT 1 FROM memory_records
-     WHERE tenant_id=$1 AND evidence_refs @> $2::jsonb LIMIT 1`,
-    [job.tenant_id, JSON.stringify([payload.assistantMessageId])],
-  );
-  if (existing.rowCount && existing.rowCount > 0) return;
-
-  const ctx = await query<{
-    agent_id: string;
-    user_id: string;
-    visibility_scope: string;
-    group_id: string | null;
-    owner_user_id: string | null;
-    created_at: Date;
-  }>(
-    `SELECT c.agent_id, c.user_id, m.visibility_scope, m.group_id, m.owner_user_id, m.created_at
-     FROM messages m JOIN conversations c ON c.id=m.conversation_id AND c.tenant_id=m.tenant_id
-     WHERE m.id=$1 AND m.conversation_id=$2 AND m.tenant_id=$3
-       AND m.role='assistant' AND m.deleted_at IS NULL AND c.deleted_at IS NULL`,
-    [payload.assistantMessageId, payload.conversationId, job.tenant_id],
-  );
-  const conv = ctx.rows[0];
-  if (!conv) throw new NonRetryableError('会话不存在或已删除');
-  const derivedVis = conv.visibility_scope === 'group' ? 'group' : 'private';
-
-  // A5：派生记忆的转写窗口只读取与触发回复同一可见域、且不晚于该轮的消息。
-  const visSql =
-    derivedVis === 'group'
-      ? ` AND m.visibility_scope='group' AND m.group_id=$3`
-      : ` AND m.visibility_scope='private' AND (m.owner_user_id=$3 OR m.owner_user_id IS NULL)`;
-  const visParam = derivedVis === 'group' ? (conv.group_id ?? '') : (conv.owner_user_id ?? conv.user_id);
-  const messages = await query<{ role: string; content: string; meta: Record<string, unknown> | null }>(
-    `SELECT m.role, m.content, m.meta FROM messages m
-     WHERE m.conversation_id=$1 AND m.tenant_id=$2 AND m.deleted_at IS NULL${visSql}
-       AND m.role IN ('user', 'assistant')
-       AND COALESCE((m.meta->>'synthetic')::boolean, false) = false
-       AND COALESCE((m.meta->>'skipMemoryExtract')::boolean, false) = false
-       AND COALESCE(m.meta->>'inputProvenance', '') NOT IN ('system_context', 'agent_inference')
-       AND (m.created_at, m.id) <= ($4::timestamptz, $5::uuid)
-     ORDER BY m.created_at DESC, m.id DESC LIMIT 12`,
-    [payload.conversationId, job.tenant_id, visParam, conv.created_at, payload.assistantMessageId],
-  );
-  const transcript = messages.rows
-    .reverse()
-    .map((m) => {
-      const meta = (m.meta ?? {}) as Record<string, unknown>;
-      const provenance = String(meta.inputProvenance ?? '');
-      const isInferred =
-        m.role === 'user' &&
-        (provenance === 'agent_inference' || Boolean(meta.transcriptionOf) || meta.mediaDerived === true);
-      const label = isInferred ? 'user(语音转写/推断，非用户明确陈述)' : m.role;
-      return `${label}: ${m.content.slice(0, 1000)}`;
-    })
-    .join('\n');
-
-  let result;
-  try {
-    result = await completeChat(
-      job.tenant_id,
-      {
-        agentId: conv.agent_id,
-        userId: conv.user_id,
-        taskType: 'memory_extraction',
-        usageTaskType: 'memory_extraction',
-        source: 'memory.extract',
-        correlationId: job.correlation_id ?? job.id,
-      },
-      {
-        taskType: 'memory_extraction',
-        messages: [
-          {
-            role: 'system',
-            content:
-              '你是记忆提取器。从对话中提取值得长期保存的用户事实、偏好、关系信息。' +
-              '只输出 JSON：{"memories":[{"content":"...","memoryType":"preference|semantic|episodic|procedural|relationship"}]}，' +
-              '没有值得保存的内容时输出 {"memories":[]}。不要输出其他文字。' +
-              '标注为“语音转写/推断”的内容不是用户明确陈述，只能作为低置信参考，不得写成确定性用户事实；纯画面系统占位不参与记忆提取。',
-          },
-          { role: 'user', content: transcript },
-        ],
-      },
-    );
-  } catch (err) {
-    if (err instanceof AppError && err.code === 'CONSENT_REQUIRED') {
-      logger.info('跳过记忆提取：缺少模型同意', { conversationId: payload.conversationId });
-      return;
-    }
-    throw err;
-  }
-
-  const candidates = parseMemories(result.text);
-  if (candidates.length === 0) return;
-
-  let conflicted = 0;
-  await withTransaction(async (client) => {
-    for (const c of candidates) {
-      const res = await createMemoryCandidate(client, {
-        tenantId: job.tenant_id,
-        agentId: conv.agent_id,
-        userId: conv.user_id,
-        content: c.content,
-        memoryType: c.memoryType,
-        evidenceRefs: [payload.assistantMessageId!],
-        visibilityScope: derivedVis,
-        groupId: derivedVis === 'group' ? conv.group_id : null,
-      });
-      if (res?.conflicted) conflicted++;
-    }
-  });
-  logger.info('记忆候选已生成', { count: candidates.length, conflicted, jobId: job.id });
-});
+registerJobHandler('memory.extract', handleMemoryExtractJob);
 
 /** FIX-13：向量嵌入任务（pgvector）。缺少嵌入模型/维度不符时跳过或进死信。 */
 registerJobHandler('memory.embed', async (job) => {

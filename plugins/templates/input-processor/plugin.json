@@ -1,0 +1,24 @@
+{
+  "manifestVersion": 1,
+  "id": "template-input-processor",
+  "name": "输入处理器模板",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "kind": "input_processor",
+  "description": "最小输入处理器：读取获准媒体并调用已绑定视觉能力，返回模型推断观察。",
+  "entry": { "type": "process", "command": "node", "args": ["index.js"] },
+  "requires": { "capabilities": [{ "key": "vision.analyze", "schemaVersion": "1" }] },
+  "permissions": {
+    "capabilities": ["vision.analyze"],
+    "network": false,
+    "storage": "plugin",
+    "maxConcurrentCalls": 1,
+    "maxExecutionMs": 30000
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": { "language": { "type": "string", "default": "zh-CN" } },
+    "additionalProperties": false
+  },
+  "limits": { "timeoutMs": 30000 }
+}

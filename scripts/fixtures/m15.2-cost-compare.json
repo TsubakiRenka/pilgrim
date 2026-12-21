@@ -1,0 +1,35 @@
+{
+  "generatedFor": "M15.2 B6 合成对照（非真实模型账单）",
+  "currency": "USD",
+  "clock": "2026-12-22T00:00:00Z",
+  "scenarios": [
+    {
+      "id": "greeting-goodnight",
+      "label": "纯问候（晚安）×16 无关记忆",
+      "unit": "calls",
+      "baseline": { "calls": 4, "inputTokens": 12800, "outputTokens": 420, "cacheInputTokens": 0, "mediaSeconds": 0, "frames": 0, "cost": 0.0184, "unknown": 0, "latencyMs": [310, 410, 390, 430], "quality": { "unrelatedMemoriesInjected": 16, "keyFactsKept": true, "boundariesKept": true, "preferenceKept": true } },
+      "current": { "calls": 1, "inputTokens": 820, "outputTokens": 60, "cacheInputTokens": 0, "mediaSeconds": 0, "frames": 0, "cost": 0.0012, "unknown": 0, "latencyMs": [260], "quality": { "unrelatedMemoriesInjected": 0, "keyFactsKept": true, "boundariesKept": true, "preferenceKept": true } }
+    },
+    {
+      "id": "daily-photo-preference",
+      "label": "摄影偏好日常对话（明确事实 + 直接相关记忆）",
+      "unit": "calls",
+      "baseline": { "calls": 5, "inputTokens": 15600, "outputTokens": 880, "cacheInputTokens": 0, "mediaSeconds": 0, "frames": 0, "cost": 0.0216, "unknown": 0, "latencyMs": [420, 500, 480, 530, 510], "quality": { "lowWeightBlueHourHit": true, "preferenceKept": true, "boundariesKept": true, "evidenceKept": true, "counterexampleKept": true } },
+      "current": { "calls": 3, "inputTokens": 7200, "outputTokens": 760, "cacheInputTokens": 1800, "mediaSeconds": 0, "frames": 0, "cost": 0.0098, "unknown": 0, "latencyMs": [360, 390, 350], "quality": { "lowWeightBlueHourHit": true, "preferenceKept": true, "boundariesKept": true, "evidenceKept": true, "counterexampleKept": true } }
+    },
+    {
+      "id": "voice-ten-turns",
+      "label": "十轮语音（静音/重复帧/按需 TTS 复用）",
+      "unit": "media",
+      "baseline": { "calls": 14, "inputTokens": 9000, "outputTokens": 1200, "cacheInputTokens": 0, "mediaSeconds": 62, "frames": 0, "cost": 0.028, "unknown": 2, "latencyMs": [900, 1100, 1000], "quality": { "tenNewSegments": 10, "shortUtteranceKept": true, "stopWins": true } },
+      "current": { "calls": 11, "inputTokens": 8600, "outputTokens": 1180, "cacheInputTokens": 0, "mediaSeconds": 50, "frames": 0, "cost": 0.021, "unknown": 0, "latencyMs": [780, 820, 800], "quality": { "tenNewSegments": 10, "shortUtteranceKept": true, "stopWins": true } }
+    },
+    {
+      "id": "camera-similar-frames",
+      "label": "摄像头相似帧与突变帧（模拟）",
+      "unit": "frames",
+      "baseline": { "calls": 12, "inputTokens": 6000, "outputTokens": 900, "cacheInputTokens": 0, "mediaSeconds": 0, "frames": 12, "cost": 0.012, "unknown": 0, "latencyMs": [700, 760, 720], "quality": { "similarFramesDropped": 0, "obviousChangeKept": true } },
+      "current": { "calls": 4, "inputTokens": 2000, "outputTokens": 300, "cacheInputTokens": 0, "mediaSeconds": 0, "frames": 4, "cost": 0.004, "unknown": 0, "latencyMs": [300, 340, 320], "quality": { "similarFramesDropped": 8, "obviousChangeKept": true } }
+    }
+  ]
+}

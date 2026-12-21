@@ -5,6 +5,16 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 const hostCallStore = new AsyncLocalStorage();
 
+export const PLUGIN_PROTOCOL_VERSION = 1;
+export const PLUGIN_PROTOCOL_LIMITS = Object.freeze({
+  maxLineBytes: 1024 * 1024,
+  maxConcurrentCalls: 1,
+  defaultTimeoutMs: 30_000,
+  supportedMethods: ['initialize', 'configure', 'health', 'process', 'execute', 'deliver', 'shutdown'],
+  hostCallbacks: ['capabilities.call', 'media.get', 'media.put', 'log', 'healthReport', 'config.get', 'ingest'],
+  unavailableCallbacks: ['capabilities.stream'],
+});
+
 export class PluginError extends Error {
   constructor(code, message, data) {
     super(message);
@@ -39,6 +49,10 @@ export class PluginRuntime {
 
   async #onLine(line) {
     if (!line.trim()) return;
+    if (Buffer.byteLength(line, 'utf8') > PLUGIN_PROTOCOL_LIMITS.maxLineBytes) {
+      this.#send({ jsonrpc: '2.0', id: null, error: { code: 'MESSAGE_TOO_LARGE', message: '协议消息超过 1 MiB 上限' } });
+      return;
+    }
     let msg;
     try {
       msg = JSON.parse(line);
@@ -129,6 +143,10 @@ export function definePlugin(handlers) {
     mediaGet: (mediaId) => runtime.requestHost('media.get', { mediaId }),
     mediaPut: (media) => runtime.requestHost('media.put', media),
     ingest: (envelope) => runtime.requestHost('ingest', envelope),
+    configGet: () => runtime.requestHost('config.get', {}),
+    healthReport: (report) => runtime.requestHost('healthReport', report),
+    capabilitiesStream: () =>
+      Promise.reject(new PluginError('UNSUPPORTED', 'capabilities.stream 在本版不可用；请使用 capabilities.call')),
     log: (level, message, meta) => {
       try {
         process.stdout.write(

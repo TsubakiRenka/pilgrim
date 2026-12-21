@@ -15,6 +15,9 @@ npm test
 echo "==> npm run replay（FakeClock 逻辑回放，无 DB/外网）"
 npm run replay
 
+echo "==> M15.2 B6 费用与效果对照（合成夹具，非真实模型/账单）"
+node scripts/m15.2-cost-compare.mjs --out docs/progress/m15.2-cost-compare.json
+
 echo "==> plugin syntax"
 node --check plugins/sdk/index.js
 node --check plugins/experimental/qq-onebot/dist/index.js
@@ -25,14 +28,35 @@ node --check plugins/first-party/vision-analyze/dist/index.js
 node --check plugins/first-party/audio-transcribe/dist/index.js
 node --check plugins/first-party/voice-output/dist/index.js
 
+echo "==> M15.2 C 插件 SDK v1 模板/示例：验证器、独立打包与模拟宿主（非真实容器）"
+node --check scripts/validate-plugin-zip.mjs
+node --check scripts/pack-plugin.mjs
+node --check scripts/plugin-mock-host.mjs
+for plugin_dir in plugins/templates/input-processor plugins/templates/output-executor plugins/templates/tool plugins/templates/input-channel plugins/examples/photo-note-demo; do
+  plugin_name="$(basename "$plugin_dir")"
+  node scripts/pack-plugin.mjs "$plugin_dir" "plugins/dist/${plugin_name}.zip" --validate
+  node scripts/plugin-mock-host.mjs "$plugin_dir" > "/tmp/m152_plugin_${plugin_name}.json"
+done
+node plugins/examples/photo-note-demo/test/handler.test.mjs
+
+echo "==> M15.2 D 角色形象包：合成示例/错误资源验证（不执行包内容）"
+node scripts/validate-character-pack.mjs characters/examples/static-demo/dist/static-demo-1.0.0.zip
+node scripts/validate-character-pack.mjs characters/examples/sprites-demo/dist/sprite-demo-1.0.0.zip
+node scripts/validate-character-pack.mjs characters/tests/missing-option/dist/missing-option-demo-1.0.0.zip
+if node scripts/validate-character-pack.mjs characters/tests/bad-path/dist/bad-path-demo-1.0.0.zip >/tmp/m152_char_bad.log 2>&1; then
+  echo "错误形象包 bad-path 竟然通过验证" >&2; exit 1
+fi
+
 if [[ -n "${DATABASE_URL:-}" ]]; then
   if [[ "${VERIFY_SKIP_MIGRATION_UPGRADE_TEST:-0}" != "1" ]]; then
-    echo "==> M15.1/M15.2 迁移升级兼容测试（fresh / legacy 0040 / preflight / 0042 路由三态 / 0043 目标规划时机 / 0044 插件生命周期额度 / 0045 调用归属与预算）"
+    echo "==> M15.1/M15.2 迁移升级兼容测试（fresh / legacy 0040 / preflight / 0042 路由三态 / 0043 目标规划时机 / 0044 插件生命周期额度 / 0045 调用归属与预算 / 0046 上下文与感知）"
     node scripts/test-migration-0040-upgrade.mjs
     node scripts/test-migration-0042-upgrade.mjs
     node scripts/test-migration-0043-upgrade.mjs
     node scripts/test-migration-0044-upgrade.mjs
     node scripts/test-migration-0045-upgrade.mjs
+    node scripts/test-migration-0046-upgrade.mjs
+    node scripts/test-migration-0047-upgrade.mjs
   else
     echo "==> 迁移升级兼容测试已由调用方步骤单独执行（跳过重复执行）"
   fi

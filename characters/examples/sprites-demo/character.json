@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "sprite-demo",
+  "version": "1.0.0",
+  "name": "八表情示例",
+  "renderer": "sprite",
+  "preview": "preview.png",
+  "avatar": "avatar.png",
+  "base": "illustrations/calm.png",
+  "canvas": {
+    "width": 64,
+    "height": 64,
+    "anchorX": 0.5,
+    "anchorY": 1
+  },
+  "expressions": {
+    "calm": "expressions/calm.png",
+    "happy": "expressions/happy.png",
+    "smile": "expressions/smile.png",
+    "thinking": "expressions/thinking.png",
+    "surprised": "expressions/surprised.png",
+    "sad": "expressions/sad.png",
+    "apologetic": "expressions/apologetic.png",
+    "excited": "expressions/excited.png"
+  },
+  "speaking": {
+    "active": "expressions/speaking.png"
+  },
+  "fallback": "calm",
+  "license": "LICENSE.txt",
+  "mappingFile": "mapping.json",
+  "voiceFile": "voice.json"
+}

@@ -1,0 +1,15 @@
+{
+  "manifestVersion": 1,
+  "id": "template-output-executor",
+  "name": "输出执行器模板",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "kind": "output_executor",
+  "description": "最小输出执行器：校验动作名、强度和意图，返回 ActionResult；不向前端注入可执行 UI。",
+  "entry": { "type": "process", "command": "node", "args": ["index.js"] },
+  "requires": { "capabilities": [] },
+  "permissions": { "capabilities": [], "network": false, "storage": "plugin", "maxConcurrentCalls": 1, "maxExecutionMs": 10000 },
+  "configSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+  "provides": { "actions": ["expression.play"] },
+  "limits": { "timeoutMs": 10000 }
+}

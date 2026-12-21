@@ -31,6 +31,9 @@ jobs:
           node --check scripts/test-migration-0043-upgrade.mjs
           node --check scripts/test-migration-0044-upgrade.mjs
           node --check scripts/test-migration-0045-upgrade.mjs
+              node --check scripts/test-migration-0046-upgrade.mjs
+              node --check scripts/test-migration-0047-upgrade.mjs
+              node --check scripts/m15.2-cost-compare.mjs
           node --check scripts/m15.1-upgrade-preflight.mjs
           node --check scripts/m15.2-baseline.mjs
 
@@ -84,14 +87,34 @@ jobs:
       # 以及 0001-0041 旧库 -> 0042（fixed / 第三方 pending_confirmation / 第一方 default）
       # 和 0001-0042 旧库 -> 0043（目标 planning_mode/plan_version 默认与约束）
       # 和 0001-0043 旧库 -> 0044（插件创建幂等/实例额度/用量归属/调用流水）
-      # 和 0001-0044 旧库 -> 0045（callId/attemptId、多作用域预算、未知结果对账、job 根关联回填）。
-      - name: Migration upgrade compatibility (0040/0041 fresh+legacy+preflight, 0042/0043/0044/0045 schema upgrades)
+      # 和 0001-0044 旧库 -> 0045（callId/attemptId、多作用域预算、未知结果对账、job 根关联回填）
+      # 和 0001-0045 旧库 -> 0046（上下文增量提取/感知降频/TTS 复用/隔离缓存）
+      # 和 0001-0046 旧库 -> 0047（角色形象包/绑定/本地显示偏好）。
+      - name: Migration upgrade compatibility (0040/0041 fresh+legacy+preflight, 0042-0047 schema upgrades)
         run: |
           node scripts/test-migration-0040-upgrade.mjs
           node scripts/test-migration-0042-upgrade.mjs
           node scripts/test-migration-0043-upgrade.mjs
           node scripts/test-migration-0044-upgrade.mjs
           node scripts/test-migration-0045-upgrade.mjs
+          node scripts/test-migration-0046-upgrade.mjs
+          node scripts/test-migration-0047-upgrade.mjs
+      - name: M15.2 plugin SDK templates/photo example (mock host, non-container)
+        run: |
+          for d in plugins/templates/input-processor plugins/templates/output-executor plugins/templates/tool plugins/templates/input-channel plugins/examples/photo-note-demo; do
+            n=$(basename "$d")
+            node scripts/pack-plugin.mjs "$d" "plugins/dist/$n.zip" --validate
+            node scripts/plugin-mock-host.mjs "$d" > "/tmp/m152_plugin_$n.json"
+          done
+          node plugins/examples/photo-note-demo/test/handler.test.mjs
+      - name: M15.2 character pack fixtures validation
+        run: |
+          node scripts/validate-character-pack.mjs characters/examples/static-demo/dist/static-demo-1.0.0.zip
+          node scripts/validate-character-pack.mjs characters/examples/sprites-demo/dist/sprite-demo-1.0.0.zip
+          node scripts/validate-character-pack.mjs characters/tests/missing-option/dist/missing-option-demo-1.0.0.zip
+          if node scripts/validate-character-pack.mjs characters/tests/bad-path/dist/bad-path-demo-1.0.0.zip >/tmp/m152_char_bad.log 2>&1; then exit 1; fi
+      - name: M15.2 cost compare (synthetic fixture)
+        run: node scripts/m15.2-cost-compare.mjs --out docs/progress/m15.2-cost-compare.json
       # 在真实 pgvector:pg16 服务上跑：build/test/replay → 迁移 + 0024–0029 集成断言 → 备份/恢复隔离库演练
       # → 浏览器 E2E（Playwright + axe：PWA/全导航/聊天/375px/移动端无障碍）。
       - name: Full verify on PostgreSQL 16 + pgvector (integration + restore drill + browser E2E)

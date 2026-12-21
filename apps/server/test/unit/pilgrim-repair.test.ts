@@ -162,7 +162,7 @@ describe('A1–A7 关键缺口回归断言（源码级）', () => {
     const chat = src('domain/chat-service.ts');
     expect(chat).toContain('export async function getMessageForContext');
     expect(chat).toContain('(m.created_at, m.id) < ($${n}::timestamptz, $${n + 1}::uuid)');
-    expect(src('jobs/handlers.ts')).toContain('visibilityScope: derivedVis');
+    expect(src('jobs/handlers.ts') + src('jobs/memory-extract-handler.ts')).toContain('visibilityScope: derivedVis');
   });
 
   it('A6 记忆上下文先排除删除/遗忘/不可见并做主题合并', () => {

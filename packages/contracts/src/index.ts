@@ -15,3 +15,4 @@ export * from './proactive.js';
 export * from './media.js';
 export * from './media-session-guard.js';
 export * from './usage.js';
+export * from './character-pack.js';

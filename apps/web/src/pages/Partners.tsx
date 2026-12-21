@@ -12,6 +12,7 @@ import type {
 import { api, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { activatePartnerAndRefresh } from '../partners/partner-actions';
+import { CharacterAppearancePanel } from '../components/CharacterAppearancePanel';
 import {
   Badge,
   Button,
@@ -874,7 +875,7 @@ export default function Partners() {
   const [params] = useSearchParams();
   const onboarding = params.get('onboarding') === '1';
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [tab, setTab] = useState<'persona' | 'memory' | 'settings'>('persona');
+  const [tab, setTab] = useState<'persona' | 'memory' | 'appearance' | 'settings'>('persona');
   const [createOpen, setCreateOpen] = useState(false);
   const [switchError, setSwitchError] = useState<unknown>(null);
   const [chatBusy, setChatBusy] = useState(false);
@@ -1096,6 +1097,7 @@ export default function Partners() {
                   [
                     ['persona', '人设卡'],
                     ['memory', `记忆卡（${detailData.counts.memories}）`],
+                    ['appearance', '形象与声音'],
                     ['settings', '归档与删除'],
                   ] as const
                 ).map(([key, label]) => (
@@ -1125,6 +1127,9 @@ export default function Partners() {
               )}
               {tab === 'memory' && (
                 <MemoryCardTab detail={detailData} onChanged={refreshDetail} readOnly={detailData.isArchived} />
+              )}
+              {tab === 'appearance' && (
+                <CharacterAppearancePanel agentId={detailData.id} avatarUrl={detailData.avatarUrl} name={detailData.name} />
               )}
               {tab === 'settings' && <DangerTab detail={detailData} />}
             </Card>

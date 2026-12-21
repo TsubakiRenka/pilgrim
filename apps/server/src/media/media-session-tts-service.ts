@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type pg from 'pg';
 import { withTransaction } from '../db/pool.js';
 import { AppError } from '../lib/errors.js';
@@ -200,6 +201,52 @@ export async function synthesizeMediaSessionTurnSpeech(
     );
     const text = String(messageRes.rows[0]?.content ?? '').trim();
     if (!text) throw new AppError('VALIDATION_ERROR', '该回复没有可朗读的文本');
+    const textHash = createHash('sha256').update(text).digest('hex');
+    // M15.2 B5：同会话同文本版本/有效权限可直接复用既有已生成音频，不重复计费合成。
+    const reusableRes = await client.query<TtsRow>(
+      `SELECT * FROM media_session_tts_requests
+       WHERE tenant_id=$1 AND session_id=$2 AND text_hash=$3 AND state='ready' AND media_id IS NOT NULL
+       ORDER BY created_at DESC LIMIT 1`,
+      [tenantId, sessionId, textHash],
+    );
+    const reusable = reusableRes.rows[0];
+    if (reusable?.media_id) {
+      const reuseMediaRes = await client.query<{ id: string; mime: string; duration_ms: number | null }>(
+        `SELECT id, mime, duration_ms FROM media_objects
+         WHERE tenant_id=$1 AND id=$2 AND user_id=$3 AND deleted_at IS NULL`,
+        [tenantId, reusable.media_id, userId],
+      );
+      const reuseMedia = reuseMediaRes.rows[0];
+      if (reuseMedia) {
+        await writeAudit(client, {
+          tenantId,
+          actorType: 'system',
+          actorId: 'media-session-tts-gate',
+          action: 'media.session_tts_reused',
+          targetType: 'media_session_tts',
+          targetId: reusable.id,
+          outcome: 'success',
+          metadata: { sessionId, ttsId: reusable.id, turnId, epoch: Number(session.epoch), result: 'ready' },
+        }).catch(() => undefined);
+        return {
+          kind: 'ready' as const,
+          result: {
+            ttsId: reusable.id,
+            sessionId,
+            turnId,
+            epoch: Number(session.epoch),
+            state: 'ready' as const,
+            discarded: false,
+            reason: null,
+            mediaId: reuseMedia.id,
+            url: `/api/media/${reuseMedia.id}`,
+            mimeType: reuseMedia.mime,
+            durationMs: reuseMedia.duration_ms !== null && reuseMedia.duration_ms !== undefined ? Number(reuseMedia.duration_ms) : null,
+            reused: true,
+          },
+        };
+      }
+    }
 
     const existingRes = await client.query<TtsRow>(
       `SELECT * FROM media_session_tts_requests
@@ -267,9 +314,9 @@ export async function synthesizeMediaSessionTurnSpeech(
     await client.query(
       `INSERT INTO media_session_tts_requests(
          id, tenant_id, agent_id, user_id, session_id, turn_id, epoch,
-         assistant_message_id, state, created_at, updated_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'generating',$9,$9)`,
-      [ttsId, tenantId, agentId, userId, sessionId, turnId, Number(session.epoch), turn.assistant_message_id, now],
+         assistant_message_id, state, text_hash, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'generating',$9,$10,$10)`,
+      [ttsId, tenantId, agentId, userId, sessionId, turnId, Number(session.epoch), turn.assistant_message_id, textHash, now],
     );
     await appendEvent(client, {
       tenantId,

@@ -17,6 +17,7 @@ import mediaRoutes from './routes-media.js';
 import mediaSessionRoutes from './routes-media-sessions.js';
 import deviceSimulatorRoutes from './routes-device-simulators.js';
 import pluginRoutes from './routes-plugins.js';
+import characterRoutes from './routes-characters.js';
 import knowledgeRoutes from './routes-knowledge.js';
 import researchRoutes from './routes-research.js';
 import operationRoutes from './routes-operations.js';
@@ -134,6 +135,7 @@ export async function buildApp() {
       await api.register(mediaSessionRoutes);
       await api.register(deviceSimulatorRoutes);
       await api.register(pluginRoutes);
+      await api.register(characterRoutes);
 await api.register(knowledgeRoutes);
       await api.register(researchRoutes);
   await api.register(operationRoutes);

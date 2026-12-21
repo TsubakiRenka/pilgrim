@@ -1,0 +1,9 @@
+{
+  "name": "photo-note-demo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test/handler.test.mjs",
+    "pack": "node sdk/bin/pack.mjs . ../../dist/photo-note-demo-1.0.0.zip --validate"
+  }
+}

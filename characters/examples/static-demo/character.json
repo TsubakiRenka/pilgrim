@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "static-demo",
+  "version": "1.0.0",
+  "name": "静态示例",
+  "renderer": "static",
+  "avatar": "avatar.png",
+  "preview": "preview.png",
+  "base": "illustrations/calm.png",
+  "canvas": {
+    "width": 64,
+    "height": 64,
+    "anchorX": 0.5,
+    "anchorY": 1
+  },
+  "license": "LICENSE.txt"
+}

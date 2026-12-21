@@ -16,6 +16,12 @@ import {
   resolveSessionChunkPath,
 } from './media-session-service.js';
 import { analyzeMediaBuffer } from './multimodal-service.js';
+import {
+  analyzeAudioBuffer,
+  fingerprintFrame,
+  shouldSkipFrame,
+  type ImageFingerprint,
+} from './perception-rules.js';
 
 interface SessionRow {
   id: string;
@@ -32,6 +38,10 @@ interface SessionRow {
   started_at: Date;
   last_activity_at: Date;
   paused_at: Date | null;
+  last_processed_frame_fingerprint?: string | null;
+  last_processed_frame_at?: Date | null;
+  last_processed_audio_fingerprint?: string | null;
+  last_processed_audio_at?: Date | null;
   disconnected_at: Date | null;
   ended_at: Date | null;
   end_reason: string | null;
@@ -278,6 +288,105 @@ export async function processMediaSessionChunk(
   }
 
   let resolved: { observationType: string; content: string; model: string | null };
+  let frameFingerprint: ImageFingerprint | null = null;
+  let audioFingerprint: string | null = null;
+  // M15.2 B5：模型调用前先做本地感知降频；静音与近似重复帧不送模型。
+  if (claimed.kind === 'audio') {
+    const activity = analyzeAudioBuffer(buffer);
+    audioFingerprint = activity.reason + ':' + activity.rms + ':' + activity.peak + ':' + (activity.durationMs ?? 'unknown');
+    if (activity.silent) {
+      await withTransaction(async (client) => {
+        await client.query(
+          `UPDATE media_session_chunks SET perception_reason=$2, perception_fingerprint=$3 WHERE id=$1 AND status='processing'`,
+          [claimed.id, activity.reason, audioFingerprint],
+        );
+        const sRes = await client.query<SessionRow>(`SELECT * FROM media_sessions WHERE id=$1 FOR UPDATE`, [s.id]);
+        const cRes = await client.query<ChunkRow>(`SELECT * FROM media_session_chunks WHERE id=$1 FOR UPDATE`, [claimed.id]);
+        const curS = sRes.rows[0]!;
+        const curC = cRes.rows[0]!;
+        if (curS.state === 'active' && curC.status === 'processing') {
+          await discardChunkInTx(client, curS, curC, now, activity.reason, 'media.session_chunk_discarded');
+          await client.query(
+            `UPDATE media_sessions SET last_processed_audio_fingerprint=$2, last_processed_audio_at=$3 WHERE id=$1`,
+            [curS.id, audioFingerprint, now],
+          );
+          await writeAudit(client, {
+            tenantId: curC.tenant_id,
+            actorType: 'system',
+            actorId: 'media-session-worker',
+            action: 'media.session_chunk_skipped',
+            targetType: 'media_session_chunk',
+            targetId: curC.id,
+            outcome: 'denied',
+            reasonCode: activity.reason,
+            metadata: {
+              sessionId: curS.id,
+              chunkId: curC.id,
+              epoch: Number(curC.epoch),
+              seq: Number(curC.seq),
+              kind: 'audio',
+              rms: activity.rms,
+              peak: activity.peak,
+              durationMs: activity.durationMs,
+              reason: activity.reason,
+            },
+          });
+        }
+      });
+      return { chunkId: claimed.id, sessionId: s.id, outcome: 'discarded', observationId: null, reason: activity.reason };
+    }
+  } else {
+    frameFingerprint = fingerprintFrame(buffer);
+    let previous: ImageFingerprint | null = null;
+    if (s.last_processed_frame_fingerprint) {
+      try {
+        previous = JSON.parse(s.last_processed_frame_fingerprint) as ImageFingerprint;
+      } catch {
+        previous = null;
+      }
+    }
+    const skipDecision = shouldSkipFrame({
+      previous,
+      next: frameFingerprint,
+      lastProcessedAt: s.last_processed_frame_at ? new Date(s.last_processed_frame_at) : null,
+      now,
+    });
+    await query(
+      `UPDATE media_session_chunks SET perception_fingerprint=$2, perception_reason=$3 WHERE id=$1 AND status='processing'`,
+      [claimed.id, JSON.stringify(frameFingerprint), skipDecision.reason],
+    ).catch(() => undefined);
+    if (skipDecision.skip) {
+      await withTransaction(async (client) => {
+        const sRes = await client.query<SessionRow>(`SELECT * FROM media_sessions WHERE id=$1 FOR UPDATE`, [s.id]);
+        const cRes = await client.query<ChunkRow>(`SELECT * FROM media_session_chunks WHERE id=$1 FOR UPDATE`, [claimed.id]);
+        const curS = sRes.rows[0]!;
+        const curC = cRes.rows[0]!;
+        if (curS.state === 'active' && curC.status === 'processing') {
+          await discardChunkInTx(client, curS, curC, now, skipDecision.reason, 'media.session_chunk_discarded');
+          await writeAudit(client, {
+            tenantId: curC.tenant_id,
+            actorType: 'system',
+            actorId: 'media-session-worker',
+            action: 'media.session_chunk_skipped',
+            targetType: 'media_session_chunk',
+            targetId: curC.id,
+            outcome: 'denied',
+            reasonCode: skipDecision.reason,
+            metadata: {
+              sessionId: curS.id,
+              chunkId: curC.id,
+              epoch: Number(curC.epoch),
+              seq: Number(curC.seq),
+              kind: 'frame',
+              distance: skipDecision.distance,
+              reason: skipDecision.reason,
+            },
+          });
+        }
+      });
+      return { chunkId: claimed.id, sessionId: s.id, outcome: 'discarded', observationId: null, reason: skipDecision.reason };
+    }
+  }
   try {
     if (deps.beforeResolve) await deps.beforeResolve();
     if (deps.resolveChunk) {
@@ -437,7 +546,25 @@ export async function processMediaSessionChunk(
        WHERE id=$1`,
       [curChunk.id, observationId, now],
     );
-    await client.query(`UPDATE media_sessions SET last_activity_at=$2, updated_at=$2 WHERE id=$1`, [curSession.id, now]);
+    if (curChunk.kind === 'frame' && frameFingerprint) {
+      await client.query(
+        `UPDATE media_sessions
+         SET last_activity_at=$2, updated_at=$2,
+             last_processed_frame_fingerprint=$3, last_processed_frame_at=$2
+         WHERE id=$1`,
+        [curSession.id, now, JSON.stringify(frameFingerprint)],
+      );
+    } else if (curChunk.kind === 'audio') {
+      await client.query(
+        `UPDATE media_sessions
+         SET last_activity_at=$2, updated_at=$2,
+             last_processed_audio_fingerprint=$3, last_processed_audio_at=$2
+         WHERE id=$1`,
+        [curSession.id, now, audioFingerprint],
+      );
+    } else {
+      await client.query(`UPDATE media_sessions SET last_activity_at=$2, updated_at=$2 WHERE id=$1`, [curSession.id, now]);
+    }
     await appendObservationCreatedEvent(client, {
       tenantId: curChunk.tenant_id,
       agentId: curChunk.agent_id,

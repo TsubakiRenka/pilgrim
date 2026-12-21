@@ -126,7 +126,7 @@ function cookieFrom(res) {
 
 async function main() {
   startProcess('apps/server/dist/main.js');
-  startProcess('apps/server/dist/worker.js');
+  const workerProcess = startProcess('apps/server/dist/worker.js');
   await waitHealthy();
 
   let cookie = '';
@@ -9905,6 +9905,8 @@ async function main() {
       )).rows[0].n;
       assert(Number(busyMsg) === 0, 'M14：CONTACT_BUSY 时仍写入主动消息');
 
+      // 6-9) 控制 API/并发门禁/pause_all/时间线为确定性测试：暂时冻结后台 worker，避免调度竞态造成夹具漂移。
+      workerProcess.kill('SIGSTOP');
       // 6) 控制 API：CSRF/owner/source/topic 校验、隔离、reduce 取消 pending job（含旧格式派生）、candidate 关闭
       const pConv = await chatMod.ensureCanonicalConversation(t, aPause.id, u);
       const mkAssistantMsg = async (convId, agentId, userId, content, meta) => {
@@ -9975,6 +9977,8 @@ async function main() {
         );
         return id;
       };
+      // 隔离夹具：清理前序主动消息用例遗留的 pending 任务，避免 pause_all 计数受调度时序影响。
+      await db.query(`UPDATE jobs SET status='cancelled', locked_by=NULL, locked_until=NULL, updated_at=now() WHERE tenant_id=$1 AND job_type='proactive.message' AND status='pending'`, [t]);
       const cGoalPending = randomUUID(); const cSharePending = randomUUID(); const cOtherTopicPending = randomUUID();
       await mkPendingCandidate(cGoalPending, 'goal_follow_up', 'pending');
       await mkPendingCandidate(cSharePending, 'research_share', 'pending');
@@ -10154,6 +10158,7 @@ async function main() {
         `M14：answered 主动消息时间线 requested/created 区分异常：${JSON.stringify(ansTl.data?.items?.slice?.(0, 5))}`,
       );
 
+      workerProcess.kill('SIGCONT');
       // 10) 关系清理/guard：Agent 不得因 no_reply 暂停关系；用户暂停清理 job/候选且不建 control；恢复不补发
       const relBefore = (await db.query(`SELECT id, status, version FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`, [t, aRel.id, u])).rows[0];
       let guardDenied = false;
@@ -10301,6 +10306,11 @@ async function main() {
       buf.write('fmt ', 12); buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
       buf.writeUInt32LE(sr, 24); buf.writeUInt32LE(sr * 2, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34);
       buf.write('data', 36); buf.writeUInt32LE(samples * 2, 40);
+      // 合成语音分片含可听正弦波，避免命中 B5 静音跳过（静音跳过由 9.11 单独覆盖）。
+      for (let i = 0; i < samples; i++) {
+        const v = Math.round(Math.sin((i / sr) * 2 * Math.PI * 440) * 0.25 * 32767);
+        buf.writeInt16LE(v, 44 + i * 2);
+      }
       return buf;
     };
     const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x11), Buffer.from([0xff, 0xd9])]);
@@ -12107,6 +12117,97 @@ async function main() {
         assert(priceErr?.code === 'PRICE_NOT_CONFIGURED' && /price_not_configured/.test(String(priceErr?.details?.reason ?? '')), `M15.2 B2：硬上限下缺价格未进入待配置价格：${JSON.stringify({ code: priceErr?.code, details: priceErr?.details })}`);
         const incidents9 = await db.query(`SELECT kind FROM usage_budget_incidents WHERE tenant_id=$1`, [T9]);
         assert(incidents9.rows.some((r) => r.kind === 'unknown_price'), 'M15.2 B2：缺价格拒绝未写核算事件');
+        // 9.11 B3/B4/B5 上下文按需分区、权限隔离复用缓存、增量提取与感知降频
+        const partitionMod = await mod('apps/server/dist/context/partition.js');
+        const extractHandlerMod = await mod('apps/server/dist/jobs/memory-extract-handler.js');
+        const reuseMod = await mod('apps/server/dist/context/reuse-cache.js');
+        const greetingPlan = partitionMod.planContextPartition({ text: '晚安', taskType: 'conversation' });
+        assert(greetingPlan.taskClass === 'greeting' && greetingPlan.budget.allowMemory === false && greetingPlan.budget.allowKnowledge === false, `M15.2 B3：纯问候分区未禁用记忆/知识：${JSON.stringify(greetingPlan)}`);
+        const recallPlan = partitionMod.planContextPartition({ text: '别再这么叫我' });
+        assert(recallPlan.taskClass === 'memory_recall' && recallPlan.budget.allowMemory === true, 'M15.2 B3：短纠正未保留上下文');
+
+        const reuseScope = {
+          tenantId: T8, userId: U8, agentId: A8, audience: 'private',
+          authorizationVersion: 'auth-v1', sourceVersion: 'src-v1', taskType: 'conversation', model: 'fake-llm', templateVersion: 'v1',
+        };
+        await reuseMod.putContextReuseCache(reuseScope, { probe: 'reuse-v1' }, new Date(Date.now() + 60_000));
+        const reused = await reuseMod.getContextReuseCache(reuseScope);
+        assert(reused?.probe === 'reuse-v1', `M15.2 B4：合法范围缓存未命中：${JSON.stringify(reused)}`);
+        const crossUser = await reuseMod.getContextReuseCache({ ...reuseScope, userId: randomUUID() });
+        assert(crossUser === null, 'M15.2 B4：缓存跨用户复用');
+        const crossAuth = await reuseMod.getContextReuseCache({ ...reuseScope, authorizationVersion: 'auth-v2' });
+        assert(crossAuth === null, 'M15.2 B4：撤权后仍命中旧缓存');
+        const invalidated = await reuseMod.invalidateContextReuseCache({ tenantId: T8, userId: U8 });
+        assert(invalidated >= 1 && (await reuseMod.getContextReuseCache(reuseScope)) === null, 'M15.2 B4：失效缓存未删除');
+
+        const convGreeting8 = randomUUID(), msgUser8 = randomUUID(), msgAssistant8 = randomUUID();
+        await db.query(`INSERT INTO conversations(id, tenant_id, agent_id, user_id, title) VALUES ($1,$2,$3,$4,'M15.2 B4 问候')`, [convGreeting8, T8, A8, U8]);
+        await db.query(
+          `INSERT INTO messages(id, tenant_id, conversation_id, role, content, meta) VALUES ($1,$2,$3,'user','晚安','{}'::jsonb),($4,$2,$3,'assistant','晚安，早点休息。','{}'::jsonb)`,
+          [msgUser8, T8, convGreeting8, msgAssistant8],
+        );
+        const usageBeforeGreeting = Number((await db.query(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1`, [T8])).rows[0].n);
+        await extractHandlerMod.handleMemoryExtractJob({
+          id: randomUUID(), tenant_id: T8, correlation_id: randomUUID(),
+          payload: { conversationId: convGreeting8, assistantMessageId: msgAssistant8 },
+        });
+        const runGreeting = (await db.query(
+          `SELECT outcome, reason, extracted_count FROM memory_extraction_runs WHERE conversation_id=$1 AND assistant_message_id=$2 ORDER BY created_at DESC LIMIT 1`,
+          [convGreeting8, msgAssistant8],
+        )).rows[0];
+        assert(runGreeting?.outcome === 'skipped' && runGreeting?.reason === 'pure_greeting_no_new_fact', `M15.2 B4：纯问候未生成跳过回执：${JSON.stringify(runGreeting)}`);
+        const usageAfterGreeting = Number((await db.query(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1`, [T8])).rows[0].n);
+        assert(usageAfterGreeting === usageBeforeGreeting, 'M15.2 B4：纯问候触发了付费模型调用');
+        const progressGreeting = (await db.query(
+          `SELECT processed_count, last_reason FROM memory_extraction_progress WHERE tenant_id=$1 AND conversation_id=$2`,
+          [T8, convGreeting8],
+        )).rows[0];
+        assert(Number(progressGreeting?.processed_count) >= 2 && progressGreeting?.last_reason === 'pure_greeting_no_new_fact', `M15.2 B4：增量进度未推进：${JSON.stringify(progressGreeting)}`);
+
+        const mediaRules = await mod('apps/server/dist/media/perception-rules.js');
+        const silentWav = Buffer.alloc(44 + 3200);
+        silentWav.write('RIFF', 0); silentWav.writeUInt32LE(36 + 3200, 4); silentWav.write('WAVE', 8); silentWav.write('fmt ', 12);
+        silentWav.writeUInt32LE(16, 16); silentWav.writeUInt16LE(1, 20); silentWav.writeUInt16LE(1, 22); silentWav.writeUInt32LE(16000, 24);
+        silentWav.writeUInt32LE(32000, 28); silentWav.writeUInt16LE(2, 32); silentWav.writeUInt16LE(16, 34); silentWav.write('data', 36); silentWav.writeUInt32LE(3200, 40);
+        assert(mediaRules.analyzeAudioBuffer(silentWav).silent === true, 'M15.2 B5：静音分片未被本地跳过');
+        const loudWav = Buffer.from(silentWav);
+        loudWav.writeInt16LE(16000, 44 + 1500); loudWav.writeInt16LE(-16000, 44 + 1502);
+        assert(mediaRules.analyzeAudioBuffer(loudWav).silent === false, 'M15.2 B5：短促高能量片段被误判为静音');
+        // 9.12 D 角色形象包：导入/预览/绑定/回退引用/卸载不改记忆与人格
+        const charMod = await mod('apps/server/dist/characters/character-pack-service.js');
+        const fsMod = await import('node:fs');
+        const spriteZip = fsMod.readFileSync('characters/examples/sprites-demo/dist/sprite-demo-1.0.0.zip');
+        const badZip = fsMod.readFileSync('characters/tests/bad-path/dist/bad-path-demo-1.0.0.zip');
+        const badPreview = charMod.validateCharacterPackZip(badZip);
+        assert(badPreview.ok === false && badPreview.errors.some((e) => e.field === 'base') && badPreview.errors.some((e) => String(e.file ?? '').includes('evil.js')), `M15.2 D：错误形象包未逐字段拒绝：${JSON.stringify(badPreview.errors)}`);
+        const memBeforeAppearance = Number((await db.query(`SELECT count(*)::int AS n FROM memory_records WHERE tenant_id=$1 AND user_id=$2`, [T8, U8])).rows[0].n);
+        const importedPack = await charMod.importCharacterPack({ tenantId: T8, createdBy: U8, zip: spriteZip });
+        assert(importedPack.packKey === 'sprite-demo' && importedPack.version === '1.0.0' && importedPack.assetPaths.includes('expressions/happy.png'), 'M15.2 D：示例表情包导入失败');
+        const packList = await charMod.listCharacterPacks(T8);
+        assert(packList.some((p) => p.id === importedPack.id && p.assetPaths.includes('expressions/speaking.png')), 'M15.2 D：包列表缺资源');
+        const initialAppearance = await charMod.getAgentAppearance(T8, A8, U8);
+        assert(initialAppearance === null || initialAppearance.packId !== importedPack.id, 'M15.2 D：预览/导入不应直接改变绑定');
+        const boundAppearance = await charMod.bindAgentAppearance({ tenantId: T8, agentId: A8, packId: importedPack.id, visible: true, updatedBy: U8 });
+        assert(boundAppearance?.packId === importedPack.id && boundAppearance.manifest.renderer === 'sprite', 'M15.2 D：绑定外观失败');
+        assert(boundAppearance.assets['illustrations/calm.png']?.url.includes(`/api/characters/packs/${importedPack.id}/assets/`), 'M15.2 D：资源 URL 未按归属生成');
+        const assetData = await charMod.getCharacterPackAsset(T8, importedPack.id, 'expressions/happy.png');
+        assert(assetData.mime === 'image/png' && assetData.content.length > 20, 'M15.2 D：资源读取失败');
+        let crossTenantAssetBlocked = false;
+        try { await charMod.getCharacterPackAsset(T9, importedPack.id, 'expressions/happy.png'); } catch { crossTenantAssetBlocked = true; }
+        assert(crossTenantAssetBlocked, 'M15.2 D：跨租户读取了形象资源');
+        let referencedDeleteBlocked = false;
+        try { await charMod.deleteCharacterPack(T8, importedPack.id); } catch (e) { referencedDeleteBlocked = e?.code === 'PLUGIN_IN_USE'; }
+        assert(referencedDeleteBlocked, 'M15.2 D：被引用形象包未阻止删除');
+        await charMod.setDisplayPrefs(T8, U8, A8, { hidden: true, scale: 0.8 });
+        const hiddenAppearance = await charMod.getAgentAppearance(T8, A8, U8);
+        assert(hiddenAppearance.display.hidden === true && hiddenAppearance.display.scale === 0.8, 'M15.2 D：用户本地显示偏好未独立保存');
+        const memAfterAppearance = Number((await db.query(`SELECT count(*)::int AS n FROM memory_records WHERE tenant_id=$1 AND user_id=$2`, [T8, U8])).rows[0].n);
+        assert(memAfterAppearance === memBeforeAppearance, 'M15.2 D：外观变化触发了记忆变化');
+        await charMod.clearAgentAppearance(T8, A8);
+        const deletedPack = await charMod.deleteCharacterPack(T8, importedPack.id);
+        assert(deletedPack.deleted === true && (await charMod.listCharacterPacks(T8)).every((p) => p.id !== importedPack.id), 'M15.2 D：解除绑定后卸载失败');
+        const restored = await charMod.getAgentAppearance(T8, A8, U8);
+        assert(restored === null, 'M15.2 D：卸载后未回到默认头像');
       }
 
       // 清理隔离租户的 consent 引用不影响断言（删除保留 consent_grants 属于既有隐私策略）

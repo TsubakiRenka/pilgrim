@@ -16,6 +16,7 @@ import {
 import { recordMemoryRecall } from '../domain/memory-decay-service.js';
 import { getMessageForContext, getRecentMessages } from '../domain/chat-service.js';
 import { retrieveKnowledge } from '../knowledge/retrieval-service.js';
+import { planContextPartition } from './partition.js';
 import { buildPreferenceContextForConversation } from '../domain/preference-service.js';
 import { detectPreferenceScenario, formatPreferenceLine } from '../domain/preference-rules.js';
 import type { InterestReviewContext, GoalPlanContext } from '../llm/prompts/planning.js';
@@ -408,6 +409,8 @@ export async function buildUnifiedConversationContext(params: {
   const triggerProvenance = messageProvenanceInfo(trigger);
   const triggerText = triggerProvenance.isSystemContext && !trigger.content.trim() ? '（本轮无用户文字输入，仅有带来源的画面/语音观察）' : trigger.content;
   const currentTag = `[来源：${triggerProvenance.label} | 消息:${trigger.id} | 当前输入]\n${triggerText}`;
+  // M15.2 B3：本地规则按需分区；纯问候不加载记忆/知识/世界状态/目标/兴趣等无关材料。
+  const partition = planContextPartition({ text: trigger.content, taskType: 'conversation', totalBudget: budget });
   const currentMessageRole: ChatMessage['role'] = triggerProvenance.isSystemContext ? 'system' : 'user';
   const identityCoreText = renderCognitiveIdentityCore(anchor);
   const identityCoreTokens = estimateTokens(identityCoreText);
@@ -429,6 +432,13 @@ export async function buildUnifiedConversationContext(params: {
     'recent_messages',
     'current_observations',
   ]);
+  if (partition.taskClass === 'greeting') {
+    budgets.knowledge = 0;
+    budgets.memories = 0;
+    budgets.world_state = 0;
+    budgets.goals = 0;
+    budgets.interests = 0;
+  }
   const identityBudgetMain = identitySectionBudget(identityCoreTokens, budgets);
   const relationshipBudget = budgets.relationship ?? 0;
   const rendered = renderCognitiveAnchorParts(anchor, {
@@ -671,7 +681,7 @@ export async function buildUnifiedConversationContext(params: {
   );
 
   // ---- 记忆卡（受众可见域 + A6 clarity/owner 过滤）----
-  const memoryBudget = Math.min(MEMORY_CARD_BUDGET_TOKENS, budgets.memories ?? 0);
+  const memoryBudget = partition.budget.allowMemory ? Math.min(MEMORY_CARD_BUDGET_TOKENS, budgets.memories ?? 0) : 0;
   let memoryLines: Array<{ id: string; text: string }> = [];
   if (memoryBudget > 0) {
     try {
@@ -740,7 +750,7 @@ export async function buildUnifiedConversationContext(params: {
   );
 
   // ---- 知识参考 ----
-  const knowledgeBudget = budgets.knowledge ?? 0;
+  const knowledgeBudget = partition.budget.allowKnowledge ? budgets.knowledge ?? 0 : 0;
   let knowledgeText = '';
   let knowledgeTrimmed = false;
   let knowledgeTrimReason: string | undefined;

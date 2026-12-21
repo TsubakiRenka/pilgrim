@@ -16,6 +16,7 @@ import { clampToTokens } from './budget.js';
 import { buildUnifiedConversationContext } from './cognitive-context.js';
 import { buildPreferenceContextForConversation } from '../domain/preference-service.js';
 import { formatPreferenceLine } from '../domain/preference-rules.js';
+import { planContextPartition } from './partition.js';
 
 export { ensureIdentity };
 export { clampToTokens };
@@ -141,6 +142,7 @@ export async function buildConversationContextLegacy(params: {
     (m) => !(m.role === 'assistant' && (m.meta as Record<string, unknown> | undefined)?.citationInvalidatedAt),
   );
   const triggerMeta = (trigger?.meta ?? {}) as Record<string, unknown>;
+  const partition = planContextPartition({ text: trigger?.content ?? '', taskType: 'conversation', totalBudget: budget });
   const triggerMediaIds = Array.from(
     new Set([
       ...(Array.isArray(triggerMeta.mediaIds) ? triggerMeta.mediaIds.filter((x): x is string => typeof x === 'string') : []),
@@ -347,13 +349,13 @@ export async function buildConversationContextLegacy(params: {
   sections.push({ name: 'interests', tokenEstimate: estimateTokens(interestText), budget: interestBudget });
 
   // ---- 记忆卡注入（置顶 > 重要度 > 最近召回；排除 forgotten；800 token 预算）----
-  const cardMemories = await loadMemoryCardForContext({
+  const cardMemories = partition.budget.allowMemory ? await loadMemoryCardForContext({
     tenantId: params.tenantId,
     agentId: params.agentId,
     userId: params.userId,
     limit: 16,
     queryText: currentInputMsg?.content ?? '',
-  });
+  }) : [];
   const memoryBudget = Math.min(
     MEMORY_CARD_BUDGET_TOKENS,
     Math.max(256, sectionBudget('memories')),
@@ -378,7 +380,7 @@ export async function buildConversationContextLegacy(params: {
         agentId: params.agentId,
       }).catch(() => undefined);
     }
-  } else {
+  } else if (partition.budget.allowMemory) {
     // 兼容旧数据：记忆卡为空时回退关键词检索。
     const memories = await searchMemories({
       tenantId: params.tenantId,
@@ -404,6 +406,9 @@ export async function buildConversationContextLegacy(params: {
   let knowledgeText = '';
   const selectedKnowledgeRefs: string[] = [];
   try {
+    if (!partition.budget.allowKnowledge) {
+      throw Object.assign(new Error('greeting_skip_knowledge'), { code: 'SKIP_KNOWLEDGE' });
+    }
     const knowledgeBudget = Math.floor(budget * knowledgeBudgetRatioForTask('conversation', cfg.KNOWLEDGE_CONTEXT_BUDGET_RATIO));
     const retrieved = await retrieveKnowledge({
       tenantId: params.tenantId,

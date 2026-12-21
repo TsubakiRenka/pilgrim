@@ -6,6 +6,7 @@ import { useAuth } from '../auth/auth';
 import { Badge, Spinner, Empty } from '../components/ui';
 import { MediaCapturePanel, type CapturedMedia } from '../components/MediaCapturePanel';
 import { MediaSessionPanel } from '../components/MediaSessionPanel';
+import { CharacterStage } from '../components/CharacterAppearancePanel';
 import { MessageBubble, newClientMessageId, type MessageAttachment } from './ChatMessage';
 import { writeProactiveSeen } from '../lib/proactive-seen';
 
@@ -164,6 +165,7 @@ export default function Chat() {
   const [showCapture, setShowCapture] = useState(false);
   const [captureSignal, setCaptureSignal] = useState(0);
   const [showMediaSession, setShowMediaSession] = useState(false);
+  const [showStage, setShowStage] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
 
   // U1-C：最新优先分页、定位/搜索历史。
@@ -231,6 +233,11 @@ export default function Chat() {
       }>('/actions/effects/latest?limit=1'),
   });
   const latestEffect = expressionEffects.data?.items?.[expressionEffects.data.items.length - 1];
+  const appearanceQuery = useQuery({
+    queryKey: ['chat-character-appearance', me?.agent?.id],
+    enabled: Boolean(me?.agent?.id),
+    queryFn: () => api.get<{ appearance: any }>(`/characters/agents/${me!.agent!.id}/appearance`),
+  });
   const latestEffectExpr =
     latestEffect?.outputSummary?.expression ??
     latestEffect?.outputSummary?.summary?.outputSummary?.expression ??
@@ -963,7 +970,7 @@ export default function Chat() {
   return (
     <div
       data-testid="chat-page"
-      className="flex h-[calc(100dvh-124px)] min-h-[420px] flex-col overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm md:h-[calc(100dvh-4.2rem)]"
+      className="relative flex h-[calc(100dvh-124px)] min-h-[420px] flex-col overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm md:h-[calc(100dvh-4.2rem)]"
     >
       {/* U2 顶栏：头像/名字/可解释状态 + 搜索 + 语音/视频入口 */}
       <div className="relative flex shrink-0 items-center justify-between gap-2 border-b border-slate-100 px-3 py-2 md:px-4">
@@ -1003,6 +1010,17 @@ export default function Chat() {
               {EXPRESSION_EMOJI[expressionEffect.expression] ?? '🙂'} {EXPRESSION_LABEL[expressionEffect.expression] ?? expressionEffect.expression}
             </span>
           )}
+          <button
+            type="button"
+            data-testid="toggle-character-stage"
+            aria-label="显示或隐藏立绘"
+            aria-expanded={showStage}
+            onClick={() => setShowStage((v) => !v)}
+            className={`flex min-h-[44px] items-center gap-1 rounded-xl border px-2.5 text-slate-600 hover:bg-slate-50 ${showStage ? 'border-indigo-200 bg-indigo-50 text-indigo-800' : 'border-slate-200 bg-white'}`}
+          >
+            <span aria-hidden>◈</span>
+            <span className="hidden sm:inline">立绘</span>
+          </button>
           <button
             type="button"
             data-testid="chat-search-toggle"
@@ -1049,6 +1067,20 @@ export default function Chat() {
           </div>
         )}
       </div>
+
+      {showStage && me?.agent?.id && (
+        <div className="pointer-events-none absolute left-2 top-14 z-20 max-h-60 max-w-[42vw] overflow-hidden rounded-2xl bg-white/85 p-1 shadow-sm backdrop-blur-sm sm:max-w-xs">
+          <CharacterStage
+            appearance={appearanceQuery.data?.appearance ?? null}
+            avatarUrl={me.agent.avatarUrl ?? null}
+            name={me.agent.name}
+            expression={(expressionEffect?.expression ?? 'calm') as any}
+            speaking={Boolean(speakingMeta)}
+            hidden={Boolean(appearanceQuery.data?.appearance?.display?.hidden)}
+            scale={Number(appearanceQuery.data?.appearance?.display?.scale ?? 1)}
+          />
+        </div>
+      )}
 
       {/* U1-C 历史搜索/筛选面板（未加载历史全文搜索、日期跳转、图片/语音/文件筛选） */}
       {searchOpen && (

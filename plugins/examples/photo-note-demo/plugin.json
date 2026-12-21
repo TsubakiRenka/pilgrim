@@ -1,0 +1,23 @@
+{
+  "manifestVersion": 1,
+  "id": "photo-note-demo",
+  "name": "摄影画面观察示例",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "kind": "input_processor",
+  "entry": { "type": "process", "command": "node", "args": ["index.js"] },
+  "requires": { "capabilities": [{ "key": "vision.analyze", "schemaVersion": "1" }] },
+  "permissions": {
+    "capabilities": ["vision.analyze"],
+    "network": false,
+    "storage": "plugin",
+    "maxConcurrentCalls": 1,
+    "maxExecutionMs": 30000
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": { "language": { "type": "string", "default": "zh-CN" } },
+    "additionalProperties": false
+  },
+  "limits": { "timeoutMs": 30000 }
+}

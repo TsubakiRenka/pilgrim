@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "bad-path-demo",
+  "version": "1.0.0",
+  "name": "错误资源示例",
+  "renderer": "sprite",
+  "base": "../outside.png",
+  "canvas": {
+    "width": 64,
+    "height": 64,
+    "anchorX": 0.5,
+    "anchorY": 1
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "missing-option-demo",
+  "version": "1.0.0",
+  "name": "缺可选项示例",
+  "renderer": "sprite",
+  "base": "illustrations/calm.png",
+  "canvas": {
+    "width": 64,
+    "height": 64,
+    "anchorX": 0.5,
+    "anchorY": 1
+  }
+}

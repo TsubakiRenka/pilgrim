@@ -277,8 +277,9 @@ try {
   const lineKnowledgeBudget = lineOf(configSource, /KNOWLEDGE_CONTEXT_BUDGET_RATIO:/);
   const knowledgeCallLine = lineOf(builderSource, /await retrieveKnowledge\(/);
   const memoryCallLine = lineOf(builderSource, /await loadMemoryCardForContext\(/);
-  const hasPartitionNeedProbe = /requiresKnowledge|needsKnowledge|knowledgeRequired|contextPartition|按需/.test(builderSource);
-  const status = hasPartitionNeedProbe ? 'pass' : 'missing';
+  const hasPartitionNeedProbe = /requiresKnowledge|needsKnowledge|knowledgeRequired|contextPartition|按需|partition\.ts|classifyContext|isPureGreeting/.test(builderSource + read('apps/server/src/context/cognitive-context.ts') + read('apps/server/src/context/partition.ts'));
+  const hasReuseCache = /context_reuse_cache/.test(read('apps/server/migrations/0046_m15_2_context_incremental_media_cost.sql')) && existsSync(join(root, 'apps/server/src/context/reuse-cache.ts'));
+  const status = hasPartitionNeedProbe && hasReuseCache ? 'pass' : 'missing';
   add('B3', '上下文按需分区（闲聊不注入知识/记忆，必要边界不截断）', status, {
     configContextBudgetLine: lineBudget,
     configKnowledgeRatioLine: lineKnowledgeBudget,
@@ -325,20 +326,24 @@ try {
     topicProbe: { query: '我上次说的蓝调时刻是什么？', limit: 5, totalMemories: 16 },
     topicSelectedIds: blueSelectedIds,
     topicHitExpected: blueSelectedIds.includes('blue-hour'),
-    greetingExtractionSkipImplemented: false,
+    greetingExtractionSkipImplemented: /纯问候|isPureGreeting/.test(read('apps/server/src/jobs/memory-extract-handler.ts') + read('apps/server/src/context/partition.ts')),
   });
 }
 
 // ---------- B5 感知/语音/自主任务降频 ----------
 {
   const behaviorSource = read('apps/server/src/domain/behavior-service.ts');
+  const mediaSource = (() => { try { return read('apps/server/src/media/perception-rules.ts') + read('apps/server/src/media/media-session-worker.ts') + read('apps/server/src/media/media-session-tts-service.ts'); } catch { return ''; } })();
   const hasVoiceThrottle =
-    /audio\.level|silence|静音|低声|相似帧|audioDelta|voiceActivity/.test(behaviorSource);
-  const hasPerceptionThrottle = /perception.*(?:throttle|rate|interval)|感知.*降频/.test(behaviorSource);
-  const status = hasVoiceThrottle && hasPerceptionThrottle ? 'pass' : 'missing';
+    /silence|静音|RMS|peak/i.test(mediaSource);
+  const hasPerceptionThrottle = /aHash|fingerprint|similarity|MAX_REFRESH/i.test(mediaSource);
+  const hasTtsReuse = /text_hash|reused/i.test(mediaSource);
+  const status = hasVoiceThrottle && hasPerceptionThrottle && hasTtsReuse ? 'pass' : 'missing';
   add('B5', '感知/语音/自主任务降频与停止优先', status, {
     behaviorHasVoiceFrameThrottle: hasVoiceThrottle,
     behaviorHasPerceptionThrottle: hasPerceptionThrottle,
+    ttsReuseByTextHash: hasTtsReuse,
+    evidenceBoundary: '规则函数单测 + 集成 9.11（合成素材）；真实设备/模型厂商未验证',
   });
 }
 
@@ -378,12 +383,12 @@ try {
     }
   };
   const sdkFiles = ['plugins/sdk/index.js', 'plugins/sdk/index.d.ts'];
-  const templateDirs = ['plugins/templates'];
+  const templateDirs = ['plugins/templates/input-processor', 'plugins/templates/output-executor', 'plugins/templates/tool', 'plugins/templates/input-channel', 'plugins/examples/photo-note-demo'];
   const hasSdk = sdkFiles.every(exists);
-  const hasTemplates = exists('plugins/templates/README.md') || exists('plugins/templates/vision-analyze/plugin.json');
+  const hasTemplates = templateDirs.every((d) => exists(`${d}/plugin.json`)) && exists('plugins/examples/photo-note-demo/test/handler.test.mjs');
   const sdkSource = exists('plugins/sdk/index.js') ? read('plugins/sdk/index.js') : '';
   const sdkV1Features = {
-    protocolVersionOrApiVersion: /manifestVersion|apiVersion/.test(sdkSource),
+    protocolVersionOrApiVersion: /PLUGIN_PROTOCOL_VERSION|manifestVersion|apiVersion/.test(sdkSource),
     initializeMethod: /['"]initialize['"]/.test(sdkSource),
     configureMethod: /['"]configure['"]/.test(sdkSource),
     healthMethod: /['"]health['"]/.test(sdkSource),
@@ -392,29 +397,38 @@ try {
     healthReportCallback: /healthReport/.test(sdkSource),
   };
   const sdkV1Ready = Object.values(sdkV1Features).every(Boolean);
+  const ciText = read('.github/workflows/ci.yml');
   add('C1-C5', '插件 SDK v1、四类模板、摄影示例、独立 ZIP 与容器沙箱实跑', sdkV1Ready && hasTemplates ? 'partial' : 'missing', {
     sdkExists: sdkFiles.map((f) => ({ file: f, exists: exists(f) })),
     sdkLegacyRuntimePresent: hasSdk,
     sdkV1Features,
     sdkV1Ready,
     templatesExist: hasTemplates,
-    templateDirsPresent: templateDirs.filter(exists),
+    templateDirsPresent: templateDirs.filter((d) => exists(`${d}/plugin.json`)),
     pluginDevDocExists: exists('docs/plugins/PLUGIN_DEVELOPMENT.md'),
     zipValidatorExists: exists('scripts/validate-plugin-zip.mjs'),
-    sandboxRealRunCiExists: /docker.*plugin|plugin.*sandbox/i.test(read('.github/workflows/ci.yml')),
+    mockHostExists: exists('scripts/plugin-mock-host.mjs'),
+    mockHostInCi: /plugin-mock-host\.mjs/.test(ciText),
+    sandboxRealRunCiExists: /docker.*plugin|plugin.*sandbox/i.test(ciText),
+    evidenceBoundary: '模拟宿主与纯资源校验通过；真实 Docker/Podman 容器沙箱未在当前环境验证，Actions 未能读取',
   });
   const characterFiles = [
     'docs/characters/CHARACTER_PACK.md',
     'packages/contracts/src/character-pack.ts',
     'scripts/validate-character-pack.mjs',
     'apps/server/src/characters/character-pack-service.ts',
+    'apps/server/migrations/0047_m15_2_character_packs.sql',
+    'scripts/test-migration-0047-upgrade.mjs',
+    'apps/web/src/components/CharacterAppearancePanel.tsx',
+    'apps/web/src/characters/renderer.ts',
   ];
   const missingCharacterFiles = characterFiles.filter((f) => !exists(f));
-  add('D1-D3', '角色形象包 v1（纯资源 ZIP、渲染器接口、表情/声音映射、回退）', missingCharacterFiles.length === 0 ? 'pass' : 'missing', {
+  const migration0047 = exists('apps/server/migrations/0047_m15_2_character_packs.sql') ? read('apps/server/migrations/0047_m15_2_character_packs.sql') : '';
+  add('D1-D3', '角色形象包 v1（纯资源 ZIP、渲染器接口、表情/声音映射、回退）', missingCharacterFiles.length === 0 && /character_packs/.test(migration0047) ? 'pass' : 'missing', {
     expectedFiles: characterFiles.map((f) => ({ file: f, exists: exists(f) })),
-    migrationAddsCharacterPack: /character_pack|character_packs/.test(
-      readFileSync(join(root, 'apps/server/migrations/0041_m15_1_compat_repair.sql'), 'utf8'),
-    ),
+    migrationAddsCharacterPack: /character_packs/.test(migration0047),
+    fixtures: ['characters/examples/static-demo/dist/static-demo-1.0.0.zip', 'characters/examples/sprites-demo/dist/sprite-demo-1.0.0.zip', 'characters/tests/bad-path/dist/bad-path-demo-1.0.0.zip'].map((f) => ({ file: f, exists: exists(f) })),
+    evidenceBoundary: '静态示例 ZIP、资源校验与迁移脚本；真实浏览器动画/导入点击 E2E 仍待补证',
   });
 }
 
@@ -426,18 +440,24 @@ try {
   const m0043Exists = migrationNames.some((f) => f.startsWith('0043_'));
   const m0044Exists = migrationNames.some((f) => f.startsWith('0044_'));
   const m0045Exists = migrationNames.some((f) => f.startsWith('0045_'));
+  const m0046Exists = migrationNames.some((f) => f.startsWith('0046_'));
+  const m0047Exists = migrationNames.some((f) => f.startsWith('0047_'));
   const verifySh = read('scripts/verify.sh');
   const ci = read('.github/workflows/ci.yml');
-  const status = m0042Exists && m0043Exists && m0044Exists && m0045Exists ? 'partial' : 'missing';
+  const migrationTests = ['0042', '0043', '0044', '0045', '0046', '0047'];
+  const status = m0042Exists && m0043Exists && m0044Exists && m0045Exists && m0046Exists && m0047Exists ? 'partial' : 'missing';
   add('E', 'M15.2 迁移/升级回退/组合回归/验收记录与 CI 接入', status, {
     nextMigration0042Exists: m0042Exists,
     nextMigration0043Exists: m0043Exists,
     nextMigration0044Exists: m0044Exists,
     nextMigration0045Exists: m0045Exists,
+    nextMigration0046Exists: m0046Exists,
+    nextMigration0047Exists: m0047Exists,
     migration0041Unmodified: /0041/.test(migrations),
-    verifyHasMigrationUpgradeTests: /test-migration-0042-upgrade\.mjs/.test(verifySh) && /test-migration-0043-upgrade\.mjs/.test(verifySh) && /test-migration-0044-upgrade\.mjs/.test(verifySh) && /test-migration-0045-upgrade\.mjs/.test(verifySh),
-    ciHasM152Step: /m15\.2/i.test(ci) && /test-migration-0042-upgrade\.mjs/.test(ci) && /test-migration-0043-upgrade\.mjs/.test(ci) && /test-migration-0044-upgrade\.mjs/.test(ci) && /test-migration-0045-upgrade\.mjs/.test(ci),
+    verifyHasMigrationUpgradeTests: migrationTests.every((n) => verifySh.includes(`test-migration-${n}-upgrade.mjs`)),
+    ciHasM152Step: migrationTests.every((n) => ci.includes(`test-migration-${n}-upgrade.mjs`)) && /plugin-mock-host\.mjs/.test(ci) && /validate-character-pack\.mjs/.test(ci),
     githubActionsReadable: false,
+    evidenceBoundary: '本轮本地/VM 已实跑旧库升级；Actions 结果未能读取，缺失最终云端证据',
     progressDocExists: (() => {
       try {
         read('docs/progress/M15.2.md');
@@ -459,7 +479,7 @@ const summary = {
 const result = {
   generatedAt: new Date().toISOString(),
   branchBaselineCommit: '4bed584',
-  m15_2NextMigration: '0045 (current latest; 0042/0043/0044/0045 created)',
+  m15_2NextMigration: '0047 (current latest; 0042-0047 created)',
   note: '基线探针只读仓库源码/构建产物与纯函数，不连接数据库、不调用模型。',
   summary,
   checks,

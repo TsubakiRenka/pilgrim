@@ -1,0 +1,15 @@
+{
+  "manifestVersion": 1,
+  "id": "template-input-channel",
+  "name": "渠道模板（仅模拟）",
+  "version": "1.0.0",
+  "apiVersion": "1",
+  "kind": "input_channel",
+  "description": "第三方渠道仅模拟：说明外部身份绑定、投递回执与去重；真实 ingest 仅受信任第一方接入。",
+  "entry": { "type": "process", "command": "node", "args": ["index.js"] },
+  "requires": { "capabilities": [] },
+  "permissions": { "capabilities": [], "network": false, "storage": "plugin", "maxConcurrentCalls": 1, "maxExecutionMs": 10000 },
+  "configSchema": { "type": "object", "properties": { "channelLabel": { "type": "string", "default": "模拟渠道" } }, "additionalProperties": false },
+  "provides": { "channel": "mock-channel" },
+  "limits": { "timeoutMs": 10000 }
+}

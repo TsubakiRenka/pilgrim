@@ -408,6 +408,202 @@ function OpsHardeningPanel() {
   );
 }
 
+function CostCenterCard() {
+  const qc = useQueryClient();
+  const [error, setError] = useState<unknown>(null);
+  const [scopeType, setScopeType] = useState('tenant');
+  const [scopeId, setScopeId] = useState('');
+  const [period, setPeriod] = useState('day');
+  const [limitUsd, setLimitUsd] = useState('1');
+  const [timezone, setTimezone] = useState('Asia/Shanghai');
+  const [hardCap, setHardCap] = useState(true);
+  const [saved, setSaved] = useState('');
+  const usage = useQuery({
+    queryKey: ['usage'],
+    queryFn: () => api.get<Record<string, any>>('/usage?days=30'),
+  });
+  const budgets = useQuery({
+    queryKey: ['usage-budgets'],
+    queryFn: () => api.get<{ items: any[] }>('/usage/budgets'),
+  });
+  const data = usage.data ?? {};
+  const total = data.total ?? {};
+  const cards: Array<[string, string]> = [
+    ['已用（估算/回传）', `$${Number(total.estimatedCost ?? 0).toFixed(4)}`],
+    ['有效预留', `$${Number(total.reservedUsd ?? 0).toFixed(4)}`],
+    ['待对账', `$${Number(total.pendingReconcileUsd ?? 0).toFixed(4)} / ${Number(total.pendingReconcileCalls ?? 0)} 次`],
+    ['未知价格', `${Number(total.unknownCostCalls ?? 0)} 次`],
+    ['调用次数', `${Number(total.calls ?? 0)} 次`],
+    ['缓存命中调用', `${Number(total.cachedCalls ?? 0)} 次`],
+    ['输入 Token', Number(total.inputTokens ?? 0).toLocaleString()],
+    ['输出 Token', Number(total.outputTokens ?? 0).toLocaleString()],
+  ];
+  const saveBudget = async () => {
+    setError(null);
+    setSaved('');
+    try {
+      const body: Record<string, unknown> = {
+        scopeType,
+        scopeId: scopeId.trim() || (scopeType === 'tenant' ? undefined : ''),
+        period,
+        limitUsd: Number(limitUsd),
+        currency: 'USD',
+        timezone,
+        hardCap,
+        enabled: true,
+      };
+      if (scopeType === 'call') body.period = 'call';
+      await api.put('/usage/budgets', body);
+      setSaved('预算限额已保存');
+      await qc.invalidateQueries({ queryKey: ['usage-budgets'] });
+      await qc.invalidateQueries({ queryKey: ['usage'] });
+    } catch (e) {
+      setError(e);
+    }
+  };
+  const removeBudget = async (id: string) => {
+    setError(null);
+    try {
+      await api.del(`/usage/budgets/${id}`);
+      await qc.invalidateQueries({ queryKey: ['usage-budgets'] });
+    } catch (e) {
+      setError(e);
+    }
+  };
+  return (
+    <Card>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="text-base font-semibold text-slate-800">费用中心 · 近 30 天</div>
+          <div className="text-xs text-slate-600">已用、有效预留、待对账、未知价格与按伙伴/模型/插件明细；普通成员不可见。</div>
+        </div>
+        <Button onClick={() => qc.invalidateQueries({ queryKey: ['usage'] })}>刷新</Button>
+      </div>
+      <ErrorText error={error} />
+      {usage.isLoading ? (
+        <Spinner />
+      ) : (
+        <div className="space-y-4">
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {cards.map(([label, value]) => (
+              <div key={label} className="rounded-xl border border-slate-100 bg-slate-50/60 p-3">
+                <div className="text-xs text-slate-600">{label}</div>
+                <div className="mt-1 text-xl font-semibold text-slate-800">{value}</div>
+              </div>
+            ))}
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="text-slate-600">
+                <tr>
+                  <th className="py-1 pr-3">模型 / 能力</th>
+                  <th className="py-1 pr-3">调用</th>
+                  <th className="py-1 pr-3">费用</th>
+                  <th className="py-1 pr-3">未知价格</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(data.byModel ?? []).map((m: any, i: number) => (
+                  <tr key={`${m.model}-${i}`} className="border-t border-slate-50">
+                    <td className="py-1 pr-3">{m.model} · {m.capabilityKey}</td>
+                    <td className="py-1 pr-3">{m.calls}</td>
+                    <td className="py-1 pr-3">${Number(m.cost ?? 0).toFixed(4)}</td>
+                    <td className="py-1 pr-3">{m.unknownCostCalls}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="grid gap-3 md:grid-cols-2">
+            <div>
+              <div className="mb-1 text-sm font-semibold text-slate-700">按伙伴</div>
+              {(data.byAgent ?? []).map((a: any, i: number) => (
+                <div key={i} className="flex justify-between border-b border-slate-50 py-1 text-xs">
+                  <span>{a.agentId ?? '未归属'} · {a.calls} 次</span>
+                  <span>${Number(a.cost ?? 0).toFixed(4)} · 未知 {a.unknownCostCalls}</span>
+                </div>
+              ))}
+            </div>
+            <div>
+              <div className="mb-1 text-sm font-semibold text-slate-700">按插件实例</div>
+              {(data.byPluginInstance ?? []).map((p: any, i: number) => (
+                <div key={i} className="flex justify-between border-b border-slate-50 py-1 text-xs">
+                  <span>{p.pluginInstanceId} · {p.calls} 次</span>
+                  <span>${Number(p.cost ?? 0).toFixed(4)} · 未知 {p.unknownCostCalls}</span>
+                </div>
+              ))}
+              {(data.byPluginInstance ?? []).length === 0 && <div className="text-xs text-slate-500">暂无插件调用</div>}
+            </div>
+          </div>
+          <div>
+            <div className="mb-1 text-sm font-semibold text-slate-700">每日明细</div>
+            <div className="max-h-48 overflow-auto text-xs">
+              {(data.daily ?? []).map((d: any) => (
+                <div key={d.day} className="flex justify-between border-b border-slate-50 py-1">
+                  <span>{d.day}</span>
+                  <span>{d.calls} 次 · 输入 {d.inputTokens} · 输出 {d.outputTokens} · ${Number(d.estimatedCost ?? 0).toFixed(4)}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+          <div>
+            <div className="mb-1 text-sm font-semibold text-slate-700">受阻/待配置事件</div>
+            {(data.incidents ?? []).length === 0 ? (
+              <div className="text-xs text-slate-500">暂无受阻或待配置价格事件</div>
+            ) : (
+              (data.incidents ?? []).map((inc: any) => (
+                <div key={inc.id} className="border-b border-slate-50 py-1 text-xs">
+                  <Badge>{inc.kind}</Badge> <span className="text-slate-600">{formatDate(inc.createdAt)}</span>
+                  <span className="ml-2 text-slate-700">{JSON.stringify(inc.details)}</span>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+      <div className="mt-5 border-t border-slate-100 pt-4">
+        <div className="mb-2 text-sm font-semibold text-slate-700">额度设置（所有调用共用 B1/B2 预算账本）</div>
+        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-6">
+          <Select aria-label="作用域" value={scopeType} onChange={(e) => setScopeType(e.target.value)}>
+            <option value="tenant">租户</option>
+            <option value="agent">伙伴</option>
+            <option value="user">用户</option>
+            <option value="task_category">任务类别</option>
+            <option value="goal">目标</option>
+            <option value="plugin_instance">插件实例</option>
+            <option value="media_session">媒体会话</option>
+            <option value="call">单次调用</option>
+          </Select>
+          <Input aria-label="作用域 ID" placeholder="作用域 ID（租户可留空）" value={scopeId} onChange={(e) => setScopeId(e.target.value)} />
+          <Select aria-label="周期" value={scopeType === 'call' ? 'call' : period} onChange={(e) => setPeriod(e.target.value)}>
+            <option value="day">按日</option>
+            <option value="month">按月</option>
+            <option value="call">单次</option>
+          </Select>
+          <Input aria-label="美元限额" placeholder="限额 USD" value={limitUsd} onChange={(e) => setLimitUsd(e.target.value)} />
+          <Input aria-label="时区" placeholder="时区" value={timezone} onChange={(e) => setTimezone(e.target.value)} />
+          <div className="flex items-center gap-2">
+            <label className="flex items-center gap-1 text-xs">
+              <input type="checkbox" checked={hardCap} onChange={(e) => setHardCap(e.target.checked)} /> 硬上限
+            </label>
+            <Button onClick={saveBudget}>保存</Button>
+          </div>
+        </div>
+        {saved && <div className="mt-1 text-xs text-emerald-700">{saved}</div>}
+        <div className="mt-3 space-y-1">
+          {(budgets.data?.items ?? []).map((b: any) => (
+            <div key={b.id} className="flex items-center justify-between rounded border border-slate-100 px-2 py-1 text-xs">
+              <span>{b.scopeType}:{b.scopeId} · {b.period} · ${Number(b.limitUsd).toFixed(2)} {b.currency} · {b.timezone} {b.hardCap ? '硬上限' : '软限额'}</span>
+              <button className="text-rose-600" onClick={() => removeBudget(b.id)}>删除</button>
+            </div>
+          ))}
+          {(budgets.data?.items ?? []).length === 0 && <div className="text-xs text-slate-500">尚未设置额度限额</div>}
+        </div>
+      </div>
+    </Card>
+  );
+}
+
 export function Ops() {
   const qc = useQueryClient();
   const [error, setError] = useState<unknown>(null);
@@ -420,11 +616,6 @@ export function Ops() {
     queryKey: ['dead-letters'],
     queryFn: () => api.get<{ items: DeadLetterItem[]; nextCursor?: string | null }>('/ops/dead-letters'),
   });
-  const usage = useQuery({
-    queryKey: ['usage'],
-    queryFn: () => api.get<Record<string, any>>('/usage?days=30'),
-  });
-
   const requeue = async (id: string) => {
     setError(null);
     try {
@@ -468,16 +659,7 @@ export function Ops() {
         )}
       </div>
 
-      <Card>
-        <div className="mb-3 text-base font-semibold text-slate-800">近 30 天用量</div>
-        {usage.isLoading ? (
-          <Spinner />
-        ) : (
-          <pre className="overflow-auto rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
-            {JSON.stringify(usage.data, null, 2)}
-          </pre>
-        )}
-      </Card>
+      <CostCenterCard />
 
       <Card className="overflow-x-auto p-0">
         <div className="px-5 pt-5 text-base font-semibold text-slate-800">任务队列</div>

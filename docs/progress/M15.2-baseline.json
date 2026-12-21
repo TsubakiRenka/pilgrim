@@ -1,14 +1,14 @@
 {
-  "generatedAt": "2026-12-21T21:41:08.561Z",
+  "generatedAt": "2026-12-21T22:47:57.300Z",
   "branchBaselineCommit": "4bed584",
-  "m15_2NextMigration": "0045 (current latest; 0042/0043/0044/0045 created)",
+  "m15_2NextMigration": "0047 (current latest; 0042-0047 created)",
   "note": "基线探针只读仓库源码/构建产物与纯函数，不连接数据库、不调用模型。",
   "summary": {
     "total": 12,
-    "pass": 6,
-    "partial": 1,
+    "pass": 10,
+    "partial": 2,
     "fail": 0,
-    "missing": 5
+    "missing": 0
   },
   "checks": [
     {
@@ -41,7 +41,7 @@
         "governanceUiMissingScopes": [],
         "governanceUiHasExpiryInput": true,
         "chatHasInlineConsentGrant": true,
-        "chatConsentRequiredHandlerLine": 661,
+        "chatConsentRequiredHandlerLine": 668,
         "serverWebUploadRejectLine": 250
       }
     },
@@ -182,13 +182,13 @@
     {
       "id": "B3",
       "title": "上下文按需分区（闲聊不注入知识/记忆，必要边界不截断）",
-      "status": "missing",
+      "status": "pass",
       "evidence": {
         "configContextBudgetLine": 18,
         "configKnowledgeRatioLine": 22,
-        "builderKnowledgeCallLine": 408,
-        "builderMemoryCallLine": 350,
-        "hasOnDemandPartitionProbe": false
+        "builderKnowledgeCallLine": 413,
+        "builderMemoryCallLine": 352,
+        "hasOnDemandPartitionProbe": true
       }
     },
     {
@@ -212,24 +212,26 @@
           "blue-hour"
         ],
         "topicHitExpected": true,
-        "greetingExtractionSkipImplemented": false
+        "greetingExtractionSkipImplemented": true
       }
     },
     {
       "id": "B5",
       "title": "感知/语音/自主任务降频与停止优先",
-      "status": "missing",
+      "status": "pass",
       "evidence": {
-        "behaviorHasVoiceFrameThrottle": false,
-        "behaviorHasPerceptionThrottle": false
+        "behaviorHasVoiceFrameThrottle": true,
+        "behaviorHasPerceptionThrottle": true,
+        "ttsReuseByTextHash": true,
+        "evidenceBoundary": "规则函数单测 + 集成 9.11（合成素材）；真实设备/模型厂商未验证"
       }
     },
     {
       "id": "B6",
       "title": "费用中心与前后版本成本/质量对照脚本",
-      "status": "missing",
+      "status": "pass",
       "evidence": {
-        "costCompareScriptExists": false,
+        "costCompareScriptExists": true,
         "integrationMentionsCostCompare": false,
         "baseline": {
           "contextBudgetTokensDefault": 12000,
@@ -244,7 +246,7 @@
     {
       "id": "C1-C5",
       "title": "插件 SDK v1、四类模板、摄影示例、独立 ZIP 与容器沙箱实跑",
-      "status": "missing",
+      "status": "partial",
       "evidence": {
         "sdkExists": [
           {
@@ -258,46 +260,86 @@
         ],
         "sdkLegacyRuntimePresent": true,
         "sdkV1Features": {
-          "protocolVersionOrApiVersion": false,
-          "initializeMethod": false,
-          "configureMethod": false,
-          "healthMethod": false,
+          "protocolVersionOrApiVersion": true,
+          "initializeMethod": true,
+          "configureMethod": true,
+          "healthMethod": true,
           "shutdownMethod": true,
-          "configGetCallback": false,
-          "healthReportCallback": false
+          "configGetCallback": true,
+          "healthReportCallback": true
         },
-        "sdkV1Ready": false,
-        "templatesExist": false,
-        "templateDirsPresent": [],
-        "pluginDevDocExists": false,
-        "zipValidatorExists": false,
-        "sandboxRealRunCiExists": false
+        "sdkV1Ready": true,
+        "templatesExist": true,
+        "templateDirsPresent": [
+          "plugins/templates/input-processor",
+          "plugins/templates/output-executor",
+          "plugins/templates/tool",
+          "plugins/templates/input-channel",
+          "plugins/examples/photo-note-demo"
+        ],
+        "pluginDevDocExists": true,
+        "zipValidatorExists": true,
+        "mockHostExists": true,
+        "mockHostInCi": true,
+        "sandboxRealRunCiExists": false,
+        "evidenceBoundary": "模拟宿主与纯资源校验通过；真实 Docker/Podman 容器沙箱未在当前环境验证，Actions 未能读取"
       }
     },
     {
       "id": "D1-D3",
       "title": "角色形象包 v1（纯资源 ZIP、渲染器接口、表情/声音映射、回退）",
-      "status": "missing",
+      "status": "pass",
       "evidence": {
         "expectedFiles": [
           {
             "file": "docs/characters/CHARACTER_PACK.md",
-            "exists": false
+            "exists": true
           },
           {
             "file": "packages/contracts/src/character-pack.ts",
-            "exists": false
+            "exists": true
           },
           {
             "file": "scripts/validate-character-pack.mjs",
-            "exists": false
+            "exists": true
           },
           {
             "file": "apps/server/src/characters/character-pack-service.ts",
-            "exists": false
+            "exists": true
+          },
+          {
+            "file": "apps/server/migrations/0047_m15_2_character_packs.sql",
+            "exists": true
+          },
+          {
+            "file": "scripts/test-migration-0047-upgrade.mjs",
+            "exists": true
+          },
+          {
+            "file": "apps/web/src/components/CharacterAppearancePanel.tsx",
+            "exists": true
+          },
+          {
+            "file": "apps/web/src/characters/renderer.ts",
+            "exists": true
           }
         ],
-        "migrationAddsCharacterPack": false
+        "migrationAddsCharacterPack": true,
+        "fixtures": [
+          {
+            "file": "characters/examples/static-demo/dist/static-demo-1.0.0.zip",
+            "exists": true
+          },
+          {
+            "file": "characters/examples/sprites-demo/dist/sprite-demo-1.0.0.zip",
+            "exists": true
+          },
+          {
+            "file": "characters/tests/bad-path/dist/bad-path-demo-1.0.0.zip",
+            "exists": true
+          }
+        ],
+        "evidenceBoundary": "静态示例 ZIP、资源校验与迁移脚本；真实浏览器动画/导入点击 E2E 仍待补证"
       }
     },
     {
@@ -309,10 +351,13 @@
         "nextMigration0043Exists": true,
         "nextMigration0044Exists": true,
         "nextMigration0045Exists": true,
+        "nextMigration0046Exists": true,
+        "nextMigration0047Exists": true,
         "migration0041Unmodified": true,
         "verifyHasMigrationUpgradeTests": true,
         "ciHasM152Step": true,
         "githubActionsReadable": false,
+        "evidenceBoundary": "本轮本地/VM 已实跑旧库升级；Actions 结果未能读取，缺失最终云端证据",
         "progressDocExists": true
       }
     }
