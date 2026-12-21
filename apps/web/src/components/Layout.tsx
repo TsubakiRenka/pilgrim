@@ -104,8 +104,8 @@ export default function Layout({ children }: { children: React.ReactNode }) {
     refetchInterval: 60_000,
     queryFn: async () => {
       const [p, a] = await Promise.allSettled([
-        api.get<{ items: unknown[] }>('/proposals?state=pending'),
-        api.get<{ items: unknown[] }>('/actions?state=pending_approval'),
+        api.get<{ items: unknown[] }>('/proposals?state=proposed'),
+        api.get<{ items: unknown[] }>('/actions?state=proposed'),
       ]);
       const pn = p.status === 'fulfilled' ? pendingCountFrom(p.value) : 0;
       const an = a.status === 'fulfilled' ? pendingCountFrom(a.value) : 0;
@@ -118,7 +118,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
     <div
       role="menu"
       aria-label="账户与伙伴菜单"
-      className="absolute left-3 top-[calc(100%+6px)] z-50 w-72 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-slate-200 bg-white p-2 shadow-xl"
+      className="w-full rounded-2xl border border-slate-200 bg-white p-2 shadow-xl"
     >
       {activeAgents.length > 0 && (
         <>
@@ -159,14 +159,16 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           {switchError}
         </div>
       )}
-      <Link
-        role="menuitem"
-        to="/partners"
-        onClick={() => setMenuOpen(false)}
-        className="flex min-h-[44px] items-center gap-2 rounded-xl px-2.5 py-2 text-sm text-slate-700 hover:bg-slate-50"
-      >
-        <span aria-hidden>⚙</span> 管理 / 新建伙伴
-      </Link>
+      {me?.user.role === 'owner' && (
+        <Link
+          role="menuitem"
+          to="/partners"
+          onClick={() => setMenuOpen(false)}
+          className="flex min-h-[44px] items-center gap-2 rounded-xl px-2.5 py-2 text-sm text-slate-700 hover:bg-slate-50"
+        >
+          <span aria-hidden>⚙</span> 管理 / 新建伙伴
+        </Link>
+      )}
       <Link
         role="menuitem"
         to="/companion"
@@ -255,7 +257,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
               className="fixed inset-0 z-40 cursor-default"
               onClick={() => setMenuOpen(false)}
             />
-            <div className="relative z-50">{accountMenu}</div>
+            <div className="fixed inset-x-3 top-[62px] z-50 md:hidden">{accountMenu}</div>
           </>
         )}
       </header>
@@ -293,7 +295,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                 className="fixed inset-0 z-40 cursor-default"
                 onClick={() => setMenuOpen(false)}
               />
-              {accountMenu}
+              <div className="absolute left-3 top-[calc(100%+6px)] z-50 w-72 max-w-[calc(100vw-1.5rem)]">{accountMenu}</div>
             </>
           )}
           <Link
@@ -341,7 +343,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           </div>
           <div className="space-y-0.5">
             {currentZone.items
-              .filter((i) => !i.to.includes(':'))
+              .filter((i) => !i.to.includes(':') && (!i.ownerOnly || me?.user.role === 'owner'))
               .map((item) => {
                 const isActive = activeItem === item.to || (!activeItem && currentZone.home === item.to);
                 return (

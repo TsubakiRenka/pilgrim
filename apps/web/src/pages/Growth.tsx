@@ -7,6 +7,32 @@ import { Badge, Button, Card, Empty, PageHeader, Spinner, formatDate } from '../
 import { ProactiveSettingsCard } from './System';
 import { MediaManager } from '../components/MediaManager';
 
+const LINK_LABEL: Record<string, string> = {
+  pending: '等待确认',
+  proposed: '待确认',
+  candidate: '待确认',
+  validated: '已确认',
+  active: '生效中',
+  accepted: '已接受',
+  rejected: '已拒绝',
+  retracted: '已撤回',
+};
+const MODALITY_LABEL: Record<string, string> = {
+  text: '文字对话',
+  image: '图片',
+  audio: '语音',
+  video: '视频',
+  file: '文件',
+};
+const ATTENTION_LABEL: Record<string, string> = {
+  baseline: '日常关注',
+  mention: '对话中提到',
+  scheduled: '主动想起',
+  reminder: '待办提醒',
+  relation: '关系维护',
+  followup: '后续跟进',
+};
+
 const LINKS = [
   { to: '/memories', title: '共同回忆', desc: '按日期、关键词、类型与状态筛选长期记忆，反查原对话与照片。' },
   { to: '/goals', title: '目标', desc: '目标成功条件、进度、预算与关联兴趣；可发起只读探索。' },
@@ -41,7 +67,7 @@ function WorldSummary() {
   });
   const proposals = useQuery({
     queryKey: ['world-summary-proposals'],
-    queryFn: () => api.get<{ items: Record<string, any>[] }>('/proposals?state=pending'),
+    queryFn: () => api.get<{ items: Record<string, any>[] }>('/proposals?state=proposed'),
   });
   const memories = useQuery({
     queryKey: ['world-summary-memories'],
@@ -590,7 +616,7 @@ export default function Growth() {
                       <div className="text-slate-700">{e.statement}</div>
                       <div className="text-xs text-slate-600">{formatDate(e.createdAt ?? e.created_at)}</div>
                     </div>
-                    <Badge tone="amber">{e.status ?? 'candidate'}</Badge>
+                    <Badge tone="amber">{LINK_LABEL[e.status ?? 'candidate'] ?? '待确认'}</Badge>
                   </li>
                 ))}
               </ul>
@@ -611,7 +637,7 @@ export default function Growth() {
                 {attention.data.items.slice(0, 10).map((o) => (
                   <li key={o.id} className="flex items-center justify-between gap-3 py-2">
                     <span className="truncate text-slate-700">
-                      {o.modality ?? 'text'} · {o.attention_reason ?? 'baseline'}
+                      {MODALITY_LABEL[o.modality ?? 'text'] ?? '文字对话'} · {ATTENTION_LABEL[o.attention_reason ?? 'baseline'] ?? '日常关注'}
                     </span>
                     <Badge tone={(o.attention_score ?? 0) >= 0.75 ? 'green' : 'gray'}>
                       显著度 {(o.attention_score ?? 0).toFixed(2)}

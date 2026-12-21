@@ -36,6 +36,25 @@ body {
   outline-offset: 2px;
 }
 
+/* 移动端/触控可达性：交互控件统一至少 44×44 CSS px 命中区域（复选框/单选框/滑块/隐藏域除外）。 */
+button,
+[role='button'],
+summary,
+select,
+input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='hidden']),
+textarea {
+  min-height: 44px !important;
+}
+button,
+[role='button'] {
+  min-width: 44px !important;
+}
+nav a,
+[role='menuitem'],
+[role='menuitemradio'] {
+  min-height: 44px !important;
+}
+
 /* 默认样式与减少动效：尊重系统偏好，关闭非必要动画/过渡。 */
 @media (prefers-reduced-motion: reduce) {
   *,

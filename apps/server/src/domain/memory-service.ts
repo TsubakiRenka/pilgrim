@@ -25,6 +25,21 @@ export interface MemoryListFilter {
   status?: string;
   limit?: number;
   cursor?: string;
+  /** 本地日期过滤（YYYY-MM-DD），配合 timeZone 按用户本地时区计算日界，避免 UTC 日期偏移。 */
+  dateFrom?: string;
+  dateTo?: string;
+  timeZone?: string;
+}
+
+function safeMemoryTimeZone(raw?: string): string {
+  const tz = raw?.trim() || 'UTC';
+  if (!/^[A-Za-z0-9_+\-/]{1,64}$/.test(tz)) throw AppError.validation('时区格式无效');
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz }).format(new Date());
+    return tz;
+  } catch {
+    throw AppError.validation('时区无效');
+  }
 }
 
 function escapeIlike(input: string): string {
@@ -60,6 +75,21 @@ export async function listMemories(
   if (filter.query) {
     conditions.push(`content ILIKE $${idx++} ESCAPE '\\'`);
     params.push(`%${escapeIlike(filter.query)}%`);
+  }
+  if (filter.dateFrom || filter.dateTo) {
+    const tz = safeMemoryTimeZone(filter.timeZone);
+    const tzIdx = idx++;
+    params.push(tz);
+    if (filter.dateFrom) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(filter.dateFrom)) throw AppError.validation('起始日期格式应为 YYYY-MM-DD');
+      conditions.push(`(updated_at AT TIME ZONE $${tzIdx})::date >= $${idx++}::date`);
+      params.push(filter.dateFrom);
+    }
+    if (filter.dateTo) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(filter.dateTo)) throw AppError.validation('结束日期格式应为 YYYY-MM-DD');
+      conditions.push(`(updated_at AT TIME ZONE $${tzIdx})::date <= $${idx++}::date`);
+      params.push(filter.dateTo);
+    }
   }
 
   const { rows } = await query(

@@ -787,6 +787,10 @@ export function Settings() {
   const [chatModel, setChatModel] = useState('');
   const [embeddingModel, setEmbeddingModel] = useState('');
   const [apiKey, setApiKey] = useState('');
+  // 切换 Provider 时清空已输入的 API Key，避免把 A Provider 的密钥误提交到 B Provider。
+  useEffect(() => {
+    setApiKey('');
+  }, [providerId]);
   const [enabled, setEnabled] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [saved, setSaved] = useState(false);
@@ -969,7 +973,13 @@ export function Settings() {
           </div>
           <div className="grid gap-3 md:grid-cols-2">
           <Field label="Provider 标识">
-            <Select value={providerId} onChange={(e) => setProviderId(e.target.value)}>
+            <Select
+              value={providerId}
+              onChange={(e) => {
+                setApiKey('');
+                setProviderId(e.target.value);
+              }}
+            >
               <option value="openai_compatible">openai_compatible</option>
               <option value="fake">fake（离线测试，无需密钥）</option>
             </Select>

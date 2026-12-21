@@ -10987,6 +10987,238 @@ async function main() {
         10_000,
       );
       assert(!fsMod.existsSync(delChunkPath) && !fsMod.existsSync(delMediaPath), 'M15：账户删除后媒体夹具物理文件仍存在');
+      // ---------- 9) M15.1 复核阻塞项回归（隔离租户；真实 PostgreSQL + 构建产物服务模块） ----------
+      {
+        const prefMod = await mod('apps/server/dist/domain/preference-rules.js');
+        const gwMod = await mod('apps/server/dist/capabilities/gateway.js');
+        const mediaDelSvc = await mod('apps/server/dist/media/media-deletion-service.js');
+        const schedulerSvc = await mod('apps/server/dist/domain/scheduler-service.js');
+        const memorySvc = await mod('apps/server/dist/domain/memory-service.js');
+        const researchRules = await mod('apps/server/dist/domain/research-rules.js');
+        const researchMod = await mod('apps/server/dist/knowledge/research-service.js');
+        const crypto = await import('node:crypto');
+        const phRow = (await db.query(`SELECT password_hash FROM users WHERE id=$1`, [u])).rows[0];
+
+        // 9.1 偏好场合匹配：带图/主动分享不得误命中照片类偏好，维修上下文优先。
+        assert(prefMod.detectPreferenceScenario('帮我看看这张照片的构图') === 'photo_review', 'M15.1 复核：照片点评场景识别失败');
+        assert(prefMod.detectPreferenceScenario('手机照片打不开，帮我维修') === 'repair', 'M15.1 复核：维修场景优先级失败');
+        assert(prefMod.occasionMatches('照片点评', null, '帮我看看这个', null, { hasImage: true, scenario: 'chat' }) === false, 'M15.1 复核：普通聊天带图误命中照片偏好');
+        assert(prefMod.occasionMatches('照片点评', null, '帮我看看这个', null, { hasImage: true, scenario: 'proactive_share', sceneText: '主动分享 daily' }) === false, 'M15.1 复核：主动分享误命中照片偏好');
+        assert(prefMod.occasionMatches('照片点评', null, '帮我看看这个', null, { hasImage: true, scenario: 'photo_review' }) === true, 'M15.1 复核：明确照片点评场景未命中照片偏好');
+        assert(prefMod.occasionMatches('照片', null, '手机照片打不开，帮我维修', null, { hasImage: true, scenario: 'repair' }) === false, 'M15.1 复核：维修上下文误命中照片偏好');
+        assert(prefMod.preferenceScopeMatches({ scopeKind: 'occasion', scopeKey: '照片' }, { latestUserText: '今天天气不错', hasImage: true, scenario: 'proactive_share', sceneText: '主动分享 daily' }) === false, 'M15.1 复核：preferenceScopeMatches 未传场景/附件');
+
+        // 9.2 费用预算估算：价格未知按保守预留，不按 0；全 0 单价免费估算为 0。
+        const pricedConn = { config: { pricing: { version: 'v1', currency: 'USD', inputPer1k: 1, outputPer1k: 2, perImage: 0.5, perAudioSecond: 0.01, perCharacter: 0.001 } } };
+        const visionReserve = gwMod.estimateBudgetReserve(pricedConn, 'vision.analyze', { imageCount: 2 });
+        assert(visionReserve.pricingKnown === true && Math.abs(visionReserve.reserveUsd - 1) < 1e-9, `M15.1 复核：视觉预留估算错误：${JSON.stringify(visionReserve)}`);
+        const unknownTranscribe = gwMod.estimateBudgetReserve(pricedConn, 'audio.transcribe', {});
+        assert(unknownTranscribe.pricingKnown === false && unknownTranscribe.reserveUsd > 0, `M15.1 复核：未知计费量未按保守预留：${JSON.stringify(unknownTranscribe)}`);
+        const missingPricing = gwMod.estimateBudgetReserve({ config: {} }, 'llm.chat', { messages: [{ role: 'user', content: 'hi' }] });
+        assert(missingPricing.pricingKnown === false && missingPricing.reserveUsd > 0, `M15.1 复核：缺失价格未按保守预留：${JSON.stringify(missingPricing)}`);
+        const freeReserve = gwMod.estimateBudgetReserve({ config: { pricing: { version: 'v1', currency: 'USD', inputPer1k: 0, outputPer1k: 0 } } }, 'llm.chat', { messages: [{ role: 'user', content: 'hi' }] });
+        assert(freeReserve.pricingKnown === true && freeReserve.reserveUsd === 0, `M15.1 复核：全 0 单价免费能力预留应 0：${JSON.stringify(freeReserve)}`);
+
+        // 9.3 普通聊天来源 + 媒体删除正文脱敏（隔离租户 T2）
+        const T2 = randomUUID(), U2 = randomUUID(), A2 = randomUUID(), C2 = randomUUID();
+        await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M15.1 复核租户')`, [T2]);
+        await db.query(`INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,'owner')`, [U2, T2, `m151_review_${U2.slice(0, 8)}`, phRow.password_hash]);
+        await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M15.1 复核伙伴')`, [A2, T2]);
+        await db.query(`INSERT INTO conversations(id, tenant_id, agent_id, user_id, title) VALUES ($1,$2,$3,$4,'M15.1 复核会话')`, [C2, T2, A2, U2]);
+        await insertConsent(T2, U2, ['media.audio', 'media.image', 'cloud.llm']);
+        const explicit = await chatMod.addUserMessage(T2, A2, U2, C2, {
+          content: 'M151_EXPLICIT 我喜欢清茶', clientMessageId: 'm151-explicit', inputProvenance: 'user_assertion', observationType: 'chat.user_message',
+        }, null);
+        assert(explicit.message.meta?.inputProvenance === 'user_assertion' && explicit.message.meta?.synthetic !== true && explicit.message.meta?.skipMemoryExtract !== true, `M15.1 复核：显式用户陈述来源标记异常：${JSON.stringify(explicit.message.meta)}`);
+        const explicitObs = (await db.query(`SELECT provenance_type, epistemic_status FROM observations WHERE source_ref=$1 AND tenant_id=$2`, [explicit.message.id, T2])).rows;
+        assert(explicitObs.length === 1 && explicitObs[0].provenance_type === 'user_assertion' && explicitObs[0].epistemic_status === 'asserted', `M15.1 复核：显式陈述观察被误标：${JSON.stringify(explicitObs)}`);
+        const stored = await mediaSvc.storeMedia({
+          tenantId: T2, agentId: A2, userId: U2, conversationId: C2, buffer: jpeg, filename: 'm151-review.jpg',
+          retentionClass: 'user_managed', captureSource: 'file', capturePurpose: 'chat',
+        });
+        const transcriptMsg = await chatMod.addUserMessage(T2, A2, U2, C2, {
+          content: 'M151_SECRET_TRANSCRIPT 秘密语音转写', clientMessageId: 'm151-transcript',
+          inputProvenance: 'agent_inference', skipObservation: true, skipMemoryExtract: true, mediaIds: [stored.mediaId],
+          meta: { transcriptionOf: stored.mediaId, inputKind: 'transcript', mediaDerived: true, attachments: [{ mediaId: stored.mediaId, kind: 'image' }] },
+        }, null);
+        assert(transcriptMsg.message.meta?.inputProvenance === 'agent_inference' && transcriptMsg.message.meta?.skipMemoryExtract === true && transcriptMsg.message.meta?.transcriptionOf === stored.mediaId, `M15.1 复核：自动转写来源标记异常：${JSON.stringify(transcriptMsg.message.meta)}`);
+        const placeholderMsg = await chatMod.addUserMessage(T2, A2, U2, C2, {
+          content: '', clientMessageId: 'm151-placeholder', role: 'system', inputProvenance: 'system_context',
+          skipObservation: true, skipMemoryExtract: true, meta: { placeholder: 'image_only', mediaDerived: true, attachments: [{ mediaId: stored.mediaId, kind: 'image' }] },
+        }, null);
+        assert(placeholderMsg.message.role === 'system' && placeholderMsg.message.meta?.synthetic === true && placeholderMsg.message.meta?.inputProvenance === 'system_context' && placeholderMsg.message.meta?.skipMemoryExtract === true, `M15.1 复核：纯图占位标记异常：${JSON.stringify({ role: placeholderMsg.message.role, meta: placeholderMsg.message.meta })}`);
+        const obsForInferred = (await db.query(`SELECT count(*)::int AS n FROM observations WHERE tenant_id=$1 AND source_ref = ANY($2::text[])`, [T2, [transcriptMsg.message.id, placeholderMsg.message.id]])).rows[0].n;
+        assert(Number(obsForInferred) === 0, `M15.1 复核：推断转写/占位仍写入用户陈述观察：${obsForInferred}`);
+        const keepExplicit = await chatMod.addUserMessage(T2, A2, U2, C2, {
+          content: 'M151_EXPLICIT_KEEP 这是我拍的照片说明', clientMessageId: 'm151-explicit-media', inputProvenance: 'user_assertion',
+          skipObservation: true, mediaIds: [stored.mediaId], meta: { attachments: [{ mediaId: stored.mediaId, kind: 'image' }] },
+        }, null);
+        const assistantMsg = await chatMod.addAssistantMessage(T2, U2, C2, {
+          content: 'M151_SECRET_ASSISTANT 模型推断正文', agentId: A2,
+          meta: { sessionId: 'm151-session', mediaDerived: true, mediaIds: [stored.mediaId] },
+        });
+        const delMediaRes = await mediaDelSvc.deleteMediaWithDependencies(T2, A2, U2, stored.mediaId);
+        assert(Number(delMediaRes.impact?.messagesRedacted ?? 0) >= 2, `M15.1 复核：媒体删除未统计/脱敏消息正文：${JSON.stringify(delMediaRes.impact)}`);
+        const afterMsgs = (await db.query(`SELECT id, content, meta FROM messages WHERE tenant_id=$1 AND id = ANY($2::uuid[])`, [T2, [transcriptMsg.message.id, placeholderMsg.message.id, keepExplicit.message.id, assistantMsg.id]])).rows;
+        const byId = new Map(afterMsgs.map((r) => [r.id, r]));
+        const trAfter = byId.get(transcriptMsg.message.id);
+        const phAfter = byId.get(placeholderMsg.message.id);
+        const keepAfter = byId.get(keepExplicit.message.id);
+        const asAfter = byId.get(assistantMsg.id);
+        assert(trAfter?.content === '[媒体内容已删除]' && trAfter?.meta?.mediaDeleted === true, `M15.1 复核：转写消息删除后正文残留：${JSON.stringify(trAfter)}`);
+        assert(phAfter?.content === '[媒体内容已删除]' && phAfter?.meta?.mediaDeleted === true, `M15.1 复核：占位消息删除后正文残留：${JSON.stringify(phAfter)}`);
+        assert(asAfter?.content === '[媒体内容已删除]' && asAfter?.meta?.mediaDeleted === true, `M15.1 复核：媒体派生助手正文删除后残留：${JSON.stringify(asAfter)}`);
+        assert(keepAfter?.content.includes('M151_EXPLICIT_KEEP') && keepAfter?.meta?.mediaDeleted !== true && !JSON.stringify(keepAfter?.meta ?? {}).includes(stored.mediaId), `M15.1 复核：显式陈述正文处理异常：${JSON.stringify(keepAfter)}`);
+        const searchAfterDelete = await chatMod.searchConversationMessages(T2, A2, U2, C2, { query: 'M151_SECRET' });
+        assert(!JSON.stringify(searchAfterDelete).includes('M151_SECRET') && searchAfterDelete.items.every((it) => it.unavailable === true || it.content === undefined), `M15.1 复核：搜索仍泄漏已删媒体正文：${JSON.stringify(searchAfterDelete)}`);
+        const locatedDeleted = await chatMod.locateConversationMessage(T2, A2, U2, C2, transcriptMsg.message.id);
+        assert(locatedDeleted.unavailable === true && !JSON.stringify(locatedDeleted).includes('M151_SECRET') && (locatedDeleted.items?.length ?? 0) === 0, `M15.1 复核：历史定位仍返回已删正文：${JSON.stringify(locatedDeleted)}`);
+        const latestAfterPlaceholder = await chatMod.listMessagesLatest(T2, A2, U2, C2, { limit: 100 });
+        assert(!latestAfterPlaceholder.items.some((m) => m.id === placeholderMsg.message.id && !m.unavailable), 'M15.1 复核：纯图合成占位仍出现在历史窗口');
+
+        // 9.4 /memories 本地时区日期筛选 + 分页（不再只取前 50 条）
+        const memIds = [];
+        for (let i = 0; i < 55; i += 1) {
+          const mid = randomUUID();
+          memIds.push(mid);
+          await db.query(
+            `INSERT INTO memory_records(id, tenant_id, agent_id, user_id, memory_type, status, content, provenance_type, updated_at)
+             VALUES ($1,$2,$3,$4,'semantic','active',$5,'user_assertion','2026-12-19T17:00:00Z')`,
+            [mid, T2, A2, U2, `M151 分页记忆 ${String(i).padStart(2, '0')}`],
+          );
+        }
+        const tzMemId = randomUUID();
+        await db.query(
+          `INSERT INTO memory_records(id, tenant_id, agent_id, user_id, memory_type, status, content, provenance_type, updated_at)
+           VALUES ($1,$2,$3,$4,'semantic','active','M151 时区记忆','user_assertion','2026-12-20T16:30:00Z')`,
+          [tzMemId, T2, A2, U2],
+        );
+        const priorMemId = randomUUID();
+        await db.query(
+          `INSERT INTO memory_records(id, tenant_id, agent_id, user_id, memory_type, status, content, provenance_type, updated_at)
+           VALUES ($1,$2,$3,$4,'semantic','active','M151 前日UTC记忆','user_assertion','2026-12-20T10:00:00Z')`,
+          [priorMemId, T2, A2, U2],
+        );
+        const tzList = await memorySvc.listMemories(T2, A2, U2, { dateFrom: '2026-12-21', dateTo: '2026-12-21', timeZone: 'Asia/Shanghai', limit: 50 });
+        assert(tzList.items.some((m) => m.id === tzMemId) && !tzList.items.some((m) => m.id === priorMemId), `M15.1 复核：/memories 本地时区过滤异常：${JSON.stringify(tzList.items.map((m) => m.content).slice(0, 3))}`);
+        const page1 = await memorySvc.listMemories(T2, A2, U2, { limit: 50 });
+        assert(page1.items.length === 50 && page1.nextCursor, `M15.1 复核：记忆首页分页异常：${page1.items.length}/${page1.nextCursor}`);
+        const page2 = await memorySvc.listMemories(T2, A2, U2, { limit: 50, cursor: page1.nextCursor });
+        const allMemIds = new Set([...page1.items.map((m) => m.id), ...page2.items.map((m) => m.id)]);
+        assert(page2.items.length >= 6 && allMemIds.size === page1.items.length + page2.items.length && allMemIds.size >= 56, `M15.1 复核：记忆第二页未加载或重复：${page1.items.length}+${page2.items.length} uniq=${allMemIds.size}`);
+
+        // 9.5 研究复审调度：到期 answered/conflicted/insufficient 问题被重开并幂等入队
+        const T3 = randomUUID(), U3 = randomUUID(), A3 = randomUUID();
+        await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M15.1 复审租户')`, [T3]);
+        await db.query(`INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,'owner')`, [U3, T3, `m151_review_sched_${U3.slice(0, 8)}`, phRow.password_hash]);
+        await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M15.1 复审伙伴')`, [A3, T3]);
+        const nowSched = new Date('2026-12-21T12:00:00.000Z');
+        const dueQ = randomUUID();
+        await db.query(
+          `INSERT INTO research_questions(id, tenant_id, agent_id, user_id, question, question_key, stop_condition, state, rounds_used, max_rounds, model_calls_used, max_model_calls, deadline_at, answered_at, next_review_at)
+           VALUES ($1,$2,$3,$4,'M15.1 复审到期问题',$5,'到期复审',$6,2,3,1,1,$7,$8,$9)`,
+          [dueQ, T3, A3, U3, crypto.createHash('sha256').update(`due-${dueQ}`).digest('hex'), 'answered', new Date('2026-12-20T00:00:00Z'), new Date('2026-12-20T00:00:00Z'), new Date('2026-12-21T11:00:00Z')],
+        );
+        const scanResSched = await schedulerSvc.scanSchedulesForTenant(db, T3, nowSched);
+        assert(scanResSched.dueResearchQuestions === 1, `M15.1 复核：调度扫描未发现到期研究问题：${JSON.stringify(scanResSched)}`);
+        const dueRow = (await db.query(`SELECT state, rounds_used, model_calls_used, reason_code, next_review_at, deadline_at FROM research_questions WHERE id=$1`, [dueQ])).rows[0];
+        assert(dueRow.state === 'open' && dueRow.rounds_used === 0 && dueRow.model_calls_used === 0 && dueRow.reason_code === 'scheduled_review' && dueRow.next_review_at === null, `M15.1 复核：到期研究问题重开状态异常：${JSON.stringify(dueRow)}`);
+        const dueJobs = (await db.query(`SELECT count(*)::int AS n FROM jobs WHERE tenant_id=$1 AND job_type='research.run' AND idempotency_key LIKE $2`, [T3, `research.review:${dueQ}:%`])).rows[0].n;
+        assert(Number(dueJobs) === 1, `M15.1 复核：研究复审未入队/重复入队：${dueJobs}`);
+        const dueQ2 = randomUUID();
+        await db.query(
+          `INSERT INTO research_questions(id, tenant_id, agent_id, user_id, question, question_key, stop_condition, state, rounds_used, max_rounds, model_calls_used, max_model_calls, deadline_at, answered_at, next_review_at)
+           VALUES ($1,$2,$3,$4,'M15.1 复审状态计数问题',$5,'到期复审','insufficient',1,3,0,1,$6,$7,$8)`,
+          [dueQ2, T3, A3, U3, crypto.createHash('sha256').update(`due2-${dueQ2}`).digest('hex'), new Date('2026-12-20T00:00:00Z'), new Date('2026-12-20T00:00:00Z'), new Date('2026-12-21T11:30:00Z')],
+        );
+        const schedStatus = await schedulerSvc.getSchedulerStatus(T3, nowSched, db);
+        assert(schedStatus.counts?.dueResearchQuestions === 1, `M15.1 复核：调度状态未统计 dueResearchQuestions：${JSON.stringify(schedStatus.counts)}`);
+
+        // 9.6 研究跨用户私有知识隔离 + 摘录 hash 独立性分组 + 统一核验写入 supported
+        const T4 = randomUUID(), UA = randomUUID(), UB = randomUUID(), A4 = randomUUID();
+        await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M15.1 研究隔离租户')`, [T4]);
+        await db.query(`INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,'owner')`, [UA, T4, `m151_research_a_${UA.slice(0, 8)}`, phRow.password_hash]);
+        await db.query(`INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,'member')`, [UB, T4, `m151_research_b_${UB.slice(0, 8)}`, phRow.password_hash]);
+        await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M15.1 研究伙伴')`, [A4, T4]);
+        const fakeConn2 = randomUUID();
+        await db.query(
+          `INSERT INTO connections(id, tenant_id, connection_key, display_name, adapter, declared_capabilities, config)
+           VALUES ($1,$2,'m151-review-fake','M15.1 复核 Fake LLM','fake','["llm.chat"]'::jsonb,'{}'::jsonb)`,
+          [fakeConn2, T4],
+        );
+        await db.query(
+          `INSERT INTO capability_routes(id, tenant_id, route_name, capability_key, primary_connection_id, primary_model, is_default)
+           VALUES ($1,$2,'m151-review-llm','llm.chat',$3,'fake-llm',true)`,
+          [randomUUID(), T4, fakeConn2],
+        );
+        await insertConsent(T4, UA, ['cloud.llm']);
+        const question = 'm151zsource 的结论是什么？';
+        const excerpt = 'm151zsource 的结论是有帮助。';
+        const terms = researchRules.buildSourceSearchTerms(question, 10);
+        const sentences = excerpt.split(/(?<=[。！？.!?\n])/).map((s) => s.trim()).filter(Boolean);
+        const matches = sentences.filter((s) => terms.some((t) => s.toLowerCase().includes(t.toLowerCase())));
+        const chosen = (matches.length > 0 ? matches.slice(0, 2).join(' ') : excerpt.slice(0, 360)).slice(0, 480);
+        const excerptHash = crypto.createHash('sha256').update(chosen.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')).digest('hex');
+        const dedupeKey = `research-snippet:${excerptHash}`;
+        for (const [n, pageHash] of [['one', 'pagehash-one'], ['two', 'pagehash-two']]) {
+          const sid = randomUUID();
+          await db.query(
+            `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, canonical_url, title, summary, permitted_excerpt, content_hash, visibility_scope, source_status, deleted_at)
+             VALUES ($1,$2,$3,$4,'user','web',$5,NULL,NULL,$6,$7,'agent','available',NULL)`,
+            [sid, T4, A4, UA, `https://example.com/m151-review-${n}`, excerpt, pageHash],
+          );
+        }
+        const otherKnowledgeId = randomUUID();
+        await db.query(
+          `INSERT INTO knowledge_items(id, tenant_id, agent_id, user_id, owner_user_id, version, knowledge_type, statement, summary, epistemic_status, evidence_refs, relation_refs, visibility_scope, dedupe_key)
+           VALUES ($1,$2,$3,$4,$4,1,'fact','M151_OTHER_PRIVATE 其他用户私有知识','其他用户私有摘要','candidate','[]'::jsonb,'[]'::jsonb,'user',$5)`,
+          [otherKnowledgeId, T4, A4, UB, dedupeKey],
+        );
+        const q4 = randomUUID();
+        await db.query(
+          `INSERT INTO research_questions(id, tenant_id, agent_id, user_id, question, question_key, stop_condition, state, deadline_at)
+           VALUES ($1,$2,$3,$4,$5,$6,'给出有证据结论',$7,$8)`,
+          [q4, T4, A4, UA, question, crypto.createHash('sha256').update(`research-${q4}`).digest('hex'), 'open', new Date(Date.now() + 3600_000)],
+        );
+        await researchMod.runResearchJob(T4, { questionId: q4 }, { now: new Date() });
+        const otherAfter = (await db.query(
+          `SELECT epistemic_status, last_validated_at, (SELECT count(*)::int FROM knowledge_evidence ke WHERE ke.knowledge_item_id=$1) AS ev FROM knowledge_items WHERE id=$1`,
+          [otherKnowledgeId],
+        )).rows[0];
+        assert(otherAfter.epistemic_status === 'candidate' && otherAfter.last_validated_at === null && Number(otherAfter.ev) === 0, `M15.1 复核：研究读取/修改了其他用户私有知识：${JSON.stringify(otherAfter)}`);
+        const newKnowledge = (await db.query(
+          `SELECT id, epistemic_status, last_validated_at FROM knowledge_items WHERE tenant_id=$1 AND agent_id=$2 AND dedupe_key=$3 AND owner_user_id=$4 AND id<>$5`,
+          [T4, A4, dedupeKey, UA, otherKnowledgeId],
+        )).rows;
+        assert(newKnowledge.length === 1 && newKnowledge[0].epistemic_status === 'supported' && newKnowledge[0].epistemic_status !== 'validated' && newKnowledge[0].last_validated_at !== null, `M15.1 复核：研究抽取未按统一核验落 supported：${JSON.stringify(newKnowledge)}`);
+        const evNew = (await db.query(
+          `SELECT independence_group, count(*)::int AS n FROM knowledge_evidence WHERE knowledge_item_id=$1 GROUP BY independence_group`,
+          [newKnowledge[0].id],
+        )).rows;
+        assert(evNew.length === 1 && Number(evNew[0].n) === 2 && evNew[0].independence_group === `excerpt:${excerptHash}`, `M15.1 复核：同摘录跨页未按摘录 hash 分为同一独立组：${JSON.stringify(evNew)}`);
+        // 反例不得默认挂到已有支持知识上：独立创建反例知识项
+        const negSource = randomUUID();
+        await db.query(
+          `INSERT INTO external_sources(id, tenant_id, agent_id, owner_user_id, initiated_by, source_type, canonical_url, title, summary, permitted_excerpt, content_hash, visibility_scope, source_status, deleted_at)
+           VALUES ($1,$2,$3,$4,'user','web','https://example.com/m151-review-neg',NULL,NULL,$5,'pagehash-neg','agent','available',NULL)`,
+          [negSource, T4, A4, UA, 'm151zsource 的结论是错误误区，不推荐使用。'],
+        );
+        const q4b = randomUUID();
+        await db.query(
+          `INSERT INTO research_questions(id, tenant_id, agent_id, user_id, question, question_key, stop_condition, state, deadline_at)
+           VALUES ($1,$2,$3,$4,$5,$6,'保留冲突双方证据',$7,$8)`,
+          [q4b, T4, A4, UA, question, crypto.createHash('sha256').update(`research-neg-${q4b}`).digest('hex'), 'open', new Date(Date.now() + 3600_000)],
+        );
+        await researchMod.runResearchJob(T4, { questionId: q4b }, { now: new Date() });
+        const supportRow = (await db.query(`SELECT epistemic_status FROM knowledge_items WHERE id=$1`, [newKnowledge[0].id])).rows[0];
+        const conflictRows = (await db.query(
+          `SELECT ki.id, ki.epistemic_status, count(ke.id)::int AS ev FROM knowledge_items ki LEFT JOIN knowledge_evidence ke ON ke.knowledge_item_id=ki.id
+           WHERE ki.tenant_id=$1 AND ki.agent_id=$2 AND ki.statement LIKE '反例/%' GROUP BY ki.id, ki.epistemic_status`,
+          [T4, A4],
+        )).rows;
+        assert(conflictRows.length === 1 && conflictRows[0].id !== newKnowledge[0].id && conflictRows[0].ev >= 1, `M15.1 复核：refutes 反例未独立成项或误挂支持知识：${JSON.stringify({ conflictRows, supportRow })}`);
+      }
+
       // 清理隔离租户的 consent 引用不影响断言（删除保留 consent_grants 属于既有隐私策略）
     } finally {
       await poolMod.closePool().catch(() => undefined);

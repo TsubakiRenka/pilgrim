@@ -342,8 +342,47 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       }
     }
 
+    // M15.1 P1-1：区分用户明确输入、自动转写（模型推断）与纯媒体占位（合成系统上下文）。
+    // 自动转写不得生成 user_assertion 文本观察；纯媒体占位不创建用户观察、不进入记忆提取，仅参与本轮任务组装。
+    const explicitUserText = body.content.trim();
+    let effectiveProvenance: 'user_assertion' | 'agent_inference' | 'system_context' = 'user_assertion';
+    let syntheticSystem = false;
+    let inputKind: 'text' | 'transcript' | 'placeholder' = 'text';
+    let skipObservationForUser = false;
+    let skipMemoryExtractForTurn = false;
+    if (existingUserMsg) {
+      const existingMeta = (existingUserMsg.meta ?? {}) as Record<string, unknown>;
+      const p = String(existingMeta.inputProvenance ?? '');
+      effectiveProvenance =
+        p === 'agent_inference' || p === 'system_context' ? p : 'user_assertion';
+      syntheticSystem =
+        existingUserMsg.role === 'system' ||
+        existingMeta.synthetic === true ||
+        effectiveProvenance === 'system_context';
+      skipMemoryExtractForTurn = existingMeta.skipMemoryExtract === true || syntheticSystem;
+    } else if (!explicitUserText) {
+      if (processed?.transcriptionOf) {
+        effectiveProvenance = 'agent_inference';
+        inputKind = 'transcript';
+        // 语音转写已作为媒体观察落库；避免再写一条重复的文本观察，也不标记为用户明确陈述。
+        skipObservationForUser = processed.observations.length > 0;
+      } else if (processed) {
+        effectiveProvenance = 'system_context';
+        inputKind = 'placeholder';
+        syntheticSystem = true;
+        skipObservationForUser = true;
+        skipMemoryExtractForTurn = true;
+      }
+    }
+
     // 3) 归属校验 + 幂等写用户消息（事务；同 clientMessageId 重试/并发返回既有消息）。
     const userMeta: Record<string, unknown> = {};
+    if (inputKind !== 'text') {
+      userMeta.inputKind = inputKind;
+      userMeta.mediaDerived = true;
+    }
+    if (syntheticSystem) userMeta.synthetic = true;
+    if (skipMemoryExtractForTurn) userMeta.skipMemoryExtract = true;
     if (processed) {
       if (processed.attachments.length > 0) userMeta.attachments = processed.attachments;
       if (processed.observations.length > 0) {
@@ -354,7 +393,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           observationType: o.observationType,
         }));
       }
-      if (processed.transcriptionOf && messageContent === processed.suggestedContent) {
+      if (processed.transcriptionOf && inputKind === 'transcript') {
         userMeta.transcriptionOf = processed.transcriptionOf;
       }
       if (processed.failures.length > 0) userMeta.mediaFailures = processed.failures;
@@ -364,7 +403,17 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       agentId,
       auth.userId,
       conversationId,
-      { content: messageContent, clientMessageId: body.clientMessageId ?? null, mediaIds, meta: userMeta, sourceChannel: 'web' },
+      {
+        content: messageContent,
+        clientMessageId: body.clientMessageId ?? null,
+        mediaIds,
+        meta: userMeta,
+        sourceChannel: 'web',
+        role: syntheticSystem ? 'system' : 'user',
+        inputProvenance: effectiveProvenance,
+        skipObservation: skipObservationForUser,
+        skipMemoryExtract: skipMemoryExtractForTurn,
+      },
       req.correlationId,
     );
 
@@ -561,6 +610,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           correlationId: req.correlationId,
           selectedKnowledgeRefs: context.selectedKnowledgeRefs ?? [],
           selectedPreferenceRefs: context.selectedPreferenceRefs ?? [],
+          ...(skipMemoryExtractForTurn ? { skipMemoryExtract: true } : {}),
         });
         assistantMessageId = saved.id || null;
         savedDuplicate = saved.duplicate;

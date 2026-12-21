@@ -479,10 +479,10 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
       if (controller.signal.aborted || token !== captureTokenRef.current) return;
       const code = err instanceof ApiError ? err.code : '';
       if (code === 'MEDIA_SESSION_OLD_EPOCH' || code === 'MEDIA_SESSION_TERMINAL') {
-        setNote('当前会话已失效，分片被拒绝；请在本地停止后重新开始会话。');
+        setNote('当前会话已失效，语音段被拒绝；请在本地停止后重新开始会话。');
         localStopAll('server_rejected_chunk');
       } else {
-        setNote(err instanceof Error ? err.message : '分片上传失败');
+        setNote(err instanceof Error ? err.message : '语音段上传失败');
       }
     } finally {
       if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
@@ -757,7 +757,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
       return;
     }
     if (!reply.turnId || reply.sessionId !== s.id || reply.epoch !== s.epoch) {
-      setNote('该轮语音绑定已过期（session/turn/epoch 已变化），请对新一轮回复再点击朗读。');
+      setNote('该轮语音绑定已过期（会话或回复轮次已变化），请对新一轮回复再点击朗读。');
       return;
     }
     const token = voiceTokenRef.current + 1;
@@ -913,12 +913,12 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
           : null;
       if (failedTurnId) setRetryTurnId(failedTurnId);
       if (code === 'MEDIA_SESSION_PROCESSING') {
-        setNote('边界内仍有片段在处理中，请稍后点击“重试这一轮”；已冻结的请求 ID 不会重复领取片段。');
+        setNote('边界内仍有语音段在处理中，请稍后点击“重试这一轮”；已冻结的请求 ID 不会重复领取语音段。');
       } else if (code === 'IDEMPOTENCY_CONFLICT') {
         pendingTurnRef.current = null;
         setNote('请求标识与参数不一致，请重新点击发送本段。');
       } else if (failedTurnId) {
-        setNote('这一轮生成失败，用户发言与轮次归属已保留；点击“重试这一轮”显式重试原轮次（不会把旧片段混入下一轮）。');
+        setNote('这一轮生成失败，用户发言与轮次归属已保留；点击“重试这一轮”显式重试原轮次（不会把旧语音段混入下一轮）。');
       } else {
         setNote(
           `发送本段失败：${err instanceof Error ? err.message : '网络或模型异常'}。可点击“重试这一轮”显式重试原请求。`,
@@ -956,7 +956,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <span className="font-semibold text-slate-800">{session?.mode === 'video' ? '视频会话' : '语音会话'}</span>
-          <span className="ml-2 text-slate-500">分片与转写/画面描述均标注「AI 识别结果，仅供参考」，不会混充用户事实。</span>
+          <span className="ml-2 text-slate-500">语音段与转写/画面描述均标注「AI 识别结果，仅供参考」，不会混充用户事实。</span>
         </div>
         {(!session || ['ended', 'revoked', 'expired'].includes(session.state)) && (
           <div className="flex gap-2">
@@ -986,7 +986,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
         <div className="mt-2 space-y-2">
           <div className="flex flex-wrap items-center gap-2">
             <span className="rounded-full bg-white px-2 py-0.5 font-medium text-indigo-700">
-              {session.mode === 'audio' ? '语音' : '视频'} · {STATE_LABEL[session.state] ?? session.state} · epoch {session.epoch}
+              {session.mode === 'audio' ? '语音' : '视频'} · {STATE_LABEL[session.state] ?? session.state} · 第 {session.epoch} 段会话
             </span>
             {TIMER_VISIBLE_STATES.includes(session.state) && (
               <span data-testid="session-timer"
@@ -997,7 +997,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
               </span>
             )}
             <span className="text-slate-500">
-              已处理 {processedCount} · 丢弃 {discardedCount}
+              已理解 {processedCount} 段 · 已忽略 {discardedCount} 段
               {capturing ? ' · 采集中' : ''}
             </span>
             <div className="ml-auto flex flex-wrap gap-1.5">
@@ -1054,7 +1054,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                   disabled={acting !== null}
                   onClick={() => void act('resume')}
                 >
-                  恢复（新 epoch）
+                  恢复（开启新一段会话）
                 </button>
               )}
               {session.state === 'disconnected' && (
@@ -1065,7 +1065,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                   disabled={acting !== null}
                   onClick={() => void act('reconnect')}
                 >
-                  重连（新 epoch）
+                  重连（开启新一段会话）
                 </button>
               )}
               {['active', 'paused', 'disconnected'].includes(session.state) && (
@@ -1097,9 +1097,23 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
           )}
           {detail && (
             <div className="flex flex-wrap gap-1">
-              {detail.chunks.slice(-12).map((c) => (
+              {detail.chunks.slice(-12).map((c) => {
+                const statusLabel =
+                  c.status === 'processed'
+                    ? '已理解'
+                    : c.status === 'discarded'
+                      ? '已忽略'
+                      : c.status === 'failed'
+                        ? '失败'
+                        : c.status === 'received'
+                          ? '已接收'
+                          : '处理中';
+                return (
                 <span
                   key={c.id}
+                  data-epoch={c.epoch}
+                  data-seq={c.seq}
+                  data-status={c.status}
                   className={`rounded px-1.5 py-0.5 text-[11px] ${
                     c.status === 'processed'
                       ? 'bg-emerald-100 text-emerald-700'
@@ -1109,16 +1123,17 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                           ? 'bg-rose-100 text-rose-700'
                           : 'bg-white text-slate-600'
                   }`}
-                  title={`epoch ${c.epoch} seq ${c.seq} · ${c.status}${c.errorCode ? ` · ${c.errorCode}` : ''}`}
+                  title={`第 ${c.epoch} 段会话 · 第 ${c.seq} 条语音 · ${statusLabel}`}
                 >
-                  e{c.epoch}s{c.seq} {c.status}
+                  第{c.epoch}段·{c.seq} {statusLabel}
                 </span>
-              ))}
+                );
+              })}
             </div>
           )}
           {detail && detail.transcripts.length > 0 && (
             <div className="text-slate-600">
-              已生成 {detail.transcripts.length} 条语音转写观察（模型推断）；回放/正文请在聊天消息中查看。
+              已生成 {detail.transcripts.length} 条语音转写（模型推断）；回放/正文请在聊天消息中查看。
             </div>
           )}
         </div>
@@ -1155,6 +1170,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
       {lastReply && (
         <div
           data-testid="session-reply"
+          data-reply-epoch={lastReply.epoch}
           className={`mt-2 rounded-lg border px-2.5 py-2 ${
             lastReply.discarded
               ? 'border-amber-200 bg-amber-50 text-amber-800'
@@ -1172,7 +1188,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                 <span className="rounded bg-white px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">模型回复</span>
                 {lastReply.turnId && (
                   <span className="text-[11px] text-slate-500">
-                    绑定 turn {lastReply.turnId.slice(0, 8)} · epoch {lastReply.epoch}
+                    绑定第 {lastReply.epoch} 段会话 · 回复轮次 {lastReply.turnId.slice(0, 8)}
                   </span>
                 )}
                 {canSpeakReply && !replySpeaking && (
@@ -1234,15 +1250,15 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                 />
               )}
               {lastReply.turnId && session && lastReply.epoch !== session.epoch && (
-                <div className="mt-1 text-[11px] text-amber-700">旧轮次/旧 epoch 的语音绑定已失效，迟到 TTS 不会播放。</div>
+                <div className="mt-1 text-[11px] text-amber-700">上一段会话的语音结果已失效，迟到语音不会播放。</div>
               )}
             </div>
           )}
         </div>
       )}
       <div className="mt-2 text-[11px] text-slate-600">
-        会话需要已授予 media.audio（视频还需 media.image）同意；暂停/结束/撤销/断线/过期后，仍在处理的迟到分片、回复与语音结果会被丢弃并留审计。
-        朗读仅在点击后按需生成（绑定 session/turn/epoch），不自动播放；说话状态只同步现有 expression.play 表情，不含角色动画或音素级口型。
+        会话需要已授予 media.audio（视频还需 media.image）同意；暂停/结束/撤销/断线/过期后，仍在处理的迟到语音段、回复与语音结果会被丢弃并留审计。
+        朗读仅在点击后按需生成（绑定当前会话与回复轮次），不自动播放；说话状态只同步现有表情动作，不含角色动画或音素级口型。
       </div>
     </div>
   );

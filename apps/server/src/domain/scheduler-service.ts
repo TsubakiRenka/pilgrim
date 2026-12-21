@@ -50,6 +50,7 @@ export interface SchedulerScanResult {
   dueInternalStates: number;
   dueMotivationCandidates: number;
   dueCommitments: number;
+  dueResearchQuestions: number;
   proactiveCandidates: number;
   explorationCandidates: number;
   memoryDecayCandidates: number;
@@ -102,6 +103,7 @@ export async function scanSchedulesForTenant(
     dueInternalStates: 0,
     dueMotivationCandidates: 0,
     dueCommitments: 0,
+    dueResearchQuestions: 0,
     proactiveCandidates: 0,
     explorationCandidates: 0,
     memoryDecayCandidates: 0,
@@ -511,6 +513,83 @@ export async function scanSchedulesForTenant(
     }
   }
 
+  // 4.6) M15.1 到期研究问题复审：按 next_review_at 扫描，重开问题、重置本轮预算/期限并入队 research.run。
+  //      幂等键包含旧的 next_review_at 时间戳，同一到期周期只入队一次。
+  try {
+    const dueResearch = await db.query<{
+      id: string;
+      state: string;
+      reason_code: string | null;
+      next_review_at: Date;
+    }>(
+      `SELECT rq.id, rq.state, rq.reason_code, rq.next_review_at
+         FROM research_questions rq
+        WHERE rq.tenant_id=$1
+          AND rq.state IN ('answered','conflicted','insufficient')
+          AND rq.next_review_at IS NOT NULL AND rq.next_review_at <= $2
+          AND EXISTS (
+            SELECT 1 FROM agents a
+             WHERE a.id=rq.agent_id AND a.tenant_id=rq.tenant_id
+               AND a.archived_at IS NULL AND a.deleted_at IS NULL
+          )
+          AND EXISTS (
+            SELECT 1 FROM users u
+             WHERE u.id=rq.user_id AND u.tenant_id=rq.tenant_id AND u.disabled_at IS NULL
+          )
+        ORDER BY rq.next_review_at ASC, rq.id ASC
+        LIMIT 100`,
+      [tenantId, now],
+    );
+    result.dueResearchQuestions = dueResearch.rows.length;
+    for (const row of dueResearch.rows) {
+      const triggerMs = new Date(row.next_review_at).getTime();
+      const idempotencyKey = `research.review:${row.id}:${triggerMs}`;
+      const deadlineAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+      const reopened = await db.query<{ id: string }>(
+        `UPDATE research_questions
+            SET state='open', rounds_used=0, model_calls_used=0,
+                deadline_at=$3, next_review_at=NULL, reason_code='scheduled_review', updated_at=$2
+          WHERE id=$1 AND tenant_id=$4
+            AND state IN ('answered','conflicted','insufficient')
+            AND next_review_at = $5
+          RETURNING id`,
+        [row.id, now, deadlineAt, tenantId, row.next_review_at],
+      );
+      if (!reopened.rows[0]) continue;
+      try {
+        const ok = await enqueueJob(db, {
+          tenantId,
+          jobType: 'research.run',
+          idempotencyKey,
+          payload: { questionId: row.id },
+          aggregateId: row.id,
+          partitionKey: `research:${row.id}`,
+          availableAt: now,
+        });
+        if (ok) {
+          result.enqueued += 1;
+        } else {
+          // 已有同一到期周期的 Job（幂等键命中）：保持问题为 open，让既有 Job 继续处理，避免退回到期状态重复空转。
+          logger.warn('研究复审入队命中既有幂等键', { tenantId, questionId: row.id, idempotencyKey });
+        }
+      } catch (err) {
+        // 入队失败时恢复原状态与 next_review_at，下一轮 tick 可重试，避免问题永久停在 open。
+        await db.query(
+          `UPDATE research_questions
+              SET state=$2, next_review_at=$3, reason_code=$4, updated_at=now()
+            WHERE id=$1 AND tenant_id=$5 AND state='open' AND rounds_used=0`,
+          [row.id, row.state, row.next_review_at, row.reason_code, tenantId],
+        );
+        throw err;
+      }
+    }
+  } catch (err) {
+    logger.warn('到期研究问题复审扫描失败', {
+      tenantId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
   await db.query(
     `INSERT INTO scheduler_state(tenant_id, last_tick_at, last_error, updated_at)
      VALUES ($1,$2,NULL,$2)
@@ -538,6 +617,7 @@ export interface SchedulerStatus {
     dueGoals: number;
     dueInternalStates: number;
     dueMotivationCandidates: number;
+    dueResearchQuestions: number;
     dueBehaviorCandidates: number;
     proactiveEnabled: boolean;
     pendingJobs: number;
@@ -593,6 +673,18 @@ export async function getSchedulerStatus(
                SELECT 1 FROM users u
                WHERE u.id=c.user_id AND u.tenant_id=c.tenant_id AND u.disabled_at IS NULL
              )) AS due_motivation_candidates,
+         (SELECT count(*)::int FROM research_questions rq
+           WHERE rq.tenant_id=$1 AND rq.state IN ('answered','conflicted','insufficient')
+             AND rq.next_review_at IS NOT NULL AND rq.next_review_at <= $2
+             AND EXISTS (
+               SELECT 1 FROM agents a
+               WHERE a.id=rq.agent_id AND a.tenant_id=rq.tenant_id
+                 AND a.archived_at IS NULL AND a.deleted_at IS NULL
+             )
+             AND EXISTS (
+               SELECT 1 FROM users u
+               WHERE u.id=rq.user_id AND u.tenant_id=rq.tenant_id AND u.disabled_at IS NULL
+             )) AS due_research_questions,
          (SELECT count(*)::int FROM behavior_candidates c
            WHERE c.tenant_id=$1 AND c.state IN ('pending','deferred')
              AND c.expires_at > $2
@@ -642,6 +734,19 @@ export async function getSchedulerStatus(
               WHERE u.id=c.user_id AND u.tenant_id=c.tenant_id AND u.disabled_at IS NULL
             )
          UNION ALL
+         SELECT rq.next_review_at AS t FROM research_questions rq
+          WHERE rq.tenant_id=$1 AND rq.state IN ('answered','conflicted','insufficient')
+            AND rq.next_review_at IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM agents a
+              WHERE a.id=rq.agent_id AND a.tenant_id=rq.tenant_id
+                AND a.archived_at IS NULL AND a.deleted_at IS NULL
+            )
+            AND EXISTS (
+              SELECT 1 FROM users u
+              WHERE u.id=rq.user_id AND u.tenant_id=rq.tenant_id AND u.disabled_at IS NULL
+            )
+         UNION ALL
          SELECT COALESCE(c.next_review_at, c.created_at) AS t FROM behavior_candidates c
           WHERE c.tenant_id=$1 AND c.state IN ('pending','deferred')
             AND c.expires_at > $2
@@ -669,6 +774,7 @@ export async function getSchedulerStatus(
     due_goals?: number;
     due_internal_states?: number;
     due_motivation_candidates?: number;
+    due_research_questions?: number;
     due_behavior_candidates?: number;
   } | undefined;
   const nextRow = nextRes.rows[0] as { next_due?: Date | string | null } | undefined;
@@ -687,6 +793,7 @@ export async function getSchedulerStatus(
       dueGoals: Number(counts?.due_goals ?? 0),
       dueInternalStates: Number(counts?.due_internal_states ?? 0),
       dueMotivationCandidates: Number(counts?.due_motivation_candidates ?? 0),
+      dueResearchQuestions: Number(counts?.due_research_questions ?? 0),
       dueBehaviorCandidates: Number(counts?.due_behavior_candidates ?? 0),
       proactiveEnabled: settings.enabled,
       pendingJobs: Number(pending?.cnt ?? 0),

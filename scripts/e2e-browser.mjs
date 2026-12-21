@@ -565,7 +565,7 @@ async function run() {
   // 独立旧地址深链清单：逐个直接打开，验证保留返回、前进后退与权限入口。
   const legacyDeepLinks = [
     '/chat', '/partners', '/settings', '/capabilities', '/channels', '/plugins',
-    '/companion', '/interests', '/goals', '/knowledge', '/proposals', '/relationship',
+    '/companion', '/interests', '/goals', '/knowledge', '/proposals', '/todos', '/relationship',
     '/memories', '/system', '/growth', '/consents', '/actions', '/privacy', '/audit', '/ops',
   ];
   const allRoutes = [...new Set([...zonePaths, ...legacyDeepLinks])];
@@ -580,8 +580,8 @@ async function run() {
       textLen: (document.body.innerText || '').trim().length,
       path: window.location.pathname,
     }));
-    if (!resp || resp.status() !== 200 || state.rootChildren === 0 || state.textLen < 10) {
-      routeErrors.push(`${route}: status=${resp?.status()} root=${state.rootChildren} text=${state.textLen}`);
+    if (!resp || resp.status() !== 200 || state.rootChildren === 0 || state.textLen < 10 || state.path !== route) {
+      routeErrors.push(`${route}: status=${resp?.status()} root=${state.rootChildren} text=${state.textLen} path=${state.path}`);
       continue;
     }
     await page.evaluate(axeSource);
@@ -593,7 +593,7 @@ async function run() {
     });
     if (axe.length > 0) axeViolations.push({ route, violations: axe });
   }
-  check('全部四区与旧地址深链路由正常渲染', routeErrors.length === 0, routeErrors.join('；'));
+  check('全部四区与旧地址深链路由正常渲染且 pathname 保持预期', routeErrors.length === 0, routeErrors.join('；'));
   check(`axe 桌面扫描 ${allRoutes.length} 个路由 0 违规`, axeViolations.length === 0, axeViolations.map((x) => `${x.route}: ${x.violations.map((v) => `${v.id}[${v.impact}]x${v.nodes}(${v.targets.join(',')})`).join(', ')}`).join(' | '));
 
   // ---------- 4) 真实聊天发送 ----------
@@ -623,6 +623,61 @@ async function run() {
     chatState.bodyHasText && !chatState.alerts.some((a) => /失败|错误|未保存/.test(a)),
     JSON.stringify(chatState.alerts),
   );
+
+  // U5：/chat/:id 路径参数生效，读取该会话并通过 /conversations/:id/messages 发送；
+  // U4：待办角标只查询真实存在的 proposed 状态，不再请求不存在的 pending/pending_approval。
+  {
+    const routeChatText = `E2E 路由会话 ${Date.now()}`;
+    let routePostPath = '';
+    const routeReq = (req) => {
+      try {
+        const u = new URL(req.url());
+        if (req.method() === 'POST' && u.pathname.endsWith('/messages')) routePostPath = u.pathname;
+      } catch { /* ignore */ }
+    };
+    page.on('request', routeReq);
+    try {
+      await page.goto(`${webBase}/chat/${conversationId}`, { waitUntil: 'domcontentloaded' });
+      const routeComposer = await waitComposerReady(page);
+      const pathAfterLoad = await page.evaluate(() => window.location.pathname);
+      await routeComposer.fill(routeChatText);
+      await routeComposer.press('Enter');
+      await page.getByText(routeChatText, { exact: false }).first().waitFor({ timeout: 15_000 });
+      await page.waitForTimeout(500);
+      check(
+        '/chat/:id 保持路径并通过会话消息接口发送成功',
+        pathAfterLoad === `/chat/${conversationId}` && routePostPath === `/api/conversations/${conversationId}/messages`,
+        JSON.stringify({ pathAfterLoad, routePostPath }),
+      );
+    } finally {
+      page.off('request', routeReq);
+    }
+
+    const todoQueries = [];
+    const todoReq = (req) => {
+      try {
+        const u = new URL(req.url());
+        if (req.method() === 'GET' && (u.pathname === '/api/proposals' || u.pathname === '/api/actions')) {
+          todoQueries.push(`${u.pathname}${u.search}`);
+        }
+      } catch { /* ignore */ }
+    };
+    page.on('request', todoReq);
+    try {
+      await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+      await waitComposerReady(page);
+      await page.waitForTimeout(600);
+      const pendingQueries = todoQueries.filter((q) => /state=(pending|pending_approval)/.test(q));
+      const proposedQueries = todoQueries.filter((q) => /state=proposed/.test(q));
+      check(
+        '待办角标按真实 proposed 状态查询（不再查询不存在的 pending/pending_approval）',
+        pendingQueries.length === 0 && proposedQueries.length >= 2,
+        JSON.stringify(todoQueries),
+      );
+    } finally {
+      page.off('request', todoReq);
+    }
+  }
 
   // ---------- 5) 375×812 移动端布局 + axe ----------
   await page.setViewportSize({ width: 375, height: 812 });
@@ -669,7 +724,8 @@ async function run() {
   // ---------- 5.1) M15.1 U1-A 移动端输入区不被退出按钮遮挡、真实触控发送一次 ----------
   check('U1-A 移动端不再悬浮“退出登录”遮挡输入区', (await page.getByText('退出登录', { exact: true }).count()) === 0, '存在可见/隐藏的悬浮退出按钮');
   const viewportChecks = [];
-  for (const [w, h] of [[375, 667], [390, 844], [430, 932]]) {
+  const viewportList = [[375, 667], [375, 812], [390, 844], [430, 932], [768, 1024], [1366, 768], [1440, 900]];
+  for (const [w, h] of viewportList) {
     await page.setViewportSize({ width: w, height: h });
     await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
     await waitComposerReady(page);
@@ -686,43 +742,76 @@ async function run() {
     }, { w, h }));
   }
   check(
-    'U1-A 375×667/390×844/430×932 输入区与发送按钮不被遮挡且触控≥44px',
+    `U1-A ${viewportList.map(([w, h]) => `${w}×${h}`).join('/')} 输入区与发送按钮不被遮挡且触控≥44px、页面无横向溢出`,
     viewportChecks.every((x) => x.sendReachable && x.inputReachable && x.scrollWidth <= x.innerWidth + 1),
     JSON.stringify(viewportChecks),
   );
-  await page.setViewportSize({ width: 375, height: 667 });
-  await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
-  await waitComposerReady(page);
-  let mobileSendRequests = 0;
-  let mobileLogoutRequests = 0;
-  const u1aReq = (req) => {
-    try {
-      const u = new URL(req.url());
-      if (req.method() === 'POST' && /^\/api\/agents\/[^/]+\/conversation\/messages$/.test(u.pathname)) mobileSendRequests += 1;
-      if (/logout/i.test(u.pathname)) mobileLogoutRequests += 1;
-    } catch { /* ignore */ }
-  };
-  page.on('request', u1aReq);
+  const touchCtx = await browser.newContext({ viewport: { width: 375, height: 667 }, hasTouch: true, isMobile: true, locale: 'zh-CN' });
+  await touchCtx.addCookies(await context.cookies());
+  const touchPage = await touchCtx.newPage();
+  touchPage.on('pageerror', (err) => pageErrors.push(`[touch] ${String(err?.message || err)}`));
   try {
-    const touchText = `E2E 移动触控发送 ${Date.now()}`;
-    await composer.fill(touchText);
-    const sendBox = await page.getByTestId('send-message').boundingBox();
-    if (!sendBox) throw new Error('发送按钮不可见');
-    await page.mouse.click(sendBox.x + sendBox.width / 2, sendBox.y + sendBox.height / 2);
-    await page.getByText(touchText, { exact: false }).first().waitFor({ timeout: 15_000 });
-    await page.waitForTimeout(600);
-    const composerStillReady = await page.locator('textarea[aria-label="输入消息"]').isEnabled();
-    // 账户菜单内独立退出入口存在，但不影响本次发送。
-    await page.getByTestId('partner-switcher').first().click();
-    const accountLogoutVisible = await page.locator('[data-testid="account-logout"]:visible').first().isVisible();
-    await page.keyboard.press('Escape');
-    check(
-      'U1-A 触控发送只发出 1 次请求、未触发 logout、会话仍有效且账户菜单可独立退出',
-      mobileSendRequests === 1 && mobileLogoutRequests === 0 && composerStillReady && accountLogoutVisible,
-      JSON.stringify({ mobileSendRequests, mobileLogoutRequests, composerStillReady, accountLogoutVisible }),
-    );
+    await touchPage.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+    const touchComposer = await waitComposerReady(touchPage);
+    let mobileSendRequests = 0;
+    let mobileLogoutRequests = 0;
+    const u1aReq = (req) => {
+      try {
+        const u = new URL(req.url());
+        if (req.method() === 'POST' && /^\/api\/agents\/[^/]+\/conversation\/messages$/.test(u.pathname)) mobileSendRequests += 1;
+        if (/logout/i.test(u.pathname)) mobileLogoutRequests += 1;
+      } catch { /* ignore */ }
+    };
+    touchPage.on('request', u1aReq);
+    try {
+      const touchText = `E2E 移动触控发送 ${Date.now()}`;
+      await touchComposer.fill(touchText);
+      const sendBox = await touchPage.getByTestId('send-message').boundingBox();
+      if (!sendBox) throw new Error('发送按钮不可见');
+      const hitCheck = await touchPage.evaluate(() => {
+        const btn = document.querySelector('[data-testid="send-message"]');
+        if (!btn) return { ok: false, reason: 'missing' };
+        const r = btn.getBoundingClientRect();
+        const inset = 6;
+        const points = [
+          [r.left + r.width / 2, r.top + r.height / 2],
+          [r.left + inset, r.top + inset],
+          [r.right - inset, r.top + inset],
+          [r.left + inset, r.bottom - inset],
+          [r.right - inset, r.bottom - inset],
+        ];
+        const hits = points.map(([x, y]) => {
+          const el = document.elementFromPoint(x, y);
+          return !!el && (el === btn || btn.contains(el));
+        });
+        return { ok: r.width >= 44 && r.height >= 44 && hits.every(Boolean), width: r.width, height: r.height, hits };
+      });
+      await touchPage.touchscreen.tap(sendBox.x + sendBox.width / 2, sendBox.y + sendBox.height / 2);
+      await touchPage.getByText(touchText, { exact: false }).first().waitFor({ timeout: 15_000 });
+      await touchPage.waitForTimeout(600);
+      const composerStillReady = await touchComposer.isEnabled();
+      // 账户菜单内独立退出入口：移动端菜单必须位于视口内且可点击（不再挂零宽 flex 溢出视口右侧）。
+      await touchPage.getByTestId('partner-switcher').first().tap();
+      const logoutVisible = touchPage.locator('[data-testid="account-logout"]:visible').first();
+      await logoutVisible.waitFor({ timeout: 5000 });
+      const menuBox = await logoutVisible.boundingBox();
+      const menuInViewport =
+        !!menuBox &&
+        menuBox.x >= 0 &&
+        menuBox.y >= 0 &&
+        menuBox.x + menuBox.width <= 375 + 1 &&
+        menuBox.y + menuBox.height <= 667 + 1;
+      await touchPage.keyboard.press('Escape');
+      check(
+        'U1-A 真实触控发送只发出 1 次请求、未触发 logout、会话仍有效且移动账户菜单在视口内可操作',
+        hitCheck.ok && mobileSendRequests === 1 && mobileLogoutRequests === 0 && composerStillReady && menuInViewport,
+        JSON.stringify({ hitCheck, mobileSendRequests, mobileLogoutRequests, composerStillReady, menuInViewport, menuBox }),
+      );
+    } finally {
+      touchPage.off('request', u1aReq);
+    }
   } finally {
-    page.off('request', u1aReq);
+    await touchCtx.close().catch(() => undefined);
   }
 
   // ---------- 6) 离线应用壳（离线导航返回缓存的 index.html，非浏览器错误页） ----------
@@ -905,14 +994,44 @@ async function run() {
       await denyPage.waitForTimeout(500);
       const micNote = (await denyPage.getByTestId('capture-note').textContent()) || '';
       const pendingAfterDeny = await denyPage.getByTestId('capture-pending').count();
-      const denyInput = denyPage.locator('input[type="file"]').first();
-      await denyInput.setInputFiles({ name: 'e2e-fallback.jpg', mimeType: 'image/jpeg', buffer: makeJpegBuffer() });
-      await denyPage
-        .locator('button[aria-label^="移除附件"]')
-        .first()
-        .waitFor({ timeout: 15_000 });
-      const fileAttached = (await denyPage.locator('button[aria-label^="移除附件"]').count()) >= 1;
-      await denyPage.locator('button[aria-label^="移除附件"]').first().click();
+      let fileUploadRequests = 0;
+      const fileReqListener = (req) => {
+        try {
+          const u = new URL(req.url());
+          if (req.method() === 'POST' && u.pathname === '/api/media') fileUploadRequests += 1;
+        } catch {
+          // ignore
+        }
+      };
+      denyPage.on('request', fileReqListener);
+      let previewVisible = false;
+      let uploadsBeforeCancel = -1;
+      let uploadsAfterCancel = -1;
+      let uploadsAfterConfirm = -1;
+      let fileAttached = false;
+      try {
+        const denyInput = denyPage.locator('input[type="file"]').first();
+        await denyInput.setInputFiles({ name: 'e2e-fallback.jpg', mimeType: 'image/jpeg', buffer: makeJpegBuffer() });
+        await denyPage.getByTestId('upload-preview').waitFor({ timeout: 10_000 });
+        previewVisible = await denyPage.getByTestId('upload-preview').isVisible();
+        uploadsBeforeCancel = fileUploadRequests;
+        await denyPage.getByTestId('cancel-uploads').click();
+        await denyPage.getByTestId('upload-preview').waitFor({ state: 'detached', timeout: 5000 });
+        await denyPage.waitForTimeout(400);
+        uploadsAfterCancel = fileUploadRequests;
+        await denyInput.setInputFiles({ name: 'e2e-fallback.jpg', mimeType: 'image/jpeg', buffer: makeJpegBuffer() });
+        await denyPage.getByTestId('upload-preview').waitFor({ timeout: 10_000 });
+        await denyPage.getByTestId('confirm-upload').click();
+        await denyPage
+          .locator('button[aria-label^="移除附件"]')
+          .first()
+          .waitFor({ timeout: 15_000 });
+        fileAttached = (await denyPage.locator('button[aria-label^="移除附件"]').count()) >= 1;
+        uploadsAfterConfirm = fileUploadRequests;
+        await denyPage.locator('button[aria-label^="移除附件"]').first().click();
+      } finally {
+        denyPage.off('request', fileReqListener);
+      }
       const fallbackText = `E2E 权限拒绝后文字仍可用 ${Date.now()}`;
       await dc.fill(fallbackText);
       await dc.press('Enter');
@@ -923,9 +1042,13 @@ async function run() {
           cameraNote.includes('采集权限被取消或拒绝') &&
           micNote.includes('采集权限被取消或拒绝') &&
           pendingAfterDeny === 0 &&
+          previewVisible &&
+          uploadsBeforeCancel === 0 &&
+          uploadsAfterCancel === 0 &&
           fileAttached &&
+          uploadsAfterConfirm === 1 &&
           textVisible,
-        detail: JSON.stringify({ cameraNote, micNote, pendingAfterDeny, fileAttached, textVisible }),
+        detail: JSON.stringify({ cameraNote, micNote, pendingAfterDeny, previewVisible, uploadsBeforeCancel, uploadsAfterCancel, fileAttached, uploadsAfterConfirm, textVisible }),
       };
     } finally {
       await denyCtx.close().catch(() => undefined);
@@ -1182,7 +1305,7 @@ async function run() {
     await page.waitForFunction(
       () => {
         const el = document.querySelector('[data-testid="session-reply"]');
-        return !!el && (el.textContent || '').includes('模型回复') && (el.textContent || '').includes('epoch 4');
+        return !!el && (el.textContent || '').includes('模型回复') && el.getAttribute('data-reply-epoch') === '4';
       },
       null,
       { timeout: 20_000 },
@@ -1370,6 +1493,179 @@ async function run() {
       detail: JSON.stringify({ playing, stopped, calmUi, calmBackend, audio404, revokedNote: noteText.includes('已撤销') }),
     };
   });
+
+  // 6.6 T03：235 条同时间戳消息下的初始窗口、上翻保留位置、新消息插入后的缺口桥接与滚动到底
+  await recordM15('T03 浏览器：235 条同时间戳消息分页、上翻保位、新消息缺口桥接与自动滚动', async () => {
+    const t03Id = conversationId;
+    const pgMod = await import('pg');
+    const PgClient = pgMod.Client ?? pgMod.default?.Client;
+    const db = new PgClient({ connectionString: process.env.DATABASE_URL });
+    await db.connect();
+    try {
+      const owner = (await db.query('SELECT id, tenant_id FROM users WHERE lower(username)=lower($1)', [USERNAME])).rows[0];
+      if (!owner) throw new Error('未找到 E2E 所有者');
+      // 隔离：只清理本测试上一轮写入的 T03 夹具消息，不触碰真实聊天记录。
+      await db.query(`DELETE FROM messages WHERE conversation_id=$1 AND content LIKE 'T03 消息 %'`, [t03Id]);
+      const sameTime = new Date().toISOString();
+      for (let i = 1; i <= 235; i += 1) {
+        const id = `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+        await db.query(
+          `INSERT INTO messages (id, tenant_id, conversation_id, role, content, created_at, owner_user_id, source_channel, visibility_scope)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,'web','private')`,
+          [id, owner.tenant_id, t03Id, i % 2 === 1 ? 'user' : 'assistant', `T03 消息 ${String(i).padStart(3, '0')}`, sameTime, owner.id],
+        );
+      }
+    } finally {
+      await db.end();
+    }
+    await page.goto(`${webBase}/chat/${t03Id}`, { waitUntil: 'domcontentloaded' });
+    const t03Composer = await waitComposerReady(page);
+    await page.getByText('T03 消息 235', { exact: false }).first().waitFor({ timeout: 20_000 });
+    await page.waitForTimeout(400);
+    const readScroll = () =>
+      page.evaluate(() => {
+        const sc = document.querySelector('[data-testid="message-scroll"]');
+        const texts = [...document.querySelectorAll('[data-message-id]')].map((el) => (el.textContent || '').match(/T03 消息 (\d+)/)?.[1]).filter(Boolean).map(Number);
+        return {
+          path: window.location.pathname,
+          count: texts.length,
+          texts,
+          first: texts[0] ?? null,
+          last: texts[texts.length - 1] ?? null,
+          has135: (document.body.innerText || '').includes('T03 消息 135'),
+          has136: (document.body.innerText || '').includes('T03 消息 136'),
+          scrollTop: sc?.scrollTop ?? 0,
+          scrollHeight: sc?.scrollHeight ?? 0,
+          clientHeight: sc?.clientHeight ?? 0,
+          nearBottom: sc ? sc.scrollHeight - sc.scrollTop - sc.clientHeight < 100 : false,
+        };
+      });
+    const initial = await readScroll();
+    const initialWindowOk =
+      initial.path === `/chat/${t03Id}` &&
+      initial.count === 100 &&
+      initial.first === 136 &&
+      initial.last === 235 &&
+      !initial.has135 &&
+      initial.nearBottom;
+    const beforeOlder = await readScroll();
+    // 直接触发按钮点击，避免 Playwright 自动把顶部“加载更早”按钮滚入视口，干扰上翻保位断言。
+    await page.evaluate(() => document.querySelector('[data-testid="load-older-messages"]')?.click());
+    await page.getByText('T03 消息 036', { exact: false }).first().waitFor({ timeout: 20_000 });
+    await page.waitForTimeout(300);
+    const afterOlder = await readScroll();
+    const olderLoaded = afterOlder.first === 36 && afterOlder.last === 235 && afterOlder.count === 200;
+    const scrollPreserved =
+      Math.abs(afterOlder.scrollTop - beforeOlder.scrollTop - (afterOlder.scrollHeight - beforeOlder.scrollHeight)) < 90;
+
+    const t03Send = `T03 滚动发送 ${Date.now()}`;
+    await t03Composer.fill(t03Send);
+    await t03Composer.press('Enter');
+    await page.getByText(t03Send, { exact: false }).first().waitFor({ timeout: 15_000 });
+    await page.waitForFunction(
+      () => (document.body.innerText || '').includes('T03 消息 137') && (document.body.innerText || '').includes('T03 消息 136'),
+      null,
+      { timeout: 20_000 },
+    );
+    await page.waitForTimeout(800);
+    const afterSend = await readScroll();
+    const missing = [];
+    const present = new Set(afterSend.texts);
+    for (let i = 36; i <= 235; i += 1) if (!present.has(i)) missing.push(i);
+    const strictlyAscending = afterSend.texts.every((v, i) => i === 0 || v > afterSend.texts[i - 1]);
+    const gapBridged = missing.length === 0 && strictlyAscending && afterSend.nearBottom;
+    const ok = initialWindowOk && olderLoaded && scrollPreserved && gapBridged;
+    return {
+      ok,
+      detail: JSON.stringify({
+        t03Id,
+        initialWindowOk,
+        initial: { count: initial.count, first: initial.first, last: initial.last, has135: initial.has135, nearBottom: initial.nearBottom },
+        olderLoaded,
+        afterOlder: { count: afterOlder.count, first: afterOlder.first, last: afterOlder.last, has136: afterOlder.has136 },
+        scrollPreserved,
+        scrollBefore: { top: beforeOlder.scrollTop, height: beforeOlder.scrollHeight },
+        scrollAfter: { top: afterOlder.scrollTop, height: afterOlder.scrollHeight },
+        gapBridged,
+        afterSend: { count: afterSend.count, first: afterSend.first, last: afterSend.last, missing, strictlyAscending, nearBottom: afterSend.nearBottom },
+      }),
+    };
+  });
+
+  // 6.7 成员角色前端门控（真实 SQL 创建成员账号并走浏览器登录）
+  await recordM15('U1-U7 浏览器：成员角色 owner-only 页面/入口被隐藏或拒绝，授权与知识库只读', async () => {
+    const pgMod = await import('pg');
+    const PgClient = pgMod.Client ?? pgMod.default?.Client;
+    const { hashPassword } = await import('../apps/server/dist/lib/crypto.js');
+    const { randomUUID } = await import('node:crypto');
+    const db = new PgClient({ connectionString: process.env.DATABASE_URL });
+    await db.connect();
+    const memberName = 'e2e_member';
+    const memberPassword = 'MemberTest123!';
+    try {
+      const owner = (await db.query('SELECT tenant_id FROM users WHERE lower(username)=lower($1)', [USERNAME])).rows[0];
+      if (!owner) throw new Error('未找到 E2E 所有者租户');
+      const existing = await db.query('SELECT id FROM users WHERE lower(username)=lower($1)', [memberName]);
+      if (existing.rowCount > 0) {
+        await db.query('UPDATE users SET password_hash=$1, role=$2, disabled_at=NULL WHERE id=$3', [hashPassword(memberPassword), 'member', existing.rows[0].id]);
+      } else {
+        await db.query('INSERT INTO users (id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,$5)', [randomUUID(), owner.tenant_id, memberName, hashPassword(memberPassword), 'member']);
+      }
+    } finally {
+      await db.end();
+    }
+    const memberCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, locale: 'zh-CN' });
+    const mp = await memberCtx.newPage();
+    try {
+      await mp.goto(`${webBase}/login`, { waitUntil: 'domcontentloaded' });
+      await mp.getByLabel('用户名').fill(memberName);
+      await mp.getByLabel('密码').fill(memberPassword);
+      await mp.getByRole('button', { name: '登录', exact: true }).click();
+      await mp.waitForURL((u) => !u.pathname.startsWith('/login') && !u.pathname.startsWith('/setup'), { timeout: 20_000 });
+      await mp.goto(`${webBase}/system`, { waitUntil: 'domcontentloaded' });
+      await mp.getByTestId('member-settings-note').waitFor({ timeout: 15_000 });
+      const memberNote = await mp.getByTestId('member-settings-note').isVisible();
+      const ownerLinks = await mp.locator('a[href="/settings"], a[href="/plugins"], a[href="/audit"], a[href="/partners"]').count();
+      await mp.goto(`${webBase}/settings`, { waitUntil: 'domcontentloaded' });
+      await mp.getByTestId('owner-only-denied').waitFor({ timeout: 15_000 });
+      const settingsDenied = await mp.getByTestId('owner-only-denied').isVisible();
+      await mp.goto(`${webBase}/partners`, { waitUntil: 'domcontentloaded' });
+      await mp.getByTestId('owner-only-denied').waitFor({ timeout: 15_000 });
+      const partnersDenied = await mp.getByTestId('owner-only-denied').isVisible();
+      await mp.goto(`${webBase}/consents`, { waitUntil: 'domcontentloaded' });
+      await mp.getByTestId('consents-readonly').waitFor({ timeout: 15_000 });
+      const consentsReadonly = await mp.getByTestId('consents-readonly').isVisible();
+      await mp.goto(`${webBase}/knowledge`, { waitUntil: 'domcontentloaded' });
+      await mp.getByTestId('knowledge-readonly').waitFor({ timeout: 15_000 });
+      const knowledgeReadonly = await mp.getByTestId('knowledge-readonly').isVisible();
+      await mp.goto(`${webBase}/todos`, { waitUntil: 'domcontentloaded' });
+      await mp.waitForTimeout(300);
+      const todosPath = await mp.evaluate(() => window.location.pathname);
+      const ok =
+        memberNote &&
+        ownerLinks === 0 &&
+        settingsDenied &&
+        partnersDenied &&
+        consentsReadonly &&
+        knowledgeReadonly &&
+        todosPath === '/todos';
+      return { ok, detail: JSON.stringify({ memberNote, ownerLinks, settingsDenied, partnersDenied, consentsReadonly, knowledgeReadonly, todosPath }) };
+    } finally {
+      await memberCtx.close().catch(() => undefined);
+    }
+  });
+
+  // 6.8 账户菜单退出入口（桌面）
+  {
+    await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+    await waitComposerReady(page);
+    await page.locator('[data-testid="partner-switcher"]:visible').first().click();
+    const logoutBtn = page.locator('[data-testid="account-logout"]:visible').first();
+    await logoutBtn.waitFor({ timeout: 5000 });
+    await logoutBtn.click();
+    await page.waitForURL((u) => u.pathname === '/login', { timeout: 15_000 });
+    check('账户菜单退出入口可正常退出到 /login', true);
+  }
 
   // ---------- 7) 页面异常/5xx 汇总 ----------
   check('无未捕获前端异常（pageerror）', pageErrors.length === 0, pageErrors.join(' | '));

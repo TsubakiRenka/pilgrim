@@ -38,6 +38,8 @@ const configSchema = z.object({
   POLICY_VERSION: z.string().default('policy-2026-12-19-v2'),
   /** M15.1：租户当日付费能力预算（美元口径估算，持久化于 usage_records，重启不丢）；0 表示不限额。 */
   PAID_DAILY_BUDGET_USD: z.coerce.number().min(0).default(25),
+  /** 付费调用价格未知时的保守预算预留/计入金额（USD）；不得把 cost_known=false 当作 0。 */
+  PAID_UNKNOWN_COST_RESERVE_USD: z.coerce.number().min(0).default(0.05),
 });
 
 export type AppConfig = z.infer<typeof configSchema>;

@@ -49,13 +49,22 @@ export interface PreferenceContextInput {
 }
 
 const OCCASION_ALIAS_GROUPS: string[][] = [
-  ['照片', '图片', '画面', '拍照', '摄影', '点评', '构图', '氛围', '分享', '看图'],
+  ['照片', '图片', '画面', '拍照', '摄影', '点评', '构图', '看图'],
   ['参数', '设置', '曝光', '光圈', '快门', 'iso', '焦距', '档位'],
   ['语音', '通话', '实时', '会话'],
 ];
 
 const REPAIR_CONTEXT_RE = /(维修|修理|故障|检修|拆解|拆修|换零件|更换零件|不工作|不开机|返修)/;
-const PHOTO_OCCASION_RE = /(照片|图片|画面|拍照|摄影|点评|构图|氛围|看图)/;
+const PHOTO_OCCASION_RE = /(照片|图片|画面|拍照|摄影|点评|构图|看图)/;
+
+/** 根据本轮真实文本识别场景：只有文本明确出现摄影/看图/构图语义才进入 photo_review，有图本身不算。 */
+export function detectPreferenceScenario(text?: string | null): 'repair' | 'photo_review' | 'chat' {
+  const normalized = normalizePreferenceText(text ?? '');
+  if (!normalized) return 'chat';
+  if (REPAIR_CONTEXT_RE.test(normalized)) return 'repair';
+  if (PHOTO_OCCASION_RE.test(normalized)) return 'photo_review';
+  return 'chat';
+}
 
 /** 本轮临时覆盖：例如“这次只说参数”，仅影响本轮选择，不写入长期偏好。 */
 export function detectTemporaryPreferenceOverride(latestUserText?: string | null): { active: boolean; kind: 'parameter_only' | null } {
@@ -171,18 +180,33 @@ export function occasionMatches(
   conversationTitle?: string | null,
   latestUserText?: string | null,
   sceneText?: string | null,
+  opts?: { hasImage?: boolean; scenario?: string | null },
 ): boolean {
   const word = normalizePreferenceText(normalizedOccasion);
   if (!word) return false;
   const haystack = normalizePreferenceText(`${conversationTitle ?? ''} ${latestUserText ?? ''} ${sceneText ?? ''}`);
   if (!haystack) return false;
-  // 器材维修等任务不套用照片点评/画面分享类场合偏好，避免“带图=照片点评”。
-  if (REPAIR_CONTEXT_RE.test(haystack) && PHOTO_OCCASION_RE.test(word)) return false;
+  const scenario = opts?.scenario ?? null;
+  const wordGroups = aliasGroupTokens(word);
+  const isPhotoWord = PHOTO_OCCASION_RE.test(word);
+  const isPhotoGroup = wordGroups.some((g) => g[0] === '照片');
+  // 器材维修/故障任务不套用照片点评类场合偏好，即使带图也不能误判为照片点评。
+  if ((scenario === 'repair' || REPAIR_CONTEXT_RE.test(haystack)) && (isPhotoWord || isPhotoGroup)) return false;
+  if (isPhotoWord) {
+    // 照片/摄影类偏好只在明确照片点评场景或文本明确出现摄影语义时匹配；hasImage 只在 photo_review 场景下参与，
+    // 不再因为“带图”或“分享”等泛词命中。
+    const explicitPhotoContext = scenario === 'photo_review' || PHOTO_OCCASION_RE.test(haystack);
+    if (!explicitPhotoContext) return false;
+    if (haystack.includes(word)) return true;
+    const hayGroups = aliasGroupTokens(haystack);
+    if (hayGroups.some((g) => g[0] === '照片')) return true;
+    // 只有明确 photo_review 场景（由本轮文本或主动场景识别得出）才让照片偏好命中；有图但普通聊天不会命中。
+    return scenario === 'photo_review';
+  }
   if (haystack.includes(word)) return true;
   const tokens = word.split(/[ ,，、/|]+/).filter(Boolean);
   if (tokens.length > 1 && tokens.every((token) => haystack.includes(token))) return true;
   // 同义组：场合词与场景落在同一语义组时适用（仅中文摄影/画面类，保持既有英文精确匹配）。
-  const wordGroups = aliasGroupTokens(word);
   if (wordGroups.length > 0) {
     const hayGroups = aliasGroupTokens(haystack);
     if (wordGroups.some((g) => hayGroups.includes(g))) return true;
@@ -198,7 +222,10 @@ export function preferenceScopeMatches(
   if (candidate.scopeKind === 'conversation') {
     return !!candidate.scopeKey && !!ctx.conversationId && candidate.scopeKey === ctx.conversationId;
   }
-  return occasionMatches(candidate.scopeKey ?? '', ctx.conversationTitle, ctx.latestUserText, ctx.sceneText);
+  return occasionMatches(candidate.scopeKey ?? '', ctx.conversationTitle, ctx.latestUserText, ctx.sceneText, {
+    hasImage: ctx.hasImage,
+    scenario: ctx.scenario,
+  });
 }
 
 function timeValue(value: string): number {

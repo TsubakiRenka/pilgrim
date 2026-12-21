@@ -183,7 +183,10 @@ describe('M15.1 后端/前端实现契约（静态防回归）', () => {
     expect(cog).toContain('RESOURCE_BUDGET_EXCEEDED');
     expect(read('apps/server/src/config.ts')).toContain('PAID_DAILY_BUDGET_USD');
     const gw = src('capabilities/gateway.ts');
-    expect(gw).toContain('assertPaidDailyBudget');
+    // M15.1 复核修复：预算检查改为候选级原子预留/结算，不再使用全局调用前断言。
+    expect(gw).toContain('reserveDailyBudget');
+    expect(gw).toContain('estimateBudgetReserve');
+    expect(gw).toContain('PAID_UNKNOWN_COST_RESERVE_USD');
     expect(gw).toContain('BUDGET_EXCEEDED');
     expect(src('ops/ops-service.ts')).toContain('breakdown');
     const research = src('knowledge/research-service.ts');

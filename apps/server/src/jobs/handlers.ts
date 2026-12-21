@@ -133,16 +133,27 @@ registerJobHandler('memory.extract', async (job) => {
       ? ` AND m.visibility_scope='group' AND m.group_id=$3`
       : ` AND m.visibility_scope='private' AND (m.owner_user_id=$3 OR m.owner_user_id IS NULL)`;
   const visParam = derivedVis === 'group' ? (conv.group_id ?? '') : (conv.owner_user_id ?? conv.user_id);
-  const messages = await query<{ role: string; content: string }>(
-    `SELECT m.role, m.content FROM messages m
+  const messages = await query<{ role: string; content: string; meta: Record<string, unknown> | null }>(
+    `SELECT m.role, m.content, m.meta FROM messages m
      WHERE m.conversation_id=$1 AND m.tenant_id=$2 AND m.deleted_at IS NULL${visSql}
+       AND m.role IN ('user', 'assistant')
+       AND COALESCE((m.meta->>'synthetic')::boolean, false) = false
+       AND COALESCE(m.meta->>'inputProvenance', '') <> 'system_context'
        AND (m.created_at, m.id) <= ($4::timestamptz, $5::uuid)
      ORDER BY m.created_at DESC, m.id DESC LIMIT 12`,
     [payload.conversationId, job.tenant_id, visParam, conv.created_at, payload.assistantMessageId],
   );
   const transcript = messages.rows
     .reverse()
-    .map((m) => `${m.role}: ${m.content.slice(0, 1000)}`)
+    .map((m) => {
+      const meta = (m.meta ?? {}) as Record<string, unknown>;
+      const provenance = String(meta.inputProvenance ?? '');
+      const isInferred =
+        m.role === 'user' &&
+        (provenance === 'agent_inference' || Boolean(meta.transcriptionOf) || meta.mediaDerived === true);
+      const label = isInferred ? 'user(语音转写/推断，非用户明确陈述)' : m.role;
+      return `${label}: ${m.content.slice(0, 1000)}`;
+    })
     .join('\n');
 
   let result;
@@ -165,7 +176,8 @@ registerJobHandler('memory.extract', async (job) => {
             content:
               '你是记忆提取器。从对话中提取值得长期保存的用户事实、偏好、关系信息。' +
               '只输出 JSON：{"memories":[{"content":"...","memoryType":"preference|semantic|episodic|procedural|relationship"}]}，' +
-              '没有值得保存的内容时输出 {"memories":[]}。不要输出其他文字。',
+              '没有值得保存的内容时输出 {"memories":[]}。不要输出其他文字。' +
+              '标注为“语音转写/推断”的内容不是用户明确陈述，只能作为低置信参考，不得写成确定性用户事实；纯画面系统占位不参与记忆提取。',
           },
           { role: 'user', content: transcript },
         ],

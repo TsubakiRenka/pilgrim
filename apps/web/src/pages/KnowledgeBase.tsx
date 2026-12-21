@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, uploadFormData } from '../api/client';
+import { useAuth } from '../auth/auth';
 import { Badge, Button, Card, Empty, ErrorText, Field, Input, PageHeader, Select, Spinner, Textarea, formatDate } from '../components/ui';
 
 type Tab = 'sources' | 'knowledge' | 'research';
@@ -81,6 +82,8 @@ function errMsg(err: unknown): string {
 
 export default function KnowledgeBase() {
   const [tab, setTab] = useState<Tab>('sources');
+  const { me } = useAuth();
+  const readOnly = me?.user.role !== 'owner';
   return (
     <div className="space-y-5">
       <PageHeader
@@ -98,12 +101,19 @@ export default function KnowledgeBase() {
           研究问题
         </Button>
       </div>
-      {tab === 'sources' ? <SourcesTab /> : tab === 'knowledge' ? <KnowledgeTab /> : <ResearchTab />}
+      {readOnly && (
+        <Card>
+          <p data-testid="knowledge-readonly" className="text-sm text-slate-600">
+            成员只读：可查看来源、知识候选与研究问题；采集来源、发起研究、变更知识与删除仅所有者可操作。
+          </p>
+        </Card>
+      )}
+      {tab === 'sources' ? <SourcesTab readOnly={readOnly} /> : tab === 'knowledge' ? <KnowledgeTab readOnly={readOnly} /> : <ResearchTab readOnly={readOnly} />}
     </div>
   );
 }
 
-function SourcesTab() {
+function SourcesTab({ readOnly = false }: { readOnly?: boolean }) {
   const qc = useQueryClient();
   const [kind, setKind] = useState<'web' | 'file'>('web');
   const [url, setUrl] = useState('');
@@ -172,6 +182,7 @@ function SourcesTab() {
 
   return (
     <div className="space-y-4">
+      {!readOnly && (
       <Card>
         <div className="space-y-3">
           <div className="font-medium">新增只读采集</div>
@@ -221,6 +232,7 @@ function SourcesTab() {
           {actionError && <div className="rounded border border-red-200 bg-red-50 p-2 text-sm text-red-700">{actionError}</div>}
         </div>
       </Card>
+      )}
 
       <Card>
         <div className="mb-3 flex items-center justify-between">
@@ -247,9 +259,11 @@ function SourcesTab() {
                       {s.sourceType} · {s.visibilityScope} · {s.retentionClass}
                     </span>
                   </div>
+                  {!readOnly && (
                   <Button variant="danger" disabled={deletingId === s.id} onClick={() => remove(s.id)}>
                     {deletingId === s.id ? '删除中...' : '删除来源'}
                   </Button>
+                  )}
                 </div>
                 {s.canonicalUrl && (
                   <div className="mt-1 break-all text-xs text-blue-700" title={s.canonicalUrl}>
@@ -275,7 +289,7 @@ function SourcesTab() {
   );
 }
 
-function KnowledgeTab() {
+function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
   const qc = useQueryClient();
   const [status, setStatus] = useState('');
   const [type, setType] = useState('');
@@ -551,6 +565,8 @@ function KnowledgeTab() {
                 </div>
               )}
 
+              {!readOnly && (
+              <>
               <Field label="操作原因（可选）">
                 <Textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={2} placeholder="例如：来源已过时 / 重新核验" />
               </Field>
@@ -578,6 +594,8 @@ function KnowledgeTab() {
                 </Button>
                 <span className="self-center text-xs text-gray-400">不提供“标记为已验证事实”按钮（MVP 禁止 validated）</span>
               </div>
+              </>
+              )}
               {notice && <div className="rounded bg-green-50 p-2 text-sm text-green-700">{notice}</div>}
               {actionError && <div className="rounded bg-red-50 p-2 text-sm text-red-700">{actionError}</div>}
             </div>
@@ -646,7 +664,7 @@ function researchTone(state: string): 'gray' | 'green' | 'amber' | 'red' | 'blue
   return 'gray';
 }
 
-function ResearchTab() {
+function ResearchTab({ readOnly = false }: { readOnly?: boolean }) {
   const qc = useQueryClient();
   const [question, setQuestion] = useState('');
   const [stopCondition, setStopCondition] = useState('');
@@ -764,6 +782,7 @@ function ResearchTab() {
 
   return (
     <div className="space-y-4">
+      {!readOnly && (
       <Card>
         <div className="mb-3 text-sm font-medium">新建研究问题</div>
         <div className="space-y-3">
@@ -799,6 +818,7 @@ function ResearchTab() {
           {actionError && <div className="rounded bg-red-50 p-2 text-sm text-red-700">{actionError}</div>}
         </div>
       </Card>
+      )}
 
       <div className="grid gap-4 lg:grid-cols-5">
         <Card>
@@ -845,6 +865,7 @@ function ResearchTab() {
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone={researchTone(detail.data.state)}>{RESEARCH_STATE_LABEL[detail.data.state] ?? detail.data.state}</Badge>
                   <span className="text-xs text-gray-500">版本 {String((detail.data as unknown as { version?: number }).version ?? '')}</span>
+                  {!readOnly && (
                   <div className="ml-auto flex gap-2">
                     <Button variant="secondary" disabled={busy || detail.data.state === 'researching' || detail.data.state === 'expired' || detail.data.state === 'cancelled'} onClick={() => void run(detail.data!.id)}>
                       重跑
@@ -856,6 +877,7 @@ function ResearchTab() {
                       删除
                     </Button>
                   </div>
+                  )}
                 </div>
                 <div className="rounded border border-slate-200 bg-slate-50 p-2">
                   <div className="text-xs text-gray-500">研究问题</div>

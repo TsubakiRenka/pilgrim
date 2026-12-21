@@ -3,18 +3,20 @@ import { useAuth } from '../auth/auth';
 import { Card, PageHeader } from '../components/ui';
 
 const ENTRIES = [
-  { to: '/consents', title: '授权管理', desc: '查看与撤回授权同意；所有写入操作由服务端强制校验权限。' },
-  { to: '/privacy', title: '隐私与数据', desc: '导出/删除任务、删除回执与数据保留范围。' },
-  { to: '/settings', title: '模型与连接', desc: '账户安全、Provider 连接、模型能力与本地部署连接。' },
-  { to: '/plugins', title: '插件与设备', desc: '插件、高级渠道与已配对设备；未开放渠道不再显示占位。' },
-  { to: '/audit', title: '运行与用量', desc: '只读审计、后台任务、死信、健康状态、费用分项与恢复演练。' },
-  { to: '/partners', title: '伙伴管理', desc: '创建、切换与管理伙伴及人设卡。' },
-  { to: '/relationship', title: '行为策略与关系约定', desc: '沟通偏好、关系边界、生效范围与历史版本。' },
+  { to: '/consents', title: '授权管理', desc: '查看与撤回授权同意；所有写入操作由服务端强制校验权限。', ownerOnly: false },
+  { to: '/privacy', title: '隐私与数据', desc: '导出/删除任务、删除回执与数据保留范围。', ownerOnly: false },
+  { to: '/settings', title: '模型与连接', desc: '账户安全、Provider 连接、模型能力与本地部署连接。', ownerOnly: true },
+  { to: '/plugins', title: '插件与设备', desc: '插件、高级渠道与已配对设备；未开放渠道不再显示占位。', ownerOnly: true },
+  { to: '/audit', title: '运行与用量', desc: '只读审计、后台任务、死信、健康状态、费用分项与恢复演练。', ownerOnly: true },
+  { to: '/partners', title: '伙伴管理', desc: '创建、切换与管理伙伴及人设卡。', ownerOnly: true },
+  { to: '/relationship', title: '行为策略与关系约定', desc: '沟通偏好、关系边界、生效范围与历史版本。', ownerOnly: false },
 ];
 
 export default function SystemHub() {
   const { me, logout } = useAuth();
   const navigate = useNavigate();
+  const isOwner = me?.user.role === 'owner';
+  const entries = ENTRIES.filter((e) => !e.ownerOnly || isOwner);
   return (
     <div className="space-y-5">
       <PageHeader
@@ -42,8 +44,13 @@ export default function SystemHub() {
           </button>
         </div>
       </Card>
-      <div className="grid gap-3 sm:grid-cols-2">
-        {ENTRIES.map((e) => (
+      {!isOwner && (
+          <p className="mt-3 text-xs text-slate-500" data-testid="member-settings-note">
+            成员账户可查看授权与隐私数据、对话和个人回忆；模型连接、插件设备、伙伴管理与运行用量仅所有者可访问。
+          </p>
+        )}
+        <div className="grid gap-3 sm:grid-cols-2">
+        {entries.map((e) => (
           <Link
             key={e.to}
             to={e.to}

@@ -318,6 +318,20 @@ export async function searchConversationMessages(
         : idx >= 0
           ? text.slice(Math.max(0, idx - 24), Math.min(text.length, idx + needle!.length + 48))
           : text.slice(0, 80);
+      if (unavailable) {
+        // 不向客户端返回已删除媒体派生消息的正文或原始 meta（仅保留中性定位字段与不可见提示）。
+        return {
+          id: m.id,
+          tenantId: m.tenantId,
+          conversationId: m.conversationId,
+          role: m.role,
+          createdAt: m.createdAt,
+          clientMessageId: m.clientMessageId,
+          meta: { mediaDeleted: true },
+          snippet,
+          unavailable: true,
+        };
+      }
       return { ...m, snippet, unavailable };
     }),
     nextCursor: sliced.nextCursor,
@@ -345,6 +359,10 @@ export async function locateConversationMessage(
     [messageId, conversationId, tenantId, userId, agentId],
   );
   if (!target.rows[0]) {
+    return { items: [], targetMessageId: messageId, unavailable: true, message: '原消息已不可见或无权访问' };
+  }
+  const targetMeta = (target.rows[0].meta ?? {}) as Record<string, unknown>;
+  if (targetMeta.mediaDeleted === true) {
     return { items: [], targetMessageId: messageId, unavailable: true, message: '原消息已不可见或无权访问' };
   }
   const before = Math.min(60, Math.max(0, opts.before ?? 20));
@@ -510,6 +528,8 @@ export async function addUserMessage(
     role?: 'user' | 'system';
     inputProvenance?: 'user_assertion' | 'agent_inference' | 'system_context';
     skipObservation?: boolean;
+    /** 纯画面/合成占位不参与记忆提取（仅参与任务组装）。 */
+    skipMemoryExtract?: boolean;
     observationProvenance?: 'user_assertion' | 'agent_inference';
     observationType?: string;
   },
@@ -565,6 +585,8 @@ export async function addUserMessage(
       ...(input.meta ?? {}),
       sourceChannel: input.sourceChannel ?? 'web',
       ...(input.inputProvenance ? { inputProvenance: input.inputProvenance } : {}),
+      ...(input.skipMemoryExtract ? { skipMemoryExtract: true } : {}),
+      ...(role === 'system' ? { synthetic: true } : {}),
       ...(input.mediaIds?.length ? { mediaIds: input.mediaIds } : {}),
     };
     const inserted = await client.query(
@@ -591,7 +613,9 @@ export async function addUserMessage(
     // M15.1：推断转写/画面占位不写入“用户明确陈述”观察；由媒体观察/声明承载来源与可信度。
     if (!input.skipObservation && role !== 'system' && input.inputProvenance !== 'system_context') {
       const observationId = newId();
-      const observedProvenance = input.observationProvenance ?? 'user_assertion';
+      const observedProvenance =
+        input.observationProvenance ??
+        (input.inputProvenance === 'agent_inference' ? 'agent_inference' : 'user_assertion');
       const epistemicStatus = observedProvenance === 'user_assertion' ? 'asserted' : 'inferred';
       await client.query(
         `INSERT INTO observations(

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
 import {
   PageHeader,
@@ -17,6 +17,14 @@ import {
   Modal,
   formatDate,
 } from '../components/ui';
+
+function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
+  } catch {
+    return 'Asia/Shanghai';
+  }
+}
 
 function useList<T>(key: string, path: string) {
   return useQuery({
@@ -157,25 +165,26 @@ export function Memories() {
   const { error, busy, run } = useAction();
   const qc = useQueryClient();
 
-  const query = useQuery({
-    queryKey: ['memories', status, type, keyword],
-    queryFn: () => {
+  const timeZone = browserTimeZone();
+  const query = useInfiniteQuery({
+    queryKey: ['memories', status, type, keyword, dateFrom, dateTo, timeZone],
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam }) => {
       const p = new URLSearchParams();
       if (status) p.set('status', status);
       if (type) p.set('type', type);
       if (keyword.trim()) p.set('query', keyword.trim());
+      if (dateFrom) p.set('from', dateFrom);
+      if (dateTo) p.set('to', dateTo);
+      // 日期筛选由服务端按用户本地时区计算，避免 UTC 偏移导致跨日误判。
+      p.set('tz', timeZone);
       p.set('limit', '50');
-      return api.get<{ items: Record<string, any>[] }>(`/memories?${p.toString()}`);
+      if (pageParam) p.set('cursor', pageParam);
+      return api.get<{ items: Record<string, any>[]; nextCursor?: string | null }>(`/memories?${p.toString()}`);
     },
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
   });
-  const visibleMemories = (query.data?.items ?? []).filter((m) => {
-    const ts = Date.parse(String(m.updatedAt ?? m.createdAt ?? ''));
-    if (!Number.isFinite(ts)) return true;
-    const day = new Date(ts).toISOString().slice(0, 10);
-    if (dateFrom && day < dateFrom) return false;
-    if (dateTo && day > dateTo) return false;
-    return true;
-  });
+  const visibleMemories = query.data?.pages.flatMap((page) => page.items ?? []) ?? [];
   const requestMemoryDeletion = async () => {
     if (!deleteTarget) return;
     try {
@@ -322,6 +331,18 @@ export function Memories() {
               )}
             </Card>
           ))}
+          {query.hasNextPage && (
+            <div className="flex justify-center">
+              <Button
+                variant="secondary"
+                data-testid="memories-load-more"
+                loading={query.isFetchingNextPage}
+                onClick={() => void query.fetchNextPage()}
+              >
+                加载更多回忆
+              </Button>
+            </div>
+          )}
         </div>
       ) : (
         <Card>

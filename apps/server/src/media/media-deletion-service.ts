@@ -23,6 +23,7 @@ export interface MediaImpact {
   mediaClaims: number;
   researchCitations: number;
   researchQuestionsStaled: number;
+  messagesRedacted: number;
 }
 
 export interface MediaDeleteResult {
@@ -51,6 +52,7 @@ function zeroImpact(): MediaImpact {
     mediaClaims: 0,
     researchCitations: 0,
     researchQuestionsStaled: 0,
+    messagesRedacted: 0,
   };
 }
 
@@ -65,6 +67,7 @@ function itemMatchesToken(item: unknown, tokens: string[]): boolean {
 
 interface MediaDependencyContext {
   observationIds: string[];
+  observationTexts: string[];
   sourceIds: string[];
   affectedKnowledgeIds: string[];
   memoryIds: string[];
@@ -72,18 +75,42 @@ interface MediaDependencyContext {
   tokens: string[];
 }
 
+function collectObservationTexts(value: unknown, out: Set<string>): void {
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (text.length >= 2 && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text)) {
+      out.add(text);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectObservationTexts(item, out);
+    return;
+  }
+  if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (['text', 'transcript', 'description', 'summary', 'caption', 'label', 'content'].includes(k)) {
+        collectObservationTexts(v, out);
+      }
+    }
+  }
+}
+
 async function collectDependencies(
   db: Pick<pg.PoolClient, 'query'>,
   tenantId: string,
   mediaId: string,
 ): Promise<MediaDependencyContext> {
-  const obs = await db.query<{ id: string }>(
-    `SELECT id FROM observations
+  const obs = await db.query<{ id: string; content: unknown }>(
+    `SELECT id, content FROM observations
      WHERE tenant_id=$1 AND deleted_at IS NULL
        AND (raw_object_ref=$2 OR raw_object_ref=$3 OR source_ref=$2)`,
     [tenantId, mediaId, `media:${mediaId}`],
   );
   const observationIds = obs.rows.map((r) => r.id);
+  const textSet = new Set<string>();
+  for (const row of obs.rows) collectObservationTexts(row.content, textSet);
+  const observationTexts = [...textSet];
   const src = await db.query<{ id: string }>(
     `SELECT id FROM external_sources
      WHERE tenant_id=$1 AND deleted_at IS NULL AND raw_object_ref=$2`,
@@ -120,6 +147,7 @@ async function collectDependencies(
   );
   return {
     observationIds,
+    observationTexts,
     sourceIds,
     affectedKnowledgeIds: knowledge,
     memoryIds: mem.rows.map((r) => r.id),
@@ -389,21 +417,90 @@ export async function propagateMediaDependenciesInTx(
     counts.contextPackages += ctxDel.rowCount ?? 0;
   }
 
-  // 7) M15.1：由媒体推断生成的转写/占位消息立即脱敏，避免搜索/历史继续暴露已删媒体正文。
-  const obsRefTokens = [...dep.observationIds, mediaId];
-  for (const token of obsRefTokens) {
-    const redacted = await client.query(
-      `UPDATE messages
-          SET content='[媒体内容已删除]',
-              meta = (COALESCE(meta,'{}'::jsonb) - 'observationRefs' - 'mediaIds' - 'attachments')
-                     || '{"mediaDeleted":true}'::jsonb
-        WHERE tenant_id=$1 AND deleted_at IS NULL
-          AND (meta->>'inputProvenance' IN ('model_inference','system_context') OR meta->>'synthetic'='true')
-          AND (COALESCE(meta,'{}'::jsonb)::text LIKE '%' || $2 || '%' OR content LIKE '%' || $2 || '%')`,
-      [tenantId, token],
-    );
-    counts.observations += 0; // 保持结构兼容（脱敏计数并入受影响观察处理）
-    void redacted;
+  // 7) M15.1：不依赖 provenance 白名单，对所有引用该媒体/观察的消息做脱敏：
+  //    - 媒体派生正文（转写、纯媒体占位、媒体会话 transcript、旧库正文等于观察文本）清正文并标 mediaDeleted；
+  //    - 用户明确输入的文字保留，但移除附件/观察/转写引用，历史/搜索/定位/导出不再泄漏媒体派生内容。
+  const messagePatterns = likePatterns(dep.tokens);
+  const msgRows = await client.query<{
+    id: string;
+    role: string;
+    content: string;
+    meta: Record<string, unknown> | null;
+  }>(
+    `SELECT id, role, content, meta FROM messages
+     WHERE tenant_id=$1 AND deleted_at IS NULL
+       AND (COALESCE(meta,'{}'::jsonb)::text LIKE ANY($2::text[])
+            OR content = ANY($3::text[]))`,
+    [tenantId, messagePatterns, dep.observationTexts],
+  );
+  const sensitiveKeys = new Set([
+    'attachments',
+    'observationRefs',
+    'mediaIds',
+    'mediaId',
+    'transcriptionOf',
+    'mediaFailures',
+    'sourceRef',
+    'synthetic',
+    'mediaDerived',
+  ]);
+  for (const row of msgRows.rows) {
+    const meta = (row.meta && typeof row.meta === 'object' ? row.meta : {}) as Record<string, unknown>;
+    const metaText = JSON.stringify(meta);
+    const content = String(row.content ?? '');
+    const prov = String(meta.inputProvenance ?? '');
+    if (meta.mediaDeleted === true && content === '[媒体内容已删除]') continue;
+    const hasRef =
+      dep.tokens.some((t) => metaText.includes(t) || content.includes(t)) ||
+      dep.observationTexts.some((t) => content.trim() === t);
+    if (!hasRef) continue;
+
+    const explicitUserAssertion =
+      prov === 'user_assertion' &&
+      meta.synthetic !== true &&
+      meta.mediaDerived !== true &&
+      !meta.transcriptionOf &&
+      row.role !== 'system';
+    const isPlaceholderText =
+      content.trim() === '请查看我发送的图片。' || content.trim() === '我发送了一个附件。';
+    const derivedFromMedia =
+      !explicitUserAssertion &&
+      (meta.synthetic === true ||
+        meta.mediaDerived === true ||
+        Boolean(meta.transcriptionOf) ||
+        prov === 'agent_inference' ||
+        prov === 'model_inference' ||
+        prov === 'system_context' ||
+        row.role === 'system' ||
+        (dep.observationTexts.length > 0 &&
+          dep.observationTexts.some((t) => content.trim() === t || content.includes(t))) ||
+        (isPlaceholderText && hasRef));
+
+    if (derivedFromMedia) {
+      await client.query(
+        `UPDATE messages
+            SET content='[媒体内容已删除]',
+                meta = jsonb_build_object(
+                  'mediaDeleted', true,
+                  'sourceChannel', COALESCE(meta->>'sourceChannel', 'web')
+                )
+          WHERE id=$1 AND tenant_id=$2`,
+        [row.id, tenantId],
+      );
+      counts.messagesRedacted += 1;
+    } else {
+      const cleaned: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(meta)) {
+        if (sensitiveKeys.has(k)) continue;
+        const json = JSON.stringify(v ?? null);
+        if (dep.tokens.some((t) => json.includes(t))) continue;
+        cleaned[k] = v;
+      }
+      await client.query(
+        `UPDATE messages SET meta=$2::jsonb WHERE id=$1 AND tenant_id=$3`,
+        [row.id, JSON.stringify(cleaned), tenantId],
+      );
+    }
   }
   return counts;
 }

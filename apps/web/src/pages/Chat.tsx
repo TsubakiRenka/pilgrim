@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, postSse, uploadFormData, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
@@ -31,6 +31,10 @@ interface UploadedMedia {
   kind: string;
   mimeType: string;
   name: string;
+  previewUrl?: string;
+}
+interface PendingUpload {
+  file: File;
   previewUrl?: string;
 }
 interface ConversationPayload {
@@ -81,6 +85,20 @@ function mergeById(...groups: Message[][]): Message[] {
   return Array.from(map.values());
 }
 
+function sortChronological(list: Message[]): Message[] {
+  return list
+    .map((m, index) => ({ m, index, time: m.createdAt ? Date.parse(m.createdAt) : Number.NaN }))
+    .sort((a, b) => {
+      if (Number.isFinite(a.time) && Number.isFinite(b.time)) {
+        if (a.time !== b.time) return a.time - b.time;
+        // 与后端 (created_at, id) 排序一致，保证同时间戳消息的稳定顺序。
+        if (a.m.id !== b.m.id) return a.m.id < b.m.id ? -1 : 1;
+      }
+      return a.index - b.index;
+    })
+    .map((entry) => entry.m);
+}
+
 function localTimeZone(): string {
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
@@ -102,6 +120,8 @@ export default function Chat() {
   const agentId = me?.agent?.id ?? null;
   const userId = me?.user?.id ?? '';
   const [searchParams] = useSearchParams();
+  const { id: routeConversationId } = useParams<{ id?: string }>();
+  const isOwner = me?.user.role === 'owner';
 
   // U1-B：草稿与附件按 用户+伙伴 隔离保存在当前页面内存；切换伙伴不会把 A 的草稿/附件/幂等键带到 B。
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -115,6 +135,11 @@ export default function Chat() {
   );
   const [attachedByAgent, setAttachedByAgent] = useState<Record<string, UploadedMedia[]>>({});
   const attached = agentId ? attachedByAgent[agentId] ?? EMPTY_ATTACHED : EMPTY_ATTACHED;
+  // U1-B：文件/图片选择后先进入待确认预览区，只有点击“上传”才发起 POST /media；取消/切换伙伴零上传。
+  const [pendingUploadsByAgent, setPendingUploadsByAgent] = useState<Record<string, PendingUpload[]>>({});
+  const pendingUploads = agentId ? pendingUploadsByAgent[agentId] ?? [] : [];
+  const pendingUploadsRef = useRef(pendingUploadsByAgent);
+  pendingUploadsRef.current = pendingUploadsByAgent;
   const [streaming, setStreaming] = useState('');
   const [pendingUser, setPendingUser] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -161,6 +186,8 @@ export default function Chat() {
   const uploadAbortRef = useRef<AbortController | null>(null);
   const agentRef = useRef<string | null>(agentId);
   const convRef = useRef<string | null>(null);
+  const bridgeKeyRef = useRef<string | null>(null);
+  const bridgeSeqRef = useRef(0);
   const pendingByScopeRef = useRef<Map<string, { cmid: string; key: string }>>(new Map());
   const autoLocatedRef = useRef<string | null>(null);
   agentRef.current = agentId;
@@ -190,10 +217,31 @@ export default function Chat() {
   }, [latestEffect?.id, latestEffectExpr]);
 
   const convQuery = useQuery({
-    // 缓存键含用户 + 伙伴，避免切换账号/伙伴时复用他人/其他伙伴的历史缓存。
-    queryKey: ['conversation', userId, agentId],
+    // 缓存键含用户 + 伙伴 + 路由会话 id，避免切换账号/伙伴/历史会话时复用旧缓存。
+    queryKey: ['conversation', userId, agentId, routeConversationId ?? 'canonical'],
     enabled: !!agentId && !!userId,
-    queryFn: () => api.get<ConversationPayload>(`/agents/${agentId}/conversation`),
+    queryFn: async () => {
+      if (routeConversationId) {
+        const encoded = encodeURIComponent(routeConversationId);
+        const [convRaw, hist] = await Promise.all([
+          api.get<Conversation | ConversationPayload>(`/conversations/${encoded}`),
+          api.get<{ items: Message[]; nextCursor?: string | null; hasMoreOlder?: boolean }>(
+            `/conversations/${encoded}/messages?direction=latest&limit=100`,
+          ),
+        ]);
+        const conversation =
+          convRaw && typeof convRaw === 'object' && 'conversation' in (convRaw as ConversationPayload)
+            ? (convRaw as ConversationPayload).conversation
+            : (convRaw as Conversation);
+        return {
+          conversation,
+          messages: hist.items ?? [],
+          nextCursor: hist.nextCursor ?? null,
+          hasMoreOlder: hist.hasMoreOlder,
+        } satisfies ConversationPayload;
+      }
+      return api.get<ConversationPayload>(`/agents/${agentId}/conversation`);
+    },
   });
   const conversationId = convQuery.data?.conversation?.id ?? null;
   convRef.current = conversationId;
@@ -209,6 +257,8 @@ export default function Chat() {
   useEffect(() => {
     if (convQuery.error instanceof ApiError && convQuery.error.code === 'PARTNER_REQUIRED') {
       setSendError('请先创建并选择伙伴。');
+    } else if (convQuery.error && (convQuery.error as ApiError).code) {
+      setSendError(convQuery.error instanceof Error ? convQuery.error.message : '会话加载失败');
     }
   }, [convQuery.error]);
 
@@ -246,7 +296,15 @@ export default function Chat() {
     nearBottomRef.current = true;
     setNearBottom(true);
     autoLocatedRef.current = null;
-  }, [agentId, userId]);
+    bridgeKeyRef.current = null;
+    bridgeSeqRef.current += 1;
+    // 切换伙伴/离开会话：取消尚未确认上传的本地预览文件，确保零上传、无对象 URL 泄漏。
+    const pendingBefore = pendingUploadsRef.current;
+    for (const list of Object.values(pendingBefore)) {
+      for (const item of list) if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    }
+    setPendingUploadsByAgent({});
+  }, [agentId, userId, routeConversationId]);
 
   // 组件卸载（登出/离开）：中止流与上传，释放所有伙伴附件预览 URL。
   useEffect(() => {
@@ -256,6 +314,10 @@ export default function Chat() {
       for (const list of Object.values(attachedByAgentRef.current)) {
         for (const a of list) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
       }
+      for (const list of Object.values(pendingUploadsRef.current)) {
+        for (const item of list) if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
+      bridgeSeqRef.current += 1;
     };
   }, []);
   const attachedByAgentRef = useRef(attachedByAgent);
@@ -272,14 +334,67 @@ export default function Chat() {
     setHasNewBelow(false);
     nearBottomRef.current = true;
     setNearBottom(true);
+    bridgeKeyRef.current = null;
+    bridgeSeqRef.current += 1;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversationId, agentId, userId]);
+  }, [conversationId, agentId, userId, routeConversationId]);
 
   const items = useMemo(() => {
-    const merged = mergeById(older, convQuery.data?.messages ?? []);
-    return merged;
+    return sortChronological(mergeById(older, convQuery.data?.messages ?? []));
   }, [older, convQuery.data?.messages]);
+  const olderIdsRef = useRef<Set<string>>(new Set());
+  olderIdsRef.current = new Set(older.map((m) => m.id));
   const displayItems = locatedItems ?? items;
+
+  // U1-C：已经上翻历史后，若最新窗口因新消息向前滑动（nextCursor/窗口首条变化），
+  // 用旧 cursor 拉取一次桥接页填平“已加载旧消息”与“最新窗口”之间的缺口；旧 olderCursor 仍可继续上翻。
+  const latestBridgeKey = useMemo(() => {
+    const latest = convQuery.data?.messages ?? [];
+    const cursor = convQuery.data?.nextCursor;
+    if (!conversationId || !cursor || latest.length === 0) return null;
+    return `${conversationId}:${cursor}:${latest[0]?.id ?? ''}:${latest.length}`;
+  }, [conversationId, convQuery.data?.nextCursor, convQuery.data?.messages]);
+
+  useEffect(() => {
+    if (!latestBridgeKey || !conversationId || !agentId || !userId) return;
+    // 尚未上翻过历史：只记录当前最新窗口基线，不触发桥接；否则首次“加载更早”会被误判为窗口滑动。
+    if (older.length === 0) {
+      bridgeKeyRef.current = latestBridgeKey;
+      return;
+    }
+    if (bridgeKeyRef.current === latestBridgeKey) return;
+    const cursor = convQuery.data?.nextCursor;
+    if (!cursor) return;
+    bridgeKeyRef.current = latestBridgeKey;
+    const targetConv = conversationId;
+    const targetAgent = agentId;
+    const token = historyTokenRef.current;
+    const seq = bridgeSeqRef.current + 1;
+    bridgeSeqRef.current = seq;
+    void (async () => {
+      try {
+        let cursorToUse: string | null = cursor;
+        for (let page = 0; page < 10 && cursorToUse; page += 1) {
+          const res: { items: Message[]; nextCursor?: string | null } = await api.get<{
+            items: Message[];
+            nextCursor?: string | null;
+          }>(
+            `/conversations/${targetConv}/messages?direction=latest&limit=200&cursor=${encodeURIComponent(cursorToUse)}`,
+          );
+          if (seq !== bridgeSeqRef.current || token !== historyTokenRef.current) return;
+          if (agentRef.current !== targetAgent || convRef.current !== targetConv) return;
+          if (!res.items?.length) break;
+          const overlapsLoadedOlder = res.items.some((m) => olderIdsRef.current.has(m.id));
+          setOlder((cur) => sortChronological(mergeById(cur, res.items)));
+          // 已追平到原先加载的旧消息边界，缺口填平即停止；否则继续用游标向前桥接（上限 10 页防止异常循环）。
+          if (overlapsLoadedOlder || !res.nextCursor || res.nextCursor === cursorToUse) break;
+          cursorToUse = res.nextCursor;
+        }
+      } catch {
+        if (seq === bridgeSeqRef.current) bridgeKeyRef.current = null;
+      }
+    })();
+  }, [latestBridgeKey, older.length, conversationId, agentId, userId, convQuery.data?.nextCursor]);
 
   // 主动消息已读按 用户+伙伴 隔离写回。
   useEffect(() => {
@@ -318,18 +433,70 @@ export default function Chat() {
     syncExpressionPlay(speaking ? 'happy' : 'calm');
   };
 
-  // U1-B：上传绑定发起时的伙伴/对话/代次；晚到结果不落到另一伙伴，取消/切换使用 AbortSignal。
-  const uploadFiles = async (files: FileList | null) => {
+  // U1-B：文件/图片只暂存为本地预览，确认前不发起任何上传请求。
+  const stageFiles = (files: FileList | null) => {
     const targetAgent = agentRef.current;
     const targetConv = convRef.current;
-    if (!files || files.length === 0 || !targetConv || !targetAgent) return;
+    if (!targetAgent || !targetConv || !files || files.length === 0) return;
+    const currentCount = attachedByAgentRef.current[targetAgent]?.length ?? 0;
+    const pendingCount = pendingUploadsRef.current[targetAgent]?.length ?? 0;
+    const remaining = 4 - currentCount - pendingCount;
+    if (remaining <= 0) {
+      setSendError('一条消息最多携带 4 个附件');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+    const picked = Array.from(files).slice(0, remaining);
+    if (files.length > remaining) setSendError(`最多 4 个附件，已忽略多余的 ${files.length - remaining} 个文件`);
+    const entries: PendingUpload[] = picked.map((file) => ({
+      file,
+      previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined,
+    }));
+    setPendingUploadsByAgent((cur) => ({
+      ...cur,
+      [targetAgent]: [...(cur[targetAgent] ?? []), ...entries],
+    }));
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const removePendingUpload = (index: number) => {
+    if (!agentId) return;
+    setPendingUploadsByAgent((cur) => {
+      const list = cur[agentId] ?? [];
+      const hit = list[index];
+      if (hit?.previewUrl) URL.revokeObjectURL(hit.previewUrl);
+      return { ...cur, [agentId]: list.filter((_, i) => i !== index) };
+    });
+  };
+
+  const clearPendingUploads = () => {
+    if (!agentId) return;
+    const list = pendingUploadsRef.current[agentId] ?? [];
+    for (const item of list) if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    setPendingUploadsByAgent((cur) => ({ ...cur, [agentId]: [] }));
+  };
+
+  const confirmPendingUploads = () => {
+    const targetAgent = agentRef.current;
+    const list = pendingUploadsRef.current[targetAgent ?? ''] ?? [];
+    if (!targetAgent || list.length === 0) return;
+    const files = list.map((item) => item.file);
+    clearPendingUploads();
+    void uploadFiles(files);
+  };
+
+  // U1-B：上传绑定发起时的伙伴/对话/代次；晚到结果不落到另一伙伴，取消/切换使用 AbortSignal。
+  const uploadFiles = async (files: File[]) => {
+    const targetAgent = agentRef.current;
+    const targetConv = convRef.current;
+    if (files.length === 0 || !targetConv || !targetAgent) return;
     const currentCount = attachedByAgentRef.current[targetAgent]?.length ?? 0;
     const remaining = 4 - currentCount;
     if (remaining <= 0) {
       setSendError('一条消息最多携带 4 个附件');
       return;
     }
-    const picked = Array.from(files).slice(0, remaining);
+    const picked = files.slice(0, remaining);
     if (files.length > remaining) setSendError(`最多 4 个附件，已忽略多余的 ${files.length - remaining} 个文件`);
     const token = uploadTokenRef.current + 1;
     uploadTokenRef.current = token;
@@ -391,8 +558,21 @@ export default function Chat() {
     const targetAgent = agentId;
     const targetConv = conversationId;
     const targetAttached = attached;
+    const targetRouteConv = routeConversationId ?? null;
+    if (pendingUploads.length > 0) {
+      setSendError('请先点击“确认上传”或“取消”处理待上传附件。');
+      return;
+    }
     if ((!content && targetAttached.length === 0) || !targetConv || !targetAgent || busy || uploading || switching) return;
     if (agentRef.current !== targetAgent || convRef.current !== targetConv) return;
+    // 被中止/切换伙伴时恢复 A 的草稿，但不覆盖 A 槽位中用户已经新输入的内容。
+    const restoreDraft = () => {
+      setDrafts((cur) => {
+        const current = cur[targetAgent] ?? '';
+        if (current.trim().length > 0) return cur;
+        return { ...cur, [targetAgent]: content };
+      });
+    };
     // 幂等键按 用户+伙伴+规范对话 隔离；A 的待发 retry 键不会带到 B。
     const scopeKey = `${userId}:${targetAgent}:${targetConv}`;
     const pendingKey = `${content}|${mediaIdsKey}`;
@@ -419,7 +599,9 @@ export default function Chat() {
       token === sendTokenRef.current && agentRef.current === targetAgent && convRef.current === targetConv && !controller.signal.aborted;
     try {
       const finalData = await postSse(
-        `/agents/${targetAgent}/conversation/messages`,
+        targetRouteConv
+          ? `/conversations/${encodeURIComponent(targetRouteConv)}/messages`
+          : `/agents/${targetAgent}/conversation/messages`,
         { content, clientMessageId: cmid, ...(mediaIds.length ? { mediaIds } : {}) },
         {
           signal: controller.signal,
@@ -437,7 +619,7 @@ export default function Chat() {
       const stopped = finalData?.cancelled === true || finalData?.reason === 'user_stopped';
       if (stopped) {
         setSendError('已停止生成，本轮回复未保存；再次发送将重试同一消息。');
-        setDrafts((cur) => ({ ...cur, [targetAgent]: content }));
+        restoreDraft();
       } else {
         pendingByScopeRef.current.delete(scopeKey);
         for (const a of targetAttached) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
@@ -445,8 +627,17 @@ export default function Chat() {
       }
       await refreshConversation();
     } catch (err) {
-      if (!stillSame()) return;
-      if (controller.signal.aborted) return;
+      if (!stillSame()) {
+        // 发送中被切换伙伴/离开会话/主动取消导致中止：A 槽位的草稿必须恢复。
+        if (controller.signal.aborted || agentRef.current !== targetAgent || convRef.current !== targetConv) {
+          restoreDraft();
+        }
+        return;
+      }
+      if (controller.signal.aborted) {
+        restoreDraft();
+        return;
+      }
       const code = err instanceof ApiError ? err.code : '';
       if (code === 'CONSENT_REQUIRED') setSendError('尚未授予模型调用同意，请先到「授权管理」页开启模型处理权限。');
       else if (code === 'PARTNER_REQUIRED') setSendError('请先创建并选择伙伴。');
@@ -454,7 +645,7 @@ export default function Chat() {
         pendingByScopeRef.current.delete(scopeKey);
         setSendError('重复的消息标识冲突，请重新发送。');
       } else setSendError(err instanceof Error ? err.message : '发送失败，请重试');
-      setDrafts((cur) => ({ ...cur, [targetAgent]: content }));
+      restoreDraft();
       await refreshConversation();
     } finally {
       if (token === sendTokenRef.current) {
@@ -473,7 +664,11 @@ export default function Chat() {
     if (!targetConv || !busy || stopping) return;
     setStopping(true);
     try {
-      await api.post(`/agents/${targetAgent}/conversation/stop`);
+      await api.post(
+        routeConversationId
+          ? `/conversations/${encodeURIComponent(targetConv)}/stop`
+          : `/agents/${targetAgent}/conversation/stop`,
+      );
     } catch (err) {
       setSendError(err instanceof Error ? err.message : '停止生成失败');
       setStopping(false);
@@ -625,7 +820,7 @@ export default function Chat() {
   }
 
   const showAlertImage = showCapture || showMediaSession;
-  const canSend = !!draft.trim() || attached.length > 0;
+  const canSend = (!!draft.trim() || attached.length > 0) && pendingUploads.length === 0;
 
   return (
     <div
@@ -709,7 +904,9 @@ export default function Chat() {
             </div>
             <a href="/companion" className="flex min-h-[44px] items-center rounded-xl px-2.5 py-2 hover:bg-slate-50">个人资料</a>
             <a href="/memories" className="flex min-h-[44px] items-center rounded-xl px-2.5 py-2 hover:bg-slate-50">共同回忆</a>
-            <a href="/partners" className="flex min-h-[44px] items-center rounded-xl px-2.5 py-2 hover:bg-slate-50">切换伙伴</a>
+            {isOwner && (
+              <a href="/partners" className="flex min-h-[44px] items-center rounded-xl px-2.5 py-2 hover:bg-slate-50">切换 / 管理伙伴</a>
+            )}
           </div>
         )}
       </div>
@@ -807,12 +1004,32 @@ export default function Chat() {
                 )}
               </div>
             )}
-            {displayItems.map((m) => (
-              <div key={m.id} id={`msg-${m.id}`} data-message-id={m.id} className={m.id === locatedTargetId ? 'rounded-2xl ring-2 ring-amber-300 ring-offset-2' : undefined}>
+            {displayItems
+              .filter(
+                (m) =>
+                  !(
+                    m.role === 'system' &&
+                    (m.meta?.synthetic === true || m.meta?.inputProvenance === 'system_context')
+                  ),
+              )
+              .map((m) => {
+                const inferred =
+                  m.meta?.inputKind === 'transcript' ||
+                  !!m.meta?.transcriptionOf ||
+                  m.meta?.inputProvenance === 'agent_inference';
+                return (
+              <div key={m.id} id={`msg-${m.id}`} data-message-id={m.id} data-synthetic={m.meta?.synthetic === true ? 'true' : undefined} className={m.id === locatedTargetId ? 'rounded-2xl ring-2 ring-amber-300 ring-offset-2' : undefined}>
+                {inferred && (
+                  <div data-testid="message-source-label" className="mb-1 flex justify-end">
+                    <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] text-amber-800">
+                      语音转写/模型推断（非用户明确陈述）
+                    </span>
+                  </div>
+                )}
                 <MessageBubble
                   id={m.id}
                   role={m.role}
-                  content={m.content}
+                  content={m.unavailable ? '该消息内容已不可见或已删除。' : m.content}
                   attachments={Array.isArray(m.meta?.attachments) ? (m.meta!.attachments as MessageAttachment[]) : []}
                   hasObservation={Array.isArray(m.meta?.observationRefs) && (m.meta!.observationRefs as unknown[]).length > 0}
                   proactive={m.meta?.proactive === true}
@@ -822,7 +1039,8 @@ export default function Chat() {
                   conversationId={conversationId}
                 />
               </div>
-            ))}
+                );
+              })}
             {pendingUser && <MessageBubble role="user" content={pendingUser} />}
             {streaming && <MessageBubble role="assistant" content={streaming} streaming />}
             {busy && !streaming && <div className="text-xs text-slate-500">伙伴正在思考…</div>}
@@ -884,6 +1102,54 @@ export default function Chat() {
       )}
 
       <div className="shrink-0 border-t border-slate-100 p-2.5 md:p-3">
+        {pendingUploads.length > 0 && (
+          <div data-testid="upload-preview" className="mb-2 rounded-xl border border-sky-200 bg-sky-50/60 p-2 text-xs">
+            <div className="mb-1.5 font-medium text-sky-900">待确认上传（尚未上传，取消即零上传）</div>
+            <div className="flex flex-wrap gap-2">
+              {pendingUploads.map((item, index) => (
+                <div key={`${item.file.name}-${item.file.size}-${index}`} className="flex max-w-full items-center gap-2 rounded-xl border border-slate-200 bg-white px-2 py-1">
+                  {item.previewUrl ? (
+                    <img src={item.previewUrl} alt={item.file.name} className="h-10 w-10 rounded-lg object-cover" />
+                  ) : (
+                    <span>{item.file.type.startsWith('audio/') ? '🎵' : '📎'}</span>
+                  )}
+                  <span className="max-w-[160px] truncate text-slate-700" title={item.file.name}>
+                    {item.file.name} · {Math.max(1, Math.round(item.file.size / 1024))}KB
+                  </span>
+                  <button
+                    type="button"
+                    data-testid={`cancel-pending-upload-${index}`}
+                    onClick={() => removePendingUpload(index)}
+                    className="flex h-9 w-9 items-center justify-center text-slate-500 hover:text-rose-600"
+                    aria-label={`取消上传 ${item.file.name}`}
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <button
+                type="button"
+                data-testid="confirm-upload"
+                onClick={confirmPendingUploads}
+                disabled={uploading}
+                className="min-h-[44px] rounded-xl bg-sky-700 px-3 font-medium text-white hover:bg-sky-800 disabled:opacity-50"
+              >
+                确认上传（{pendingUploads.length}）
+              </button>
+              <button
+                type="button"
+                data-testid="cancel-uploads"
+                onClick={clearPendingUploads}
+                disabled={uploading}
+                className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        )}
         {attached.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-2">
             {attached.map((a) => (
@@ -907,7 +1173,7 @@ export default function Chat() {
             className="hidden"
             accept="image/jpeg,image/png,image/webp,image/gif,audio/mpeg,audio/wav,audio/mp4,audio/ogg,.m4a,.mp3,.wav,.ogg,.pdf,.txt,.md,.docx"
             multiple
-            onChange={(e) => void uploadFiles(e.target.files)}
+            onChange={(e) => stageFiles(e.target.files)}
           />
           <button
             type="button"
@@ -916,7 +1182,7 @@ export default function Chat() {
             aria-haspopup="menu"
             aria-expanded={showAddMenu}
             className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl border border-slate-300 text-xl text-slate-600 hover:bg-slate-50 disabled:opacity-50"
-            disabled={!conversationId || switching || busy || uploading || attached.length >= 4}
+            disabled={!conversationId || switching || busy || uploading || pendingUploads.length > 0 || attached.length >= 4}
             onClick={() => { setShowAddMenu((v) => !v); setProfileOpen(false); }}
           >
             ＋
@@ -933,7 +1199,7 @@ export default function Chat() {
             type="button"
             data-testid="chat-mic-button"
             aria-label="单次录音（先预览，最长 60 秒）"
-            disabled={!conversationId || switching || busy || uploading || attached.length >= 4}
+            disabled={!conversationId || switching || busy || uploading || pendingUploads.length > 0 || attached.length >= 4}
             onClick={() => { setShowCapture(true); setCaptureSignal((n) => n + 1); closeMenus(); }}
             className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl border border-slate-300 text-slate-600 hover:bg-slate-50 disabled:opacity-50"
           >

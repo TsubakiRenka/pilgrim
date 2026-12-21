@@ -17,7 +17,7 @@ import { recordMemoryRecall } from '../domain/memory-decay-service.js';
 import { getMessageForContext, getRecentMessages } from '../domain/chat-service.js';
 import { retrieveKnowledge } from '../knowledge/retrieval-service.js';
 import { buildPreferenceContextForConversation } from '../domain/preference-service.js';
-import { formatPreferenceLine } from '../domain/preference-rules.js';
+import { detectPreferenceScenario, formatPreferenceLine } from '../domain/preference-rules.js';
 import type { InterestReviewContext, GoalPlanContext } from '../llm/prompts/planning.js';
 import type { ReflectionContext } from '../llm/prompts/reflection.js';
 import {
@@ -484,8 +484,9 @@ export async function buildUnifiedConversationContext(params: {
       const convTitle = convTitleRes.rows[0]?.title ?? '';
       const sceneText = [
         convTitle,
-        hasImage ? '本轮含图片画面 照片点评 分享' : '',
-        hasAudio ? '本轮含语音 转写' : '',
+        // 不把“有图片附件”硬编码成照片/摄影/分享关键词：是否有图只作为附件事实，场景由本轮真实文本决定。
+        hasImage ? '本轮含视觉附件' : '',
+        hasAudio ? '本轮含语音附件' : '',
         trigger.content.slice(0, 160),
       ].filter(Boolean).join(' ');
       const prefBundle = await buildPreferenceContextForConversation({
@@ -497,7 +498,7 @@ export async function buildUnifiedConversationContext(params: {
         conversationTitle: convTitle,
         sceneText,
         hasImage,
-        scenario: hasImage ? 'photo_review' : 'chat',
+        scenario: detectPreferenceScenario(trigger.content),
       });
       let prefBody = '';
       let prefTrimmedLocal = false;
@@ -1245,7 +1246,7 @@ export async function buildUnifiedProactiveContext(params: {
         conversationId: params.conversationId,
         latestUserText: params.detail ?? '',
         conversationTitle: '',
-        sceneText: `主动分享 ${params.trigger.kind} ${params.detail ?? ''} 照片 图片 画面 摄影`,
+        sceneText: `主动分享 ${params.trigger.kind} ${params.detail ?? ''}`,
         scenario: 'proactive_share',
       });
       const header = '[TRUSTED USER PREFERENCES | 用户已确认偏好与关系卡沟通设置；主动分享也必须遵守]\n';

@@ -81,6 +81,9 @@ export default async function cognitionRoutes(app: FastifyInstance): Promise<voi
       status?: string;
       limit?: string;
       cursor?: string;
+      from?: string;
+      to?: string;
+      tz?: string;
     };
     return listMemories(a.tenantId, agentOf(req), a.userId, {
       query: q.query,
@@ -88,6 +91,9 @@ export default async function cognitionRoutes(app: FastifyInstance): Promise<voi
       status: q.status,
       limit: q.limit ? Number(q.limit) : 50,
       cursor: q.cursor,
+      dateFrom: q.from,
+      dateTo: q.to,
+      timeZone: q.tz,
     });
   });
 

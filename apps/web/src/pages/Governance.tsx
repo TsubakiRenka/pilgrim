@@ -9,6 +9,7 @@ import type {
   ActionProposalRequest,
 } from '@pilgrim/contracts';
 import { api } from '../api/client';
+import { useAuth } from '../auth/auth';
 import {
   PageHeader,
   Card,
@@ -40,6 +41,8 @@ function decisionTone(decision?: PolicyDecision | null) {
 
 export function Consents() {
   const qc = useQueryClient();
+  const { me } = useAuth();
+  const isOwner = me?.user.role === 'owner';
   const [scopes, setScopes] = useState<string[]>([]);
   const [purpose, setPurpose] = useState('');
   const [location, setLocation] = useState('either');
@@ -105,7 +108,8 @@ export function Consents() {
         description="所有涉及云端模型、联网抓取与数据导出的处理都需要你明确授权，可随时撤销。"
       />
 
-      <Card className="mb-5 space-y-4">
+      {isOwner ? (
+        <Card className="mb-5 space-y-4">
         <ErrorText error={error} />
         <div className="grid gap-3 md:grid-cols-2">
           {SCOPES.map((s) => (
@@ -157,6 +161,11 @@ export function Consents() {
           授予同意
         </Button>
       </Card>
+      ) : (
+        <Card className="mb-5 text-sm text-slate-600">
+          <span data-testid="consents-readonly">成员只读：可查看当前授权状态，授予与撤回授权仅所有者可操作。</span>
+        </Card>
+      )}
 
       {list.isLoading ? (
         <Spinner />
@@ -183,7 +192,7 @@ export function Consents() {
                     {c.expiresAt ? ` · 到期 ${formatDate(c.expiresAt)}` : ''}
                   </div>
                 </div>
-                {c.active && (
+                {isOwner && c.active && (
                   <Button variant="danger" onClick={() => revoke(c.id)}>
                     撤销
                   </Button>

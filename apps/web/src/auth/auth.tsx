@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect } from 'react';
-import { Navigate } from 'react-router-dom';
+import { Link, Navigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, setCsrfToken, setActiveAgentId } from '../api/client';
 import { Spinner } from '../components/ui';
@@ -87,6 +87,33 @@ export function useAuth() {
   const ctx = useContext(Ctx);
   if (!ctx) throw new Error('useAuth 必须在 AuthProvider 内使用');
   return ctx;
+}
+
+export function RequireOwner({ children }: { children: React.ReactNode }) {
+  const { me, isLoading } = useAuth();
+  if (isLoading) return <Spinner text="正在验证账户权限…" />;
+  if (!me || me.user.role !== 'owner') {
+    return (
+      <div
+        role="alert"
+        data-testid="owner-only-denied"
+        className="mx-auto max-w-lg rounded-2xl border border-amber-200 bg-amber-50/70 p-6 text-center"
+      >
+        <h1 className="text-base font-semibold text-slate-800">仅所有者可访问此页面</h1>
+        <p className="mt-2 text-sm leading-relaxed text-slate-600">
+          当前账户是普通成员，不能查看或修改仅所有者可配置的模型连接、伙伴管理、插件设备与运行设置。
+          你仍可使用对话、回忆、个人资料与已开放给你的授权只读页面。
+        </p>
+        <Link
+          to="/system"
+          className="mt-4 inline-flex min-h-[44px] items-center justify-center rounded-xl bg-sky-600 px-4 text-sm font-medium text-white hover:bg-sky-700"
+        >
+          返回设置首页
+        </Link>
+      </div>
+    );
+  }
+  return <>{children}</>;
 }
 
 export function RequireAuth({ children }: { children: React.ReactNode }) {

@@ -315,7 +315,10 @@ describe('M12 从疑问到可引用知识（规则 + 契约 + 静态门禁）', 
     expect(handlers).toContain("registerJobHandler(RESEARCH_RUN_JOB");
     expect(handlers).toContain('isValidResearchJobPayload');
     const scheduler = src('domain/scheduler-service.ts');
-    expect(scheduler).not.toContain('research.run');
+    // M15.1：到期研究问题的复审由调度扫描自动重开并入队；研究执行仍只由 research.run Job 处理器完成。
+    expect(scheduler).toContain('dueResearchQuestions');
+    expect(scheduler).toContain('scheduled_review');
+    expect(src('jobs/handlers.ts')).toContain('registerJobHandler(RESEARCH_RUN_JOB');
 
     const ks = src('knowledge/knowledge-service.ts');
     expect(ks).toContain('invalidateKnowledgeDependentsInTx');

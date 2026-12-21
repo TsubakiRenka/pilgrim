@@ -1,5 +1,5 @@
 import { Routes, Route, Navigate } from 'react-router-dom';
-import { AuthProvider, RequireAuth } from './auth/auth';
+import { AuthProvider, RequireAuth, RequireOwner } from './auth/auth';
 import Layout from './components/Layout';
 import { Setup, Login } from './pages/AuthPages';
 import Chat from './pages/Chat';
@@ -28,6 +28,15 @@ function Shell({ children }: { children: React.ReactNode }) {
   );
 }
 
+/** 仅所有者可用的管理/配置页面：路由层拦截，普通成员即使直接输入 URL 也只看到无权限说明。 */
+function OwnerShell({ children }: { children: React.ReactNode }) {
+  return (
+    <Shell>
+      <RequireOwner>{children}</RequireOwner>
+    </Shell>
+  );
+}
+
 export default function App() {
   return (
     <AuthProvider>
@@ -38,9 +47,9 @@ export default function App() {
         <Route
           path="/partners"
           element={
-            <Shell>
+            <OwnerShell>
               <Partners />
-            </Shell>
+            </OwnerShell>
           }
         />
         <Route
@@ -100,6 +109,14 @@ export default function App() {
           }
         />
         <Route
+          path="/todos"
+          element={
+            <Shell>
+              <Proposals />
+            </Shell>
+          }
+        />
+        <Route
           path="/consents"
           element={
             <Shell>
@@ -126,33 +143,33 @@ export default function App() {
         <Route
           path="/audit"
           element={
-            <Shell>
+            <OwnerShell>
               <Audit />
-            </Shell>
+            </OwnerShell>
           }
         />
         <Route
           path="/ops"
           element={
-            <Shell>
+            <OwnerShell>
               <Ops />
-            </Shell>
+            </OwnerShell>
           }
         />
         <Route
           path="/settings"
           element={
-            <Shell>
+            <OwnerShell>
               <Settings />
-            </Shell>
+            </OwnerShell>
           }
         />
         <Route
           path="/capabilities"
           element={
-            <Shell>
+            <OwnerShell>
               <Settings />
-            </Shell>
+            </OwnerShell>
           }
         />
         <Route
@@ -183,17 +200,17 @@ export default function App() {
         <Route
           path="/plugins"
           element={
-            <Shell>
+            <OwnerShell>
               <Plugins />
-            </Shell>
+            </OwnerShell>
           }
         />
         <Route
           path="/channels"
           element={
-            <Shell>
+            <OwnerShell>
               <Channels />
-            </Shell>
+            </OwnerShell>
           }
         />
         <Route path="/" element={<Navigate to="/chat" replace />} />
