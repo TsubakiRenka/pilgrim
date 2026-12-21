@@ -177,7 +177,7 @@ export async function seedFirstPartyPlugins(): Promise<number> {
 }
 
 export async function listPlugins(tenantId: string) {
-  const [installs, instances, bindings, routeCandidates] = await Promise.all([
+  const [installs, instances, bindings, routeCandidates, quotas, callUsage, costUsage] = await Promise.all([
     query(
       `SELECT ${OWNER_COLUMNS} FROM plugin_installations WHERE tenant_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC`,
       [tenantId],
@@ -189,7 +189,48 @@ export async function listPlugins(tenantId: string) {
       [tenantId],
     ),
     loadRouteResolutionCandidates(tenantId),
+    query(
+      `SELECT instance_id, max_calls_per_day, max_background_per_hour, max_cost_usd_per_day, updated_at
+       FROM plugin_instance_quotas WHERE tenant_id=$1`,
+      [tenantId],
+    ),
+    query(
+      `SELECT plugin_instance_id,
+              count(*) FILTER (WHERE created_at >= date_trunc('day', now()))::int AS calls_today,
+              count(*) FILTER (WHERE source='background' AND created_at >= now() - interval '1 hour')::int AS background_last_hour,
+              count(*) FILTER (WHERE status='failed')::int AS failed_calls,
+              max(created_at) FILTER (WHERE status='failed') AS last_failure_at,
+              (array_agg(error_code ORDER BY created_at DESC) FILTER (WHERE status='failed' AND error_code IS NOT NULL))[1] AS last_error_code
+       FROM plugin_call_logs WHERE tenant_id=$1 GROUP BY plugin_instance_id`,
+      [tenantId],
+    ),
+    query(
+      `SELECT plugin_instance_id,
+              COALESCE(SUM(CASE WHEN cost_known THEN cost ELSE 0 END), 0)::float8 AS cost_today_usd,
+              count(*) FILTER (WHERE NOT cost_known)::int AS unknown_cost_calls_today
+       FROM usage_records
+       WHERE tenant_id=$1 AND plugin_instance_id IS NOT NULL AND created_at >= date_trunc('day', now())
+       GROUP BY plugin_instance_id`,
+      [tenantId],
+    ),
   ]);
+  const quotaByInstance = new Map(
+    (camelRows(quotas.rows) as Array<Record<string, unknown>>).map((r) => [
+      String(r.instanceId),
+      {
+        maxCallsPerDay: r.maxCallsPerDay ?? null,
+        maxBackgroundPerHour: r.maxBackgroundPerHour ?? null,
+        maxCostUsdPerDay: r.maxCostUsdPerDay === null || r.maxCostUsdPerDay === undefined ? null : Number(r.maxCostUsdPerDay),
+        updatedAt: r.updatedAt ?? null,
+      },
+    ]),
+  );
+  const callByInstance = new Map(
+    (camelRows(callUsage.rows) as Array<Record<string, unknown>>).map((r) => [String(r.pluginInstanceId), r]),
+  );
+  const costByInstance = new Map(
+    (camelRows(costUsage.rows) as Array<Record<string, unknown>>).map((r) => [String(r.pluginInstanceId), r]),
+  );
   type PluginInstallationListRow = {
     id: string;
     trustLevel?: string;
@@ -207,7 +248,13 @@ export async function listPlugins(tenantId: string) {
       typeof r.manifest === 'object' && r.manifest
         ? (r.manifest as PluginInstallationListRow['manifest'])
         : {},
-  })) as PluginInstallationListRow[];
+    author: (r.manifest as { author?: string } | null)?.author ?? null,
+  })) as unknown as PluginInstallationListRow[];
+  for (const r of installationRows) {
+    const manifest = parseManifest(r.manifest);
+    r.approved = isApproved(r as unknown as Record<string, unknown>, manifest);
+    r.state = r.approved ? 'approved' : 'pending_approval';
+  }
   const installationById = new Map(installationRows.map((r) => [String(r.id), r]));
   const storedBindings = camelRows(bindings.rows) as Array<Record<string, unknown>>;
   const bindingViews: Array<Record<string, unknown>> = [];
@@ -256,10 +303,30 @@ export async function listPlugins(tenantId: string) {
   }
   return {
     installations: installationRows,
-    instances: camelRows(instances.rows).map((r) => ({
-      ...r,
-      running: runtimes.has(String(r.id)) && runtimes.get(String(r.id))!.proc.running,
-    })),
+    instances: (camelRows(instances.rows) as Array<Record<string, unknown>>).map((r) => {
+      const id = String(r.id);
+      const call = callByInstance.get(id);
+      const cost = costByInstance.get(id);
+      return {
+        ...r,
+        running: runtimes.has(id) && runtimes.get(id)!.proc.running,
+        quota: quotaByInstance.get(id) ?? {
+          maxCallsPerDay: null,
+          maxBackgroundPerHour: null,
+          maxCostUsdPerDay: null,
+          updatedAt: null,
+        },
+        usage: {
+          callsToday: Number(call?.callsToday ?? 0),
+          backgroundLastHour: Number(call?.backgroundLastHour ?? 0),
+          failedCalls: Number(call?.failedCalls ?? 0),
+          lastFailureAt: call?.lastFailureAt ?? null,
+          lastErrorCode: call?.lastErrorCode ?? null,
+          costTodayUsd: Number(cost?.costTodayUsd ?? 0),
+          unknownCostCallsToday: Number(cost?.unknownCostCallsToday ?? 0),
+        },
+      };
+    }),
     bindings: bindingViews,
     sandbox: getSandboxStatus(),
   };
@@ -403,6 +470,55 @@ export async function installBuiltinPlugin(tenantId: string, pluginId: string, a
   return { installation: result, instance };
 }
 
+function manifestFromZipEntries(entries: Array<{ name: string; data: Buffer }>): {
+  manifest: PluginManifest;
+  checksum: string;
+} {
+  const root = entries.find((e) => e.name === 'plugin.json');
+  const nested = entries.filter((e) => /^[^/]+\/plugin\.json$/.test(e.name));
+  const entry = root ?? (nested.length === 1 ? nested[0] : undefined);
+  if (!entry) throw new AppError('PLUGIN_INSTALL_INVALID', '插件包缺少 plugin.json');
+  let raw: unknown;
+  try {
+    raw = JSON.parse(entry.data.toString('utf8'));
+  } catch {
+    throw new AppError('PLUGIN_INSTALL_INVALID', 'plugin.json 不是合法 JSON');
+  }
+  return { manifest: parseManifest(raw), checksum: '' };
+}
+
+/** 安装前预览：只读解析 zip，不落盘、不创建任何记录。 */
+export async function previewPluginZip(tenantId: string, zipBuffer: Buffer) {
+  const entries = readZipEntries(zipBuffer);
+  const { manifest } = manifestFromZipEntries(entries);
+  const checksum = createHash('sha256').update(zipBuffer).digest('hex');
+  const existing = await query(
+    `SELECT ${OWNER_COLUMNS} FROM plugin_installations WHERE tenant_id=$1 AND plugin_id=$2 AND version=$3 AND deleted_at IS NULL`,
+    [tenantId, manifest.id, manifest.version],
+  );
+  const sandbox = getSandboxStatus();
+  const warnings: string[] = [];
+  if (!sandbox.thirdPartyRunnable) warnings.push(`未配置容器沙箱，可安装与审批但不能启动：${sandbox.reason ?? '需容器运行环境'}`);
+  if (existing.rows[0]) warnings.push('该插件版本已安装，可定位到已有安装，不会创建重复记录');
+  return {
+    manifest,
+    packageName: manifest.name,
+    version: manifest.version,
+    author: manifest.author ?? null,
+    source: 'upload',
+    trustLevel: 'third_party',
+    checksum,
+    sizeBytes: zipBuffer.length,
+    entryCount: entries.length,
+    validation: { ok: true, issues: [] as string[] },
+    requiredCapabilities: manifest.requires.capabilities.map((c) => c.key),
+    requestedPermissions: manifest.permissions,
+    duplicate: existing.rows[0] ? camelRow(existing.rows[0]) : null,
+    sandbox,
+    warnings,
+  };
+}
+
 /** 第三方 zip 安装：20MB 限、安全解压、manifest 校验；安装后待 owner 审批权限。 */
 export async function installPluginZip(tenantId: string, zipBuffer: Buffer, actor: { userId: string; correlationId?: string | null }) {
   readZipEntries(zipBuffer); // 先做结构校验
@@ -422,10 +538,14 @@ export async function installPluginZip(tenantId: string, zipBuffer: Buffer, acto
     const checksum = createHash('sha256').update(zipBuffer).digest('hex');
     const result = await withTransaction(async (client) => {
       const conflict = await client.query(
-        `SELECT id FROM plugin_installations WHERE tenant_id=$1 AND plugin_id=$2 AND version=$3`,
+        `SELECT ${OWNER_COLUMNS} FROM plugin_installations WHERE tenant_id=$1 AND plugin_id=$2 AND version=$3`,
         [tenantId, manifest.id, manifest.version],
       );
-      if (conflict.rows[0]) throw new AppError('PLUGIN_ALREADY_EXISTS', '该插件版本已安装');
+      if (conflict.rows[0]) {
+        throw AppError.conflict('PLUGIN_ALREADY_EXISTS', '该插件版本已安装', {
+          existingInstallation: camelRow(conflict.rows[0]),
+        });
+      }
       const inserted = await client.query(
         `INSERT INTO plugin_installations(id, tenant_id, plugin_id, version, manifest, checksum, source, trust_level, approved_permissions)
          VALUES ($1,$2,$3,$4,$5,$6,'upload','third_party','{}'::jsonb) RETURNING ${OWNER_COLUMNS}`,
@@ -527,8 +647,9 @@ export async function approveInstallation(
 }
 
 function isApproved(installation: Record<string, unknown>, manifest: PluginManifest): boolean {
-  if (installation.trust_level === 'first_party') return true;
-  const ap = installation.approved_permissions as Record<string, unknown> | null;
+  const trust = installation.trust_level ?? installation.trustLevel;
+  if (trust === 'first_party') return true;
+  const ap = (installation.approved_permissions ?? installation.approvedPermissions) as Record<string, unknown> | null;
   if (!ap || typeof ap !== 'object') return false;
   const caps = Array.isArray(ap.capabilities) ? ap.capabilities.map(String) : [];
   return manifest.requires.capabilities.every((c) => caps.includes(c.key));
@@ -744,6 +865,226 @@ function actorFromHostContext(ctx: Record<string, unknown>): { userId: string; a
   return { userId, agentId };
 }
 
+async function recordPluginCall(
+  tenantId: string,
+  instanceId: string,
+  capabilityKey: string | null,
+  source: 'host' | 'plugin' | 'trial' | 'background',
+  status: 'succeeded' | 'failed' | 'denied',
+  errorCode: string | null,
+  durationMs: number | null,
+): Promise<void> {
+  await query(
+    `INSERT INTO plugin_call_logs(id, tenant_id, plugin_instance_id, capability_key, source, status, error_code, duration_ms)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+    [newId(), tenantId, instanceId, capabilityKey, source, status, errorCode, durationMs],
+  ).catch(() => undefined);
+}
+
+/** 实例额度：NULL=未设置，0=额度为零；费用未知在硬额度下按保守拒绝处理。 */
+async function assertPluginQuota(tenantId: string, instanceId: string, source: 'plugin' | 'background'): Promise<void> {
+  const q = await query<{
+    max_calls_per_day: number | null;
+    max_background_per_hour: number | null;
+    max_cost_usd_per_day: string | null;
+  }>(
+    `SELECT max_calls_per_day, max_background_per_hour, max_cost_usd_per_day
+     FROM plugin_instance_quotas WHERE tenant_id=$1 AND instance_id=$2`,
+    [tenantId, instanceId],
+  );
+  const row = q.rows[0];
+  if (!row) return;
+  const [callRes, costRes] = await Promise.all([
+    query<{ calls_today: number; background_last_hour: number }>(
+      `SELECT count(*) FILTER (WHERE created_at >= date_trunc('day', now()))::int AS calls_today,
+              count(*) FILTER (WHERE source='background' AND created_at >= now() - interval '1 hour')::int AS background_last_hour
+       FROM plugin_call_logs WHERE tenant_id=$1 AND plugin_instance_id=$2`,
+      [tenantId, instanceId],
+    ),
+    query<{ cost_today: string; unknown_calls: number }>(
+      `SELECT COALESCE(SUM(CASE WHEN cost_known THEN cost ELSE 0 END), 0) AS cost_today,
+              count(*) FILTER (WHERE NOT cost_known)::int AS unknown_calls
+       FROM usage_records
+       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND created_at >= date_trunc('day', now())`,
+      [tenantId, instanceId],
+    ),
+  ]);
+  const usage = callRes.rows[0];
+  if (row.max_calls_per_day !== null && Number(usage?.calls_today ?? 0) >= row.max_calls_per_day) {
+    throw new AppError('RESOURCE_BUDGET_EXCEEDED', '插件实例今日调用额度已用尽', {
+      details: { reason: 'plugin_quota_exceeded', quota: 'maxCallsPerDay', limit: row.max_calls_per_day, used: Number(usage?.calls_today ?? 0) },
+    });
+  }
+  if (source === 'background' && row.max_background_per_hour !== null && Number(usage?.background_last_hour ?? 0) >= row.max_background_per_hour) {
+    throw new AppError('RESOURCE_BUDGET_EXCEEDED', '插件实例后台调用频率已达上限', {
+      details: { reason: 'plugin_quota_exceeded', quota: 'maxBackgroundPerHour', limit: row.max_background_per_hour },
+    });
+  }
+  if (row.max_cost_usd_per_day !== null) {
+    const limit = Number(row.max_cost_usd_per_day);
+    const cost = costRes.rows[0];
+    if (Number(cost?.unknown_calls ?? 0) > 0) {
+      throw new AppError('RESOURCE_BUDGET_EXCEEDED', '插件实例存在费用未知的调用，硬费用上限下暂停新的付费请求', {
+        details: { reason: 'plugin_cost_unknown', quota: 'maxCostUsdPerDay', limit },
+      });
+    }
+    if (Number(cost?.cost_today ?? 0) >= limit) {
+      throw new AppError('RESOURCE_BUDGET_EXCEEDED', '插件实例今日费用额度已用尽', {
+        details: { reason: 'plugin_quota_exceeded', quota: 'maxCostUsdPerDay', limit, used: Number(cost?.cost_today ?? 0) },
+      });
+    }
+  }
+}
+
+export async function getInstanceUsage(tenantId: string, instanceId: string) {
+  const [q, c, cost] = await Promise.all([
+    query(
+      `SELECT max_calls_per_day, max_background_per_hour, max_cost_usd_per_day, updated_at
+       FROM plugin_instance_quotas WHERE tenant_id=$1 AND instance_id=$2`,
+      [tenantId, instanceId],
+    ),
+    query<{ calls_today: number; background_last_hour: number; failed_calls: number; last_failure_at: unknown; last_error_code: string | null }>(
+      `SELECT count(*) FILTER (WHERE created_at >= date_trunc('day', now()))::int AS calls_today,
+              count(*) FILTER (WHERE source='background' AND created_at >= now() - interval '1 hour')::int AS background_last_hour,
+              count(*) FILTER (WHERE status='failed')::int AS failed_calls,
+              max(created_at) FILTER (WHERE status='failed') AS last_failure_at,
+              (array_agg(error_code ORDER BY created_at DESC) FILTER (WHERE status='failed' AND error_code IS NOT NULL))[1] AS last_error_code
+       FROM plugin_call_logs WHERE tenant_id=$1 AND plugin_instance_id=$2`,
+      [tenantId, instanceId],
+    ),
+    query<{ cost_today_usd: number; unknown_cost_calls_today: number }>(
+      `SELECT COALESCE(SUM(CASE WHEN cost_known THEN cost ELSE 0 END), 0)::float8 AS cost_today_usd,
+              count(*) FILTER (WHERE NOT cost_known)::int AS unknown_cost_calls_today
+       FROM usage_records
+       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND created_at >= date_trunc('day', now())`,
+      [tenantId, instanceId],
+    ),
+  ]);
+  const qr = q.rows[0] as Record<string, unknown> | undefined;
+  const call = c.rows[0];
+  const costRow = cost.rows[0];
+  return {
+    quota: {
+      maxCallsPerDay: qr?.max_calls_per_day ?? null,
+      maxBackgroundPerHour: qr?.max_background_per_hour ?? null,
+      maxCostUsdPerDay:
+        qr?.max_cost_usd_per_day === null || qr?.max_cost_usd_per_day === undefined
+          ? null
+          : Number(qr.max_cost_usd_per_day),
+      updatedAt: qr?.updated_at ?? null,
+    },
+    usage: {
+      callsToday: Number(call?.calls_today ?? 0),
+      backgroundLastHour: Number(call?.background_last_hour ?? 0),
+      failedCalls: Number(call?.failed_calls ?? 0),
+      lastFailureAt: call?.last_failure_at ?? null,
+      lastErrorCode: call?.last_error_code ?? null,
+      costTodayUsd: Number(costRow?.cost_today_usd ?? 0),
+      unknownCostCallsToday: Number(costRow?.unknown_cost_calls_today ?? 0),
+    },
+  };
+}
+
+/** 首次启用前预检：缺容器/未审批/入口缺失给出可执行处理建议；不验证业务能力效果。 */
+export async function preflightInstanceEnable(tenantId: string, instanceId: string) {
+  const instance = await getInstance(tenantId, instanceId);
+  const installation = await getInstallation(tenantId, String(instance.installation_id));
+  const manifest = parseManifest(installation.manifest);
+  const trustLevel: 'first_party' | 'third_party' =
+    installation.trust_level === 'first_party' ? 'first_party' : 'third_party';
+  const sandbox = getSandboxStatus();
+  const reasons: Array<{ code: string; message: string; suggestion: string }> = [];
+  const warnings: Array<{ code: string; message: string }> = [];
+  const approved = isApproved(installation, manifest);
+  if (!approved) {
+    reasons.push({
+      code: 'permissions_not_approved',
+      message: '第三方插件权限尚未获所有者批准',
+      suggestion: '在安装卡片中审阅并批准 manifest 声明的必要权限；批准后仍需显式启用。',
+    });
+  }
+  if (trustLevel === 'third_party' && !sandbox.thirdPartyRunnable) {
+    reasons.push({
+      code: 'sandbox_unconfigured',
+      message: sandbox.reason ?? '未配置第三方容器沙箱运行环境',
+      suggestion: '安装容器运行环境并配置 PLUGIN_SANDBOX=container 与 PLUGIN_CONTAINER_RUNTIME 后重启 API；当前可安装、预览和审批，但禁止启动第三方实例。',
+    });
+  }
+  if (trustLevel === 'first_party') {
+    const dir = join(pluginsRoot(), 'first-party', String(installation.plugin_id));
+    const args = manifest.entry.type === 'process' ? (manifest.entry.args ?? ['dist/index.js']) : [];
+    const entryPath = join(dir, args[0] ?? 'dist/index.js');
+    if (!existsSync(entryPath)) {
+      reasons.push({
+        code: 'plugin_entry_missing',
+        message: `第一方插件入口不存在：${args[0] ?? 'dist/index.js'}`,
+        suggestion: '先构建第一方插件（npm run build）后再启用。',
+      });
+    }
+  }
+  const sensitive = scanSensitiveRuntimeConfig((instance.config ?? {}) as Record<string, unknown>);
+  if (sensitive) {
+    reasons.push({
+      code: 'sensitive_config',
+      message: `配置包含敏感字段：${sensitive}`,
+      suggestion: '移除密钥/令牌字段，凭据应通过连接中心管理。',
+    });
+  }
+  const [bindingRows, routeCandidates] = await Promise.all([
+    query<{ capability_key: string; mode: string | null; route_id: string | null }>(
+      `SELECT capability_key, mode, route_id FROM plugin_route_bindings
+       WHERE tenant_id=$1 AND plugin_instance_id=$2`,
+      [tenantId, instanceId],
+    ),
+    loadRouteResolutionCandidates(tenantId),
+  ]);
+  const storedByCap = new Map(bindingRows.rows.map((b) => [b.capability_key, b]));
+  const bindingChecks = manifest.requires.capabilities.map((c) => {
+    const stored = storedByCap.get(c.key);
+    const eff = effectiveStoredBinding(
+      stored ? { mode: stored.mode as PluginBindingMode | null, routeId: stored.route_id } : null,
+      trustLevel,
+    );
+    const resolved = resolvePluginBindingRoute(routeCandidates, c.key, eff.mode, eff.routeId);
+    if (eff.mode === 'deny') {
+      warnings.push({ code: 'capability_denied', message: `能力 ${c.key} 当前为禁止使用，调用会被直接拒绝（零模型请求、零费用）。` });
+    } else if (eff.mode === 'pending_confirmation') {
+      warnings.push({ code: 'capability_pending_confirmation', message: `能力 ${c.key} 为旧空绑定待确认，确认前调用会被拒绝。` });
+    } else if (!resolved.available) {
+      warnings.push({ code: 'binding_unavailable', message: `能力 ${c.key} 当前不可调用：${resolved.reason ?? '路由不可用'}` });
+    }
+    return {
+      capabilityKey: c.key,
+      mode: eff.mode,
+      routeId: eff.routeId,
+      available: resolved.available,
+      reason: resolved.reason,
+    };
+  });
+  const usage = await getInstanceUsage(tenantId, instanceId);
+  return {
+    instanceId,
+    canEnable: reasons.length === 0,
+    approved,
+    missingCapabilities: approved
+      ? []
+      : manifest.requires.capabilities
+          .map((c) => c.key)
+          .filter((k) => {
+            const ap = (installation.approved_permissions ?? {}) as Record<string, unknown>;
+            const caps = Array.isArray(ap.capabilities) ? ap.capabilities.map(String) : [];
+            return !caps.includes(k);
+          }),
+    sandbox,
+    reasons,
+    warnings,
+    bindings: bindingChecks,
+    quota: usage.quota,
+    usage: usage.usage,
+    note: reasons.length > 0 ? '预检未通过：启用会被阻止；请按处理建议修复。' : '预检通过；预检与样例健康检查不等同于已声明业务能力效果验证。',
+  };
+}
+
 /**
  * 插件能力调用唯一执行入口：先按三态绑定决定放行/拒绝/默认解析，再委托能力网关。
  * deny / pending_confirmation 在网关之前直接失败，保证零模型请求、零费用。
@@ -756,6 +1097,7 @@ export async function executePluginCapabilityCall(
   capabilityKey: string,
   input: unknown,
   correlationId: string | null = null,
+  source: 'plugin' | 'background' = 'plugin',
 ) {
   const row = await query<{ mode: string | null; route_id: string | null }>(
     `SELECT mode, route_id FROM plugin_route_bindings
@@ -784,21 +1126,30 @@ export async function executePluginCapabilityCall(
     routeId = effective.routeId;
   }
   // default 模式 routeId 必须为空，交给网关只按 is_default=true 解析；fixed 只走指定路由，不回退默认。
-  const res = await callCapability(
-    tenantId,
-    {
-      userId: actor.userId,
-      agentId: actor.agentId,
-      source: 'plugin',
-      pluginInstanceId: instanceId,
-      routeId,
-      correlationId,
-    },
-    capabilityKey,
-    input,
-    { recordUsage: true },
-  );
-  return { output: res.output, meta: res.meta };
+  await assertPluginQuota(tenantId, instanceId, source);
+  const startedAt = Date.now();
+  try {
+    const res = await callCapability(
+      tenantId,
+      {
+        userId: actor.userId,
+        agentId: actor.agentId,
+        source: 'plugin',
+        pluginInstanceId: instanceId,
+        routeId,
+        correlationId,
+      },
+      capabilityKey,
+      input,
+      { recordUsage: true },
+    );
+    await recordPluginCall(tenantId, instanceId, capabilityKey, source, 'succeeded', null, Date.now() - startedAt);
+    return { output: res.output, meta: res.meta };
+  } catch (err) {
+    const code = err instanceof AppError ? err.code : 'PROVIDER_UNAVAILABLE';
+    await recordPluginCall(tenantId, instanceId, capabilityKey, source, 'failed', code, Date.now() - startedAt);
+    throw err;
+  }
 }
 
 /** 插件→宿主 RPC 的唯一入口：严格校验能力声明 + 路由绑定 + 媒体归属。 */
@@ -836,6 +1187,7 @@ async function handleHostRequest(
       capabilityKey,
       params.input,
       null,
+      hostContext.taskType === 'background' ? 'background' : 'plugin',
     );
     return { output: res.output, meta: res.meta };
   }
@@ -1034,9 +1386,17 @@ export async function createInstance(
     config: Record<string, unknown>;
     platformBinding: Record<string, unknown>;
     enabled: boolean;
+    clientRequestId?: string;
   },
   actor: { userId: string; correlationId?: string | null },
 ) {
+  if (input.clientRequestId) {
+    const replay = await query(
+      `SELECT ${INSTANCE_COLUMNS} FROM plugin_instances WHERE tenant_id=$1 AND client_request_id=$2`,
+      [tenantId, input.clientRequestId],
+    );
+    if (replay.rows[0]) return { ...camelRow(replay.rows[0]), replayed: true };
+  }
   const installation = await getInstallation(tenantId, input.installationId);
   const manifest = parseManifest(installation.manifest);
   if (!isApproved(installation, manifest)) {
@@ -1058,8 +1418,8 @@ export async function createInstance(
   if (existingKey.rows[0]) throw new AppError('PLUGIN_ALREADY_EXISTS', '实例标识已存在');
   await withTransaction(async (client) => {
     await client.query(
-      `INSERT INTO plugin_instances(id, tenant_id, installation_id, instance_key, display_name, config, platform_binding, enabled)
-       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,false)`,
+      `INSERT INTO plugin_instances(id, tenant_id, installation_id, instance_key, display_name, config, platform_binding, enabled, client_request_id)
+       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,false,$8)`,
       [
         id,
         tenantId,
@@ -1068,6 +1428,7 @@ export async function createInstance(
         input.displayName,
         JSON.stringify(input.config),
         JSON.stringify(input.platformBinding),
+        input.clientRequestId ?? null,
       ],
     );
     const trustLevel = installation.trust_level === 'first_party' ? 'first_party' : 'third_party';
@@ -1080,7 +1441,25 @@ export async function createInstance(
         [newId(), tenantId, id, capabilityKey, initialMode],
       );
     }
+  }).catch(async (err: unknown) => {
+    if (input.clientRequestId && (err as { code?: string })?.code === '23505') {
+      const replay = await query(
+        `SELECT ${INSTANCE_COLUMNS} FROM plugin_instances WHERE tenant_id=$1 AND client_request_id=$2`,
+        [tenantId, input.clientRequestId],
+      );
+      if (replay.rows[0]) return;
+    }
+    throw err;
   });
+  if (input.clientRequestId) {
+    const replay = await query(
+      `SELECT ${INSTANCE_COLUMNS} FROM plugin_instances WHERE tenant_id=$1 AND client_request_id=$2`,
+      [tenantId, input.clientRequestId],
+    );
+    if (replay.rows[0] && String(replay.rows[0].id) !== id) {
+      return { ...camelRow(replay.rows[0]), replayed: true };
+    }
+  }
   if (input.enabled) {
     try {
       await startInstance(tenantId, id);
@@ -1138,6 +1517,14 @@ export async function updateInstance(
     // 保持原状
   }
   if (input.enabled === true) {
+    const preflight = await preflightInstanceEnable(tenantId, id);
+    if (!preflight.canEnable) {
+      throw new AppError(
+        'PLUGIN_INSTALL_INVALID',
+        `实例启用预检未通过：${preflight.reasons.map((r) => `${r.message}（建议：${r.suggestion}）`).join('；')}`,
+        { details: { preflight } },
+      );
+    }
     await startInstance(tenantId, id);
     if (input.config) {
       // 热更新配置（非敏感）
@@ -1186,6 +1573,7 @@ export async function deleteInstance(
   tenantId: string,
   id: string,
   actor: { userId: string; correlationId?: string | null },
+  options: { deleteData?: boolean } = {},
 ) {
   await getInstance(tenantId, id);
   await stopInstance(id);
@@ -1200,10 +1588,387 @@ export async function deleteInstance(
       targetId: id,
       outcome: 'success',
       correlationId: actor.correlationId ?? null,
-      metadata: {},
+      metadata: { deleteData: !!options.deleteData },
     });
   });
-  return { ok: true };
+  let dataDirectoryRemoved = false;
+  if (options.deleteData) {
+    await rm(instanceDataDir(tenantId, id), { recursive: true, force: true }).catch(() => undefined);
+    dataDirectoryRemoved = true;
+  }
+  return { ok: true, dataDirectoryRemoved, auditRetained: true };
+}
+
+/** 删除实例前列出依赖与数据处理选项。 */
+export async function previewInstanceDeletion(tenantId: string, id: string) {
+  const instance = await getInstance(tenantId, id);
+  const [bindings, logs, usage, quota] = await Promise.all([
+    query<{ n: number }>(`SELECT count(*)::int AS n FROM plugin_route_bindings WHERE tenant_id=$1 AND plugin_instance_id=$2`, [tenantId, id]),
+    query<{ n: number }>(`SELECT count(*)::int AS n FROM plugin_call_logs WHERE tenant_id=$1 AND plugin_instance_id=$2`, [tenantId, id]),
+    query<{ n: number }>(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1 AND plugin_instance_id=$2`, [tenantId, id]),
+    query<{ n: number }>(`SELECT count(*)::int AS n FROM plugin_instance_quotas WHERE tenant_id=$1 AND instance_id=$2`, [tenantId, id]),
+  ]);
+  const dataDir = instanceDataDir(tenantId, id);
+  return {
+    instanceId: id,
+    instanceKey: instance.instance_key,
+    dependencies: {
+      bindings: Number(bindings.rows[0]?.n ?? 0),
+      callLogs: Number(logs.rows[0]?.n ?? 0),
+      usageRecords: Number(usage.rows[0]?.n ?? 0),
+      quotas: Number(quota.rows[0]?.n ?? 0),
+      activeProcess: !!runtimes.get(id)?.proc.running,
+    },
+    dataOptions: [
+      { key: 'keep_audit_and_usage', label: '保留审计与用量记录（默认）', detail: '删除实例行与运行时绑定，审计日志和已结算用量仍保留用于追溯。' },
+      { key: 'delete_instance_data', label: '同时删除实例私有数据目录', detail: `删除 ${dataDir} 下的插件私有数据；不可恢复。` },
+    ],
+    note: '删除前请确认该实例不再被渠道、绑定或任务依赖；其他版本仍可保留。',
+  };
+}
+
+/** 实例额度设置：null 表示清除（未设置），0 表示额度为零。 */
+export async function setInstanceQuota(
+  tenantId: string,
+  instanceId: string,
+  input: {
+    maxCallsPerDay?: number | null;
+    maxBackgroundPerHour?: number | null;
+    maxCostUsdPerDay?: number | null;
+  },
+  actor: { userId: string; correlationId?: string | null },
+) {
+  await getInstance(tenantId, instanceId);
+  const current = await getInstanceUsage(tenantId, instanceId);
+  const next = {
+    maxCallsPerDay: input.maxCallsPerDay === undefined ? current.quota.maxCallsPerDay : input.maxCallsPerDay,
+    maxBackgroundPerHour:
+      input.maxBackgroundPerHour === undefined ? current.quota.maxBackgroundPerHour : input.maxBackgroundPerHour,
+    maxCostUsdPerDay: input.maxCostUsdPerDay === undefined ? current.quota.maxCostUsdPerDay : input.maxCostUsdPerDay,
+  };
+  await withTransaction(async (client) => {
+    await client.query(
+      `INSERT INTO plugin_instance_quotas(instance_id, tenant_id, max_calls_per_day, max_background_per_hour, max_cost_usd_per_day, updated_at)
+       VALUES ($1,$2,$3,$4,$5,now())
+       ON CONFLICT (instance_id) DO UPDATE SET
+         max_calls_per_day=EXCLUDED.max_calls_per_day,
+         max_background_per_hour=EXCLUDED.max_background_per_hour,
+         max_cost_usd_per_day=EXCLUDED.max_cost_usd_per_day,
+         updated_at=now()`,
+      [instanceId, tenantId, next.maxCallsPerDay, next.maxBackgroundPerHour, next.maxCostUsdPerDay],
+    );
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'user',
+      actorId: actor.userId,
+      action: 'plugin.instance.quota.update',
+      targetType: 'plugin_instance',
+      targetId: instanceId,
+      outcome: 'success',
+      correlationId: actor.correlationId ?? null,
+      metadata: { ...next },
+    });
+  });
+  return getInstanceUsage(tenantId, instanceId);
+}
+
+/** 无真实副作用的样例运行：仅执行健康握手，不调用模型/外部服务；结果明确不等于业务能力已验证。 */
+export async function trialRunInstance(
+  tenantId: string,
+  instanceId: string,
+  actor: { userId: string; correlationId?: string | null },
+) {
+  const instance = await getInstance(tenantId, instanceId);
+  let temporary = false;
+  if (!instance.enabled) {
+    const preflight = await preflightInstanceEnable(tenantId, instanceId);
+    if (!preflight.canEnable) {
+      throw new AppError(
+        'PLUGIN_INSTALL_INVALID',
+        `样例运行预检未通过：${preflight.reasons.map((r) => `${r.message}（建议：${r.suggestion}）`).join('；')}`,
+        { details: { preflight } },
+      );
+    }
+    await startInstance(tenantId, instanceId);
+    temporary = true;
+  } else if (!runtimes.get(instanceId)?.proc.running) {
+    await startInstance(tenantId, instanceId);
+  }
+  const entry = runtimes.get(instanceId);
+  if (!entry || !entry.proc.running) {
+    throw new AppError('PLUGIN_UNHEALTHY', '插件实例进程未运行，无法执行样例运行');
+  }
+  const startedAt = Date.now();
+  try {
+    const raw = (await entry.proc.request('health', { sample: true, sideEffects: 'none' }, 5000)) as Record<string, unknown>;
+    const statusText = String(raw?.status ?? 'ok');
+    const health = {
+      status: statusText === 'ok' || statusText === 'degraded' || statusText === 'error' ? statusText : 'degraded',
+      checkedAt: new Date().toISOString(),
+      details: { trialRun: true, temporary, pluginResponse: raw?.details ?? null },
+      error: null,
+    };
+    await recordPluginCall(tenantId, instanceId, null, 'trial', 'succeeded', null, Date.now() - startedAt);
+    await query(`UPDATE plugin_instances SET health=$3::jsonb, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [
+      instanceId,
+      tenantId,
+      JSON.stringify(health),
+    ]);
+    if (temporary) await stopInstance(instanceId);
+    const usage = await getInstanceUsage(tenantId, instanceId);
+    await withTransaction(async (client) => {
+      await writeAudit(client, {
+        tenantId,
+        actorType: 'user',
+        actorId: actor.userId,
+        action: 'plugin.instance.trial_run',
+        targetType: 'plugin_instance',
+        targetId: instanceId,
+        outcome: 'success',
+        correlationId: actor.correlationId ?? null,
+        metadata: { status: health.status, temporary },
+      });
+    });
+    return {
+      ok: true,
+      sample: { method: 'health', sideEffects: 'none', sample: true },
+      health,
+      result: raw,
+      lastError: (instance.health as { error?: string | null } | null)?.error ?? null,
+      quota: usage.quota,
+      usage: usage.usage,
+      note: '样例运行仅验证进程健康与协议握手，未调用模型或外部服务，不等同于声明业务能力已验证；声明业务能力仍需单独验证。',
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message.slice(0, 300) : '样例运行失败';
+    await recordPluginCall(tenantId, instanceId, null, 'trial', 'failed', 'PLUGIN_UNHEALTHY', Date.now() - startedAt);
+    await query(`UPDATE plugin_instances SET health=$3::jsonb, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [
+      instanceId,
+      tenantId,
+      JSON.stringify({ status: 'error', checkedAt: new Date().toISOString(), error: message }),
+    ]).catch(() => undefined);
+    if (temporary) await stopInstance(instanceId);
+    throw new AppError('PLUGIN_UNHEALTHY', `样例运行失败：${message}`, { details: { error: message } });
+  }
+}
+
+/** 用新 zip 升级实例到新版本：先安装/定位目标版本，再事务切换；失败保留旧版本与旧安装引用。 */
+export async function upgradeInstance(
+  tenantId: string,
+  instanceId: string,
+  zipBuffer: Buffer,
+  actor: { userId: string; correlationId?: string | null },
+) {
+  const current = await getInstance(tenantId, instanceId);
+  const currentInstallation = await getInstallation(tenantId, String(current.installation_id));
+  readZipEntries(zipBuffer);
+  const { manifest } = manifestFromZipEntries(readZipEntries(zipBuffer));
+  if (manifest.id !== String(currentInstallation.plugin_id)) {
+    throw AppError.validation('升级包插件 id 与当前实例安装的插件不一致');
+  }
+  if (manifest.version === String(currentInstallation.version)) {
+    throw AppError.conflict('PLUGIN_ALREADY_EXISTS', '目标版本与当前实例版本相同，无需升级');
+  }
+  let target = await query(
+    `SELECT ${OWNER_COLUMNS} FROM plugin_installations
+     WHERE tenant_id=$1 AND plugin_id=$2 AND version=$3 AND deleted_at IS NULL`,
+    [tenantId, manifest.id, manifest.version],
+  ).then((r) => r.rows[0] as Record<string, unknown> | undefined);
+  if (!target) {
+    try {
+      const installed = await installPluginZip(tenantId, zipBuffer, actor);
+      target = await getInstallation(tenantId, String(installed.installation.id));
+    } catch (err) {
+      if (err instanceof AppError && err.code === 'PLUGIN_ALREADY_EXISTS') {
+        target = await query(
+          `SELECT ${OWNER_COLUMNS} FROM plugin_installations
+           WHERE tenant_id=$1 AND plugin_id=$2 AND version=$3 AND deleted_at IS NULL`,
+          [tenantId, manifest.id, manifest.version],
+        ).then((r) => r.rows[0] as Record<string, unknown> | undefined);
+      }
+      if (!target) throw err;
+    }
+  }
+  if (!target) throw new AppError('PLUGIN_NOT_FOUND', '目标版本安装记录不可用');
+  const targetManifest = parseManifest(target.manifest);
+  const wasEnabled = Boolean(current.enabled);
+  await stopInstance(instanceId);
+  let updatedRow: Record<string, unknown>;
+  try {
+    updatedRow = await withTransaction(async (client) => {
+      const updated = await client.query(
+        `UPDATE plugin_instances SET installation_id=$3, enabled=false, health=$4::jsonb, version=version+1, updated_at=now()
+         WHERE id=$1 AND tenant_id=$2 RETURNING ${INSTANCE_COLUMNS}`,
+        [instanceId, tenantId, target!.id, JSON.stringify({ status: 'disabled', checkedAt: new Date().toISOString(), error: null, reason: 'version_switched' })],
+      );
+      if (!updated.rows[0]) throw new AppError('PLUGIN_NOT_FOUND', '插件实例不存在');
+      await writeAudit(client, {
+        tenantId,
+        actorType: 'user',
+        actorId: actor.userId,
+        action: 'plugin.instance.upgrade',
+        targetType: 'plugin_instance',
+        targetId: instanceId,
+        outcome: 'success',
+        correlationId: actor.correlationId ?? null,
+        metadata: { fromInstallationId: current.installation_id, toInstallationId: target!.id, fromVersion: currentInstallation.version, toVersion: target!.version },
+      });
+      await appendEvent(client, {
+        tenantId,
+        userId: actor.userId,
+        eventType: 'plugin.instance.upgraded',
+        aggregateType: 'plugin_instance',
+        aggregateId: instanceId,
+        aggregateVersion: 1,
+        idempotencyKey: `plugin-instance-upgraded:${instanceId}:${String(target!.id)}:${Date.now()}`,
+        correlationId: actor.correlationId ?? null,
+        payload: { pluginId: manifest.id, fromVersion: currentInstallation.version, toVersion: target!.version },
+      });
+      return updated.rows[0] as Record<string, unknown>;
+    });
+  } catch (err) {
+    if (wasEnabled) await startInstance(tenantId, instanceId).catch(() => undefined);
+    throw err;
+  }
+  const requiresApproval = !isApproved(target, targetManifest);
+  return {
+    ok: true,
+    instance: { ...camelRow(updatedRow), running: false },
+    installation: camelRow(target),
+    requiresApproval,
+    note: requiresApproval ? '已切换到新版本，但新版本权限待审批；审批并通过预检后再启用。' : '已切换到新版本并保持停用；请重新预检并启用。',
+  };
+}
+
+/** 回退实例到之前的已审批安装版本（默认上一个版本，也可指定）。 */
+export async function rollbackInstance(
+  tenantId: string,
+  instanceId: string,
+  actor: { userId: string; correlationId?: string | null },
+  targetInstallationId?: string,
+) {
+  const current = await getInstance(tenantId, instanceId);
+  const currentInstallation = await getInstallation(tenantId, String(current.installation_id));
+  let target: Record<string, unknown> | undefined;
+  if (targetInstallationId) {
+    const found = await query(
+      `SELECT ${OWNER_COLUMNS} FROM plugin_installations WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`,
+      [targetInstallationId, tenantId],
+    );
+    target = found.rows[0] as Record<string, unknown> | undefined;
+  } else {
+    const found = await query(
+      `SELECT ${OWNER_COLUMNS} FROM plugin_installations
+       WHERE tenant_id=$1 AND plugin_id=$2 AND id<>$3 AND deleted_at IS NULL AND created_at <= $4
+       ORDER BY created_at DESC LIMIT 1`,
+      [tenantId, currentInstallation.plugin_id, current.installation_id, currentInstallation.created_at],
+    );
+    target = found.rows[0] as Record<string, unknown> | undefined;
+  }
+  if (!target) throw new AppError('PLUGIN_NOT_FOUND', '没有可回退的历史安装版本');
+  if (String(target.plugin_id) !== String(currentInstallation.plugin_id)) {
+    throw AppError.validation('回退目标不是同一插件的安装版本');
+  }
+  if (String(target.id) === String(current.installation_id)) {
+    throw AppError.validation('回退目标已是当前版本');
+  }
+  const targetManifest = parseManifest(target.manifest);
+  if (!isApproved(target, targetManifest)) {
+    throw new AppError('PLUGIN_INSTALL_INVALID', '回退目标版本权限尚未批准，请先批准后再回退');
+  }
+  const wasEnabled = Boolean(current.enabled);
+  await stopInstance(instanceId);
+  let updatedRow: Record<string, unknown>;
+  try {
+    updatedRow = await withTransaction(async (client) => {
+      const updated = await client.query(
+        `UPDATE plugin_instances SET installation_id=$3, enabled=false, health=$4::jsonb, version=version+1, updated_at=now()
+         WHERE id=$1 AND tenant_id=$2 RETURNING ${INSTANCE_COLUMNS}`,
+        [instanceId, tenantId, target!.id, JSON.stringify({ status: 'disabled', checkedAt: new Date().toISOString(), error: null, reason: 'version_rolled_back' })],
+      );
+      if (!updated.rows[0]) throw new AppError('PLUGIN_NOT_FOUND', '插件实例不存在');
+      await writeAudit(client, {
+        tenantId,
+        actorType: 'user',
+        actorId: actor.userId,
+        action: 'plugin.instance.rollback',
+        targetType: 'plugin_instance',
+        targetId: instanceId,
+        outcome: 'success',
+        correlationId: actor.correlationId ?? null,
+        metadata: { fromInstallationId: current.installation_id, toInstallationId: target!.id },
+      });
+      await appendEvent(client, {
+        tenantId,
+        userId: actor.userId,
+        eventType: 'plugin.instance.rolled_back',
+        aggregateType: 'plugin_instance',
+        aggregateId: instanceId,
+        aggregateVersion: 1,
+        idempotencyKey: `plugin-instance-rollback:${instanceId}:${String(target!.id)}:${Date.now()}`,
+        correlationId: actor.correlationId ?? null,
+        payload: { pluginId: currentInstallation.plugin_id, toVersion: target!.version },
+      });
+      return updated.rows[0] as Record<string, unknown>;
+    });
+  } catch (err) {
+    if (wasEnabled) await startInstance(tenantId, instanceId).catch(() => undefined);
+    throw err;
+  }
+  return {
+    ok: true,
+    instance: { ...camelRow(updatedRow), running: false },
+    installation: camelRow(target),
+    note: '已回退并保持停用；请重新预检并启用。',
+  };
+}
+
+/** 卸载安装版本：仍被实例引用时阻止并给出迁移路径。 */
+export async function uninstallInstallation(
+  tenantId: string,
+  installationId: string,
+  actor: { userId: string; correlationId?: string | null },
+) {
+  const installation = await getInstallation(tenantId, installationId);
+  const deps = await query(
+    `SELECT id, instance_key, display_name, enabled FROM plugin_instances WHERE tenant_id=$1 AND installation_id=$2 ORDER BY created_at ASC`,
+    [tenantId, installationId],
+  );
+  if (deps.rows.length > 0) {
+    throw AppError.conflict('PLUGIN_IN_USE', '该安装版本仍被插件实例引用，不能卸载', {
+      dependentInstances: camelRows(deps.rows),
+      migrationPath: '先在实例详情中升级或回退到其他已审批版本，或删除依赖实例，再卸载该版本。',
+    });
+  }
+  await withTransaction(async (client) => {
+    await client.query(`DELETE FROM plugin_installations WHERE id=$1 AND tenant_id=$2`, [installationId, tenantId]);
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'user',
+      actorId: actor.userId,
+      action: 'plugin.installation.uninstall',
+      targetType: 'plugin_installation',
+      targetId: installationId,
+      outcome: 'success',
+      correlationId: actor.correlationId ?? null,
+      metadata: { pluginId: installation.plugin_id, version: installation.version, source: installation.source },
+    });
+    await appendEvent(client, {
+      tenantId,
+      userId: actor.userId,
+      eventType: 'plugin.installation.uninstalled',
+      aggregateType: 'plugin_installation',
+      aggregateId: installationId,
+      aggregateVersion: 1,
+      idempotencyKey: `plugin-installation-uninstalled:${installationId}:${Date.now()}`,
+      correlationId: actor.correlationId ?? null,
+      payload: { pluginId: installation.plugin_id, version: installation.version },
+    });
+  });
+  if (installation.source !== 'builtin') {
+    await rm(join(installationsRoot(), installationId), { recursive: true, force: true }).catch(() => undefined);
+  }
+  return { ok: true, installationId, pluginId: installation.plugin_id, version: installation.version };
 }
 
 export async function setInstanceBindings(

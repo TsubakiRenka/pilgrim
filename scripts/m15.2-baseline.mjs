@@ -12,7 +12,7 @@
  * 加 --strict 时，只要存在 fail/missing 检查即以状态码 1 退出（用于开发前复现失败）。
  * 不加 --strict 时退出码恒为 0，便于留存基线快照。
  */
-import { readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -126,18 +126,34 @@ try {
   const routes = Array.from(routesSource.matchAll(/app\.(get|post|put|delete)\('([^']+)'/g)).map((m) => `${m[1].toUpperCase()} ${m[2]}`);
   const managerSource = read('apps/server/src/plugins/manager.ts');
   const managerExports = Array.from(managerSource.matchAll(/export async function (\w+)/g)).map((m) => m[1]);
-  const expectedLifecycle = ['upgradeInstallation', 'rollbackInstallation', 'uninstallInstallation', 'trialRunInstance', 'getInstanceQuota', 'updateInstanceQuota'];
+  const expectedLifecycle = ['previewPluginZip', 'preflightInstanceEnable', 'previewInstanceDeletion', 'trialRunInstance', 'upgradeInstance', 'rollbackInstance', 'uninstallInstallation', 'setInstanceQuota', 'getInstanceUsage'];
   const missingLifecycleExports = expectedLifecycle.filter((name) => !managerExports.includes(name));
   const uiSource = read('apps/web/src/pages/Plugins.tsx');
   const uiHasCreateInstance = /创建实例|新建实例/.test(uiSource);
   const uiHasUpgrade = /升级|回退|卸载版本|试运行|限额|额度/.test(uiSource);
-  const status = missingLifecycleExports.length === 0 && uiHasCreateInstance && uiHasUpgrade ? 'pass' : 'partial';
+  const migrationNamesA3 = readdirSync(join(root, 'apps/server/migrations'));
+  const migration0044Exists = migrationNamesA3.some((f) => f.startsWith('0044_'));
+  const migrationTest0044Exists = existsSync(join(root, 'scripts/test-migration-0044-upgrade.mjs'));
+  const verifyA3 = /test-migration-0044-upgrade\.mjs/.test(read('scripts/verify.sh'));
+  const ciA3 = /test-migration-0044-upgrade\.mjs/.test(read('.github/workflows/ci.yml'));
+  const uiHasEnableInlineError = /enable-error-/.test(uiSource) && /if \(enabled\)/.test(uiSource);
+  const expectedRoutes = ['/plugins/preview', '/plugins/instances/:id/preflight', '/plugins/instances/:id/deletion-preview', '/plugins/instances/:id/usage', '/plugins/instances/:id/quotas', '/plugins/instances/:id/trial-run', '/plugins/instances/:id/upgrade', '/plugins/instances/:id/rollback'];
+  const missingRoutes = expectedRoutes.filter((r) => !routes.some((route) => route.endsWith(` ${r}`)));
+  const status = missingLifecycleExports.length === 0 && missingRoutes.length === 0 && uiHasCreateInstance && uiHasUpgrade && migration0044Exists && migrationTest0044Exists && verifyA3 && ciA3 ? 'pass' : 'partial';
   add('A3', '第三方 ZIP 安装→审批→实例→绑定→验证→运维全链路', status, {
     pluginRoutes: routes,
     managerExports,
     missingLifecycleExports,
+    missingRoutes,
     uiHasCreateInstance,
     uiHasUpgradeOrQuotaOrTrial: uiHasUpgrade,
+    uiHasEnableInlineError,
+    migration0044Exists,
+    migrationTest0044Exists,
+    verifyHasMigration0044: verifyA3,
+    ciHasMigration0044: ciA3,
+    githubActionsReadable: false,
+    evidenceBoundary: '真实 PG 集成与 Chromium E2E 使用 synthetic ZIP/fake 模型；真实 Docker/Podman 容器运行第三方插件未验证',
   });
 }
 
@@ -390,15 +406,18 @@ try {
   const migrationNames = readdirSync(join(root, 'apps/server/migrations'));
   const m0042Exists = migrationNames.some((f) => f.startsWith('0042_'));
   const m0043Exists = migrationNames.some((f) => f.startsWith('0043_'));
+  const m0044Exists = migrationNames.some((f) => f.startsWith('0044_'));
   const verifySh = read('scripts/verify.sh');
   const ci = read('.github/workflows/ci.yml');
-  const status = m0042Exists && m0043Exists ? 'partial' : 'missing';
+  const status = m0042Exists && m0043Exists && m0044Exists ? 'partial' : 'missing';
   add('E', 'M15.2 迁移/升级回退/组合回归/验收记录与 CI 接入', status, {
     nextMigration0042Exists: m0042Exists,
     nextMigration0043Exists: m0043Exists,
+    nextMigration0044Exists: m0044Exists,
     migration0041Unmodified: /0041/.test(migrations),
-    verifyHasMigrationUpgradeTests: /test-migration-0042-upgrade\.mjs/.test(verifySh) && /test-migration-0043-upgrade\.mjs/.test(verifySh),
-    ciHasM152Step: /m15\.2/i.test(ci) && /test-migration-0042-upgrade\.mjs/.test(ci) && /test-migration-0043-upgrade\.mjs/.test(ci),
+    verifyHasMigrationUpgradeTests: /test-migration-0042-upgrade\.mjs/.test(verifySh) && /test-migration-0043-upgrade\.mjs/.test(verifySh) && /test-migration-0044-upgrade\.mjs/.test(verifySh),
+    ciHasM152Step: /m15\.2/i.test(ci) && /test-migration-0042-upgrade\.mjs/.test(ci) && /test-migration-0043-upgrade\.mjs/.test(ci) && /test-migration-0044-upgrade\.mjs/.test(ci),
+    githubActionsReadable: false,
     progressDocExists: (() => {
       try {
         read('docs/progress/M15.2.md');
@@ -420,7 +439,7 @@ const summary = {
 const result = {
   generatedAt: new Date().toISOString(),
   branchBaselineCommit: '4bed584',
-  m15_2NextMigration: '0043 (current latest; 0042/0043 created)',
+  m15_2NextMigration: '0044 (current latest; 0042/0043/0044 created)',
   note: '基线探针只读仓库源码/构建产物与纯函数，不连接数据库、不调用模型。',
   summary,
   checks,

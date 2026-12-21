@@ -671,8 +671,8 @@ async function recordCapabilityUsage(args: {
   const insertSql = `INSERT INTO usage_records(
          id, tenant_id, agent_id, user_id, provider_id, connection_id, capability_key,
          model, task_type, input_tokens, output_tokens, total_tokens, latency_ms, usage_estimated,
-         cost, cost_currency, price_version, cost_known, correlation_id, budget_reservation_id
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`;
+         cost, cost_currency, price_version, cost_known, correlation_id, budget_reservation_id, plugin_instance_id
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`;
   const usageValues = [
     newId(),
     tenantId,
@@ -694,12 +694,17 @@ async function recordCapabilityUsage(args: {
     costInfo.costKnown,
     ctx.correlationId ?? null,
   ];
+  const valuesWithReservation = (reservationId: string | null) => [
+    ...usageValues,
+    reservationId,
+    ctx.pluginInstanceId ?? null,
+  ];
   try {
     if (args.reservationId) {
       // 记账与预留结算同事务提交：成功则 settled（实际成本）或 settled_unknown（保留保守占用）；
       // 失败时事务回滚、预留保持 reserved 继续计入预算（保守），避免漏记成本。
       await withTransaction(async (client) => {
-        await client.query(insertSql, [...usageValues, args.reservationId]);
+        await client.query(insertSql, valuesWithReservation(args.reservationId ?? null));
         await client.query(
           `UPDATE usage_budget_reservations
               SET status=$2, final_cost=$3, settled_at=now()
@@ -712,7 +717,7 @@ async function recordCapabilityUsage(args: {
         );
       });
     } else {
-      await query(insertSql, [...usageValues, null]);
+      await query(insertSql, valuesWithReservation(null));
     }
   } catch {
     // 用量落库失败不影响已完成的模型调用结果；若存在 reservationId，则预留保持 reserved 由预算继续保守占用。

@@ -3,6 +3,8 @@ import {
   pluginApproveSchema,
   pluginBindingsSchema,
   pluginCreateInstanceSchema,
+  pluginQuotaSchema,
+  pluginRollbackSchema,
   pluginUpdateInstanceSchema,
 } from '@pilgrim/contracts';
 import { parse } from './validate.js';
@@ -12,18 +14,38 @@ import {
   approveInstallation,
   createInstance,
   deleteInstance,
+  getInstanceUsage,
   healthCheckInstance,
   installBuiltinPlugin,
   installPluginZip,
   listPlugins,
+  preflightInstanceEnable,
+  previewInstanceDeletion,
+  previewPluginZip,
   restartInstance,
+  rollbackInstance,
   setInstanceBindings,
+  setInstanceQuota,
+  trialRunInstance,
+  uninstallInstallation,
   updateInstance,
+  upgradeInstance,
 } from '../plugins/manager.js';
 import { parseMultipartSingle } from './multipart.js';
 
 function requireOwner(req: FastifyRequest): void {
   if (req.auth?.role !== 'owner') throw AppError.forbidden('仅所有者可管理插件');
+}
+
+function zipBufferFromRequest(req: FastifyRequest): Buffer {
+  const contentType = req.headers['content-type'] ?? '';
+  if (!contentType.startsWith('multipart/form-data')) {
+    throw AppError.validation('请以 multipart/form-data 上传 zip 插件包');
+  }
+  if (!Buffer.isBuffer(req.body)) throw AppError.validation('插件上传内容为空');
+  const file = parseMultipartSingle(req.body, contentType);
+  if (file.data.length > 20 * 1024 * 1024) throw new AppError('MEDIA_TOO_LARGE', '插件包超过 20MB 限制');
+  return file.data;
 }
 
 export default async function pluginRoutes(app: FastifyInstance): Promise<void> {
@@ -34,6 +56,12 @@ export default async function pluginRoutes(app: FastifyInstance): Promise<void> 
     const auth = req.auth!;
     requireOwner(req);
     return listPlugins(auth.tenantId);
+  });
+
+  app.post('/plugins/preview', { bodyLimit: 22 * 1024 * 1024 }, async (req) => {
+    const auth = req.auth!;
+    requireOwner(req);
+    return previewPluginZip(auth.tenantId, zipBufferFromRequest(req));
   });
 
   app.post('/plugins/install', { bodyLimit: 22 * 1024 * 1024 }, async (req) => {
@@ -72,6 +100,13 @@ export default async function pluginRoutes(app: FastifyInstance): Promise<void> 
     return approveInstallation(auth.tenantId, id, { userId: auth.userId, correlationId: req.correlationId ?? null }, body.approvedPermissions);
   });
 
+  app.delete('/plugins/installations/:id', async (req) => {
+    const auth = req.auth!;
+    requireOwner(req);
+    const { id } = req.params as { id: string };
+    return uninstallInstallation(auth.tenantId, id, { userId: auth.userId, correlationId: req.correlationId ?? null });
+  });
+
   app.post('/plugins/instances', async (req) => {
     const auth = req.auth!;
     requireOwner(req);
@@ -91,7 +126,78 @@ export default async function pluginRoutes(app: FastifyInstance): Promise<void> 
     const auth = req.auth!;
     requireOwner(req);
     const { id } = req.params as { id: string };
-    return deleteInstance(auth.tenantId, id, { userId: auth.userId, correlationId: req.correlationId ?? null });
+    const q = (req.query ?? {}) as { deleteData?: string };
+    return deleteInstance(
+      auth.tenantId,
+      id,
+      { userId: auth.userId, correlationId: req.correlationId ?? null },
+      { deleteData: q.deleteData === 'true' || q.deleteData === '1' },
+    );
+  });
+
+  app.get('/plugins/instances/:id/preflight', async (req) => {
+    const auth = req.auth!;
+    requireOwner(req);
+    const { id } = req.params as { id: string };
+    return preflightInstanceEnable(auth.tenantId, id);
+  });
+
+  app.get('/plugins/instances/:id/deletion-preview', async (req) => {
+    const auth = req.auth!;
+    requireOwner(req);
+    const { id } = req.params as { id: string };
+    return previewInstanceDeletion(auth.tenantId, id);
+  });
+
+  app.get('/plugins/instances/:id/usage', async (req) => {
+    const auth = req.auth!;
+    requireOwner(req);
+    const { id } = req.params as { id: string };
+    return getInstanceUsage(auth.tenantId, id);
+  });
+
+  app.put('/plugins/instances/:id/quotas', async (req) => {
+    const auth = req.auth!;
+    requireOwner(req);
+    const { id } = req.params as { id: string };
+    const body = parse(pluginQuotaSchema, req.body ?? {});
+    return setInstanceQuota(auth.tenantId, id, body, {
+      userId: auth.userId,
+      correlationId: req.correlationId ?? null,
+    });
+  });
+
+  app.post('/plugins/instances/:id/trial-run', async (req) => {
+    const auth = req.auth!;
+    requireOwner(req);
+    const { id } = req.params as { id: string };
+    return trialRunInstance(auth.tenantId, id, {
+      userId: auth.userId,
+      correlationId: req.correlationId ?? null,
+    });
+  });
+
+  app.post('/plugins/instances/:id/upgrade', { bodyLimit: 22 * 1024 * 1024 }, async (req) => {
+    const auth = req.auth!;
+    requireOwner(req);
+    const { id } = req.params as { id: string };
+    return upgradeInstance(auth.tenantId, id, zipBufferFromRequest(req), {
+      userId: auth.userId,
+      correlationId: req.correlationId ?? null,
+    });
+  });
+
+  app.post('/plugins/instances/:id/rollback', async (req) => {
+    const auth = req.auth!;
+    requireOwner(req);
+    const { id } = req.params as { id: string };
+    const body = parse(pluginRollbackSchema, req.body ?? {});
+    return rollbackInstance(
+      auth.tenantId,
+      id,
+      { userId: auth.userId, correlationId: req.correlationId ?? null },
+      body.installationId,
+    );
   });
 
   app.put('/plugins/instances/:id/bindings', async (req) => {

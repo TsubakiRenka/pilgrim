@@ -1,12 +1,12 @@
 {
-  "generatedAt": "2026-12-21T19:55:37.631Z",
+  "generatedAt": "2026-12-21T20:43:19.255Z",
   "branchBaselineCommit": "4bed584",
-  "m15_2NextMigration": "0043 (current latest; 0042/0043 created)",
+  "m15_2NextMigration": "0044 (current latest; 0042/0043/0044 created)",
   "note": "基线探针只读仓库源码/构建产物与纯函数，不连接数据库、不调用模型。",
   "summary": {
     "total": 12,
-    "pass": 4,
-    "partial": 2,
+    "pass": 5,
+    "partial": 1,
     "fail": 0,
     "missing": 6
   },
@@ -71,15 +71,24 @@
     {
       "id": "A3",
       "title": "第三方 ZIP 安装→审批→实例→绑定→验证→运维全链路",
-      "status": "partial",
+      "status": "pass",
       "evidence": {
         "pluginRoutes": [
           "GET /plugins",
+          "POST /plugins/preview",
           "POST /plugins/install",
           "POST /plugins/installations/:id/approve",
+          "DELETE /plugins/installations/:id",
           "POST /plugins/instances",
           "PUT /plugins/instances/:id",
           "DELETE /plugins/instances/:id",
+          "GET /plugins/instances/:id/preflight",
+          "GET /plugins/instances/:id/deletion-preview",
+          "GET /plugins/instances/:id/usage",
+          "PUT /plugins/instances/:id/quotas",
+          "POST /plugins/instances/:id/trial-run",
+          "POST /plugins/instances/:id/upgrade",
+          "POST /plugins/instances/:id/rollback",
           "PUT /plugins/instances/:id/bindings",
           "POST /plugins/instances/:id/health",
           "POST /plugins/instances/:id/restart"
@@ -88,12 +97,15 @@
           "seedFirstPartyPlugins",
           "listPlugins",
           "installBuiltinPlugin",
+          "previewPluginZip",
           "installPluginZip",
           "approveInstallation",
           "startInstance",
           "stopInstance",
           "stopAllPlugins",
           "deliverViaPluginInstance",
+          "getInstanceUsage",
+          "preflightInstanceEnable",
           "executePluginCapabilityCall",
           "processWithInstance",
           "executeWithInstance",
@@ -101,20 +113,27 @@
           "createInstance",
           "updateInstance",
           "deleteInstance",
+          "previewInstanceDeletion",
+          "setInstanceQuota",
+          "trialRunInstance",
+          "upgradeInstance",
+          "rollbackInstance",
+          "uninstallInstallation",
           "setInstanceBindings",
           "healthCheckInstance",
           "restartInstance"
         ],
-        "missingLifecycleExports": [
-          "upgradeInstallation",
-          "rollbackInstallation",
-          "uninstallInstallation",
-          "trialRunInstance",
-          "getInstanceQuota",
-          "updateInstanceQuota"
-        ],
-        "uiHasCreateInstance": false,
-        "uiHasUpgradeOrQuotaOrTrial": true
+        "missingLifecycleExports": [],
+        "missingRoutes": [],
+        "uiHasCreateInstance": true,
+        "uiHasUpgradeOrQuotaOrTrial": true,
+        "uiHasEnableInlineError": true,
+        "migration0044Exists": true,
+        "migrationTest0044Exists": true,
+        "verifyHasMigration0044": true,
+        "ciHasMigration0044": true,
+        "githubActionsReadable": false,
+        "evidenceBoundary": "真实 PG 集成与 Chromium E2E 使用 synthetic ZIP/fake 模型；真实 Docker/Podman 容器运行第三方插件未验证"
       }
     },
     {
@@ -280,9 +299,11 @@
       "evidence": {
         "nextMigration0042Exists": true,
         "nextMigration0043Exists": true,
+        "nextMigration0044Exists": true,
         "migration0041Unmodified": true,
         "verifyHasMigrationUpgradeTests": true,
         "ciHasM152Step": true,
+        "githubActionsReadable": false,
         "progressDocExists": true
       }
     }

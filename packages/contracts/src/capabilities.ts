@@ -231,6 +231,7 @@ export const pluginManifestSchema = z
     apiVersion: z.literal('1'),
     kind: z.enum(['input_channel', 'input_processor', 'output_executor', 'tool']),
     description: z.string().max(1000).optional(),
+    author: z.string().trim().max(120).optional(),
     entry: pluginEntrySchema,
     requires: z
       .object({
@@ -332,7 +333,18 @@ export const pluginCreateInstanceSchema = z.object({
   config: z.record(z.string(), z.unknown()).optional().default({}),
   platformBinding: z.record(z.string(), z.unknown()).optional().default({}),
   enabled: z.boolean().optional().default(false),
+  clientRequestId: z.string().trim().min(8).max(80).optional(),
 });
+export const pluginRollbackSchema = z.object({
+  installationId: z.string().uuid().optional(),
+});
+export const pluginQuotaSchema = z
+  .object({
+    maxCallsPerDay: z.number().int().min(0).max(1_000_000).nullable().optional(),
+    maxBackgroundPerHour: z.number().int().min(0).max(1_000_000).nullable().optional(),
+    maxCostUsdPerDay: z.number().min(0).max(1_000_000).nullable().optional(),
+  })
+  .strict();
 export const pluginUpdateInstanceSchema = z.object({
   expectedVersion: z.number().int().positive(),
   displayName: z.string().trim().min(1).max(120).optional(),

@@ -11706,6 +11706,205 @@ async function main() {
           await goalMod.createUserGoal(T6, A6, U6, { title: '截止冲突', planningMode: 'scheduled', firstPlanAt: new Date(baseMs + 9 * 3600_000).toISOString(), dueAt: new Date(baseMs + 8 * 3600_000).toISOString() });
         } catch (err) { conflictRejected = /不能晚于截止时间/.test(String(err?.message ?? err)); }
         assert(conflictRejected, 'M15.2 A2：规划时间晚于截止时间未被拒绝');
+
+        // 9.9 M15.2 A3 第三方 ZIP 预览→安装→审批→幂等创建实例→预检阻止→绑定/额度→升级/回退→卸载（真实 PostgreSQL；无容器沙箱为确定性阻止，不代表真实容器运行）
+        const mig0044 = await db.query(`SELECT version FROM schema_migrations WHERE version LIKE '0044%'`);
+        assert(mig0044.rows.some((r) => String(r.version).startsWith('0044')), `M15.2 A3：迁移 0044 未应用：${JSON.stringify(mig0044.rows)}`);
+        const makeStoredZip = (files) => {
+          const localParts = [];
+          const centralParts = [];
+          let offset = 0;
+          const names = Object.keys(files);
+          for (const name of names) {
+            const data = Buffer.from(files[name], 'utf8');
+            const nameBuf = Buffer.from(name, 'utf8');
+            const local = Buffer.alloc(30);
+            local.writeUInt32LE(0x04034b50, 0);
+            local.writeUInt16LE(20, 4);
+            local.writeUInt32LE(data.length, 18);
+            local.writeUInt32LE(data.length, 22);
+            local.writeUInt16LE(nameBuf.length, 26);
+            localParts.push(local, nameBuf, data);
+            const cd = Buffer.alloc(46);
+            cd.writeUInt32LE(0x02014b50, 0);
+            cd.writeUInt16LE(20, 4);
+            cd.writeUInt16LE(20, 6);
+            cd.writeUInt32LE(data.length, 20);
+            cd.writeUInt32LE(data.length, 24);
+            cd.writeUInt16LE(nameBuf.length, 28);
+            cd.writeUInt32LE(offset, 42);
+            centralParts.push(cd, nameBuf);
+            offset += 30 + nameBuf.length + data.length;
+          }
+          const central = Buffer.concat(centralParts);
+          const end = Buffer.alloc(22);
+          end.writeUInt32LE(0x06054b50, 0);
+          end.writeUInt16LE(names.length, 8);
+          end.writeUInt16LE(names.length, 10);
+          end.writeUInt32LE(central.length, 12);
+          end.writeUInt32LE(offset, 16);
+          return Buffer.concat([...localParts, central, end]);
+        };
+        const expectPluginErr = async (fn) => {
+          try {
+            await fn();
+            return null;
+          } catch (err) {
+            return { code: err?.code, details: err?.details, message: String(err?.message ?? err) };
+          }
+        };
+        const T7 = randomUUID(), U7 = randomUUID(), A7 = randomUUID(), CONN7 = randomUUID();
+        await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M15.2 A3 插件全链路租户')`, [T7]);
+        await db.query(`INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,'owner')`, [U7, T7, `m152_plugin_${U7.slice(0, 8)}`, phRow.password_hash]);
+        await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M15.2 A3 伙伴')`, [A7, T7]);
+        await insertConsent(T7, U7, ['cloud.llm']);
+        await db.query(
+          `INSERT INTO connections(id, tenant_id, connection_key, display_name, adapter, declared_capabilities, config)
+           VALUES ($1,$2,'m152-a3-fake-llm','M15.2 A3 Fake LLM','fake','["llm.chat"]'::jsonb,'{}'::jsonb)`,
+          [CONN7, T7],
+        );
+        await db.query(
+          `INSERT INTO capability_routes(id, tenant_id, route_name, capability_key, primary_connection_id, primary_model, is_default)
+           VALUES ($1,$2,'M15.2 A3 llm','llm.chat',$3,'fake-llm',true)`,
+          [randomUUID(), T7, CONN7],
+        );
+        const manifestV1 = {
+          manifestVersion: 1,
+          id: 'm152-photo-example',
+          name: 'M15.2 摄影整理示例插件',
+          version: '1.0.0',
+          apiVersion: '1',
+          kind: 'input_processor',
+          author: 'M15.2 合成测试作者',
+          description: '仅用于升级/回退/权限链路验证的合成插件',
+          entry: { type: 'process', command: 'node', args: ['index.js'] },
+          requires: { capabilities: [{ key: 'llm.chat', schemaVersion: '1' }] },
+          permissions: { capabilities: ['llm.chat'], network: false, storage: 'plugin', maxConcurrentCalls: 2, maxExecutionMs: 30000 },
+          provides: { actions: ['photo.metadata'] },
+          configSchema: { type: 'object', properties: {} },
+        };
+        const zipV1 = makeStoredZip({ 'plugin.json': JSON.stringify(manifestV1), 'index.js': '// synthetic fixture, never executed without container sandbox\n' });
+        const zipV2 = makeStoredZip({
+          'plugin.json': JSON.stringify({ ...manifestV1, version: '2.0.0', author: 'M15.2 合成测试作者 v2' }),
+          'index.js': '// synthetic fixture v2\n',
+        });
+        const preview1 = await pluginMod.previewPluginZip(T7, zipV1);
+        assert(
+          preview1.manifest.id === 'm152-photo-example' && preview1.version === '1.0.0' && preview1.author === 'M15.2 合成测试作者' &&
+            /^[0-9a-f]{64}$/.test(preview1.checksum) && preview1.requiredCapabilities.includes('llm.chat') &&
+            preview1.duplicate === null && preview1.validation.ok === true && preview1.source === 'upload',
+          `M15.2 A3：ZIP 预览字段异常：${JSON.stringify({ id: preview1.manifest?.id, version: preview1.version, author: preview1.author, duplicate: preview1.duplicate, checksum: preview1.checksum })}`,
+        );
+        const install1 = await pluginMod.installPluginZip(T7, zipV1, { userId: U7 });
+        const INSTALL_V1 = String(install1.installation.id);
+        assert(install1.installation.version === '1.0.0' && install1.pendingApproval && install1.pendingApproval.capabilities.includes('llm.chat'), `M15.2 A3：安装结果异常：${JSON.stringify(install1)}`);
+        const dupInstall = await expectPluginErr(() => pluginMod.installPluginZip(T7, zipV1, { userId: U7 }));
+        assert(dupInstall?.code === 'PLUGIN_ALREADY_EXISTS' && dupInstall.details?.existingInstallation?.id === INSTALL_V1, `M15.2 A3：重复版本未定位已有安装：${JSON.stringify(dupInstall)}`);
+        const previewDup = await pluginMod.previewPluginZip(T7, zipV1);
+        assert(previewDup.duplicate?.id === INSTALL_V1, `M15.2 A3：重复版本预览未定位已有安装：${JSON.stringify(previewDup.duplicate)}`);
+        const installCountV1 = Number((await db.query(`SELECT count(*)::int AS n FROM plugin_installations WHERE tenant_id=$1 AND plugin_id='m152-photo-example' AND version='1.0.0'`, [T7])).rows[0].n);
+        assert(installCountV1 === 1, `M15.2 A3：重复安装创建了重复记录：${installCountV1}`);
+        const beforeApprove = await expectPluginErr(() =>
+          pluginMod.createInstance(T7, { installationId: INSTALL_V1, instanceKey: 'photo-inst', displayName: '摄影整理', config: {}, platformBinding: {}, enabled: false }, { userId: U7 }),
+        );
+        assert(beforeApprove?.code === 'PLUGIN_INSTALL_INVALID', `M15.2 A3：未审批安装允许创建实例：${JSON.stringify(beforeApprove)}`);
+        const approved1 = await pluginMod.approveInstallation(T7, INSTALL_V1, { userId: U7 });
+        assert(approved1.ok === true && Array.isArray(approved1.approvedPermissions.capabilities) && approved1.approvedPermissions.capabilities.includes('llm.chat'), `M15.2 A3：审批结果异常：${JSON.stringify(approved1)}`);
+        const createdInst = await pluginMod.createInstance(
+          T7,
+          { installationId: INSTALL_V1, instanceKey: 'photo-inst', displayName: '摄影整理', config: { mode: 'fixture' }, platformBinding: {}, enabled: false, clientRequestId: 'a3-create-photo-inst-001' },
+          { userId: U7 },
+        );
+        const INST7 = String(createdInst.id);
+        assert(createdInst.enabled === false, 'M15.2 A3：创建实例应保持停用');
+        const replayInst = await pluginMod.createInstance(
+          T7,
+          { installationId: INSTALL_V1, instanceKey: 'photo-inst', displayName: '摄影整理', config: { mode: 'fixture' }, platformBinding: {}, enabled: false, clientRequestId: 'a3-create-photo-inst-001' },
+          { userId: U7 },
+        );
+        assert(String(replayInst.id) === INST7 && replayInst.replayed === true, `M15.2 A3：重复点击未幂等返回同一实例：${JSON.stringify({ first: INST7, replay: replayInst.id, replayed: replayInst.replayed })}`);
+        const dupKeyErr = await expectPluginErr(() =>
+          pluginMod.createInstance(T7, { installationId: INSTALL_V1, instanceKey: 'photo-inst', displayName: '另一个', config: {}, platformBinding: {}, enabled: false, clientRequestId: 'a3-create-photo-inst-002' }, { userId: U7 }),
+        );
+        assert(dupKeyErr?.code === 'PLUGIN_ALREADY_EXISTS', `M15.2 A3：不同请求复用唯一键未拒绝：${JSON.stringify(dupKeyErr)}`);
+        assert(Number((await db.query(`SELECT count(*)::int AS n FROM plugin_instances WHERE tenant_id=$1 AND instance_key='photo-inst'`, [T7])).rows[0].n) === 1, 'M15.2 A3：实例重复创建');
+        // 绑定：第三方默认 deny；显式固定/默认/禁止仍沿用 A4 规则。
+        const preflightBlocked = await pluginMod.preflightInstanceEnable(T7, INST7);
+        if (!preflightBlocked.sandbox.thirdPartyRunnable) {
+          assert(preflightBlocked.canEnable === false && preflightBlocked.reasons.some((r) => r.code === 'sandbox_unconfigured'), `M15.2 A3：缺少容器沙箱时预检未阻止：${JSON.stringify(preflightBlocked)}`);
+          const enableErr = await expectPluginErr(() => pluginMod.updateInstance(T7, INST7, { expectedVersion: 1, enabled: true }, { userId: U7 }));
+          assert(enableErr?.code === 'PLUGIN_INSTALL_INVALID' && enableErr.details?.preflight?.reasons?.some((r) => r.code === 'sandbox_unconfigured'), `M15.2 A3：缺少容器沙箱时仍允许启动：${JSON.stringify(enableErr)}`);
+          const trialErr = await expectPluginErr(() => pluginMod.trialRunInstance(T7, INST7, { userId: U7 }));
+          assert(trialErr?.code === 'PLUGIN_INSTALL_INVALID' && trialErr.details?.preflight?.reasons?.some((r) => r.code === 'sandbox_unconfigured'), `M15.2 A3：第三方缺沙箱样例运行未阻止：${JSON.stringify(trialErr)}`);
+        }
+        const defaultBindings = (await pluginMod.listPlugins(T7)).bindings.filter((b) => b.pluginInstanceId === INST7);
+        assert(defaultBindings.length === 1 && defaultBindings[0].mode === 'deny', `M15.2 A3：第三方初始绑定应为 deny：${JSON.stringify(defaultBindings)}`);
+        const callA3 = () => pluginMod.executePluginCapabilityCall(T7, INST7, 'third_party', { userId: U7, agentId: A7 }, 'llm.chat', { messages: [{ role: 'user', content: 'A3 额度测试' }] });
+        const usageA3Count = async () => Number((await db.query(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1 AND plugin_instance_id=$2`, [T7, INST7])).rows[0].n);
+        const denyA3 = await expectPluginErr(callA3);
+        assert(denyA3?.code === 'PLUGIN_NOT_ALLOWED' && (await usageA3Count()) === 0, `M15.2 A3：deny 绑定仍产生模型用量：${JSON.stringify(denyA3)}`);
+        await pluginMod.setInstanceBindings(T7, INST7, [{ capabilityKey: 'llm.chat', mode: 'default' }], { userId: U7 });
+        const quotaSet = await pluginMod.setInstanceQuota(T7, INST7, { maxCallsPerDay: 1, maxBackgroundPerHour: 1, maxCostUsdPerDay: null }, { userId: U7 });
+        assert(quotaSet.quota.maxCallsPerDay === 1 && quotaSet.quota.maxBackgroundPerHour === 1, `M15.2 A3：额度保存异常：${JSON.stringify(quotaSet)}`);
+        await callA3();
+        assert((await usageA3Count()) === 1, 'M15.2 A3：插件调用未在 usage_records 归属 plugin_instance_id');
+        const quotaErr = await expectPluginErr(callA3);
+        assert(quotaErr?.code === 'RESOURCE_BUDGET_EXCEEDED' && quotaErr.details?.reason === 'plugin_quota_exceeded' && quotaErr.details?.quota === 'maxCallsPerDay', `M15.2 A3：调用额度未在调用前阻止：${JSON.stringify(quotaErr)}`);
+        assert((await usageA3Count()) === 1, 'M15.2 A3：额度阻止后仍发起模型调用');
+        const listedAfterQuota = await pluginMod.listPlugins(T7);
+        const instView = listedAfterQuota.instances.find((x) => x.id === INST7);
+        assert(instView?.quota?.maxCallsPerDay === 1 && Number(instView?.usage?.callsToday) >= 1, `M15.2 A3：列表未展示实例额度/用量：${JSON.stringify(instView?.quota)} ${JSON.stringify(instView?.usage)}`);
+        const zeroQuota = await pluginMod.setInstanceQuota(T7, INST7, { maxCallsPerDay: 0, maxBackgroundPerHour: null, maxCostUsdPerDay: null }, { userId: U7 });
+        const zeroErr = await expectPluginErr(callA3);
+        assert(zeroQuota.quota.maxCallsPerDay === 0 && zeroErr?.details?.reason === 'plugin_quota_exceeded', `M15.2 A3：零额度未与未设置区分并阻止：${JSON.stringify(zeroErr)}`);
+        await pluginMod.setInstanceQuota(T7, INST7, { maxCallsPerDay: 5, maxBackgroundPerHour: null, maxCostUsdPerDay: 0 }, { userId: U7 });
+        const costZeroErr = await expectPluginErr(callA3);
+        assert(costZeroErr?.code === 'RESOURCE_BUDGET_EXCEEDED' && ['plugin_quota_exceeded', 'plugin_cost_unknown'].includes(costZeroErr?.details?.reason), `M15.2 A3：零费用额度未阻止付费调用：${JSON.stringify(costZeroErr)}`);
+        await pluginMod.setInstanceQuota(T7, INST7, { maxCallsPerDay: null, maxBackgroundPerHour: null, maxCostUsdPerDay: null }, { userId: U7 });
+        // 第一方无副作用样例运行（真实子进程健康握手，不调用模型）
+        const builtinWeb = await pluginMod.installBuiltinPlugin(T7, 'web-expression', { userId: U7 });
+        const trialWeb = await pluginMod.trialRunInstance(T7, String(builtinWeb.instance.id), { userId: U7 });
+        assert(
+          trialWeb.ok === true && trialWeb.sample.sideEffects === 'none' && trialWeb.health.status === 'ok' &&
+            trialWeb.usage.callsToday >= 1 && /不等同|不等于/.test(String(trialWeb.note)),
+          `M15.2 A3：第一方样例运行/用量展示异常：${JSON.stringify(trialWeb)}`,
+        );
+        const webAfterTrial = (await db.query(`SELECT enabled FROM plugin_instances WHERE id=$1`, [String(builtinWeb.instance.id)])).rows[0];
+        assert(webAfterTrial?.enabled === false, 'M15.2 A3：禁用实例样例运行后不应改变 enabled 状态');
+        // 升级到 v2 → 待审批停用 → 审批 → 回退到 v1；失败/活跃引用处理
+        const upgraded = await pluginMod.upgradeInstance(T7, INST7, zipV2, { userId: U7 });
+        const INSTALL_V2 = String(upgraded.installation.id);
+        assert(
+          upgraded.ok === true && String(upgraded.instance.installationId) === INSTALL_V2 && upgraded.instance.enabled === false &&
+            upgraded.requiresApproval === true && upgraded.installation.version === '2.0.0' && Number(upgraded.instance.version) === 2,
+          `M15.2 A3：升级到 v2 状态异常：${JSON.stringify({ inst: upgraded.instance, req: upgraded.requiresApproval })}`,
+        );
+        const preV2 = await pluginMod.preflightInstanceEnable(T7, INST7);
+        assert(preV2.canEnable === false && preV2.reasons.some((r) => r.code === 'permissions_not_approved'), `M15.2 A3：升级到未审批版本后预检未阻止：${JSON.stringify(preV2.reasons)}`);
+        await pluginMod.approveInstallation(T7, INSTALL_V2, { userId: U7 });
+        const rolled = await pluginMod.rollbackInstance(T7, INST7, { userId: U7 });
+        assert(
+          rolled.ok === true && String(rolled.instance.installationId) === INSTALL_V1 && rolled.instance.enabled === false &&
+            rolled.installation.version === '1.0.0' && Number(rolled.instance.version) === 3,
+          `M15.2 A3：回退到 v1 状态异常：${JSON.stringify(rolled.instance)}`,
+        );
+        const uninstallV2 = await pluginMod.uninstallInstallation(T7, INSTALL_V2, { userId: U7 });
+        assert(uninstallV2.ok === true, 'M15.2 A3：未被引用的 v2 版本应可卸载');
+        const uninstallInUse = await expectPluginErr(() => pluginMod.uninstallInstallation(T7, INSTALL_V1, { userId: U7 }));
+        assert(
+          uninstallInUse?.code === 'PLUGIN_IN_USE' && Array.isArray(uninstallInUse.details?.dependentInstances) &&
+            uninstallInUse.details.dependentInstances.some((i) => i.id === INST7) && typeof uninstallInUse.details?.migrationPath === 'string',
+          `M15.2 A3：活跃引用时未阻止卸载或缺少迁移路径：${JSON.stringify(uninstallInUse)}`,
+        );
+        const deletionPreview = await pluginMod.previewInstanceDeletion(T7, INST7);
+        assert(Number(deletionPreview.dependencies.bindings) >= 1 && Number(deletionPreview.dependencies.usageRecords) >= 1 && deletionPreview.dataOptions.length >= 2, `M15.2 A3：删除前依赖/数据选项缺失：${JSON.stringify(deletionPreview)}`);
+        const deletedInst = await pluginMod.deleteInstance(T7, INST7, { userId: U7 }, { deleteData: false });
+        assert(deletedInst.ok === true && deletedInst.auditRetained === true, 'M15.2 A3：删除实例结果异常');
+        const uninstallV1 = await pluginMod.uninstallInstallation(T7, INSTALL_V1, { userId: U7 });
+        assert(uninstallV1.ok === true, 'M15.2 A3：删除实例后卸载 v1 失败');
+        const remainInstall = Number((await db.query(`SELECT count(*)::int AS n FROM plugin_installations WHERE tenant_id=$1 AND plugin_id='m152-photo-example'`, [T7])).rows[0].n);
+        assert(remainInstall === 0, `M15.2 A3：卸载后仍残留安装记录：${remainInstall}`);
+        await pluginMod.stopInstance(String(builtinWeb.instance.id)).catch(() => undefined);
       }
 
       // 清理隔离租户的 consent 引用不影响断言（删除保留 consent_grants 属于既有隐私策略）

@@ -1924,6 +1924,157 @@ async function run() {
     }
   });
 
+  // 6.76 A3 浏览器 E2E：ZIP 预览→安装→审批→重复版本定位→创建实例→预检阻止→额度保存→删除依赖预览
+  await recordM15('A3 浏览器：ZIP 预览/审批/重复版本定位/创建实例/预检阻止/额度/删除依赖预览', async () => {
+    const pgMod = await import('pg');
+    const PgClient = pgMod.Client ?? pgMod.default?.Client;
+    const { randomUUID } = await import('node:crypto');
+    const dbA3 = new PgClient({ connectionString: process.env.DATABASE_URL });
+    await dbA3.connect();
+    const tag = `a3e2e-${Date.now()}`;
+    const pluginId = `${tag}-plugin`;
+    const instanceKey = `${tag}-inst`;
+    let T = null;
+    try {
+      const ownerRow = (await dbA3.query(`SELECT id, tenant_id FROM users WHERE lower(username)=lower($1)`, [USERNAME])).rows[0];
+      if (!ownerRow) throw new Error('A3：未找到 E2E 所有者');
+      T = ownerRow.tenant_id;
+      const makeStoredZip = (files) => {
+        const localParts = [];
+        const centralParts = [];
+        let offset = 0;
+        const names = Object.keys(files);
+        for (const name of names) {
+          const data = Buffer.from(files[name], 'utf8');
+          const nameBuf = Buffer.from(name, 'utf8');
+          const local = Buffer.alloc(30);
+          local.writeUInt32LE(0x04034b50, 0);
+          local.writeUInt16LE(20, 4);
+          local.writeUInt32LE(data.length, 18);
+          local.writeUInt32LE(data.length, 22);
+          local.writeUInt16LE(nameBuf.length, 26);
+          localParts.push(local, nameBuf, data);
+          const cd = Buffer.alloc(46);
+          cd.writeUInt32LE(0x02014b50, 0);
+          cd.writeUInt16LE(20, 4);
+          cd.writeUInt16LE(20, 6);
+          cd.writeUInt32LE(data.length, 20);
+          cd.writeUInt32LE(data.length, 24);
+          cd.writeUInt16LE(nameBuf.length, 28);
+          cd.writeUInt32LE(offset, 42);
+          centralParts.push(cd, nameBuf);
+          offset += 30 + nameBuf.length + data.length;
+        }
+        const central = Buffer.concat(centralParts);
+        const end = Buffer.alloc(22);
+        end.writeUInt32LE(0x06054b50, 0);
+        end.writeUInt16LE(names.length, 8);
+        end.writeUInt16LE(names.length, 10);
+        end.writeUInt32LE(central.length, 12);
+        end.writeUInt32LE(offset, 16);
+        return Buffer.concat([...localParts, central, end]);
+      };
+      const manifest = {
+        manifestVersion: 1,
+        id: pluginId,
+        name: 'A3 E2E 摄影整理',
+        version: '1.0.0',
+        apiVersion: '1',
+        kind: 'input_processor',
+        author: 'A3 E2E 作者',
+        entry: { type: 'process', command: 'node', args: ['index.js'] },
+        requires: { capabilities: [{ key: 'llm.chat', schemaVersion: '1' }] },
+        permissions: { capabilities: ['llm.chat'], network: false, storage: 'plugin', maxConcurrentCalls: 2, maxExecutionMs: 30000 },
+        configSchema: { type: 'object', properties: {} },
+      };
+      const zipBuf = makeStoredZip({ 'plugin.json': JSON.stringify(manifest), 'index.js': '// e2e fixture\n' });
+      await page.goto(`${webBase}/plugins`, { waitUntil: 'domcontentloaded' });
+      const uploadInput = page.locator('input[type="file"][accept=".zip,application/zip"]').first();
+      await uploadInput.setInputFiles({ name: 'a3-e2e.zip', mimeType: 'application/zip', buffer: zipBuf });
+      const preview = page.locator('[data-testid="plugin-zip-preview"]');
+      await preview.waitFor({ timeout: 15_000 });
+      const previewText = await preview.innerText();
+      const installCountBefore = Number((await dbA3.query(`SELECT count(*)::int AS n FROM plugin_installations WHERE tenant_id=$1 AND plugin_id=$2`, [T, pluginId])).rows[0].n);
+      check(
+        'A3 浏览器：上传 ZIP 后先展示预览（包名/版本/作者/来源/校验/能力），预览阶段不创建安装记录',
+        previewText.includes('安装前预览') && previewText.includes('A3 E2E 摄影整理') && previewText.includes('1.0.0') &&
+          previewText.includes('A3 E2E 作者') && previewText.includes('校验：通过') && previewText.includes('llm.chat') && installCountBefore === 0,
+        JSON.stringify({ previewText: previewText.slice(0, 600), installCountBefore }),
+      );
+      await preview.getByRole('button', { name: '确认安装此 ZIP' }).click();
+      await page.getByText('插件已安装，请在下方批准权限后再创建/启用实例。', { exact: false }).first().waitFor({ timeout: 15_000 });
+      const installRow = (await dbA3.query(
+        `SELECT id, source, trust_level, approved_permissions FROM plugin_installations WHERE tenant_id=$1 AND plugin_id=$2 AND version='1.0.0'`,
+        [T, pluginId],
+      )).rows[0];
+      const installId = String(installRow?.id ?? '');
+      const apBefore = installRow?.approved_permissions ?? {};
+      const pendingBefore = !Array.isArray(apBefore.capabilities) || apBefore.capabilities.length === 0;
+      check('A3 浏览器：确认安装后创建上传记录且仍待审批（未自动批准/启用）', !!installId && installRow.source === 'upload' && installRow.trust_level === 'third_party' && pendingBefore, JSON.stringify(installRow));
+      // 重新上传同一 ZIP：预览定位已有安装，不创建重复记录
+      await uploadInput.setInputFiles({ name: 'a3-e2e.zip', mimeType: 'application/zip', buffer: zipBuf });
+      await preview.waitFor({ timeout: 15_000 });
+      await preview.getByText('重复版本', { exact: false }).waitFor({ timeout: 15_000 });
+      const dupPreviewText = await preview.innerText();
+      const installCountAfterDup = Number((await dbA3.query(`SELECT count(*)::int AS n FROM plugin_installations WHERE tenant_id=$1 AND plugin_id=$2 AND version='1.0.0'`, [T, pluginId])).rows[0].n);
+      check('A3 浏览器：重复版本预览提示并定位已有安装，不创建重复记录', dupPreviewText.includes('定位已有安装') && dupPreviewText.includes(installId) && installCountAfterDup === 1, JSON.stringify({ dupPreviewText: dupPreviewText.slice(0, 500), installCountAfterDup }));
+      await preview.getByRole('button', { name: '取消预览' }).click();
+      // 审批
+      const installCard = page.locator(`[data-installation-id="${installId}"]`);
+      await installCard.waitFor({ timeout: 10_000 });
+      await installCard.getByRole('button', { name: '批准 manifest 声明的权限' }).click();
+      await installCard.getByText('权限已批准', { exact: false }).waitFor({ timeout: 15_000 });
+      const apAfter = (await dbA3.query(`SELECT approved_permissions FROM plugin_installations WHERE id=$1`, [installId])).rows[0]?.approved_permissions ?? {};
+      check('A3 浏览器：点击批准后权限落库且未创建/启用实例', Array.isArray(apAfter.capabilities) && apAfter.capabilities.includes('llm.chat') && Number((await dbA3.query(`SELECT count(*)::int AS n FROM plugin_instances WHERE tenant_id=$1 AND instance_key=$2`, [T, instanceKey])).rows[0].n) === 0, JSON.stringify(apAfter));
+      // 创建实例
+      await page.getByLabel('创建实例的安装版本').selectOption(installId);
+      await page.getByLabel('实例显示名称').fill('A3 E2E 实例');
+      await page.getByLabel('实例唯一键').fill(instanceKey);
+      await page.getByLabel('实例配置 JSON').fill('{"mode":"e2e"}');
+      await page.getByRole('button', { name: '创建实例', exact: true }).click();
+      await page.getByText('实例已创建并保持停用；请预检后启用。', { exact: false }).first().waitFor({ timeout: 15_000 });
+      const instCard = page.locator(`[data-instance-key="${instanceKey}"]`);
+      await instCard.waitFor({ timeout: 10_000 });
+      const instRow = (await dbA3.query(`SELECT id, enabled FROM plugin_instances WHERE tenant_id=$1 AND instance_key=$2`, [T, instanceKey])).rows[0];
+      check('A3 浏览器：创建实例后页面定位到实例卡片，默认停用', !!instRow?.id && instRow.enabled === false && (await page.evaluate((k) => !!document.querySelector(`[data-instance-key="${k}"]`), instanceKey)), JSON.stringify(instRow));
+      // 预检：当前 VM 无容器沙箱，应禁止启动并给出处理建议
+      await instCard.getByRole('button', { name: '启用预检' }).click();
+      const prePanel = page.locator(`[data-testid="preflight-${instanceKey}"]`);
+      await prePanel.waitFor({ timeout: 15_000 });
+      const preText = await prePanel.innerText();
+      check('A3 浏览器：缺容器运行环境时预检禁止启动并展示处理建议', preText.includes('禁止启动') && preText.includes('PLUGIN_SANDBOX') && preText.includes('建议'), JSON.stringify({ preText: preText.slice(0, 500) }));
+      await instCard.getByRole('button', { name: '启用', exact: true }).click();
+      const enableErrPanel = page.locator(`[data-testid="enable-error-${instanceKey}"]`);
+      await enableErrPanel.waitFor({ timeout: 15_000 });
+      const enableErrText = await enableErrPanel.innerText();
+      const stillDisabled = (await dbA3.query(`SELECT enabled FROM plugin_instances WHERE tenant_id=$1 AND instance_key=$2`, [T, instanceKey])).rows[0]?.enabled;
+      check('A3 浏览器：点击启用被预检拦住并显示原因，实例保持停用', enableErrText.includes('启用预检未通过') && enableErrText.includes('PLUGIN_SANDBOX') && stillDisabled === false, JSON.stringify({ enableErrText: enableErrText.slice(0, 400), stillDisabled }));
+      // 额度保存
+      await instCard.getByLabel(`${instanceKey} 每日最大调用次数`).fill('1');
+      await instCard.getByLabel(`${instanceKey} 每小时最大后台调用`).fill('2');
+      await instCard.getByRole('button', { name: '保存额度' }).click();
+      await page.getByText('实例额度已保存', { exact: false }).first().waitFor({ timeout: 15_000 });
+      const quotaRow = (await dbA3.query(`SELECT max_calls_per_day, max_background_per_hour, max_cost_usd_per_day FROM plugin_instance_quotas WHERE tenant_id=$1 AND instance_id=$2`, [T, instRow.id])).rows[0];
+      check('A3 浏览器：额度表单保存并在数据库区分设置值与未设置', quotaRow?.max_calls_per_day === 1 && quotaRow?.max_background_per_hour === 2 && quotaRow?.max_cost_usd_per_day === null, JSON.stringify(quotaRow));
+      // 删除依赖预览
+      await instCard.getByRole('button', { name: '删除实例…' }).click();
+      const deletionPanel = page.locator(`[data-testid="deletion-${instanceKey}"]`);
+      await deletionPanel.waitFor({ timeout: 15_000 });
+      const deletionText = await deletionPanel.innerText();
+      check('A3 浏览器：删除前展示依赖与数据处理选项，取消后实例保留', deletionText.includes('删除依赖检查') && deletionText.includes('保留审计与用量记录') && deletionText.includes('同时删除实例私有数据目录'), JSON.stringify({ deletionText: deletionText.slice(0, 500) }));
+      await deletionPanel.getByRole('button', { name: '取消', exact: true }).click();
+      const stillExists = Number((await dbA3.query(`SELECT count(*)::int AS n FROM plugin_instances WHERE tenant_id=$1 AND instance_key=$2`, [T, instanceKey])).rows[0].n);
+      check('A3 浏览器：取消删除后实例仍存在', stillExists === 1, JSON.stringify({ stillExists }));
+      return { ok: true, detail: 'ZIP 预览/安装/重复定位/审批/创建实例/预检阻止/额度/删除依赖预览均通过' };
+    } finally {
+      if (T) {
+        await dbA3.query(`DELETE FROM plugin_instances WHERE tenant_id=$1 AND instance_key=$2`, [T, instanceKey]).catch(() => undefined);
+        await dbA3.query(`DELETE FROM plugin_installations WHERE tenant_id=$1 AND plugin_id=$2`, [T, pluginId]).catch(() => undefined);
+      }
+      await dbA3.end().catch(() => undefined);
+    }
+  });
+
 // 6.8 A1 从零开始只经界面授权的媒体/模型授权全流程（真实浏览器 + 真实 API；fake 模型/假媒体设备，不代表真实视觉/语音效果）
   await recordM15('A1 浏览器：零预置授权→上传/录音/云端聊天内授权、拒绝保留草稿、撤权重拦、无授权零采集', async () => {
     // 清除本账号所有有效同意：构造全新账号状态（不预置授权，不调用 POST /api/consents 预设）。
