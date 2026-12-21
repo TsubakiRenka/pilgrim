@@ -31,7 +31,25 @@ interface PluginListPayload {
     version: number;
     running: boolean;
   }>;
-  bindings: Array<{ id: string; pluginInstanceId: string; capabilityKey: string; routeId: string }>;
+  bindings: Array<{
+    id: string | null;
+    pluginInstanceId: string;
+    capabilityKey: string;
+    mode: 'deny' | 'default' | 'fixed' | 'pending_confirmation';
+    routeId: string | null;
+    available: boolean;
+    reason: string | null;
+    resolvedRoute: {
+      routeId: string;
+      routeName: string;
+      connectionKey: string;
+      connectionName: string | null;
+      model: string | null;
+      processingLocation: string;
+      pricingState: 'free' | 'priced' | 'unknown';
+      priceVersion: string | null;
+    } | null;
+  }>;
   sandbox: { thirdPartyRunnable: boolean; mode: string; reason: string | null };
 }
 interface RouteRow {
@@ -42,12 +60,27 @@ interface RouteRow {
   isDefault: boolean;
 }
 
+const BINDING_REASON_LABEL: Record<string, string> = {
+  denied_by_owner: '已被所有者设为禁止使用',
+  pending_confirmation: '旧空绑定待所有者确认',
+  no_default_route: '没有可用的系统默认路由（需 is_default=true 且启用）',
+  fixed_route_missing: '尚未选择指定路由',
+  fixed_route_unavailable: '指定路由或连接已停用/不可用',
+};
+const PRICING_LABEL: Record<string, string> = {
+  free: '免费/零价',
+  priced: '已定价',
+  unknown: '价格未知',
+};
+
 export default function Plugins() {
   const qc = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [bindingDraft, setBindingDraft] = useState<Record<string, Record<string, string>>>({});
+  const [bindingDraft, setBindingDraft] = useState<
+    Record<string, Record<string, { mode: string; routeId: string }>>
+  >({});
 
   const plugins = useQuery({
     queryKey: ['plugins'],
@@ -60,11 +93,11 @@ export default function Plugins() {
 
   useEffect(() => {
     if (!plugins.data) return;
-    const next: Record<string, Record<string, string>> = {};
+    const next: Record<string, Record<string, { mode: string; routeId: string }>> = {};
     for (const inst of plugins.data.instances) {
       next[inst.id] = {};
       for (const b of plugins.data.bindings.filter((x) => x.pluginInstanceId === inst.id)) {
-        next[inst.id]![b.capabilityKey] = b.routeId;
+        next[inst.id]![b.capabilityKey] = { mode: b.mode, routeId: b.routeId ?? '' };
       }
     }
     setBindingDraft((cur) => ({ ...next, ...cur }));
@@ -260,32 +293,94 @@ export default function Plugins() {
                   </Button>
                 </div>
                 {caps.length > 0 && (
-                  <div className="mt-3 space-y-2 rounded-lg bg-slate-50 p-3">
-                    <div className="text-xs font-medium text-slate-600">能力路由绑定（留空则不允许插件调用该能力）</div>
+                  <div className="mt-3 space-y-3 rounded-lg bg-slate-50 p-3">
+                    <div className="text-xs font-medium text-slate-600">
+                      能力路由绑定（三态：禁止使用 / 使用系统默认 / 指定路由；禁止使用在失败、重启或旧客户端重试时都不会回退默认）
+                    </div>
                     {caps.map((cap) => {
                       const opts = routeItems.filter((r) => r.capabilityKey === cap && r.enabled);
+                      const current = draft[cap] ?? { mode: 'pending_confirmation', routeId: '' };
+                      const saved = data.bindings.find(
+                        (b) => b.pluginInstanceId === inst.id && b.capabilityKey === cap,
+                      );
+                      const savedMatchesDraft =
+                        saved &&
+                        saved.mode === current.mode &&
+                        (current.mode !== 'fixed' || saved.routeId === current.routeId);
+                      const updateDraft = (patch: Partial<{ mode: string; routeId: string }>) =>
+                        setBindingDraft((cur) => ({
+                          ...cur,
+                          [inst.id]: { ...(cur[inst.id] ?? {}), [cap]: { ...current, ...patch } },
+                        }));
                       return (
-                        <div key={cap} className="flex flex-wrap items-center gap-2 text-xs">
-                          <span className="w-40 font-mono text-slate-600">{cap}</span>
-                          <select
-                            aria-label={`${cap} 能力路由绑定`}
-                            className="rounded border border-slate-300 bg-white px-2 py-1"
-                            value={draft[cap] ?? ''}
-                            onChange={(e) =>
-                              setBindingDraft((cur) => ({
-                                ...cur,
-                                [inst.id]: { ...(cur[inst.id] ?? {}), [cap]: e.target.value },
-                              }))
-                            }
-                          >
-                            <option value="">未绑定</option>
-                            {opts.map((r) => (
-                              <option key={r.id} value={r.id}>
-                                {r.routeName}
-                                {r.isDefault ? '（默认）' : ''}
-                              </option>
-                            ))}
-                          </select>
+                        <div key={cap} className="space-y-1 rounded-lg border border-slate-200 bg-white p-2 text-xs">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="w-40 font-mono text-slate-600">{cap}</span>
+                            <select
+                              aria-label={`${cap} 绑定模式`}
+                              className="min-h-[36px] rounded border border-slate-300 bg-white px-2 py-1"
+                              value={current.mode}
+                              onChange={(e) => {
+                                const mode = e.target.value;
+                                updateDraft({
+                                  mode,
+                                  routeId: mode === 'fixed' ? current.routeId : '',
+                                });
+                              }}
+                            >
+                              {current.mode === 'pending_confirmation' && (
+                                <option value="pending_confirmation" disabled>
+                                  待确认（旧空绑定，请选择）
+                                </option>
+                              )}
+                              <option value="deny">禁止使用</option>
+                              <option value="default">使用系统默认</option>
+                              <option value="fixed">指定路由</option>
+                            </select>
+                            {current.mode === 'fixed' && (
+                              <select
+                                aria-label={`${cap} 指定路由`}
+                                className="min-h-[36px] rounded border border-slate-300 bg-white px-2 py-1"
+                                value={current.routeId}
+                                onChange={(e) => updateDraft({ routeId: e.target.value })}
+                              >
+                                <option value="">选择路由</option>
+                                {opts.map((r) => (
+                                  <option key={r.id} value={r.id}>
+                                    {r.routeName}
+                                    {r.isDefault ? '（默认）' : ''}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
+                          {current.mode === 'deny' && (
+                            <div className="text-slate-600">禁止使用：直接拒绝，不查备用模型、不发请求、不产生费用。</div>
+                          )}
+                          {current.mode === 'default' && (
+                            <div className="text-slate-600">
+                              使用系统默认：仅解析 is_default=true 且启用的通用默认路由；无合规默认时停止，不会任取第一条启用路由。
+                            </div>
+                          )}
+                          {current.mode === 'fixed' && (
+                            <div className="text-slate-600">指定路由：只使用选中路由；路由停用、撤权或越预算时直接停止，不另选系统默认。</div>
+                          )}
+                          {savedMatchesDraft && saved?.available && saved.resolvedRoute ? (
+                            <div className="text-emerald-700">
+                              当前解析：{saved.resolvedRoute.routeName} · {saved.resolvedRoute.connectionKey} ·
+                              模型 {saved.resolvedRoute.model ?? '未指定'} · 处理地点 {saved.resolvedRoute.processingLocation} ·
+                              价格 {PRICING_LABEL[saved.resolvedRoute.pricingState] ?? saved.resolvedRoute.pricingState}
+                              {saved.resolvedRoute.priceVersion ? `（${saved.resolvedRoute.priceVersion}）` : ''}
+                            </div>
+                          ) : savedMatchesDraft && saved?.reason ? (
+                            <div className="text-amber-700">
+                              当前不可用：{BINDING_REASON_LABEL[saved.reason] ?? saved.reason}
+                            </div>
+                          ) : current.mode !== 'pending_confirmation' ? (
+                            <div className="text-slate-500">保存后生效，并显示实际解析的服务、模型、处理地点与价格状态。</div>
+                          ) : (
+                            <div className="text-amber-700">旧空绑定暂不允许调用；请明确选择禁止、默认或指定路由后保存。</div>
+                          )}
                         </div>
                       );
                     })}
@@ -295,13 +390,23 @@ export default function Plugins() {
                       onClick={() =>
                         run(
                           `bind-${inst.id}`,
-                          () =>
-                            api.put(`/plugins/instances/${inst.id}/bindings`, {
-                              bindings: caps.map((capabilityKey) => ({
+                          () => {
+                            const payload = caps.map((capabilityKey) => {
+                              const cur = draft[capabilityKey] ?? { mode: 'pending_confirmation', routeId: '' };
+                              if (!cur.mode || cur.mode === 'pending_confirmation') {
+                                throw new Error(`请为 ${capabilityKey} 选择绑定模式`);
+                              }
+                              if (cur.mode === 'fixed' && !cur.routeId) {
+                                throw new Error(`请为 ${capabilityKey} 选择指定路由`);
+                              }
+                              return {
                                 capabilityKey,
-                                routeId: draft[capabilityKey] || null,
-                              })),
-                            }),
+                                mode: cur.mode,
+                                routeId: cur.mode === 'fixed' ? cur.routeId : null,
+                              };
+                            });
+                            return api.put(`/plugins/instances/${inst.id}/bindings`, { bindings: payload });
+                          },
                           '能力路由绑定已保存',
                         )
                       }

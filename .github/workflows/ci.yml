@@ -27,7 +27,9 @@ jobs:
           node --check scripts/e2e-browser.mjs
           node --check scripts/run-integration.mjs
           node --check scripts/test-migration-0040-upgrade.mjs
+          node --check scripts/test-migration-0042-upgrade.mjs
           node --check scripts/m15.1-upgrade-preflight.mjs
+          node --check scripts/m15.2-baseline.mjs
 
   integration:
     # 固定 24.04：默认仓库提供 postgresql-client-16，保证与 pgvector/pgvector:pg16 服务端匹配。
@@ -75,9 +77,12 @@ jobs:
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
       # 关键升级兼容路径：fresh 0001-0039 -> 0040 -> 0041、已应用旧版 0040 -> 0041、
-      # 以及真实先运行 scripts/m15.1-upgrade-preflight.mjs --dry-run/--apply 再升级 0041。
-      - name: M15.1 migration upgrade compatibility (fresh + legacy 0040 + preflight)
-        run: node scripts/test-migration-0040-upgrade.mjs
+      # 真实先运行 scripts/m15.1-upgrade-preflight.mjs --dry-run/--apply 再升级 0041；
+      # 以及 0001-0041 旧库 -> 0042（fixed / 第三方 pending_confirmation / 第一方 default）。
+      - name: Migration upgrade compatibility (0040/0041 fresh+legacy+preflight, 0042 route modes)
+        run: |
+          node scripts/test-migration-0040-upgrade.mjs
+          node scripts/test-migration-0042-upgrade.mjs
       # 在真实 pgvector:pg16 服务上跑：build/test/replay → 迁移 + 0024–0029 集成断言 → 备份/恢复隔离库演练
       # → 浏览器 E2E（Playwright + axe：PWA/全导航/聊天/375px/移动端无障碍）。
       - name: Full verify on PostgreSQL 16 + pgvector (integration + restore drill + browser E2E)

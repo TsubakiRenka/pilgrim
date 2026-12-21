@@ -11061,6 +11061,7 @@ async function main() {
         const memorySvc = await mod('apps/server/dist/domain/memory-service.js');
         const researchRules = await mod('apps/server/dist/domain/research-rules.js');
         const researchMod = await mod('apps/server/dist/knowledge/research-service.js');
+        const pluginMod = await mod('apps/server/dist/plugins/manager.js');
         const crypto = await import('node:crypto');
         const phRow = (await db.query(`SELECT password_hash FROM users WHERE id=$1`, [u])).rows[0];
 
@@ -11440,6 +11441,141 @@ async function main() {
           [T4, A4],
         )).rows;
         assert(conflictRows.length === 1 && conflictRows[0].id !== newKnowledge[0].id && conflictRows[0].ev >= 1, `M15.1 复核：refutes 反例未独立成项或误挂支持知识：${JSON.stringify({ conflictRows, supportRow })}`);
+
+        // 9.7 M15.2 A4 插件能力路由三态（真实 PostgreSQL + 真实网关，拒绝/待确认零模型调用、fixed 不回退默认）
+        const mig0042 = await db.query(`SELECT version FROM schema_migrations WHERE version LIKE '0042%'`);
+        assert(mig0042.rows.some((r) => String(r.version).startsWith('0042')), `M15.2 A4：迁移 0042 未应用：${JSON.stringify(mig0042.rows)}`);
+        const T5 = randomUUID(), U5 = randomUUID(), A5 = randomUUID();
+        const CONN5 = randomUUID(), R_DEFAULT = randomUUID(), R_ALT = randomUUID();
+        const MANIFEST5 = {
+          manifestVersion: 1,
+          id: 'm152-route-probe',
+          name: 'M15.2 路由三态探针',
+          version: '1.0.0',
+          apiVersion: '1',
+          kind: 'input_processor',
+          entry: { type: 'process', command: 'node', args: ['index.js'] },
+          requires: { capabilities: [{ key: 'llm.chat', schemaVersion: '1' }] },
+          permissions: { capabilities: ['llm.chat'], network: false, storage: 'plugin', maxConcurrentCalls: 2, maxExecutionMs: 30000 },
+          configSchema: { type: 'object', properties: {} },
+          limits: { timeoutMs: 30000 },
+        };
+        await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M15.2 A4 路由三态租户')`, [T5]);
+        await db.query(`INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,'owner')`, [U5, T5, `m152_route_${U5.slice(0, 8)}`, phRow.password_hash]);
+        await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M15.2 A4 伙伴')`, [A5, T5]);
+        await insertConsent(T5, U5, ['cloud.llm']);
+        await db.query(
+          `INSERT INTO connections(id, tenant_id, connection_key, display_name, adapter, declared_capabilities, config)
+           VALUES ($1,$2,'m152-fake-llm','M15.2 A4 Fake LLM','fake','["llm.chat"]'::jsonb,'{}'::jsonb)`,
+          [CONN5, T5],
+        );
+        await db.query(
+          `INSERT INTO capability_routes(id, tenant_id, route_name, capability_key, primary_connection_id, primary_model, is_default, enabled)
+           VALUES ($1,$2,'M15.2 默认路由','llm.chat',$3,'fake-llm',true,true)`,
+          [R_DEFAULT, T5, CONN5],
+        );
+        await db.query(
+          `INSERT INTO capability_routes(id, tenant_id, route_name, capability_key, primary_connection_id, primary_model, is_default, enabled)
+           VALUES ($1,$2,'M15.2 非默认指定路由','llm.chat',$3,'fake-llm-alt',false,true)`,
+          [R_ALT, T5, CONN5],
+        );
+        const INSTALL5 = randomUUID(), INSTANCE5 = randomUUID();
+        await db.query(
+          `INSERT INTO plugin_installations(id, tenant_id, plugin_id, version, manifest, source, trust_level)
+           VALUES ($1,$2,'m152-route-probe','1.0.0',$3::jsonb,'upload','third_party')`,
+          [INSTALL5, T5, JSON.stringify(MANIFEST5)],
+        );
+        await db.query(
+          `INSERT INTO plugin_instances(id, tenant_id, installation_id, instance_key, display_name, enabled)
+           VALUES ($1,$2,$3,'m152-route-instance','M15.2 A4 第三方实例',true)`,
+          [INSTANCE5, T5, INSTALL5],
+        );
+        const usageCount5 = async () => Number((await db.query(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1`, [T5])).rows[0].n);
+        const reservationCount5 = async () => Number((await db.query(`SELECT count(*)::int AS n FROM usage_budget_reservations WHERE tenant_id=$1`, [T5])).rows[0].n);
+        const latestUsageModel5 = async () => (await db.query(`SELECT model FROM usage_records WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT 1`, [T5])).rows[0]?.model ?? null;
+        const callPlugin5 = () =>
+          pluginMod.executePluginCapabilityCall(T5, INSTANCE5, 'third_party', { userId: U5, agentId: A5 }, 'llm.chat', {
+            messages: [{ role: 'user', content: 'M15.2 A4 ping' }],
+          }, null);
+        const expectPluginErr5 = async (fn, label) => {
+          try {
+            await fn();
+          } catch (err) {
+            return err;
+          }
+          throw new Error(`M15.2 A4：${label} 应失败但成功`);
+        };
+        const listBinding5 = async () => {
+          const listed = await pluginMod.listPlugins(T5);
+          return listed.bindings.find((b) => b.pluginInstanceId === INSTANCE5 && b.capabilityKey === 'llm.chat');
+        };
+
+        const legacyPending = await listBinding5();
+        assert(legacyPending?.mode === 'pending_confirmation' && legacyPending.available === false && legacyPending.reason === 'pending_confirmation' && legacyPending.resolvedRoute === null, `M15.2 A4：旧第三方空绑定未标待确认：${JSON.stringify(legacyPending)}`);
+        const beforePending = { u: await usageCount5(), r: await reservationCount5() };
+        const pendingErr = await expectPluginErr5(callPlugin5, '待确认空绑定调用');
+        assert(pendingErr.code === 'PLUGIN_NOT_ALLOWED' && pendingErr.details?.reason === 'pending_confirmation', `M15.2 A4：待确认空绑定错误异常：${pendingErr.code} ${JSON.stringify(pendingErr.details)}`);
+        assert((await usageCount5()) === beforePending.u && (await reservationCount5()) === beforePending.r, 'M15.2 A4：待确认空绑定仍发起模型调用/预留');
+
+        await pluginMod.setInstanceBindings(T5, INSTANCE5, [{ capabilityKey: 'llm.chat', mode: 'fixed', routeId: R_ALT }], { userId: U5 });
+        const fixedView = await listBinding5();
+        assert(fixedView?.mode === 'fixed' && fixedView.available === true && fixedView.resolvedRoute?.routeId === R_ALT && fixedView.resolvedRoute?.routeName === 'M15.2 非默认指定路由' && fixedView.resolvedRoute?.pricingState === 'unknown', `M15.2 A4：fixed 解析展示异常：${JSON.stringify(fixedView)}`);
+        const beforeFixedCall = await usageCount5();
+        await callPlugin5();
+        assert((await usageCount5()) === beforeFixedCall + 1 && (await latestUsageModel5()) === 'fake-llm-alt', `M15.2 A4：fixed 未实际走指定路由：model=${await latestUsageModel5()}`);
+
+        await db.query(`UPDATE capability_routes SET enabled=false WHERE id=$1 AND tenant_id=$2`, [R_ALT, T5]);
+        const fixedDisabledView = await listBinding5();
+        assert(fixedDisabledView?.available === false && fixedDisabledView.reason === 'fixed_route_unavailable', `M15.2 A4：fixed 失效未标不可用：${JSON.stringify(fixedDisabledView)}`);
+        const beforeFixedDisabled = await usageCount5();
+        const fixedDisabledErr = await expectPluginErr5(callPlugin5, 'fixed 路由停用调用');
+        assert(fixedDisabledErr.code === 'ROUTE_NOT_CONFIGURED', `M15.2 A4：fixed 路由停用错误应为 ROUTE_NOT_CONFIGURED：${fixedDisabledErr.code}`);
+        assert((await usageCount5()) === beforeFixedDisabled, 'M15.2 A4：fixed 路由停用后仍调用/回退默认');
+
+        await pluginMod.setInstanceBindings(T5, INSTANCE5, [{ capabilityKey: 'llm.chat', mode: 'deny' }], { userId: U5 });
+        const deniedView = await listBinding5();
+        assert(deniedView?.mode === 'deny' && deniedView.available === false && deniedView.reason === 'denied_by_owner' && deniedView.resolvedRoute === null, `M15.2 A4：deny 解析异常：${JSON.stringify(deniedView)}`);
+        const beforeDeny = await usageCount5();
+        const denyErr = await expectPluginErr5(callPlugin5, 'deny 调用');
+        assert(denyErr.code === 'PLUGIN_NOT_ALLOWED' && denyErr.details?.reason === 'denied_by_owner', `M15.2 A4：deny 错误异常：${denyErr.code}`);
+        assert((await usageCount5()) === beforeDeny, 'M15.2 A4：deny 仍发起调用');
+
+        await pluginMod.setInstanceBindings(T5, INSTANCE5, [{ capabilityKey: 'llm.chat', mode: 'default' }], { userId: U5 });
+        const defaultView = await listBinding5();
+        assert(defaultView?.mode === 'default' && defaultView.available === true && defaultView.resolvedRoute?.routeId === R_DEFAULT, `M15.2 A4：default 解析展示异常：${JSON.stringify(defaultView)}`);
+        const beforeDefaultCall = await usageCount5();
+        await callPlugin5();
+        assert((await usageCount5()) === beforeDefaultCall + 1 && (await latestUsageModel5()) === 'fake-llm', `M15.2 A4：default 未走 is_default 路由：model=${await latestUsageModel5()}`);
+
+        await db.query(`UPDATE capability_routes SET is_default=false WHERE id=$1 AND tenant_id=$2`, [R_DEFAULT, T5]);
+        const noDefaultView = await listBinding5();
+        assert(noDefaultView?.available === false && noDefaultView.reason === 'no_default_route', `M15.2 A4：无默认路由时未停止：${JSON.stringify(noDefaultView)}`);
+        const beforeNoDefault = await usageCount5();
+        const noDefaultErr = await expectPluginErr5(callPlugin5, '无默认路由调用');
+        assert(noDefaultErr.code === 'ROUTE_NOT_CONFIGURED', `M15.2 A4：无默认路由应 ROUTE_NOT_CONFIGURED：${noDefaultErr.code}`);
+        assert((await usageCount5()) === beforeNoDefault, 'M15.2 A4：无默认路由时仍任取启用路由并调用');
+
+        // 旧客户端提交空值不得扩大权限：第三方映射 deny，且显式空对象/省略均不会恢复默认。
+        await pluginMod.setInstanceBindings(T5, INSTANCE5, [{ capabilityKey: 'llm.chat', routeId: null }], { userId: U5 });
+        const legacyClientDeny = await listBinding5();
+        assert(legacyClientDeny?.mode === 'deny' && legacyClientDeny.available === false, `M15.2 A4：旧客户端空绑定被扩大权限：${JSON.stringify(legacyClientDeny)}`);
+
+        // 第一方旧缺行保留 default 语义；恢复默认路由后可解析。
+        await db.query(`UPDATE capability_routes SET is_default=true WHERE id=$1 AND tenant_id=$2`, [R_DEFAULT, T5]);
+        const INSTALL6 = randomUUID(), INSTANCE6 = randomUUID();
+        await db.query(
+          `INSERT INTO plugin_installations(id, tenant_id, plugin_id, version, manifest, source, trust_level)
+           VALUES ($1,$2,'m152-route-first','1.0.0',$3::jsonb,'builtin','first_party')`,
+          [INSTALL6, T5, JSON.stringify(MANIFEST5)],
+        );
+        await db.query(
+          `INSERT INTO plugin_instances(id, tenant_id, installation_id, instance_key, display_name, enabled)
+           VALUES ($1,$2,$3,'m152-route-first-instance','M15.2 A4 第一方实例',true)`,
+          [INSTANCE6, T5, INSTALL6],
+        );
+        const listedAfterFirst = await pluginMod.listPlugins(T5);
+        const firstMissing = listedAfterFirst.bindings.find((b) => b.pluginInstanceId === INSTANCE6 && b.capabilityKey === 'llm.chat');
+        assert(firstMissing?.mode === 'default' && firstMissing.available === true && firstMissing.resolvedRoute?.routeId === R_DEFAULT, `M15.2 A4：第一方旧缺行未保留 default：${JSON.stringify(firstMissing)}`);
       }
 
       // 清理隔离租户的 consent 引用不影响断言（删除保留 consent_grants 属于既有隐私策略）

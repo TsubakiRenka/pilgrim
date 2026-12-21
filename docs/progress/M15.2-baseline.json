@@ -1,14 +1,14 @@
 {
-  "generatedAt": "2026-12-21T18:38:07.123Z",
+  "generatedAt": "2026-12-21T18:53:02.959Z",
   "branchBaselineCommit": "4bed584",
   "m15_2NextMigration": "0042 (not created yet)",
   "note": "基线探针只读仓库源码/构建产物与纯函数，不连接数据库、不调用模型。",
   "summary": {
     "total": 12,
-    "pass": 1,
-    "partial": 1,
-    "fail": 3,
-    "missing": 7
+    "pass": 2,
+    "partial": 2,
+    "fail": 2,
+    "missing": 6
   },
   "checks": [
     {
@@ -95,6 +95,7 @@
           "stopInstance",
           "stopAllPlugins",
           "deliverViaPluginInstance",
+          "executePluginCapabilityCall",
           "processWithInstance",
           "executeWithInstance",
           "findEnabledInstanceByProvider",
@@ -114,26 +115,30 @@
           "updateInstanceQuota"
         ],
         "uiHasCreateInstance": false,
-        "uiHasUpgradeOrQuotaOrTrial": false
+        "uiHasUpgradeOrQuotaOrTrial": true
       }
     },
     {
       "id": "A4",
       "title": "路由拒绝/默认/指定三态与真实调用一致，待确认零调用",
-      "status": "fail",
+      "status": "pass",
       "evidence": {
         "pluginBindingsSchemaKeys": [
           "bindings"
         ],
         "bindingItemKeys": [
           "capabilityKey",
+          "mode",
           "routeId"
         ],
-        "acceptsNullRouteId": true,
-        "managerNullFallsBackLine": 624,
-        "managerFallbackQueryLine": 626,
-        "managerFallbackOrderLine": 628,
-        "uiDenyCopyLine": 264
+        "acceptsLegacyNullRoute": true,
+        "acceptsTriState": true,
+        "rejectsFixedWithoutRoute": true,
+        "managerNullFallsBackLine": null,
+        "managerFallbackQueryLine": null,
+        "managerFallbackOrderLine": null,
+        "usesSharedResolver": true,
+        "uiDenyCopyLine": null
       }
     },
     {
@@ -272,11 +277,11 @@
     {
       "id": "E",
       "title": "M15.2 迁移/升级回退/组合回归/验收记录与 CI 接入",
-      "status": "missing",
+      "status": "partial",
       "evidence": {
-        "nextMigration0042Exists": false,
+        "nextMigration0042Exists": true,
         "migration0041Unmodified": true,
-        "ciHasM152Step": false,
+        "ciHasM152Step": true,
         "progressDocExists": true
       }
     }

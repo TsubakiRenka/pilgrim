@@ -340,13 +340,47 @@ export const pluginUpdateInstanceSchema = z.object({
   platformBinding: z.record(z.string(), z.unknown()).optional(),
   enabled: z.boolean().optional(),
 });
+export const pluginBindingModes = ['deny', 'default', 'fixed'] as const;
+export type PluginBindingMode = (typeof pluginBindingModes)[number];
+export const pluginBindingEffectiveModes = [
+  'deny',
+  'default',
+  'fixed',
+  'pending_confirmation',
+] as const;
+export type PluginBindingEffectiveMode = (typeof pluginBindingEffectiveModes)[number];
+
+/**
+ * M15.2 A4：插件能力绑定三态。
+ * - fixed：必须提供 routeId；
+ * - default / deny：不得携带 routeId（null 或省略均可）；
+ * - mode 省略：兼容旧客户端，由服务端按“明确 routeId → fixed；空值不得扩大权限”归一化。
+ */
 export const pluginBindingsSchema = z.object({
   bindings: z
     .array(
-      z.object({
-        capabilityKey: capabilityKeyIdentifierSchema,
-        routeId: z.string().uuid().nullable(),
-      }),
+      z
+        .object({
+          capabilityKey: capabilityKeyIdentifierSchema,
+          mode: z.enum(pluginBindingModes).optional(),
+          routeId: z.string().uuid().nullable().optional(),
+        })
+        .superRefine((b, ctx) => {
+          if (b.mode === 'fixed' && !b.routeId) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['routeId'],
+              message: 'routeId 为 fixed 必填',
+            });
+          }
+          if ((b.mode === 'deny' || b.mode === 'default') && b.routeId) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['routeId'],
+              message: `${b.mode} 模式不得指定 routeId`,
+            });
+          }
+        }),
     )
     .max(20),
 });

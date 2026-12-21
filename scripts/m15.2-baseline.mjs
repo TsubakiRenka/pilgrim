@@ -12,7 +12,7 @@
  * 加 --strict 时，只要存在 fail/missing 检查即以状态码 1 退出（用于开发前复现失败）。
  * 不加 --strict 时退出码恒为 0，便于留存基线快照。
  */
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -158,31 +158,59 @@ try {
   let bindingItemKeys = [];
   try {
     const item = capabilities.pluginBindingsSchema.shape.bindings.element;
-    bindingItemKeys = Object.keys(item?.shape ?? {});
+    bindingItemKeys = Object.keys(item?.shape ?? item?._def?.schema?.shape ?? {});
   } catch {
     bindingItemKeys = [];
   }
-  let acceptsNullRoute = false;
+  let acceptsLegacyNullRoute = false;
   try {
     capabilities.pluginBindingsSchema.parse({ bindings: [{ capabilityKey: 'llm.chat', routeId: null }] });
-    acceptsNullRoute = true;
+    acceptsLegacyNullRoute = true;
   } catch {
-    acceptsNullRoute = false;
+    acceptsLegacyNullRoute = false;
   }
+  let acceptsTriState = false;
+  try {
+    capabilities.pluginBindingsSchema.parse({
+      bindings: [
+        { capabilityKey: 'llm.chat', mode: 'default' },
+        { capabilityKey: 'vision.analyze', mode: 'deny', routeId: null },
+      ],
+    });
+    acceptsTriState = true;
+  } catch {
+    acceptsTriState = false;
+  }
+  const rejectsFixedWithoutRoute = !capabilities.pluginBindingsSchema.safeParse({
+    bindings: [{ capabilityKey: 'llm.chat', mode: 'fixed', routeId: null }],
+  }).success;
   const managerSource = read('apps/server/src/plugins/manager.ts');
   const fallbackCommentLine = lineOf(managerSource, /null 绑定表示.*默认路由|回退，而不是直接判死/);
   const fallbackQueryLine = lineOf(managerSource, /SELECT id FROM capability_routes/);
   const defaultOrderLine = lineOf(managerSource, /ORDER BY is_default DESC, updated_at DESC/);
+  const usesSharedResolver =
+    /binding-resolution/.test(managerSource) && /executePluginCapabilityCall/.test(managerSource);
   const uiSource = read('apps/web/src/pages/Plugins.tsx');
   const uiDenyCopyLine = lineOf(uiSource, /留空则不允许插件调用该能力/);
-  const status = acceptsNullRoute && fallbackCommentLine === null && bindingItemKeys.includes('mode') ? 'pass' : 'fail';
+  const status =
+    acceptsTriState &&
+    rejectsFixedWithoutRoute &&
+    acceptsLegacyNullRoute &&
+    fallbackCommentLine === null &&
+    fallbackQueryLine === null &&
+    usesSharedResolver
+      ? 'pass'
+      : 'fail';
   add('A4', '路由拒绝/默认/指定三态与真实调用一致，待确认零调用', status, {
     pluginBindingsSchemaKeys: bindingShape,
     bindingItemKeys,
-    acceptsNullRouteId: acceptsNullRoute,
+    acceptsLegacyNullRoute,
+    acceptsTriState,
+    rejectsFixedWithoutRoute,
     managerNullFallsBackLine: fallbackCommentLine,
     managerFallbackQueryLine: fallbackQueryLine,
     managerFallbackOrderLine: defaultOrderLine,
+    usesSharedResolver,
     uiDenyCopyLine,
   });
 }
@@ -370,14 +398,9 @@ try {
 // ---------- E 批次迁移/升级/回退 ----------
 {
   const migrations = read('apps/server/migrations/0041_m15_1_compat_repair.sql');
-  const nextMigrationExists = (() => {
-    try {
-      read('apps/server/migrations/0042_m15_2_budget_plugin_character.sql');
-      return true;
-    } catch {
-      return false;
-    }
-  })();
+  const nextMigrationExists = readdirSync(join(root, 'apps/server/migrations')).some((f) =>
+    f.startsWith('0042_'),
+  );
   const ci = read('.github/workflows/ci.yml');
   const status = nextMigrationExists ? 'partial' : 'missing';
   add('E', 'M15.2 迁移/升级回退/组合回归/验收记录与 CI 接入', status, {

@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   pluginManifestSchema,
+  type PluginBindingMode,
   type PluginManifest,
 } from '@pilgrim/contracts';
 import { getConfig } from '../config.js';
@@ -19,6 +20,13 @@ import { getCapabilityRouteRow } from '../capability-routes/route-service.js';
 import { extractZipSafely, readZipEntries } from './zip.js';
 import { assertPluginRunnable, buildSandboxCommand, getSandboxStatus } from './sandbox.js';
 import { PluginProcess } from './host.js';
+import {
+  effectiveStoredBinding,
+  normalizePluginBindingInput,
+  pricingStateOf,
+  resolvePluginBindingRoute,
+  type RouteResolutionCandidate,
+} from './binding-resolution.js';
 import { resolveStoragePath, storeMedia } from '../media/media-service.js';
 import { readFile as readFsFile } from 'node:fs/promises';
 import { decryptConnectionSecret, getConnectionRow } from '../connections/connection-service.js';
@@ -150,12 +158,14 @@ export async function seedFirstPartyPlugins(): Promise<number> {
           [tenantId, `builtin-${manifest.id}`],
         );
         if (!inst.rows[0]) {
+          const instanceId = newId();
           await query(
             `INSERT INTO plugin_instances(id, tenant_id, installation_id, instance_key, display_name, config, enabled)
              VALUES ($1,$2,$3,$4,$5,'{}'::jsonb,false)
              ON CONFLICT (tenant_id, instance_key) DO NOTHING`,
-            [newId(), tenantId, installationId, `builtin-${manifest.id}`, manifest.name],
+            [instanceId, tenantId, installationId, `builtin-${manifest.id}`, manifest.name],
           );
+          await insertInitialBindingRows(tenantId, instanceId, 'first_party', manifest);
           count++;
         }
       } catch {
@@ -167,30 +177,174 @@ export async function seedFirstPartyPlugins(): Promise<number> {
 }
 
 export async function listPlugins(tenantId: string) {
-  const [installs, instances, bindings] = await Promise.all([
+  const [installs, instances, bindings, routeCandidates] = await Promise.all([
     query(
       `SELECT ${OWNER_COLUMNS} FROM plugin_installations WHERE tenant_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC`,
       [tenantId],
     ),
     query(`SELECT ${INSTANCE_COLUMNS} FROM plugin_instances WHERE tenant_id=$1 ORDER BY created_at ASC`, [tenantId]),
     query(
-      `SELECT b.id, b.tenant_id, b.plugin_instance_id, b.capability_key, b.route_id, b.created_at
+      `SELECT b.id, b.tenant_id, b.plugin_instance_id, b.capability_key, b.route_id, b.mode, b.created_at
        FROM plugin_route_bindings b WHERE b.tenant_id=$1`,
       [tenantId],
     ),
+    loadRouteResolutionCandidates(tenantId),
   ]);
+  type PluginInstallationListRow = {
+    id: string;
+    trustLevel?: string;
+    manifest: {
+      requires?: { capabilities?: Array<{ key?: string }> };
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  };
+  const installationRows: PluginInstallationListRow[] = (
+    camelRows(installs.rows) as Array<Record<string, unknown>>
+  ).map((r) => ({
+    ...(r as Record<string, unknown>),
+    manifest:
+      typeof r.manifest === 'object' && r.manifest
+        ? (r.manifest as PluginInstallationListRow['manifest'])
+        : {},
+  })) as PluginInstallationListRow[];
+  const installationById = new Map(installationRows.map((r) => [String(r.id), r]));
+  const storedBindings = camelRows(bindings.rows) as Array<Record<string, unknown>>;
+  const bindingViews: Array<Record<string, unknown>> = [];
+  for (const inst of camelRows(instances.rows) as Array<Record<string, unknown>>) {
+    const installation = installationById.get(String(inst.installationId));
+    const trustLevel =
+      installation?.trustLevel === 'first_party' ? ('first_party' as const) : ('third_party' as const);
+    const declaredCaps = (installation?.manifest?.requires?.capabilities ?? [])
+      .map((c) => String(c?.key ?? ''))
+      .filter(Boolean);
+    const storedForInstance = storedBindings.filter((b) => b.pluginInstanceId === inst.id);
+    const storedByCap = new Map(storedForInstance.map((b) => [String(b.capabilityKey), b]));
+    const capKeys = Array.from(
+      new Set([...declaredCaps, ...storedForInstance.map((b) => String(b.capabilityKey))]),
+    );
+    for (const capabilityKey of capKeys) {
+      const stored = storedByCap.get(capabilityKey);
+      const eff = effectiveStoredBinding(
+        stored
+          ? {
+              mode: typeof stored.mode === 'string' ? stored.mode : null,
+              routeId: typeof stored.routeId === 'string' ? stored.routeId : null,
+            }
+          : null,
+        trustLevel,
+      );
+      const resolved = resolvePluginBindingRoute(
+        routeCandidates,
+        capabilityKey,
+        eff.mode,
+        eff.routeId,
+      );
+      bindingViews.push({
+        id: stored?.id ?? null,
+        tenantId,
+        pluginInstanceId: inst.id,
+        capabilityKey,
+        mode: eff.mode,
+        routeId: eff.routeId,
+        available: resolved.available,
+        reason: resolved.reason,
+        resolvedRoute: resolved.resolvedRoute,
+        createdAt: stored?.createdAt ?? null,
+      });
+    }
+  }
   return {
-    installations: camelRows(installs.rows).map((r) => ({
-      ...r,
-      manifest: typeof r.manifest === 'object' && r.manifest ? r.manifest : {},
-    })),
+    installations: installationRows,
     instances: camelRows(instances.rows).map((r) => ({
       ...r,
       running: runtimes.has(String(r.id)) && runtimes.get(String(r.id))!.proc.running,
     })),
-    bindings: camelRows(bindings.rows),
+    bindings: bindingViews,
     sandbox: getSandboxStatus(),
   };
+}
+
+async function loadRouteResolutionCandidates(
+  tenantId: string,
+): Promise<RouteResolutionCandidate[]> {
+  const res = await query<{
+    id: string;
+    capability_key: string;
+    route_name: string;
+    task_type: string | null;
+    primary_model: string | null;
+    is_default: boolean;
+    enabled: boolean;
+    deleted_at: Date | null;
+    updated_at: Date;
+    connection_id: string | null;
+    connection_key: string | null;
+    connection_name: string | null;
+    connection_adapter: string | null;
+    connection_enabled: boolean | null;
+    connection_deleted_at: Date | null;
+    connection_data_policy: Record<string, unknown> | null;
+    connection_config: Record<string, unknown> | null;
+  }>(
+    `SELECT r.id, r.capability_key, r.route_name, r.task_type, r.primary_model,
+            r.is_default, r.enabled, r.deleted_at, r.updated_at,
+            c.id AS connection_id, c.connection_key, c.display_name AS connection_name,
+            c.adapter AS connection_adapter, c.enabled AS connection_enabled,
+            c.deleted_at AS connection_deleted_at,
+            c.data_policy AS connection_data_policy, c.config AS connection_config
+     FROM capability_routes r
+     LEFT JOIN connections c ON c.id = r.primary_connection_id AND c.tenant_id = r.tenant_id
+     WHERE r.tenant_id = $1`,
+    [tenantId],
+  );
+  return res.rows.map((r) => {
+    const pricing = pricingStateOf(r.capability_key, r.connection_adapter, r.connection_config);
+    const policy = (r.connection_data_policy ?? {}) as Record<string, unknown>;
+    return {
+      id: r.id,
+      capabilityKey: r.capability_key,
+      routeName: r.route_name,
+      taskType: r.task_type,
+      primaryModel: r.primary_model,
+      isDefault: r.is_default,
+      enabled: r.enabled,
+      deletedAt: r.deleted_at,
+      updatedAt: r.updated_at,
+      connectionId: r.connection_id,
+      connectionKey: r.connection_key,
+      connectionName: r.connection_name,
+      connectionAdapter: r.connection_adapter,
+      connectionEnabled: r.connection_enabled,
+      connectionDeletedAt: r.connection_deleted_at,
+      processingLocation: String(policy.processingLocation ?? 'approved_cloud'),
+      pricingState: pricing.pricingState,
+      priceVersion: pricing.priceVersion,
+    };
+  });
+}
+
+async function insertInitialBindingRows(
+  tenantId: string,
+  instanceId: string,
+  trustLevel: 'first_party' | 'third_party',
+  manifest: PluginManifest,
+): Promise<void> {
+  const declaredCaps = Array.from(
+    new Set(manifest.requires.capabilities.map((c) => c.key)),
+  );
+  if (declaredCaps.length === 0) return;
+  const mode: PluginBindingMode = trustLevel === 'first_party' ? 'default' : 'deny';
+  await withTransaction(async (client) => {
+    for (const capabilityKey of declaredCaps) {
+      await client.query(
+        `INSERT INTO plugin_route_bindings(id, tenant_id, plugin_instance_id, capability_key, route_id, mode)
+         VALUES ($1,$2,$3,$4,NULL,$5)
+         ON CONFLICT (plugin_instance_id, capability_key) DO NOTHING`,
+        [newId(), tenantId, instanceId, capabilityKey, mode],
+      );
+    }
+  });
 }
 
 export async function installBuiltinPlugin(tenantId: string, pluginId: string, actor: { userId: string; correlationId?: string | null }) {
@@ -243,6 +397,7 @@ export async function installBuiltinPlugin(tenantId: string, pluginId: string, a
        VALUES ($1,$2,$3,$4,$5) RETURNING ${INSTANCE_COLUMNS}`,
       [id, tenantId, result.id, `builtin-${manifest.id}`, manifest.name],
     );
+    await insertInitialBindingRows(tenantId, id, 'first_party', manifest);
     instance = camelRow(created.rows[0]!);
   }
   return { installation: result, instance };
@@ -589,6 +744,63 @@ function actorFromHostContext(ctx: Record<string, unknown>): { userId: string; a
   return { userId, agentId };
 }
 
+/**
+ * 插件能力调用唯一执行入口：先按三态绑定决定放行/拒绝/默认解析，再委托能力网关。
+ * deny / pending_confirmation 在网关之前直接失败，保证零模型请求、零费用。
+ */
+export async function executePluginCapabilityCall(
+  tenantId: string,
+  instanceId: string,
+  trustLevel: 'first_party' | 'third_party',
+  actor: { userId: string; agentId: string },
+  capabilityKey: string,
+  input: unknown,
+  correlationId: string | null = null,
+) {
+  const row = await query<{ mode: string | null; route_id: string | null }>(
+    `SELECT mode, route_id FROM plugin_route_bindings
+     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND capability_key=$3`,
+    [tenantId, instanceId, capabilityKey],
+  );
+  const effective = effectiveStoredBinding(
+    row.rows[0] ? { mode: row.rows[0].mode, routeId: row.rows[0].route_id } : null,
+    trustLevel,
+  );
+  if (effective.mode === 'deny') {
+    throw new AppError('PLUGIN_NOT_ALLOWED', `插件能力 ${capabilityKey} 已被所有者设为禁止使用`, {
+      details: { reason: 'denied_by_owner', capabilityKey, mode: 'deny' },
+    });
+  }
+  if (effective.mode === 'pending_confirmation') {
+    throw new AppError('PLUGIN_NOT_ALLOWED', `插件能力 ${capabilityKey} 的旧空绑定待所有者确认`, {
+      details: { reason: 'pending_confirmation', capabilityKey, mode: 'pending_confirmation' },
+    });
+  }
+  let routeId: string | null = null;
+  if (effective.mode === 'fixed') {
+    if (!effective.routeId) {
+      throw new AppError('ROUTE_NOT_CONFIGURED', `插件能力 ${capabilityKey} 指定路由绑定缺少 routeId`);
+    }
+    routeId = effective.routeId;
+  }
+  // default 模式 routeId 必须为空，交给网关只按 is_default=true 解析；fixed 只走指定路由，不回退默认。
+  const res = await callCapability(
+    tenantId,
+    {
+      userId: actor.userId,
+      agentId: actor.agentId,
+      source: 'plugin',
+      pluginInstanceId: instanceId,
+      routeId,
+      correlationId,
+    },
+    capabilityKey,
+    input,
+    { recordUsage: true },
+  );
+  return { output: res.output, meta: res.meta };
+}
+
 /** 插件→宿主 RPC 的唯一入口：严格校验能力声明 + 路由绑定 + 媒体归属。 */
 async function handleHostRequest(
   entry: RuntimeEntry,
@@ -616,36 +828,14 @@ async function handleHostRequest(
     ).then((r) => {
       if (!r.rows[0]) throw new AppError('POLICY_DENIED', '插件能力调用上下文不属于当前租户');
     });
-    let binding = await query(
-      `SELECT route_id FROM plugin_route_bindings WHERE tenant_id=$1 AND plugin_instance_id=$2 AND capability_key=$3`,
-      [tenantId, entry.instanceId, capabilityKey],
-    );
-    if (!binding.rows[0]) {
-      // null 绑定表示“使用系统默认路由”：按当前租户该能力的默认启用路由回退，而不是直接判死。
-      const fallback = await query<{ id: string }>(
-        `SELECT id FROM capability_routes
-         WHERE tenant_id=$1 AND capability_key=$2 AND enabled=true AND deleted_at IS NULL
-         ORDER BY is_default DESC, updated_at DESC LIMIT 1`,
-        [tenantId, capabilityKey],
-      );
-      if (fallback.rows[0]) binding = { rows: [{ route_id: fallback.rows[0].id }] } as never;
-    }
-    if (!binding.rows[0]) {
-      throw new AppError('POLICY_DENIED', `插件能力 ${capabilityKey} 尚未绑定路由且无系统默认路由`);
-    }
-    const res = await callCapability(
+    const res = await executePluginCapabilityCall(
       tenantId,
-      {
-        userId: actor.userId,
-        agentId: actor.agentId,
-        source: 'plugin',
-        pluginInstanceId: entry.instanceId,
-        routeId: String(binding.rows[0].route_id),
-        correlationId: null,
-      },
+      entry.instanceId,
+      trustLevel,
+      actor,
       capabilityKey,
       params.input,
-      { recordUsage: true },
+      null,
     );
     return { output: res.output, meta: res.meta };
   }
@@ -866,19 +1056,31 @@ export async function createInstance(
     input.instanceKey,
   ]);
   if (existingKey.rows[0]) throw new AppError('PLUGIN_ALREADY_EXISTS', '实例标识已存在');
-  const inserted = await query(
-    `INSERT INTO plugin_instances(id, tenant_id, installation_id, instance_key, display_name, config, platform_binding, enabled)
-     VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,false) RETURNING ${INSTANCE_COLUMNS}`,
-    [
-      id,
-      tenantId,
-      input.installationId,
-      input.instanceKey,
-      input.displayName,
-      JSON.stringify(input.config),
-      JSON.stringify(input.platformBinding),
-    ],
-  );
+  await withTransaction(async (client) => {
+    await client.query(
+      `INSERT INTO plugin_instances(id, tenant_id, installation_id, instance_key, display_name, config, platform_binding, enabled)
+       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,false)`,
+      [
+        id,
+        tenantId,
+        input.installationId,
+        input.instanceKey,
+        input.displayName,
+        JSON.stringify(input.config),
+        JSON.stringify(input.platformBinding),
+      ],
+    );
+    const trustLevel = installation.trust_level === 'first_party' ? 'first_party' : 'third_party';
+    const initialMode: PluginBindingMode = trustLevel === 'first_party' ? 'default' : 'deny';
+    const declaredCaps = Array.from(new Set(manifest.requires.capabilities.map((c) => c.key)));
+    for (const capabilityKey of declaredCaps) {
+      await client.query(
+        `INSERT INTO plugin_route_bindings(id, tenant_id, plugin_instance_id, capability_key, route_id, mode)
+         VALUES ($1,$2,$3,$4,NULL,$5)`,
+        [newId(), tenantId, id, capabilityKey, initialMode],
+      );
+    }
+  });
   if (input.enabled) {
     try {
       await startInstance(tenantId, id);
@@ -1007,32 +1209,52 @@ export async function deleteInstance(
 export async function setInstanceBindings(
   tenantId: string,
   instanceId: string,
-  bindings: Array<{ capabilityKey: string; routeId: string | null }>,
+  bindings: Array<{
+    capabilityKey: string;
+    mode?: PluginBindingMode;
+    routeId?: string | null;
+  }>,
   actor: { userId: string; correlationId?: string | null },
 ) {
   const instance = await getInstance(tenantId, instanceId);
   const installation = await getInstallation(tenantId, String(instance.installation_id));
   const manifest = parseManifest(installation.manifest);
+  const trustLevel = installation.trust_level === 'first_party' ? 'first_party' : 'third_party';
   const declared = new Set(manifest.requires.capabilities.map((c) => c.key));
+  const seen = new Set<string>();
+  const nextRows: Array<{ capabilityKey: string; mode: PluginBindingMode; routeId: string | null }> = [];
+  for (const b of bindings) {
+    if (!declared.has(b.capabilityKey as never)) {
+      throw AppError.validation(`插件未声明能力 ${b.capabilityKey}`);
+    }
+    if (seen.has(b.capabilityKey)) {
+      throw AppError.validation(`重复的能力绑定：${b.capabilityKey}`);
+    }
+    seen.add(b.capabilityKey);
+    const intent = normalizePluginBindingInput(trustLevel, b);
+    if (intent.mode === 'fixed') {
+      const route = await getCapabilityRouteRow(tenantId, intent.routeId!);
+      if (!route) throw new AppError('ROUTE_NOT_CONFIGURED', '绑定的路由不存在');
+      if (route.capability_key !== b.capabilityKey) {
+        throw AppError.validation('路由能力与绑定能力不一致');
+      }
+    }
+    nextRows.push({ capabilityKey: b.capabilityKey, mode: intent.mode, routeId: intent.routeId });
+  }
+  // 显式更新未列出的声明能力一律清零为 deny，避免“省略即默认/待确认”扩大权限。
+  for (const capabilityKey of declared) {
+    if (!seen.has(capabilityKey)) {
+      nextRows.push({ capabilityKey, mode: 'deny', routeId: null });
+    }
+  }
   await withTransaction(async (client) => {
     await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`plugin-bindings:${tenantId}:${instanceId}`]);
-    const nextRows: Array<{ capabilityKey: string; routeId: string }> = [];
-    for (const b of bindings) {
-      if (!declared.has(b.capabilityKey as never)) {
-        throw AppError.validation(`插件未声明能力 ${b.capabilityKey}`);
-      }
-      if (!b.routeId) continue; // null 表示使用系统默认（不建立绑定，由调用方/宿主回退）
-      const route = await getCapabilityRouteRow(tenantId, b.routeId);
-      if (!route) throw new AppError('ROUTE_NOT_CONFIGURED', '绑定的路由不存在');
-      if (route.capability_key !== b.capabilityKey) throw AppError.validation('路由能力与绑定能力不一致');
-      nextRows.push({ capabilityKey: b.capabilityKey, routeId: b.routeId });
-    }
     await client.query(`DELETE FROM plugin_route_bindings WHERE tenant_id=$1 AND plugin_instance_id=$2`, [tenantId, instanceId]);
     for (const r of nextRows) {
       await client.query(
-        `INSERT INTO plugin_route_bindings(id, tenant_id, plugin_instance_id, capability_key, route_id)
-         VALUES ($1,$2,$3,$4,$5)`,
-        [newId(), tenantId, instanceId, r.capabilityKey, r.routeId],
+        `INSERT INTO plugin_route_bindings(id, tenant_id, plugin_instance_id, capability_key, route_id, mode)
+         VALUES ($1,$2,$3,$4,$5,$6)`,
+        [newId(), tenantId, instanceId, r.capabilityKey, r.routeId, r.mode],
       );
     }
     await writeAudit(client, {
@@ -1044,10 +1266,10 @@ export async function setInstanceBindings(
       targetId: instanceId,
       outcome: 'success',
       correlationId: actor.correlationId ?? null,
-      metadata: { bindings: nextRows.map((r) => r.capabilityKey) },
+      metadata: { bindings: nextRows.map((r) => ({ capabilityKey: r.capabilityKey, mode: r.mode })) },
     });
   });
-  return { ok: true, bindings };
+  return { ok: true, bindings: nextRows };
 }
 
 export async function healthCheckInstance(tenantId: string, id: string) {
