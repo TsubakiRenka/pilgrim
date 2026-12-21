@@ -21,6 +21,8 @@
     "test:integration": "node scripts/run-integration.mjs",
     "test:e2e": "node scripts/e2e-browser.mjs",
     "replay": "node scripts/replay.mjs",
+    "m15.2:baseline": "node scripts/m15.2-baseline.mjs --out docs/progress/M15.2-baseline.json",
+    "m15.2:baseline:strict": "node scripts/m15.2-baseline.mjs --strict",
     "db:migrate": "npm run db:migrate -w @pilgrim/server"
   },
   "devDependencies": {

@@ -1,0 +1,284 @@
+{
+  "generatedAt": "2026-12-21T18:38:07.123Z",
+  "branchBaselineCommit": "4bed584",
+  "m15_2NextMigration": "0042 (not created yet)",
+  "note": "基线探针只读仓库源码/构建产物与纯函数，不连接数据库、不调用模型。",
+  "summary": {
+    "total": 12,
+    "pass": 1,
+    "partial": 1,
+    "fail": 3,
+    "missing": 7
+  },
+  "checks": [
+    {
+      "id": "A1",
+      "title": "聊天内完成媒体授权（含拒绝/撤权/到期/云端回退）",
+      "status": "fail",
+      "evidence": {
+        "contractConsentScopes": [
+          "cloud.llm",
+          "cloud.vision",
+          "cloud.audio",
+          "cloud.vision",
+          "media.image",
+          "media.audio",
+          "web.fetch",
+          "memory.processing",
+          "data.export"
+        ],
+        "duplicateScopes": [
+          "cloud.vision"
+        ],
+        "missingScopesFromContract": [],
+        "governanceUiScopes": [
+          "cloud.llm",
+          "web.fetch",
+          "memory.processing",
+          "data.export"
+        ],
+        "governanceUiMissingScopes": [
+          "cloud.vision",
+          "cloud.audio",
+          "media.image",
+          "media.audio"
+        ],
+        "governanceUiHasExpiryInput": false,
+        "chatHasInlineConsentGrant": false,
+        "chatConsentRequiredHandlerLine": 642,
+        "serverWebUploadRejectLine": 250
+      }
+    },
+    {
+      "id": "A2",
+      "title": "目标创建可选只记录/现在一次/指定一次，并与调度/完成退避一致",
+      "status": "fail",
+      "evidence": {
+        "createGoalSchemaKeys": [
+          "title",
+          "description",
+          "priority",
+          "dueAt",
+          "resourceBudget"
+        ],
+        "hasPlanningMode": false,
+        "hasFirstPlanAt": false,
+        "hasPlanningModeColumn": false,
+        "schedulerDueFallbackLine": 153,
+        "planningBackoffUseLine": 88,
+        "planningNextPlanUpdateLine": 974
+      }
+    },
+    {
+      "id": "A3",
+      "title": "第三方 ZIP 安装→审批→实例→绑定→验证→运维全链路",
+      "status": "partial",
+      "evidence": {
+        "pluginRoutes": [
+          "GET /plugins",
+          "POST /plugins/install",
+          "POST /plugins/installations/:id/approve",
+          "POST /plugins/instances",
+          "PUT /plugins/instances/:id",
+          "DELETE /plugins/instances/:id",
+          "PUT /plugins/instances/:id/bindings",
+          "POST /plugins/instances/:id/health",
+          "POST /plugins/instances/:id/restart"
+        ],
+        "managerExports": [
+          "seedFirstPartyPlugins",
+          "listPlugins",
+          "installBuiltinPlugin",
+          "installPluginZip",
+          "approveInstallation",
+          "startInstance",
+          "stopInstance",
+          "stopAllPlugins",
+          "deliverViaPluginInstance",
+          "processWithInstance",
+          "executeWithInstance",
+          "findEnabledInstanceByProvider",
+          "createInstance",
+          "updateInstance",
+          "deleteInstance",
+          "setInstanceBindings",
+          "healthCheckInstance",
+          "restartInstance"
+        ],
+        "missingLifecycleExports": [
+          "upgradeInstallation",
+          "rollbackInstallation",
+          "uninstallInstallation",
+          "trialRunInstance",
+          "getInstanceQuota",
+          "updateInstanceQuota"
+        ],
+        "uiHasCreateInstance": false,
+        "uiHasUpgradeOrQuotaOrTrial": false
+      }
+    },
+    {
+      "id": "A4",
+      "title": "路由拒绝/默认/指定三态与真实调用一致，待确认零调用",
+      "status": "fail",
+      "evidence": {
+        "pluginBindingsSchemaKeys": [
+          "bindings"
+        ],
+        "bindingItemKeys": [
+          "capabilityKey",
+          "routeId"
+        ],
+        "acceptsNullRouteId": true,
+        "managerNullFallsBackLine": 624,
+        "managerFallbackQueryLine": 626,
+        "managerFallbackOrderLine": 628,
+        "uiDenyCopyLine": 264
+      }
+    },
+    {
+      "id": "B1-B2",
+      "title": "全操作 callId/attemptId 记账与调用前预留、返回后结算/释放",
+      "status": "missing",
+      "evidence": {
+        "usageRecordsHasCorrelationId": true,
+        "usageRecordsHasCallId": false,
+        "usageRecordsHasAttemptId": false,
+        "budgetReservationTableExists": true,
+        "gatewayHasReservationReleaseSource": true
+      }
+    },
+    {
+      "id": "B3",
+      "title": "上下文按需分区（闲聊不注入知识/记忆，必要边界不截断）",
+      "status": "missing",
+      "evidence": {
+        "configContextBudgetLine": 18,
+        "configKnowledgeRatioLine": 22,
+        "builderKnowledgeCallLine": 408,
+        "builderMemoryCallLine": 350,
+        "hasOnDemandPartitionProbe": false
+      }
+    },
+    {
+      "id": "B4",
+      "title": "记忆召回基线（“晚安”零无关注入；低权重主题命中）",
+      "status": "pass",
+      "evidence": {
+        "baselineInput": {
+          "unrelatedMemories": 16,
+          "query": "晚安",
+          "limit": 12
+        },
+        "goodnightUnrelatedInjected": 0,
+        "goodnightInjectedIds": [],
+        "topicProbe": {
+          "query": "我上次说的蓝调时刻是什么？",
+          "limit": 5,
+          "totalMemories": 16
+        },
+        "topicSelectedIds": [
+          "blue-hour"
+        ],
+        "topicHitExpected": true,
+        "greetingExtractionSkipImplemented": false
+      }
+    },
+    {
+      "id": "B5",
+      "title": "感知/语音/自主任务降频与停止优先",
+      "status": "missing",
+      "evidence": {
+        "behaviorHasVoiceFrameThrottle": false,
+        "behaviorHasPerceptionThrottle": false
+      }
+    },
+    {
+      "id": "B6",
+      "title": "费用中心与前后版本成本/质量对照脚本",
+      "status": "missing",
+      "evidence": {
+        "costCompareScriptExists": false,
+        "integrationMentionsCostCompare": false,
+        "baseline": {
+          "contextBudgetTokensDefault": 12000,
+          "knowledgeBudgetRatioDefault": 0.12,
+          "memoryCardBudgetTokensCap": 800,
+          "memoryCandidateLimit": 16,
+          "memoryRecallBaseline": "见 B4 探针：晚安查询 0 条无关注入；低权重主题命中",
+          "costPerChatInstrumented": false
+        }
+      }
+    },
+    {
+      "id": "C1-C5",
+      "title": "插件 SDK v1、四类模板、摄影示例、独立 ZIP 与容器沙箱实跑",
+      "status": "missing",
+      "evidence": {
+        "sdkExists": [
+          {
+            "file": "plugins/sdk/index.js",
+            "exists": true
+          },
+          {
+            "file": "plugins/sdk/index.d.ts",
+            "exists": true
+          }
+        ],
+        "sdkLegacyRuntimePresent": true,
+        "sdkV1Features": {
+          "protocolVersionOrApiVersion": false,
+          "initializeMethod": false,
+          "configureMethod": false,
+          "healthMethod": false,
+          "shutdownMethod": true,
+          "configGetCallback": false,
+          "healthReportCallback": false
+        },
+        "sdkV1Ready": false,
+        "templatesExist": false,
+        "templateDirsPresent": [],
+        "pluginDevDocExists": false,
+        "zipValidatorExists": false,
+        "sandboxRealRunCiExists": false
+      }
+    },
+    {
+      "id": "D1-D3",
+      "title": "角色形象包 v1（纯资源 ZIP、渲染器接口、表情/声音映射、回退）",
+      "status": "missing",
+      "evidence": {
+        "expectedFiles": [
+          {
+            "file": "docs/characters/CHARACTER_PACK.md",
+            "exists": false
+          },
+          {
+            "file": "packages/contracts/src/character-pack.ts",
+            "exists": false
+          },
+          {
+            "file": "scripts/validate-character-pack.mjs",
+            "exists": false
+          },
+          {
+            "file": "apps/server/src/characters/character-pack-service.ts",
+            "exists": false
+          }
+        ],
+        "migrationAddsCharacterPack": false
+      }
+    },
+    {
+      "id": "E",
+      "title": "M15.2 迁移/升级回退/组合回归/验收记录与 CI 接入",
+      "status": "missing",
+      "evidence": {
+        "nextMigration0042Exists": false,
+        "migration0041Unmodified": true,
+        "ciHasM152Step": false,
+        "progressDocExists": true
+      }
+    }
+  ]
+}
