@@ -4,6 +4,7 @@ import {
   createMemorySchema,
   createGoalSchema,
   goalTransitionSchema,
+  updateGoalScheduleSchema,
   interestTransitionSchema,
   relationshipTransitionSchema,
   createReflectionSchema,
@@ -25,6 +26,8 @@ import {
 import {
   listGoals,
   createUserGoal,
+  updateUserGoalSchedule,
+  retryUserGoalPlan,
   transitionGoal,
   listInterests,
   createInterest,
@@ -137,6 +140,17 @@ export default async function cognitionRoutes(app: FastifyInstance): Promise<voi
     const a = req.auth!;
     const body = parse(createGoalSchema, req.body);
     return createUserGoal(a.tenantId, agentOf(req), a.userId, body, req.correlationId);
+  });
+  app.post('/goals/:id/schedule', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    const body = parse(updateGoalScheduleSchema, req.body);
+    return updateUserGoalSchedule(a.tenantId, agentOf(req), a.userId, id, body, req.correlationId);
+  });
+  app.post('/goals/:id/retry', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return retryUserGoalPlan(a.tenantId, agentOf(req), a.userId, id, req.correlationId);
   });
   app.post('/goals/:id/transitions', async (req) => {
     const a = req.auth!;

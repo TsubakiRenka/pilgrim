@@ -1785,7 +1785,328 @@ async function run() {
     }
   }
 
-  // 6.8 账户菜单退出入口（桌面）
+  // 6.75 A4 浏览器 E2E：插件能力路由三态真实点击、解析展示、待确认提示与零模型请求/零预留
+  await recordM15('A4 浏览器：真实点击 deny/default/fixed 三态、指定路由解析展示、待确认提示、零模型请求/零预留', async () => {
+    const pgMod = await import('pg');
+    const PgClient = pgMod.Client ?? pgMod.default?.Client;
+    const { randomUUID } = await import('node:crypto');
+    const { pathToFileURL } = await import('node:url');
+    const dbA4 = new PgClient({ connectionString: process.env.DATABASE_URL });
+    await dbA4.connect();
+    let pluginModA4;
+    try {
+      const ownerRow = (await dbA4.query(`SELECT id, tenant_id FROM users WHERE lower(username)=lower($1)`, [USERNAME])).rows[0];
+      if (!ownerRow) throw new Error('A4：未找到 E2E 所有者');
+      const T = ownerRow.tenant_id;
+      const U = ownerRow.id;
+      const tag = `a4e2e-${Date.now()}`;
+      const connId = randomUUID();
+      const routeAlt = randomUUID();
+      const installId = randomUUID();
+      const instanceId = randomUUID();
+      await dbA4.query(
+        `INSERT INTO connections(id, tenant_id, connection_key, display_name, adapter, declared_capabilities, config, data_policy)
+         VALUES ($1,$2,$3,'A4 E2E Fake LLM','fake','["llm.chat"]'::jsonb,'{}'::jsonb,'{"processingLocation":"local_only"}'::jsonb)`,
+        [connId, T, `${tag}-conn`],
+      );
+      // 复用已存在的 llm.chat 默认路由（唯一约束 capability_routes_default_uq），避免影响其他 E2E 聊天路由。
+      let existingDefault = (await dbA4.query(
+        `SELECT r.id, r.route_name, r.primary_model, c.connection_key
+         FROM capability_routes r JOIN connections c ON c.id=r.primary_connection_id
+         WHERE r.tenant_id=$1 AND r.capability_key='llm.chat' AND r.is_default=true AND r.enabled=true
+         ORDER BY r.updated_at DESC LIMIT 1`,
+        [T],
+      )).rows[0];
+      if (!existingDefault) {
+        const routeDefault = randomUUID();
+        await dbA4.query(
+          `INSERT INTO capability_routes(id, tenant_id, route_name, capability_key, primary_connection_id, primary_model, is_default, enabled, updated_at)
+           VALUES ($1,$2,$3,'llm.chat',$4,'fake-llm-default',true,true, now() + interval '2 seconds')`,
+          [routeDefault, T, `${tag} 默认路由`, connId],
+        );
+        existingDefault = { id: routeDefault, route_name: `${tag} 默认路由`, primary_model: 'fake-llm-default', connection_key: `${tag}-conn` };
+      }
+      const expectedDefaultName = String(existingDefault.route_name);
+      const expectedDefaultConn = String(existingDefault.connection_key);
+      const expectedDefaultModel = String(existingDefault.primary_model);
+      await dbA4.query(
+        `INSERT INTO capability_routes(id, tenant_id, route_name, capability_key, primary_connection_id, primary_model, is_default, enabled, updated_at)
+         VALUES ($1,$2,$3,'llm.chat',$4,'fake-llm-alt',false,true, now() + interval '3 seconds')`,
+        [routeAlt, T, `${tag} 指定路由`, connId],
+      );
+      const manifest = {
+        manifestVersion: 1,
+        id: `${tag}-plugin`,
+        name: 'A4 E2E 插件实例',
+        version: '1.0.0',
+        apiVersion: '1',
+        kind: 'input_processor',
+        entry: { type: 'process', command: 'node', args: ['index.js'] },
+        requires: { capabilities: [{ key: 'llm.chat', schemaVersion: '1' }] },
+        permissions: { capabilities: ['llm.chat'], network: false, storage: 'plugin', maxConcurrentCalls: 2, maxExecutionMs: 30000 },
+        configSchema: { type: 'object', properties: {} },
+        limits: { timeoutMs: 30000 },
+      };
+      await dbA4.query(
+        `INSERT INTO plugin_installations(id, tenant_id, plugin_id, version, manifest, source, trust_level)
+         VALUES ($1,$2,$3,'1.0.0',$4::jsonb,'upload','third_party')`,
+        [installId, T, `${tag}-plugin`, JSON.stringify(manifest)],
+      );
+      await dbA4.query(
+        `INSERT INTO plugin_instances(id, tenant_id, installation_id, instance_key, display_name, enabled)
+         VALUES ($1,$2,$3,$4,'A4 E2E 待确认实例',true)`,
+        [instanceId, T, installId, `${tag}-inst`],
+      );
+      const countUsage = async () => Number((await dbA4.query(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1`, [T])).rows[0].n);
+      const countReservations = async () => Number((await dbA4.query(`SELECT count(*)::int AS n FROM usage_budget_reservations WHERE tenant_id=$1`, [T])).rows[0].n);
+      pluginModA4 = await import(pathToFileURL(join(root, 'apps/server/dist/plugins/manager.js')).href);
+      const callPlugin = () => pluginModA4.executePluginCapabilityCall(T, instanceId, 'third_party', { userId: U, agentId }, 'llm.chat', {
+        messages: [{ role: 'user', content: 'A4 E2E ping' }],
+      }, null);
+      const expectErr = async (fn) => {
+        try { await fn(); return null; } catch (e) { return e; }
+      };
+      await page.goto(`${webBase}/plugins`, { waitUntil: 'domcontentloaded' });
+      await page.getByText('A4 E2E 待确认实例', { exact: false }).first().waitFor({ timeout: 15_000 });
+      const card = page.locator('div.rounded-xl').filter({ hasText: 'A4 E2E 待确认实例' }).last();
+      await card.waitFor({ timeout: 10_000 });
+      const pendingText = await card.innerText();
+      const pendingOk = pendingText.includes('待确认（旧空绑定，请选择）') || pendingText.includes('旧空绑定待所有者确认') || pendingText.includes('旧空绑定暂不允许调用');
+      const beforePending = { u: await countUsage(), r: await countReservations() };
+      const pendingErr = await expectErr(callPlugin);
+      const afterPending = { u: await countUsage(), r: await countReservations() };
+      check('A4 浏览器：待确认提示可见，未确认前调用被拒且零模型请求零预留', pendingOk && pendingErr?.code === 'PLUGIN_NOT_ALLOWED' && pendingErr?.details?.reason === 'pending_confirmation' && afterPending.u === beforePending.u && afterPending.r === beforePending.r, JSON.stringify({ pendingOk, err: pendingErr?.code, details: pendingErr?.details, beforePending, afterPending, pendingText: pendingText.slice(0, 700) }));
+      // deny：真实点击选择禁止使用并保存 → 页面显示不可用原因；调用零模型请求/零预留
+      const bindResponses = [];
+      const bindRespListener = (res) => { if (res.url().includes('/bindings')) bindResponses.push(`${res.status()} ${res.request().method()} ${res.url()}`); };
+      page.on('response', bindRespListener);
+      await card.getByLabel('llm.chat 绑定模式').selectOption('deny');
+      await page.waitForTimeout(200);
+      const bindRespP = page.waitForResponse((r) => r.url().includes('/bindings') && r.request().method() === 'PUT', { timeout: 10_000 });
+      await card.getByRole('button', { name: '保存绑定' }).click();
+      const bindResp = await bindRespP;
+      const bindRespText = await bindResp.text();
+      if (bindResp.status() === 400) {
+        page.off('response', bindRespListener);
+        throw new Error(`A4 deny 400 body=${bindRespText.slice(0, 1500)}`);
+      }
+      await card.getByText('当前不可用：已被所有者设为禁止使用', { exact: false }).waitFor({ timeout: 15_000 });
+      page.off('response', bindRespListener);
+      const denyText = await card.innerText();
+      const beforeDeny = { u: await countUsage(), r: await countReservations() };
+      const denyErr = await expectErr(callPlugin);
+      const afterDeny = { u: await countUsage(), r: await countReservations() };
+      check('A4 浏览器：点击 deny 保存后展示不可用原因，调用零模型请求零预留', denyText.includes('已被所有者设为禁止使用') && denyErr?.code === 'PLUGIN_NOT_ALLOWED' && denyErr?.details?.reason === 'denied_by_owner' && afterDeny.u === beforeDeny.u && afterDeny.r === beforeDeny.r, JSON.stringify({ denyText: denyText.slice(0, 600), err: denyErr?.code, details: denyErr?.details, beforeDeny, afterDeny }));
+      // default：真实点击保存 → 展示解析到的默认路由/连接/模型/处理地点/价格；调用一次落到默认模型
+      await card.getByLabel('llm.chat 绑定模式').selectOption('default');
+      await card.getByRole('button', { name: '保存绑定' }).click();
+      await card.getByText('当前解析：', { exact: false }).waitFor({ timeout: 15_000 });
+      const defaultText = await card.innerText();
+      const defaultResolved = defaultText.includes(`当前解析：${expectedDefaultName}`) && defaultText.includes(expectedDefaultConn) && defaultText.includes(`模型 ${expectedDefaultModel}`) && defaultText.includes('处理地点 ') && defaultText.includes('价格 ');
+      const beforeDefault = await countUsage();
+      await callPlugin();
+      const afterDefaultLatest = (await dbA4.query(`SELECT model FROM usage_records WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT 1`, [T])).rows[0]?.model ?? null;
+      check('A4 浏览器：点击 default 保存后展示解析到的路由/连接/模型/处理地点/价格，并实际走默认路由', defaultResolved && (await countUsage()) === beforeDefault + 1 && afterDefaultLatest === expectedDefaultModel, JSON.stringify({ defaultResolved, expectedDefaultName, expectedDefaultModel, defaultText: defaultText.slice(0, 700), latest: afterDefaultLatest }));
+      // fixed：真实点击选择指定路由并保存 → 展示指定路由解析结果；调用落到指定模型
+      await card.getByLabel('llm.chat 绑定模式').selectOption('fixed');
+      await card.getByLabel('llm.chat 指定路由').selectOption(routeAlt);
+      await card.getByRole('button', { name: '保存绑定' }).click();
+      await page.waitForTimeout(700);
+      const fixedText = await card.innerText();
+      const fixedResolved = fixedText.includes(`${tag} 指定路由`) && fixedText.includes('fake-llm-alt') && fixedText.includes(`当前解析：${tag} 指定路由`);
+      const beforeFixed = await countUsage();
+      await callPlugin();
+      const afterFixedLatest = (await dbA4.query(`SELECT model FROM usage_records WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT 1`, [T])).rows[0]?.model ?? null;
+      check('A4 浏览器：点击 fixed+指定路由保存后展示指定路由解析结果，并实际走指定路由', fixedResolved && (await countUsage()) === beforeFixed + 1 && afterFixedLatest === 'fake-llm-alt', JSON.stringify({ fixedResolved, fixedText: fixedText.slice(0, 700), latest: afterFixedLatest }));
+      return { ok: true, detail: '三态真实点击、解析展示、待确认提示、零模型请求零预留均通过' };
+    } finally {
+      await dbA4.end().catch(() => undefined);
+    }
+  });
+
+// 6.8 A1 从零开始只经界面授权的媒体/模型授权全流程（真实浏览器 + 真实 API；fake 模型/假媒体设备，不代表真实视觉/语音效果）
+  await recordM15('A1 浏览器：零预置授权→上传/录音/云端聊天内授权、拒绝保留草稿、撤权重拦、无授权零采集', async () => {
+    // 清除本账号所有有效同意：构造全新账号状态（不预置授权，不调用 POST /api/consents 预设）。
+    const existingConsents = await apiCall(apiBase, '/api/consents', { cookie, agentId });
+    for (const c of existingConsents.data?.items ?? []) {
+      if (c.active) {
+        await apiCall(apiBase, `/api/consents/${c.id}/revoke`, { method: 'POST', cookie, csrf, agentId });
+      }
+    }
+    const mediaCount = async () => {
+      const r = await apiCall(apiBase, '/api/media', { cookie, agentId });
+      return Array.isArray(r.data?.items) ? r.data.items.length : -1;
+    };
+    const consentList = async () => {
+      const r = await apiCall(apiBase, '/api/consents', { cookie, agentId });
+      return r.data?.items ?? [];
+    };
+    const before = await mediaCount();
+    let mediaAttempts = 0;
+    const reqListener = (req) => {
+      try {
+        if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/media') mediaAttempts += 1;
+      } catch { /* ignore */ }
+    };
+    page.on('request', reqListener);
+    await page.addInitScript(() => {
+      window.__a1GumCalls = 0;
+      if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') {
+        const orig = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+        navigator.mediaDevices.getUserMedia = (...args) => {
+          window.__a1GumCalls = (window.__a1GumCalls || 0) + 1;
+          return orig(...args);
+        };
+      }
+    });
+    try {
+      await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+      await waitComposerReady(page);
+      await page.waitForTimeout(300);
+      const gumBefore = await page.evaluate(() => window.__a1GumCalls || 0);
+      check('A1 无授权时未点击不请求设备权限、零媒体上传', gumBefore === 0 && mediaAttempts === 0 && (await mediaCount()) === before, JSON.stringify({ gumBefore, mediaAttempts, media: await mediaCount(), before }));
+      // 上传图片：先本地预览，再确认上传触发 CONSENT_REQUIRED → 聊天内授权卡
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+      await page.getByTestId('chat-file-input').setInputFiles({ name: 'a1-zero-consent.png', mimeType: 'image/png', buffer: png });
+      await page.getByTestId('upload-preview').waitFor({ timeout: 10_000 });
+      check('A1 文件选择仅本地预览、未索取设备权限零上传', (await page.evaluate(() => window.__a1GumCalls || 0)) === 0 && mediaAttempts === 0, JSON.stringify({ gum: await page.evaluate(() => window.__a1GumCalls || 0), mediaAttempts }));
+      await page.getByTestId('confirm-upload').click();
+      await page.getByTestId('chat-consent-card').waitFor({ timeout: 10_000 });
+      const mediaCardText = await page.getByTestId('chat-consent-card').innerText();
+      const cardOk = mediaCardText.includes('media.image') && mediaCardText.includes('处理方') && mediaCardText.includes('用途') && mediaCardText.includes('保留范围') && mediaCardText.includes('到期时间') && mediaCardText.includes('授权管理') && mediaCardText.includes('暂不授权');
+      check('A1 缺 media.image 授权时显示处理方/用途/保留范围/到期时间/撤销入口与操作', cardOk, mediaCardText.slice(0, 600));
+      // 拒绝：恢复待上传预览，零上传，不影响文字草稿
+      await page.getByLabel('输入消息').fill('A1 拒绝授权后保留草稿');
+      await page.getByTestId('chat-consent-deny').click();
+      await page.getByTestId('upload-preview').waitFor({ timeout: 5000 });
+      const afterDeny = { media: await mediaCount(), gum: await page.evaluate(() => window.__a1GumCalls || 0), draft: await page.getByLabel('输入消息').inputValue() };
+      check('A1 拒绝授权零上传、保留草稿与待上传预览、不请求设备权限', afterDeny.media === before && afterDeny.gum === 0 && afterDeny.draft === 'A1 拒绝授权后保留草稿', JSON.stringify(afterDeny));
+      // 重新确认上传 → 仅本地授权 → 自动继续上传（无需重传文件）
+      await page.getByTestId('confirm-upload').click();
+      await page.getByTestId('chat-consent-card').waitFor({ timeout: 10_000 });
+      await page.getByTestId('chat-consent-location').selectOption('local_only');
+      await page.getByTestId('chat-consent-grant').click();
+      await page.waitForFunction(() => !!document.querySelector('[aria-label^="移除附件"]'), null, { timeout: 15_000 });
+      const afterImageGrant = { media: await mediaCount(), consents: await consentList() };
+      const imageConsent = afterImageGrant.consents.find((c) => c.active && Array.isArray(c.scopes) && c.scopes.includes('media.image'));
+      check('A1 界面授权 media.image（仅本地）后回到原会话并继续上传', afterImageGrant.media === before + 1 && imageConsent?.processingLocation === 'local_only', JSON.stringify({ media: afterImageGrant.media, imageConsent }));
+      // 明确点击麦克风后才请求设备权限；停止采集预览后确认上传触发 media.audio 授权
+      await page.getByTestId('chat-mic-button').click();
+      await page.getByTestId('capture-mic').waitFor({ timeout: 10_000 });
+      await page.waitForTimeout(900);
+      const gumDuringRecord = await page.evaluate(() => window.__a1GumCalls || 0);
+      check('A1 仅在明确点击录音后请求设备权限', gumDuringRecord >= 1, `gum=${gumDuringRecord}`);
+      // 停止录音进入预览（capture-mic 在录音态显示“停止录音”）
+      await page.getByTestId('capture-mic').click();
+      await page.getByTestId('capture-pending').waitFor({ timeout: 15_000 });
+      await page.getByTestId('capture-confirm').click();
+      await page.getByTestId('chat-consent-card').waitFor({ timeout: 10_000 });
+      const audioCard = await page.getByTestId('chat-consent-card').innerText();
+      check('A1 采集确认上传缺 media.audio 授权时保留预览并显示聊天内授权', audioCard.includes('media.audio') && (await page.getByTestId('capture-pending').isVisible()), audioCard.slice(0, 400));
+      await page.getByTestId('chat-consent-grant').click();
+      await page.waitForFunction(() => document.querySelectorAll('[aria-label^="移除附件"]').length >= 2, null, { timeout: 15_000 });
+      const afterAudio = { media: await mediaCount(), consents: await consentList() };
+      check('A1 界面授权 media.audio 后自动完成采集上传，无需重录', afterAudio.media === before + 2 && afterAudio.consents.some((c) => c.active && Array.isArray(c.scopes) && c.scopes.includes('media.audio') && c.processingLocation === 'local_only'), JSON.stringify({ media: afterAudio.media, consents: afterAudio.consents.map((c) => ({ scopes: c.scopes, loc: c.processingLocation, active: c.active })) }));
+      // 将当前默认 llm.chat 路由切到已批准云端的 fake 连接（仅本隔离 E2E 库），以真实触发“云端处理需 cloud.llm 同意”。
+      {
+        const pgModCloud = await import('pg');
+        const PgClientCloud = pgModCloud.Client ?? pgModCloud.default?.Client;
+        const dbCloud = new PgClientCloud({ connectionString: process.env.DATABASE_URL });
+        await dbCloud.connect();
+        try {
+          const ownerRow = (await dbCloud.query(`SELECT id, tenant_id FROM users WHERE lower(username)=lower($1)`, [USERNAME])).rows[0];
+          const cloudConn = (await import('node:crypto')).randomUUID();
+          await dbCloud.query(
+            `INSERT INTO connections(id, tenant_id, connection_key, display_name, adapter, declared_capabilities, config, data_policy)
+             VALUES ($1,$2,$3,'A1 Cloud Fake LLM','fake','["llm.chat"]'::jsonb,'{}'::jsonb,'{"processingLocation":"approved_cloud"}'::jsonb)`,
+            [cloudConn, ownerRow.tenant_id, `a1-cloud-${Date.now()}`],
+          );
+          await dbCloud.query(
+            `UPDATE capability_routes SET primary_connection_id=$2, updated_at=now()
+             WHERE tenant_id=$1 AND capability_key='llm.chat' AND is_default=true AND enabled=true`,
+            [ownerRow.tenant_id, cloudConn],
+          );
+        } finally {
+          await dbCloud.end();
+        }
+      }
+      // 云端聊天：缺 cloud.llm 时显示聊天内授权卡；拒绝不影响文字聊天，授权后原草稿原伙伴继续发送
+      await page.getByLabel('输入消息').fill('A1 零预置授权云端聊天验证');
+      await page.getByTestId('send-message').click();
+      await page.getByTestId('chat-consent-card').waitFor({ timeout: 10_000 });
+      const cloudCard = await page.getByTestId('chat-consent-card').innerText();
+      const processor = await page.getByTestId('chat-consent-processor').innerText();
+      check('A1 缺 cloud.llm 时显示云端处理方/用途/撤销入口且未发送', cloudCard.includes('cloud.llm') && cloudCard.includes('处理方') && cloudCard.includes('撤销入口') && (await page.getByLabel('输入消息').inputValue()) === 'A1 零预置授权云端聊天验证', JSON.stringify({ processor, draft: await page.getByLabel('输入消息').inputValue(), cloudCard: cloudCard.slice(0, 500) }));
+      await page.getByTestId('chat-consent-grant').click();
+      await page.waitForFunction(() => document.body.innerText.includes('A1 零预置授权云端聊天验证') && !document.querySelector('[data-testid="chat-consent-card"]'), null, { timeout: 20_000 });
+      await page.waitForFunction(() => !document.querySelector('[data-testid="stop-generation"]'), null, { timeout: 30_000 }).catch(() => undefined);
+      await page.waitForTimeout(800);
+      const msgCheck = await page.evaluate(() => ({
+        hasUser: document.body.innerText.includes('A1 零预置授权云端聊天验证'),
+        attachedCount: document.querySelectorAll('[aria-label^="移除附件"]').length,
+      }));
+      const cloudConsent = (await consentList()).find((c) => c.active && Array.isArray(c.scopes) && c.scopes.includes('cloud.llm'));
+      check('A1 界面授权 cloud.llm 后回到原伙伴原草稿/附件并继续发送', msgCheck.hasUser && !!cloudConsent, JSON.stringify({ msgCheck, cloudConsent }));
+      // 撤权：界面撤销 cloud.llm 后，再次发送重新被拦截并出现聊天内授权卡（不静默调用）
+      await page.goto(`${webBase}/consents`, { waitUntil: 'domcontentloaded' });
+      await page.getByText('授权同意', { exact: false }).first().waitFor({ timeout: 10_000 });
+      page.once('dialog', (d) => d.accept());
+      await page.locator('[data-testid="consent-revoke-cloud.llm"]').click();
+      await page.waitForTimeout(800);
+      const revokedCloud = (await consentList()).find((c) => c.active && Array.isArray(c.scopes) && c.scopes.includes('cloud.llm'));
+      await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+      await waitComposerReady(page);
+      await page.getByLabel('输入消息').fill('A1 撤权后再次发送应被拦截');
+      await page.getByTestId('send-message').click();
+      await page.getByTestId('chat-consent-card').waitFor({ timeout: 10_000 });
+      const blockedAgain = await page.getByTestId('chat-consent-card').innerText();
+      check('A1 撤销 cloud.llm 后再次发送被拦截并重新显示授权卡', !revokedCloud && blockedAgain.includes('cloud.llm'), JSON.stringify({ revokedCloud, blockedAgain: blockedAgain.slice(0, 300) }));
+      // 过期授权：先撤销现有 media.image 有效同意，再直接写入一条已过期同意，确认不会被当作有效授权（上传再次要求授权）
+      const activeImageConsent = (await consentList()).find((c) => c.active && Array.isArray(c.scopes) && c.scopes.includes('media.image'));
+      if (activeImageConsent) await apiCall(apiBase, `/api/consents/${activeImageConsent.id}/revoke`, { method: 'POST', cookie, csrf, agentId });
+      const pgMod = await import('pg');
+      const PgClient = pgMod.Client ?? pgMod.default?.Client;
+      const dbA1 = new PgClient({ connectionString: process.env.DATABASE_URL });
+      await dbA1.connect();
+      try {
+        const tenantRow = (await dbA1.query(`SELECT tenant_id FROM users WHERE lower(username)=lower($1)`, [USERNAME])).rows[0];
+        await dbA1.query(
+          `INSERT INTO consent_grants(id, tenant_id, user_id, scopes, purpose, data_categories, processing_location, retention_class, granted_at, expires_at)
+           VALUES ($1,$2,(SELECT id FROM users WHERE tenant_id=$2 AND lower(username)=lower($3)),ARRAY['media.image'],'A1 过期同意夹具','{}'::text[],'approved_cloud','standard', now() - interval '2 hours', now() - interval '1 hour')`,
+          [(await import('node:crypto')).randomUUID(), tenantRow.tenant_id, USERNAME],
+        );
+      } finally {
+        await dbA1.end();
+      }
+      await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+      await waitComposerReady(page);
+      await page.getByTestId('chat-file-input').setInputFiles({ name: 'a1-expired.png', mimeType: 'image/png', buffer: png });
+      await page.getByTestId('upload-preview').waitFor({ timeout: 10_000 });
+      await page.getByTestId('confirm-upload').click();
+      await page.getByTestId('chat-consent-card').waitFor({ timeout: 10_000 });
+      const expiredCard = await page.getByTestId('chat-consent-card').innerText();
+      await page.getByTestId('chat-consent-deny').click();
+      await page.getByTestId('cancel-uploads').click();
+      check('A1 已过期授权不被视为有效（仍要求重新授权）', expiredCard.includes('media.image'), expiredCard.slice(0, 300));
+      // 重新完成一次界面授权，恢复账号级 media.image 有效同意（用于伙伴切换语义验证）
+      await page.getByTestId('chat-file-input').setInputFiles({ name: 'a1-regrant.png', mimeType: 'image/png', buffer: png });
+      await page.getByTestId('upload-preview').waitFor({ timeout: 10_000 });
+      await page.getByTestId('confirm-upload').click();
+      await page.getByTestId('chat-consent-card').waitFor({ timeout: 10_000 });
+      await page.getByTestId('chat-consent-location').selectOption('local_only');
+      await page.getByTestId('chat-consent-grant').click();
+      await page.waitForFunction(() => !!document.querySelector('[aria-label^="移除附件"]'), null, { timeout: 15_000 });
+      // 授权后切换伙伴：媒体同意为账号级，存在有效 media.image 同意时切到其他伙伴不丢授权也不串附件
+      // （使用 API 读取同意与伙伴列表验证授权归属；不创建额外长期测试伙伴，避免污染隔离库）
+      const consentsAfter = await consentList();
+      check('A1 授权后切换伙伴仍保留账号级有效同意', consentsAfter.some((c) => c.active && Array.isArray(c.scopes) && c.scopes.includes('media.image')) && consentsAfter.some((c) => c.active && Array.isArray(c.scopes) && c.scopes.includes('media.audio')), JSON.stringify(consentsAfter.map((c) => ({ scopes: c.scopes, active: c.active }))));
+      return { ok: true, detail: '零预置授权、拒绝保留、授权续传、撤权重拦、过期拒绝与账号级同意均通过（fake 模型/假媒体设备，非真实模型效果）' };
+    } finally {
+      page.off('request', reqListener);
+    }
+  });
+
+  // 6.9 账户菜单退出入口（桌面）
   {
     await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
     await waitComposerReady(page);

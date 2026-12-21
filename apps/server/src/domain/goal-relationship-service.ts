@@ -7,11 +7,54 @@ import { appendEvent } from '../events/outbox.js';
 import { writeAudit } from '../lib/audit.js';
 import { assertRelationshipTransition, type RelationshipStatus } from '../autonomy/relationship-guards.js';
 import { cleanupProactiveQueueForRelationshipInTx } from './contact-control-service.js';
+import { enqueueJob } from '../jobs/queue.js';
+import { now as clockNow } from '../lib/clock.js';
 
 export const GOAL_COLUMNS = `id, tenant_id, agent_id, user_id, origin, state, title, description,
   success_criteria, constraints, priority, resource_budget, evidence_refs,
-  dependency_goal_ids, due_at, next_plan_at, motivation, initiated_by, interest_refs,
-  version, created_at, updated_at`;
+  dependency_goal_ids, due_at, next_plan_at, planning_mode, first_plan_at, plan_version, plan_attempt,
+  last_plan_at, last_plan_status, last_plan_reason, last_plan_summary,
+  motivation, initiated_by, interest_refs, version, created_at, updated_at`;
+
+export type StoredGoalPlanningMode = 'legacy' | 'record' | 'now_once' | 'scheduled_once';
+
+export interface NormalizedGoalPlanning {
+  planningMode: StoredGoalPlanningMode;
+  firstPlanAt: Date | null;
+  dueAt: Date | null;
+  nextPlanAt: Date | null;
+}
+
+/** M15.2 A2：按用户时区转换后的 UTC 输入校验规划时机；旧客户端缺省保持原行为。 */
+export function normalizeGoalPlanningInput(
+  input: { planningMode?: 'record' | 'now' | 'scheduled'; firstPlanAt?: string; dueAt?: string | null },
+  now: Date = new Date(),
+): NormalizedGoalPlanning {
+  const due = input.dueAt ? new Date(input.dueAt) : null;
+  if (due && Number.isNaN(due.getTime())) throw AppError.validation('截止时间格式无效');
+  if (!input.planningMode) {
+    // 旧客户端：有 dueAt 时按原 COALESCE(next_plan_at,due_at) 行为，由 dueAt 触发；无时间不调度。
+    return { planningMode: 'legacy', firstPlanAt: null, dueAt: due, nextPlanAt: due };
+  }
+  if (due && due.getTime() <= now.getTime()) throw AppError.validation('截止时间必须晚于当前时间');
+  if (input.planningMode === 'record') {
+    return { planningMode: 'record', firstPlanAt: null, dueAt: due, nextPlanAt: null };
+  }
+  if (input.planningMode === 'now') {
+    return { planningMode: 'now_once', firstPlanAt: now, dueAt: due, nextPlanAt: now };
+  }
+  if (!input.firstPlanAt) throw AppError.validation('指定时间规划需要提供 firstPlanAt');
+  const first = new Date(input.firstPlanAt);
+  if (Number.isNaN(first.getTime())) throw AppError.validation('规划时间格式无效');
+  if (first.getTime() <= now.getTime()) throw AppError.validation('规划时间必须晚于当前时间；如需立即执行请选择“现在规划一次”');
+  if (due && first.getTime() > due.getTime()) throw AppError.validation('规划时间不能晚于截止时间');
+  return { planningMode: 'scheduled_once', firstPlanAt: first, dueAt: due, nextPlanAt: first };
+}
+
+export function goalPlanJobKey(goalId: string, planVersion: number, triggerAt: Date, attempt = 0): string {
+  const base = `goal.plan:${goalId}:${planVersion}:${triggerAt.getTime()}`;
+  return attempt > 0 ? `${base}:retry:${attempt}` : base;
+}
 
 export const INTEREST_COLUMNS = `id, tenant_id, agent_id, user_id, topic_key, display_name, state,
   affinity, curiosity, evidence_refs, exploration_count, last_explored_at,
@@ -197,6 +240,9 @@ export async function createUserGoal(
     description?: string;
     priority?: number;
     dueAt?: string;
+    planningMode?: 'record' | 'now' | 'scheduled';
+    firstPlanAt?: string;
+    timezone?: string;
     resourceBudget?: {
       maxModelCalls?: number;
       maxTokens?: number;
@@ -208,11 +254,14 @@ export async function createUserGoal(
 ) {
   return withTransaction(async (client) => {
     const id = newId();
+    const now = clockNow();
+    const plan = normalizeGoalPlanningInput(input, now);
     const inserted = await client.query(
       `INSERT INTO goals(
          id, tenant_id, agent_id, user_id, origin, state, title, description,
-         priority, due_at, resource_budget, motivation, initiated_by, interest_refs
-       ) VALUES ($1,$2,$3,$4,'user_request','proposed',$5,$6,$7,$8,$9,'user_request','user','[]'::jsonb)
+         priority, due_at, next_plan_at, planning_mode, first_plan_at, plan_version, plan_attempt,
+         resource_budget, motivation, initiated_by, interest_refs
+       ) VALUES ($1,$2,$3,$4,'user_request','proposed',$5,$6,$7,$8,$9,$10,$11,1,0,$12,'user_request','user','[]'::jsonb)
        RETURNING ${GOAL_COLUMNS}`,
       [
         id,
@@ -222,7 +271,10 @@ export async function createUserGoal(
         input.title,
         input.description ?? '',
         input.priority ?? 0,
-        input.dueAt ? new Date(input.dueAt) : null,
+        plan.dueAt,
+        plan.nextPlanAt,
+        plan.planningMode,
+        plan.firstPlanAt,
         JSON.stringify(input.resourceBudget ?? {}),
       ],
     );
@@ -235,7 +287,15 @@ export async function createUserGoal(
       aggregateType: 'goal',
       aggregateId: id,
       aggregateVersion: 1,
-      payload: { origin: 'user_request' },
+      payload: {
+        origin: 'user_request',
+        planningMode: plan.planningMode,
+        firstPlanAt: plan.firstPlanAt?.toISOString() ?? null,
+        dueAt: plan.dueAt?.toISOString() ?? null,
+        nextPlanAt: plan.nextPlanAt?.toISOString() ?? null,
+        timezone: input.timezone ?? null,
+        planVersion: 1,
+      },
     });
     // proposed(v1) -> evaluating(v2): 直接更新（状态机允许），随后走统一 transition 到 active。
     const evaluating = await client.query(
@@ -256,6 +316,39 @@ export async function createUserGoal(
       expectedVersion: 2,
       correlationId,
     });
+    // 显式“现在一次 / 指定一次”：在同一事务内写计划版本、事件与入队依据（按租户+目标+计划版本+触发时刻去重）。
+    if (plan.nextPlanAt && (plan.planningMode === 'now_once' || plan.planningMode === 'scheduled_once')) {
+      await enqueueJob(client, {
+        tenantId,
+        jobType: 'goal.plan',
+        idempotencyKey: goalPlanJobKey(id, 1, plan.nextPlanAt),
+        payload: {
+          goalId: id,
+          planVersion: 1,
+          triggerAt: plan.nextPlanAt.toISOString(),
+          attempt: 0,
+        },
+        aggregateId: id,
+        partitionKey: `goal:${id}`,
+        availableAt: plan.nextPlanAt,
+      });
+      await appendEvent(client, {
+        tenantId,
+        agentId,
+        userId,
+        correlationId: correlationId ?? null,
+        eventType: 'goal.plan.enqueued',
+        aggregateType: 'goal',
+        aggregateId: id,
+        aggregateVersion: 3,
+        payload: {
+          planningMode: plan.planningMode,
+          planVersion: 1,
+          triggerAt: plan.nextPlanAt.toISOString(),
+          basis: 'create',
+        },
+      });
+    }
     await writeAudit(client, {
       tenantId,
       actorType: 'user',
@@ -265,9 +358,175 @@ export async function createUserGoal(
       targetId: id,
       outcome: 'success',
       correlationId: correlationId ?? null,
-      metadata: { origin: 'user_request', initialState: inserted.rows[0]?.state ?? 'proposed' },
+      metadata: {
+        origin: 'user_request',
+        initialState: inserted.rows[0]?.state ?? 'proposed',
+        planningMode: plan.planningMode,
+        nextPlanAt: plan.nextPlanAt?.toISOString() ?? null,
+      },
     });
     return active;
+  });
+}
+
+/** M15.2 A2：改期/切换规划时机；递增 plan_version 使旧任务在执行前失效，并在事务内写事件与新入队依据。 */
+export async function updateUserGoalSchedule(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  goalId: string,
+  input: {
+    planningMode: 'record' | 'now' | 'scheduled';
+    firstPlanAt?: string;
+    dueAt?: string | null;
+    expectedVersion: number;
+  },
+  correlationId?: string,
+) {
+  return withTransaction(async (client) => {
+    const cur = await client.query<{ state: string; version: number; plan_version: number }>(
+      `SELECT state, version, plan_version FROM goals
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4 AND deleted_at IS NULL FOR UPDATE`,
+      [goalId, tenantId, agentId, userId],
+    );
+    if (!cur.rows[0]) throw AppError.notFound('目标不存在');
+    if (cur.rows[0].version !== input.expectedVersion) {
+      throw AppError.conflict('VERSION_CONFLICT', '目标版本冲突，请刷新', { currentVersion: cur.rows[0].version });
+    }
+    if (!['active', 'paused'].includes(cur.rows[0].state)) {
+      throw AppError.validation(`目标状态 ${cur.rows[0].state} 不允许改期`);
+    }
+    const now = clockNow();
+    const plan = normalizeGoalPlanningInput(input, now);
+    const newPlanVersion = Number(cur.rows[0].plan_version) + 1;
+    const upd = await client.query(
+      `UPDATE goals
+       SET planning_mode=$4, first_plan_at=$5, due_at=$6, next_plan_at=$7,
+           plan_version=$8, plan_attempt=0, version=version+1, updated_at=$9
+       WHERE id=$1 AND tenant_id=$2 AND version=$3
+       RETURNING ${GOAL_COLUMNS}`,
+      [goalId, tenantId, input.expectedVersion, plan.planningMode, plan.firstPlanAt, plan.dueAt, plan.nextPlanAt, newPlanVersion, now],
+    );
+    if ((upd.rowCount ?? 0) === 0) throw AppError.conflict('VERSION_CONFLICT', '目标版本冲突');
+    await appendEvent(client, {
+      tenantId,
+      agentId,
+      userId,
+      correlationId: correlationId ?? null,
+      eventType: 'goal.schedule.updated',
+      aggregateType: 'goal',
+      aggregateId: goalId,
+      aggregateVersion: input.expectedVersion + 1,
+      payload: {
+        planningMode: plan.planningMode,
+        firstPlanAt: plan.firstPlanAt?.toISOString() ?? null,
+        dueAt: plan.dueAt?.toISOString() ?? null,
+        nextPlanAt: plan.nextPlanAt?.toISOString() ?? null,
+        planVersion: newPlanVersion,
+        invalidatedPlanVersion: cur.rows[0].plan_version,
+      },
+    });
+    if (plan.nextPlanAt && cur.rows[0].state === 'active' && (plan.planningMode === 'now_once' || plan.planningMode === 'scheduled_once')) {
+      await enqueueJob(client, {
+        tenantId,
+        jobType: 'goal.plan',
+        idempotencyKey: goalPlanJobKey(goalId, newPlanVersion, plan.nextPlanAt),
+        payload: { goalId, planVersion: newPlanVersion, triggerAt: plan.nextPlanAt.toISOString(), attempt: 0 },
+        aggregateId: goalId,
+        partitionKey: `goal:${goalId}`,
+        availableAt: plan.nextPlanAt,
+      });
+    }
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'user',
+      actorId: userId,
+      action: 'goal.schedule.update',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'success',
+      correlationId: correlationId ?? null,
+      metadata: {
+        planningMode: plan.planningMode,
+        planVersion: newPlanVersion,
+        nextPlanAt: plan.nextPlanAt?.toISOString() ?? null,
+      },
+    });
+    return camelRow(upd.rows[0] as Record<string, unknown>);
+  });
+}
+
+/** M15.2 A2：手动重试（沿用同一 plan_version + first_plan_at 逻辑执行标识，attempt 递增避免重复消费）。 */
+export async function retryUserGoalPlan(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  goalId: string,
+  correlationId?: string,
+) {
+  return withTransaction(async (client) => {
+    const cur = await client.query<{
+      state: string;
+      planning_mode: StoredGoalPlanningMode;
+      first_plan_at: Date | null;
+      plan_version: number;
+      plan_attempt: number;
+    }>(
+      `SELECT state, planning_mode, first_plan_at, plan_version, plan_attempt FROM goals
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4 AND deleted_at IS NULL FOR UPDATE`,
+      [goalId, tenantId, agentId, userId],
+    );
+    if (!cur.rows[0]) throw AppError.notFound('目标不存在');
+    const g = cur.rows[0];
+    if (g.state !== 'active') throw AppError.validation('只有 active 目标可以手动重试规划');
+    if (g.planning_mode === 'record') {
+      throw AppError.validation('“只记录”目标不会自行规划；请先改为现在或指定时间规划');
+    }
+    const now = clockNow();
+    const triggerAt = g.first_plan_at ? new Date(g.first_plan_at) : now;
+    const attempt = Number(g.plan_attempt ?? 0) + 1;
+    await client.query(
+      `UPDATE goals SET plan_attempt=$3, updated_at=$4 WHERE id=$1 AND tenant_id=$2`,
+      [goalId, tenantId, attempt, now],
+    );
+    const enqueued = await enqueueJob(client, {
+      tenantId,
+      jobType: 'goal.plan',
+      idempotencyKey: goalPlanJobKey(goalId, Number(g.plan_version), triggerAt, attempt),
+      payload: {
+        goalId,
+        planVersion: Number(g.plan_version),
+        triggerAt: triggerAt.toISOString(),
+        attempt,
+        manualRetry: true,
+      },
+      aggregateId: goalId,
+      partitionKey: `goal:${goalId}`,
+      availableAt: now,
+    });
+    await appendEvent(client, {
+      tenantId,
+      agentId,
+      userId,
+      correlationId: correlationId ?? null,
+      eventType: 'goal.plan.retry_requested',
+      aggregateType: 'goal',
+      aggregateId: goalId,
+      aggregateVersion: Number(g.plan_version),
+      payload: { planVersion: Number(g.plan_version), triggerAt: triggerAt.toISOString(), attempt, enqueued },
+    });
+    await writeAudit(client, {
+      tenantId,
+      actorType: 'user',
+      actorId: userId,
+      action: 'goal.plan.retry',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'success',
+      correlationId: correlationId ?? null,
+      metadata: { planVersion: Number(g.plan_version), triggerAt: triggerAt.toISOString(), attempt, enqueued },
+    });
+    return { goalId, enqueued, planVersion: Number(g.plan_version), triggerAt: triggerAt.toISOString(), attempt };
   });
 }
 

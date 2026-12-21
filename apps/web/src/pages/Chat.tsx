@@ -150,6 +150,14 @@ export default function Chat() {
   const [speakingMeta, setSpeakingMeta] = useState<{ sessionId: string; turnId: string; epoch: number } | null>(null);
   const expressionSyncQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [uploading, setUploading] = useState(false);
+  const [consentPrompt, setConsentPrompt] = useState<{
+    scopes: ('media.image' | 'media.audio' | 'cloud.llm')[];
+    retry: () => void;
+    files?: File[];
+  } | null>(null);
+  const [consentLocation, setConsentLocation] = useState<'local_only' | 'approved_cloud' | 'either'>('local_only');
+  const [consentBusy, setConsentBusy] = useState(false);
+  const [consentError, setConsentError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [showAddMenu, setShowAddMenu] = useState(false);
@@ -182,6 +190,7 @@ export default function Chat() {
   const historyTokenRef = useRef(0);
   const sendTokenRef = useRef(0);
   const sendAbortRef = useRef<AbortController | null>(null);
+  const sendRef = useRef<() => Promise<void>>(async () => {});
   const uploadTokenRef = useRef(0);
   const uploadAbortRef = useRef<AbortController | null>(null);
   const agentRef = useRef<string | null>(agentId);
@@ -192,6 +201,25 @@ export default function Chat() {
   const autoLocatedRef = useRef<string | null>(null);
   agentRef.current = agentId;
 
+  // A1：授权前展示实际处理方（只读信息）；成员无写权限时只读提示。仅 owner 能读取设置接口。
+  const inlineProviders = useQuery({
+    queryKey: ['providers'],
+    enabled: !!agentId && isOwner,
+    retry: false,
+    staleTime: 30_000,
+    queryFn: () => api.get<{ items: { providerId: string; displayName?: string; kind?: string }[] }>('/settings/providers'),
+  });
+  const inlineActiveProvider = useQuery({
+    queryKey: ['active-provider'],
+    enabled: !!agentId && isOwner,
+    retry: false,
+    staleTime: 30_000,
+    queryFn: () => api.get<{ activeProviderId: string | null }>('/settings/active-provider'),
+  });
+  useEffect(() => {
+    setConsentPrompt(null);
+    setConsentError(null);
+  }, [agentId]);
   const expressionEffects = useQuery({
     queryKey: ['expression-effects', agentId],
     enabled: !!agentId,
@@ -323,6 +351,35 @@ export default function Chat() {
   const attachedByAgentRef = useRef(attachedByAgent);
   attachedByAgentRef.current = attachedByAgent;
 
+  // A1：撤销授权立即停本地采集/播放（卸载面板触发轨道清理）、中止在途请求、阻止迟到结果并清理失效缓存。
+  useEffect(() => {
+    const onConsentRevoked = () => {
+      sendAbortRef.current?.abort('consent_revoked');
+      uploadAbortRef.current?.abort('consent_revoked');
+      sendTokenRef.current += 1;
+      uploadTokenRef.current += 1;
+      setShowCapture(false);
+      setShowMediaSession(false);
+      setStreaming('');
+      setPendingUser(null);
+      setBusy(false);
+      setUploading(false);
+      setConsentPrompt(null);
+      for (const list of Object.values(attachedByAgentRef.current)) {
+        for (const a of list) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      }
+      for (const list of Object.values(pendingUploadsRef.current)) {
+        for (const item of list) if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
+      setAttachedByAgent({});
+      setPendingUploadsByAgent({});
+      setSendError('授权已撤销：已停止本地采集/播放与在途生成，待发送附件缓存已清除；原文字草稿保留。');
+      qc.invalidateQueries();
+    };
+    window.addEventListener('pilgrim:consent-revoked', onConsentRevoked);
+    return () => window.removeEventListener('pilgrim:consent-revoked', onConsentRevoked);
+  }, [qc]);
+
   // 规范对话切换：清空分页状态并回到最新。
   useEffect(() => {
     historyTokenRef.current += 1;
@@ -434,6 +491,75 @@ export default function Chat() {
   };
 
   // U1-B：文件/图片只暂存为本地预览，确认前不发起任何上传请求。
+  const restorePendingFiles = (files: File[]) => {
+    const targetAgent = agentRef.current;
+    if (!targetAgent) return;
+    const entries: PendingUpload[] = files.map((file) => ({
+      file,
+      previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined,
+    }));
+    setPendingUploadsByAgent((cur) => ({
+      ...cur,
+      [targetAgent]: [...(cur[targetAgent] ?? []), ...entries].slice(0, 4),
+    }));
+  };
+
+  const scopesForFiles = (files: File[]): ('media.image' | 'media.audio')[] => {
+    const out: ('media.image' | 'media.audio')[] = [];
+    for (const f of files) {
+      if (f.type.startsWith('image/') && !out.includes('media.image')) out.push('media.image');
+      if (f.type.startsWith('audio/') && !out.includes('media.audio')) out.push('media.audio');
+    }
+    return out;
+  };
+
+  const openInlineConsent = (
+    scopes: ('media.image' | 'media.audio' | 'cloud.llm')[],
+    retry: () => void,
+    files?: File[],
+  ) => {
+    setConsentError(null);
+    setConsentLocation(scopes.includes('cloud.llm') ? 'approved_cloud' : 'local_only');
+    setConsentPrompt({ scopes, retry, files });
+  };
+
+  const grantInlineConsent = async () => {
+    const prompt = consentPrompt;
+    if (!prompt || consentBusy) return;
+    if (prompt.scopes.some((s) => s.startsWith('cloud.')) && consentLocation === 'local_only') {
+      setConsentError('云端处理必须明确允许「仅已批准云端」或「本地或已批准云端」；仅本地授权不会发送到云端。');
+      return;
+    }
+    setConsentBusy(true);
+    setConsentError(null);
+    try {
+      const isCloud = prompt.scopes.includes('cloud.llm');
+      await api.post('/consents', {
+        scopes: prompt.scopes,
+        purpose: isCloud ? '在陪伴聊天中调用模型生成回复' : '在陪伴聊天中上传并处理图片/语音',
+        dataCategories: [],
+        processingLocation: consentLocation,
+        retentionClass: isCloud ? 'standard' : 'session',
+      });
+      await qc.invalidateQueries({ queryKey: ['consents'] });
+      setConsentPrompt(null);
+      setSendError(null);
+      prompt.retry();
+    } catch (err) {
+      setConsentError(err instanceof Error ? err.message : '授权失败，请重试');
+    } finally {
+      setConsentBusy(false);
+    }
+  };
+
+  const dismissInlineConsent = () => {
+    const prompt = consentPrompt;
+    setConsentPrompt(null);
+    setConsentError(null);
+    if (prompt?.files?.length) restorePendingFiles(prompt.files);
+    setSendError('未授予所需同意：没有上传或发送任何内容；草稿/待上传预览已保留，不影响文字聊天。');
+  };
+
   const stageFiles = (files: FileList | null) => {
     const targetAgent = agentRef.current;
     const targetConv = convRef.current;
@@ -532,7 +658,15 @@ export default function Chat() {
       if (controller.signal.aborted || token !== uploadTokenRef.current) return;
       if (agentRef.current !== targetAgent) return;
       const code = err instanceof ApiError ? err.code : '';
-      if (code === 'MEDIA_TOO_LARGE') setSendError('附件超过大小或时长限制（图片≤10MB，音频≤25MB且≤60秒，文件≤20MB）。');
+      if (code === 'CONSENT_REQUIRED') {
+        const scopes = scopesForFiles(picked);
+        if (scopes.length > 0) {
+          openInlineConsent(scopes, () => void uploadFiles(picked), picked);
+          setSendError(null);
+        } else {
+          setSendError(err instanceof Error ? err.message : '上传前需要补充授权');
+        }
+      } else if (code === 'MEDIA_TOO_LARGE') setSendError('附件超过大小或时长限制（图片≤10MB，音频≤25MB且≤60秒，文件≤20MB）。');
       else if (code === 'MEDIA_UNSUPPORTED') setSendError('不支持的文件类型（仅 jpeg/png/webp/gif、m4a/wav/mp3/ogg、pdf/txt/md/docx）。');
       else setSendError(err instanceof Error ? err.message : '附件上传失败');
     } finally {
@@ -639,7 +773,10 @@ export default function Chat() {
         return;
       }
       const code = err instanceof ApiError ? err.code : '';
-      if (code === 'CONSENT_REQUIRED') setSendError('尚未授予模型调用同意，请先到「授权管理」页开启模型处理权限。');
+      if (code === 'CONSENT_REQUIRED') {
+        setSendError(null);
+        openInlineConsent(['cloud.llm'], () => { void sendRef.current(); });
+      }
       else if (code === 'PARTNER_REQUIRED') setSendError('请先创建并选择伙伴。');
       else if (code === 'IDEMPOTENCY_CONFLICT') {
         pendingByScopeRef.current.delete(scopeKey);
@@ -657,6 +794,7 @@ export default function Chat() {
       }
     }
   };
+  sendRef.current = send;
 
   const stop = async () => {
     const targetAgent = agentRef.current;
@@ -1096,6 +1234,10 @@ export default function Chat() {
                   return { ...cur, [agentId]: [...list, m] };
                 });
                 }}
+              onConsentRequired={(scope, retry) => {
+                setSendError(null);
+                openInlineConsent([scope], retry);
+              }}
             />
           )}
           {showMediaSession && <MediaSessionPanel conversationId={conversationId} onVoiceChange={handleVoiceChange} />}
@@ -1164,6 +1306,90 @@ export default function Chat() {
                 <button type="button" onClick={() => removeAttachment(a.mediaId)} className="flex h-8 w-8 items-center justify-center text-slate-500 hover:text-rose-600" aria-label={`移除附件 ${a.name}`}>✕</button>
               </div>
             ))}
+          </div>
+        )}
+        {consentPrompt && (
+          <div
+            data-testid="chat-consent-card"
+            className="mb-2 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 text-xs text-slate-700"
+          >
+            <div className="font-medium text-indigo-900">聊天内授权（仅授予本次所需范围，不会自动发送云端）</div>
+            <div className="mt-1 flex flex-wrap gap-1.5">
+              {consentPrompt.scopes.map((s) => (
+                <span key={s} className="rounded-full border border-indigo-200 bg-white px-2 py-0.5 font-mono text-[11px] text-indigo-800">
+                  {s === 'cloud.llm' ? 'cloud.llm · 云端模型' : s === 'media.image' ? 'media.image · 图片处理' : 'media.audio · 语音处理'}
+                </span>
+              ))}
+            </div>
+            <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-2 gap-y-1 text-[11px]">
+              <dt className="text-slate-500">处理方</dt>
+              <dd data-testid="chat-consent-processor">
+                {consentPrompt.scopes.includes('cloud.llm')
+                  ? (() => {
+                      const activeId = inlineActiveProvider.data?.activeProviderId ?? null;
+                      const p = inlineProviders.data?.items?.find((x) => x.providerId === activeId);
+                      return p ? `${p.displayName || p.providerId}（${p.kind || 'model_api'}，已配置云端模型服务商）` : `已配置云端模型服务商${activeId ? `（${activeId}）` : ''}`;
+                    })()
+                  : consentLocation === 'local_only'
+                    ? '当前浏览器 / 本地宿主（仅在本地处理，不发送云端）'
+                    : '当前浏览器 / 本地宿主，以及已批准的云端服务（需另行授予 cloud.vision / cloud.audio）'}
+              </dd>
+              <dt className="text-slate-500">用途</dt>
+              <dd>{consentPrompt.scopes.includes('cloud.llm') ? '在陪伴聊天中调用模型生成回复' : '在陪伴聊天中上传并处理图片/语音附件'}</dd>
+              <dt className="text-slate-500">保留范围</dt>
+              <dd>{consentPrompt.scopes.includes('cloud.llm') ? 'standard（按既有保留策略）' : 'session（会话期间，删除历史素材按既有删除策略）'}</dd>
+              <dt className="text-slate-500">到期时间</dt>
+              <dd>不自动过期；可随时在「授权管理」撤销</dd>
+              <dt className="text-slate-500">撤销入口</dt>
+              <dd><a href="/consents" className="text-indigo-700 underline">授权管理（查看并撤销）</a></dd>
+            </dl>
+            {consentPrompt.scopes.some((s) => s === 'media.image' || s === 'media.audio') && (
+              <label className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-700">
+                <span>处理位置：</span>
+                <select
+                  aria-label="聊天内授权处理位置"
+                  data-testid="chat-consent-location"
+                  value={consentLocation}
+                  onChange={(e) => setConsentLocation(e.target.value as 'local_only' | 'approved_cloud' | 'either')}
+                  disabled={consentBusy || !isOwner}
+                  className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                >
+                  <option value="local_only">仅本地（不发送云端）</option>
+                  <option value="approved_cloud">仅已批准云端</option>
+                  <option value="either">本地或已批准云端</option>
+                </select>
+                <span className="text-slate-500">仅授权本地时，本地失败也不会自动切换云端。</span>
+              </label>
+            )}
+            {consentError && <div role="alert" data-testid="chat-consent-error" className="mt-2 rounded-lg bg-rose-50 px-2 py-1 text-rose-700">{consentError}</div>}
+            {!isOwner ? (
+              <div className="mt-2 rounded-lg bg-amber-50 px-2 py-1 text-amber-800">
+                成员账号不能授予或撤回同意；请所有者在本页点击授权，或前往「授权管理」。文字聊天不受影响。
+                <button type="button" data-testid="chat-consent-dismiss" onClick={dismissInlineConsent} className="ml-2 min-h-[36px] rounded-lg border border-slate-300 bg-white px-2 text-slate-700">知道了</button>
+              </div>
+            ) : (
+              <div className="mt-2 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  data-testid="chat-consent-grant"
+                  disabled={consentBusy}
+                  onClick={() => void grantInlineConsent()}
+                  className="min-h-[44px] rounded-xl bg-indigo-700 px-3 font-medium text-white hover:bg-indigo-800 disabled:opacity-50"
+                >
+                  {consentBusy ? '授权中…' : '授权并继续'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="chat-consent-deny"
+                  disabled={consentBusy}
+                  onClick={dismissInlineConsent}
+                  className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  暂不授权
+                </button>
+                <span className="self-center text-[11px] text-slate-500">拒绝或取消不会影响文字聊天；授权后回到当前伙伴与原草稿，仍需你点击发送。</span>
+              </div>
+            )}
           </div>
         )}
         <div className="relative flex items-end gap-2">

@@ -194,11 +194,14 @@ export async function assertCapabilityConsent(
   conn: ConnectionRecord,
   capabilityKey: string,
 ): Promise<void> {
-  if (conn.adapter === 'fake') return;
   const desc = getCapabilityDescriptor(capabilityKey);
   if (!desc) throw new AppError('CAPABILITY_NOT_FOUND', '未知能力');
+  const rawPolicy = (conn.data_policy ?? {}) as Record<string, unknown>;
   const location = dataPolicyOf(conn).processingLocation;
+  // 本地处理（含本地 fake）不外发数据，无需云端同意；未显式声明处理地点的 fake 按本地确定性替身豁免；
+  // 显式声明为云端处理（approved_cloud/either）的连接即使使用 fake 适配器也按处理地点校验（用于 UI 云端授权流程复验）。
   if (location === 'local_only') return;
+  if (conn.adapter === 'fake' && rawPolicy.processingLocation === undefined) return;
   if (!userId) {
     throw new AppError('CONSENT_REQUIRED', '缺少用户上下文，无法校验云端处理同意');
   }

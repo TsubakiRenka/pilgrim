@@ -28,6 +28,7 @@ jobs:
           node --check scripts/run-integration.mjs
           node --check scripts/test-migration-0040-upgrade.mjs
           node --check scripts/test-migration-0042-upgrade.mjs
+          node --check scripts/test-migration-0043-upgrade.mjs
           node --check scripts/m15.1-upgrade-preflight.mjs
           node --check scripts/m15.2-baseline.mjs
 
@@ -78,11 +79,13 @@ jobs:
         run: npx playwright install --with-deps chromium
       # 关键升级兼容路径：fresh 0001-0039 -> 0040 -> 0041、已应用旧版 0040 -> 0041、
       # 真实先运行 scripts/m15.1-upgrade-preflight.mjs --dry-run/--apply 再升级 0041；
-      # 以及 0001-0041 旧库 -> 0042（fixed / 第三方 pending_confirmation / 第一方 default）。
-      - name: Migration upgrade compatibility (0040/0041 fresh+legacy+preflight, 0042 route modes)
+      # 以及 0001-0041 旧库 -> 0042（fixed / 第三方 pending_confirmation / 第一方 default）
+      # 和 0001-0042 旧库 -> 0043（目标 planning_mode/plan_version 默认与约束）。
+      - name: Migration upgrade compatibility (0040/0041 fresh+legacy+preflight, 0042/0043 schema upgrades)
         run: |
           node scripts/test-migration-0040-upgrade.mjs
           node scripts/test-migration-0042-upgrade.mjs
+          node scripts/test-migration-0043-upgrade.mjs
       # 在真实 pgvector:pg16 服务上跑：build/test/replay → 迁移 + 0024–0029 集成断言 → 备份/恢复隔离库演练
       # → 浏览器 E2E（Playwright + axe：PWA/全导航/聊天/375px/移动端无障碍）。
       - name: Full verify on PostgreSQL 16 + pgvector (integration + restore drill + browser E2E)

@@ -84,12 +84,26 @@ export const resourceBudgetSchema = z.object({
 });
 export type ResourceBudget = z.infer<typeof resourceBudgetSchema>;
 
+export const goalPlanningModes = ['record', 'now', 'scheduled'] as const;
+export type GoalPlanningMode = (typeof goalPlanningModes)[number];
+
 export const createGoalSchema = z.object({
   title: z.string().trim().min(1).max(200),
   description: z.string().max(4000).optional().default(''),
   priority: z.number().int().min(0).max(100).default(0),
   dueAt: z.string().datetime().optional(),
+  // M15.2 A2：可选规划时机；旧客户端缺省保持原行为（有 dueAt 仍按截止时间触发）。
+  planningMode: z.enum(goalPlanningModes).optional(),
+  firstPlanAt: z.string().datetime().optional(),
+  timezone: z.string().max(80).optional(),
   resourceBudget: resourceBudgetSchema.optional(),
+});
+
+export const updateGoalScheduleSchema = z.object({
+  planningMode: z.enum(goalPlanningModes),
+  firstPlanAt: z.string().datetime().optional(),
+  dueAt: z.string().datetime().nullable().optional(),
+  expectedVersion: z.number().int().nonnegative(),
 });
 
 // ---------------- M6：主动行为与预算设置 ----------------

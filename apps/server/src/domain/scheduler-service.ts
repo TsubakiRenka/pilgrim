@@ -144,30 +144,44 @@ export async function scanSchedulesForTenant(
   }
 
   // 2) 到期 active 目标。
-  const goals = await db.query<{ id: string; trigger_at: Date }>(
-    `SELECT g.id, COALESCE(g.next_plan_at, g.due_at) AS trigger_at
+  // M15.2 A2：显式“只记录”(record) 即使有 due_at 也不进入调度；单次目标完成/失败后 next_plan_at 为空即不再自动触发；
+  // 旧客户端 legacy 缺省保留 COALESCE(next_plan_at, due_at) 行为。
+  const goals = await db.query<{ id: string; trigger_at: Date; planning_mode: string; plan_version: number }>(
+    `SELECT g.id, g.planning_mode, g.plan_version,
+            COALESCE(g.next_plan_at, CASE WHEN g.planning_mode='legacy' THEN g.due_at ELSE NULL END) AS trigger_at
      FROM goals g
      WHERE g.tenant_id=$1
        AND g.state='active' AND g.deleted_at IS NULL
-       AND COALESCE(g.next_plan_at, g.due_at) IS NOT NULL
-       AND COALESCE(g.next_plan_at, g.due_at) <= $2
+       AND g.planning_mode <> 'record'
+       AND COALESCE(g.next_plan_at, CASE WHEN g.planning_mode='legacy' THEN g.due_at ELSE NULL END) IS NOT NULL
+       AND COALESCE(g.next_plan_at, CASE WHEN g.planning_mode='legacy' THEN g.due_at ELSE NULL END) <= $2
        AND (g.user_id IS NULL OR NOT EXISTS (
          SELECT 1 FROM relationship_states r
          WHERE r.tenant_id=g.tenant_id AND r.agent_id=g.agent_id AND r.user_id=g.user_id
            AND r.status IN ('ended_by_user','archived')
        ))
-     ORDER BY COALESCE(g.next_plan_at, g.due_at) ASC
+     ORDER BY COALESCE(g.next_plan_at, CASE WHEN g.planning_mode='legacy' THEN g.due_at ELSE NULL END) ASC
      LIMIT 100`,
     [tenantId, now],
   );
   result.dueGoals = goals.rows.length;
   for (const row of goals.rows) {
-    const triggerMs = new Date(row.trigger_at).getTime();
+    const triggerAt = new Date(row.trigger_at);
+    const planVersion = Number(row.plan_version ?? 1);
+    // 旧客户端/自动复审 legacy 目标保留原幂等键格式；显式单次规划目标带计划版本与触发时刻。
+    const keyBase = row.planning_mode === 'legacy'
+      ? `goal.plan:${row.id}:${triggerAt.getTime()}`
+      : `goal.plan:${row.id}:${planVersion}:${triggerAt.getTime()}`;
     const ok = await enqueueJob(db, {
       tenantId,
       jobType: 'goal.plan',
-      idempotencyKey: `goal.plan:${row.id}:${triggerMs}`,
-      payload: { goalId: row.id },
+      idempotencyKey: keyBase,
+      payload: {
+        goalId: row.id,
+        planVersion,
+        triggerAt: triggerAt.toISOString(),
+        attempt: 0,
+      },
       aggregateId: row.id,
       partitionKey: `goal:${row.id}`,
       availableAt: now,
@@ -316,6 +330,7 @@ export async function scanSchedulesForTenant(
                 (SELECT g.id FROM goals g
                   WHERE g.tenant_id=r.tenant_id AND g.agent_id=r.agent_id AND g.user_id=r.user_id
                     AND g.state='active' AND g.deleted_at IS NULL
+                    AND g.planning_mode <> 'record'
                   ORDER BY g.priority DESC, g.updated_at DESC, g.id ASC LIMIT 1) AS trigger_goal_id,
                 (SELECT i.id FROM interest_profiles i
                   WHERE i.tenant_id=r.tenant_id AND i.agent_id=r.agent_id AND i.user_id=r.user_id
@@ -390,8 +405,9 @@ export async function scanSchedulesForTenant(
            AND a.archived_at IS NULL AND a.deleted_at IS NULL
          JOIN users u ON u.id=g.user_id AND u.tenant_id=g.tenant_id AND u.disabled_at IS NULL
          WHERE g.tenant_id=$1 AND g.state='active' AND g.deleted_at IS NULL AND g.user_id IS NOT NULL
+           AND g.planning_mode <> 'record'
            AND g.description ILIKE '%http%'
-         ORDER BY COALESCE(g.next_plan_at, g.due_at, g.updated_at) ASC, g.id ASC
+         ORDER BY COALESCE(g.next_plan_at, CASE WHEN g.planning_mode='legacy' THEN g.due_at ELSE NULL END, g.updated_at) ASC, g.id ASC
          LIMIT 30`,
         [tenantId],
       );
@@ -649,8 +665,9 @@ export async function getSchedulerStatus(
              AND i.next_review_at IS NOT NULL AND i.next_review_at <= $2) AS due_interests,
          (SELECT count(*)::int FROM goals g
            WHERE g.tenant_id=$1 AND g.state='active' AND g.deleted_at IS NULL
-             AND COALESCE(g.next_plan_at, g.due_at) IS NOT NULL
-             AND COALESCE(g.next_plan_at, g.due_at) <= $2) AS due_goals,
+             AND g.planning_mode <> 'record'
+             AND COALESCE(g.next_plan_at, CASE WHEN g.planning_mode='legacy' THEN g.due_at ELSE NULL END) IS NOT NULL
+             AND COALESCE(g.next_plan_at, CASE WHEN g.planning_mode='legacy' THEN g.due_at ELSE NULL END) <= $2) AS due_goals,
          (SELECT count(*)::int FROM internal_states s
            WHERE s.tenant_id=$1 AND s.next_review_at IS NOT NULL AND s.next_review_at <= $2
              AND EXISTS (
@@ -706,9 +723,10 @@ export async function getSchedulerStatus(
          SELECT next_review_at AS t FROM interest_profiles
           WHERE tenant_id=$1 AND state NOT IN ('archived','dormant') AND next_review_at IS NOT NULL
          UNION ALL
-         SELECT COALESCE(next_plan_at, due_at) AS t FROM goals
+         SELECT COALESCE(next_plan_at, CASE WHEN planning_mode='legacy' THEN due_at ELSE NULL END) AS t FROM goals
           WHERE tenant_id=$1 AND state='active' AND deleted_at IS NULL
-            AND COALESCE(next_plan_at, due_at) IS NOT NULL
+            AND planning_mode <> 'record'
+            AND COALESCE(next_plan_at, CASE WHEN planning_mode='legacy' THEN due_at ELSE NULL END) IS NOT NULL
          UNION ALL
          SELECT next_review_at AS t FROM internal_states s
           WHERE s.tenant_id=$1 AND s.next_review_at IS NOT NULL

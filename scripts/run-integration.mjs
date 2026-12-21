@@ -11062,6 +11062,8 @@ async function main() {
         const researchRules = await mod('apps/server/dist/domain/research-rules.js');
         const researchMod = await mod('apps/server/dist/knowledge/research-service.js');
         const pluginMod = await mod('apps/server/dist/plugins/manager.js');
+        const goalMod = await mod('apps/server/dist/domain/goal-relationship-service.js');
+        const planMod = await mod('apps/server/dist/domain/planning-service.js');
         const crypto = await import('node:crypto');
         const phRow = (await db.query(`SELECT password_hash FROM users WHERE id=$1`, [u])).rows[0];
 
@@ -11576,6 +11578,134 @@ async function main() {
         const listedAfterFirst = await pluginMod.listPlugins(T5);
         const firstMissing = listedAfterFirst.bindings.find((b) => b.pluginInstanceId === INSTANCE6 && b.capabilityKey === 'llm.chat');
         assert(firstMissing?.mode === 'default' && firstMissing.available === true && firstMissing.resolvedRoute?.routeId === R_DEFAULT, `M15.2 A4：第一方旧缺行未保留 default：${JSON.stringify(firstMissing)}`);
+
+        // 9.8 M15.2 A2 目标规划时机（真实 PostgreSQL + 真实调度/规划服务；fake provider 只证明确定性调度与零/一次调用，不代表真实模型效果）
+        const mig0043 = await db.query(`SELECT version FROM schema_migrations WHERE version LIKE '0043%'`);
+        assert(mig0043.rows.some((r) => String(r.version).startsWith('0043')), `M15.2 A2：迁移 0043 未应用：${JSON.stringify(mig0043.rows)}`);
+        const T6 = randomUUID(), U6 = randomUUID(), A6 = randomUUID();
+        await db.query(`INSERT INTO tenants(id, name) VALUES ($1, 'M15.2 A2 规划时机租户')`, [T6]);
+        await db.query(`INSERT INTO users(id, tenant_id, username, password_hash, role) VALUES ($1,$2,$3,$4,'owner')`, [U6, T6, `m152_goal_${U6.slice(0, 8)}`, phRow.password_hash]);
+        await db.query(`INSERT INTO agents(id, tenant_id, name) VALUES ($1,$2,'M15.2 A2 伙伴')`, [A6, T6]);
+        await db.query(`INSERT INTO relationship_states(id, tenant_id, agent_id, user_id, status) VALUES ($1,$2,$3,$4,'active')`, [randomUUID(), T6, A6, U6]);
+        await insertConsent(T6, U6, ['cloud.llm']);
+        const conn6 = randomUUID();
+        await db.query(
+          `INSERT INTO connections(id, tenant_id, connection_key, display_name, adapter, declared_capabilities, config)
+           VALUES ($1,$2,'m152-goal-fake','M15.2 A2 Fake LLM','fake','["llm.chat"]'::jsonb,'{}'::jsonb)`,
+          [conn6, T6],
+        );
+        await db.query(
+          `INSERT INTO capability_routes(id, tenant_id, route_name, capability_key, primary_connection_id, primary_model, is_default)
+           VALUES ($1,$2,'M15.2 A2 llm','llm.chat',$3,'fake-llm',true)`,
+          [randomUUID(), T6, conn6],
+        );
+        const baseMs = Date.now();
+        const dueIso = new Date(baseMs + 2 * 3600_000).toISOString();
+        const firstIso = new Date(baseMs + 3600_000).toISOString();
+
+        // 只记录：即使有截止时间也不触发调度、不调用模型
+        const recordGoal = await goalMod.createUserGoal(T6, A6, U6, {
+          title: 'M15.2 只记录目标（含 URL 也不应自动探索）',
+          description: '参考 https://example.com/m152-record-only',
+          planningMode: 'record',
+          dueAt: dueIso,
+          timezone: 'Asia/Shanghai',
+        });
+        const recordRow = (await db.query(`SELECT planning_mode, due_at, next_plan_at FROM goals WHERE id=$1`, [recordGoal.id])).rows[0];
+        assert(recordRow.planning_mode === 'record' && recordRow.due_at instanceof Date && recordRow.next_plan_at === null, `M15.2 A2：只记录目标存储异常：${JSON.stringify({ planning_mode: recordRow.planning_mode, next_plan_at: recordRow.next_plan_at })}`);
+        const scanRecord = await schedulerSvc.scanSchedulesForTenant(db, T6, new Date(baseMs + 3 * 3600_000));
+        const recordJobs = Number((await db.query(`SELECT count(*)::int AS n FROM jobs WHERE tenant_id=$1 AND job_type='goal.plan'`, [T6])).rows[0].n);
+        assert(Number(scanRecord.dueGoals) === 0 && recordJobs === 0, `M15.2 A2：只记录目标被调度/入队：${JSON.stringify({ dueGoals: scanRecord.dueGoals, recordJobs })}`);
+        const usageBeforeRecord = Number((await db.query(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1`, [T6])).rows[0].n);
+        const recordRun = await planMod.runGoalPlan(T6, recordGoal.id, { jobId: randomUUID(), now: new Date(baseMs + 3 * 3600_000) });
+        const usageAfterRecord = Number((await db.query(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1`, [T6])).rows[0].n);
+        assert(recordRun.status === 'skipped' && recordRun.reasonCode === 'GOAL_RECORD_ONLY' && usageAfterRecord === usageBeforeRecord, `M15.2 A2：只记录目标仍执行/调用模型：${JSON.stringify(recordRun)}`);
+
+        // 指定时间规划一次：事务内写入计划版本/入队依据；提前一分钟不入队，刚到期只入队一次；双 Worker 最多一次有效执行
+        const scheduledGoal = await goalMod.createUserGoal(T6, A6, U6, {
+          title: 'M15.2 指定时间规划一次',
+          planningMode: 'scheduled',
+          firstPlanAt: firstIso,
+          dueAt: dueIso,
+          timezone: 'Asia/Shanghai',
+        });
+        const firstMs = new Date(firstIso).getTime();
+        const scheduledRow = (await db.query(`SELECT planning_mode, plan_version, first_plan_at, next_plan_at, due_at FROM goals WHERE id=$1`, [scheduledGoal.id])).rows[0];
+        assert(scheduledRow.planning_mode === 'scheduled_once' && Number(scheduledRow.plan_version) === 1 && new Date(scheduledRow.first_plan_at).getTime() === firstMs && new Date(scheduledRow.next_plan_at).getTime() === firstMs && new Date(scheduledRow.due_at).getTime() === new Date(dueIso).getTime(), `M15.2 A2：指定时间规划存储/UTC 异常：${JSON.stringify(scheduledRow)}`);
+        const schedKey = `goal.plan:${scheduledGoal.id}:1:${firstMs}`;
+        const jobCount = async () => Number((await db.query(`SELECT count(*)::int AS n FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [T6, schedKey])).rows[0].n);
+        assert((await jobCount()) === 1, 'M15.2 A2：创建指定时间目标未在事务内入队或重复入队');
+        await schedulerSvc.scanSchedulesForTenant(db, T6, new Date(firstMs - 60_000));
+        assert((await jobCount()) === 1 && Number((await db.query(`SELECT count(*)::int AS n FROM jobs WHERE tenant_id=$1 AND job_type='goal.plan'`, [T6])).rows[0].n) === 1, 'M15.2 A2：提前一分钟误触发规划');
+        await schedulerSvc.scanSchedulesForTenant(db, T6, new Date(firstMs));
+        await schedulerSvc.scanSchedulesForTenant(db, T6, new Date(firstMs + 1));
+        assert((await jobCount()) === 1, 'M15.2 A2：刚到期/重复调度导致重复入队');
+        const beforeDup = Number((await db.query(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1`, [T6])).rows[0].n);
+        const dupRes = await Promise.all([
+          planMod.runGoalPlan(T6, scheduledGoal.id, { jobId: randomUUID(), planVersion: 1, triggerAt: firstIso, now: new Date(firstMs) }),
+          planMod.runGoalPlan(T6, scheduledGoal.id, { jobId: randomUUID(), planVersion: 1, triggerAt: firstIso, now: new Date(firstMs) }),
+        ]);
+        const afterDup = Number((await db.query(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1`, [T6])).rows[0].n);
+        const nonSkipped = dupRes.filter((r) => !(r.status === 'skipped' && ['GOAL_ALREADY_PLANNED', 'GOAL_NOT_ACTIVE'].includes(r.reasonCode)));
+        const afterRunRow = (await db.query(`SELECT next_plan_at, last_plan_status, last_plan_at FROM goals WHERE id=$1`, [scheduledGoal.id])).rows[0];
+        assert(nonSkipped.length === 1, `M15.2 A2：双 Worker/双击不是最多一次有效执行：${JSON.stringify(dupRes)}`);
+        assert(afterRunRow.next_plan_at === null && afterRunRow.last_plan_status && afterDup - beforeDup <= 1, `M15.2 A2：单次目标完成后仍保留自动规划或调用超过一次：${JSON.stringify({ afterRunRow, delta: afterDup - beforeDup, dupRes })}`);
+        // 完成后再次执行旧任务必须失效（不再自动规划）
+        const rerun = await planMod.runGoalPlan(T6, scheduledGoal.id, { jobId: randomUUID(), planVersion: 1, triggerAt: firstIso, now: new Date(firstMs + 1000) });
+        assert(rerun.status === 'skipped' && ['GOAL_ALREADY_PLANNED', 'GOAL_NOT_ACTIVE', 'PLAN_VERSION_STALE'].includes(rerun.reasonCode), `M15.2 A2：单次目标完成后仍重复执行：${JSON.stringify(rerun)}`);
+        // 手动重试沿用同一 plan_version + first_plan_at 逻辑标识（attempt 递增），可再次执行一次
+        const retryInfo = await goalMod.retryUserGoalPlan(T6, A6, U6, scheduledGoal.id);
+        assert(retryInfo.enqueued === true && Number(retryInfo.attempt) >= 1 && retryInfo.planVersion === 1 && retryInfo.triggerAt === firstIso, `M15.2 A2：手动重试未沿用同一逻辑执行标识：${JSON.stringify(retryInfo)}`);
+        const retryRun = await planMod.runGoalPlan(T6, scheduledGoal.id, { jobId: randomUUID(), planVersion: 1, triggerAt: firstIso, attempt: retryInfo.attempt, manualRetry: true, now: new Date(firstMs + 2000) });
+        assert(!(retryRun.status === 'skipped' && retryRun.reasonCode === 'GOAL_ALREADY_PLANNED'), `M15.2 A2：手动重试被误判为已完成：${JSON.stringify(retryRun)}`);
+        assert((await db.query(`SELECT next_plan_at FROM goals WHERE id=$1`, [scheduledGoal.id])).rows[0].next_plan_at === null, 'M15.2 A2：手动重试后单次目标又恢复自动调度');
+
+        // 改期使旧任务失效；新计划版本写入新入队依据
+        const reschedGoal = await goalMod.createUserGoal(T6, A6, U6, {
+          title: 'M15.2 改期失效旧任务',
+          planningMode: 'scheduled',
+          firstPlanAt: new Date(baseMs + 4 * 3600_000).toISOString(),
+        });
+        const reschedOldTrigger = new Date(baseMs + 4 * 3600_000).toISOString();
+        const reschedNewTrigger = new Date(baseMs + 6 * 3600_000).toISOString();
+        const updated = await goalMod.updateUserGoalSchedule(T6, A6, U6, reschedGoal.id, {
+          planningMode: 'scheduled',
+          firstPlanAt: reschedNewTrigger,
+          expectedVersion: reschedGoal.version,
+        });
+        assert(Number(updated.planVersion) === 2 && new Date(updated.nextPlanAt).getTime() === new Date(reschedNewTrigger).getTime(), `M15.2 A2：改期未递增计划版本/写新触发时间：${JSON.stringify({ planVersion: updated.planVersion, nextPlanAt: updated.nextPlanAt })}`);
+        const staleRes = await planMod.runGoalPlan(T6, reschedGoal.id, { jobId: randomUUID(), planVersion: 1, triggerAt: reschedOldTrigger, now: new Date(baseMs + 5 * 3600_000) });
+        assert(staleRes.status === 'skipped' && staleRes.reasonCode === 'PLAN_VERSION_STALE', `M15.2 A2：改期后旧任务未失效：${JSON.stringify(staleRes)}`);
+        const newJobCount = Number((await db.query(`SELECT count(*)::int AS n FROM jobs WHERE tenant_id=$1 AND idempotency_key=$2`, [T6, `goal.plan:${reschedGoal.id}:2:${new Date(reschedNewTrigger).getTime()}`])).rows[0].n);
+        assert(newJobCount === 1, 'M15.2 A2：改期后新计划版本未入队');
+        // 暂停/取消后旧任务不得执行
+        const pausedGoal = await goalMod.createUserGoal(T6, A6, U6, {
+          title: 'M15.2 暂停后旧任务失效',
+          planningMode: 'scheduled',
+          firstPlanAt: new Date(baseMs + 7 * 3600_000).toISOString(),
+        });
+        const paused = await goalMod.transitionGoal(T6, A6, U6, pausedGoal.id, 'paused', pausedGoal.version);
+        const pausedRun = await planMod.runGoalPlan(T6, pausedGoal.id, { jobId: randomUUID(), planVersion: 1, triggerAt: new Date(baseMs + 7 * 3600_000).toISOString(), now: new Date(baseMs + 7 * 3600_000) });
+        assert(paused.state === 'paused' && pausedRun.status === 'skipped' && pausedRun.reasonCode === 'GOAL_NOT_ACTIVE', `M15.2 A2：暂停后旧任务仍执行：${JSON.stringify(pausedRun)}`);
+        const cancelledGoal = await goalMod.createUserGoal(T6, A6, U6, {
+          title: 'M15.2 取消后旧任务失效',
+          planningMode: 'scheduled',
+          firstPlanAt: new Date(baseMs + 8 * 3600_000).toISOString(),
+        });
+        const cancelled = await goalMod.transitionGoal(T6, A6, U6, cancelledGoal.id, 'cancelled', cancelledGoal.version);
+        const cancelledRun = await planMod.runGoalPlan(T6, cancelledGoal.id, { jobId: randomUUID(), planVersion: 1, triggerAt: new Date(baseMs + 8 * 3600_000).toISOString(), now: new Date(baseMs + 8 * 3600_000) });
+        assert(cancelled.state === 'cancelled' && cancelledRun.status === 'skipped' && cancelledRun.reasonCode === 'GOAL_NOT_ACTIVE', `M15.2 A2：取消后旧任务仍执行：${JSON.stringify(cancelledRun)}`);
+        // 过去时间/截止冲突校验
+        let pastRejected = false;
+        try {
+          await goalMod.createUserGoal(T6, A6, U6, { title: '过去规划', planningMode: 'scheduled', firstPlanAt: new Date(baseMs - 60_000).toISOString() });
+        } catch (err) { pastRejected = /必须晚于当前时间/.test(String(err?.message ?? err)); }
+        assert(pastRejected, 'M15.2 A2：过去规划时间未被拒绝');
+        let conflictRejected = false;
+        try {
+          await goalMod.createUserGoal(T6, A6, U6, { title: '截止冲突', planningMode: 'scheduled', firstPlanAt: new Date(baseMs + 9 * 3600_000).toISOString(), dueAt: new Date(baseMs + 8 * 3600_000).toISOString() });
+        } catch (err) { conflictRejected = /不能晚于截止时间/.test(String(err?.message ?? err)); }
+        assert(conflictRejected, 'M15.2 A2：规划时间晚于截止时间未被拒绝');
       }
 
       // 清理隔离租户的 consent 引用不影响断言（删除保留 consent_grants 属于既有隐私策略）

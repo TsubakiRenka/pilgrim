@@ -28,6 +28,10 @@ import {
 
 const SCOPES: { value: string; label: string; hint: string }[] = [
   { value: 'cloud.llm', label: '云端大模型', hint: '允许把对话内容发送给已配置的云端模型服务商（需绑定 Provider）' },
+  { value: 'cloud.vision', label: '云端视觉理解', hint: '允许把图片发送给已批准的云端视觉服务；只授权本地时不会自动切换云端' },
+  { value: 'cloud.audio', label: '云端语音处理', hint: '允许把语音内容发送给已批准的云端语音服务；只授权本地时不会自动切换云端' },
+  { value: 'media.image', label: '本地图片处理', hint: '允许上传/采集图片并按保留策略处理；文件上传本身不索取摄像头权限' },
+  { value: 'media.audio', label: '本地语音处理', hint: '允许上传/采集音频并按保留策略处理；仅在明确点击录音后才请求麦克风' },
   { value: 'web.fetch', label: '网页只读抓取', hint: '允许服务端抓取公网网页（已屏蔽内网地址）；执行抓取动作前必须授权' },
   { value: 'memory.processing', label: '记忆加工', hint: '允许模型抽取并生成记忆候选' },
   { value: 'data.export', label: '数据导出', hint: '允许生成包含个人数据的导出文件' },
@@ -47,6 +51,8 @@ export function Consents() {
   const [purpose, setPurpose] = useState('');
   const [location, setLocation] = useState('either');
   const [providerId, setProviderId] = useState('');
+  const [retentionClass, setRetentionClass] = useState('standard');
+  const [expiresAt, setExpiresAt] = useState('');
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
 
@@ -64,9 +70,22 @@ export function Consents() {
       setError(new Error('请至少选择一个授权范围并填写用途'));
       return;
     }
-    if (scopes.includes('cloud.llm') && location === 'local_only') {
-      setError(new Error('云端大模型授权需要选择「仅已批准云端」或「本地或已批准云端」'));
+    if ((scopes.includes('cloud.llm') || scopes.includes('cloud.vision') || scopes.includes('cloud.audio')) && location === 'local_only') {
+      setError(new Error('云端处理授权需要选择「仅已批准云端」或「本地或已批准云端」'));
       return;
+    }
+    let expiresIso: string | undefined;
+    if (expiresAt.trim()) {
+      const d = new Date(expiresAt);
+      if (Number.isNaN(d.getTime())) {
+        setError(new Error('到期时间格式无效'));
+        return;
+      }
+      if (d.getTime() <= Date.now()) {
+        setError(new Error('到期时间必须晚于当前时间'));
+        return;
+      }
+      expiresIso = d.toISOString();
     }
     setBusy(true);
     try {
@@ -75,13 +94,15 @@ export function Consents() {
         purpose,
         dataCategories: [],
         processingLocation: location as CreateConsentRequest['processingLocation'],
-        retentionClass: 'standard',
+        retentionClass,
         ...(providerId.trim() ? { providerId: providerId.trim() } : {}),
+        ...(expiresIso ? { expiresAt: expiresIso } : {}),
       };
       await api.post('/consents', body);
       setPurpose('');
       setScopes([]);
       setProviderId('');
+      setExpiresAt('');
       qc.invalidateQueries({ queryKey: ['consents'] });
     } catch (err) {
       setError(err);
@@ -90,14 +111,17 @@ export function Consents() {
     }
   };
 
-  const revoke = async (id: string) => {
+  const revoke = async (item?: ConsentDTO) => {
+    if (!item) return;
     if (!confirm('撤销该授权？相关云端功能将立即停止，依赖它的待确认动作会被取消。')) return;
+    // 先通知前端停止本地轨道/播放与在途请求，再调用服务端撤销。
+    window.dispatchEvent(new CustomEvent('pilgrim:consent-revoked', { detail: { scopes: item.scopes } }));
     try {
-      await api.post(`/consents/${id}/revoke`);
+      await api.post(`/consents/${item.id}/revoke`);
     } catch (err) {
       setError(err);
     } finally {
-      qc.invalidateQueries({ queryKey: ['consents'] });
+      qc.invalidateQueries();
     }
   };
 
@@ -141,7 +165,7 @@ export function Consents() {
             placeholder="例如：用于日常对话回复与记忆整理"
           />
         </Field>
-        <div className="grid gap-3 md:grid-cols-2">
+        <div className="grid gap-3 md:grid-cols-3">
           <Field label="处理位置">
             <Select value={location} onChange={(e) => setLocation(e.target.value)}>
               <option value="local_only">仅本地</option>
@@ -149,14 +173,25 @@ export function Consents() {
               <option value="either">本地或已批准云端</option>
             </Select>
           </Field>
-          <Field label="绑定 Provider（可选）" hint="cloud.llm 授权绑定到具体 Provider 后，切换到其他 Provider 需重新授权">
-            <Input
-              value={providerId}
-              onChange={(e) => setProviderId(e.target.value)}
-              placeholder="如 openai_compatible，留空表示不限定"
-            />
+          <Field label="保留范围">
+            <Select value={retentionClass} onChange={(e) => setRetentionClass(e.target.value)}>
+              <option value="ephemeral">仅当次（ephemeral）</option>
+              <option value="session">会话期间（session）</option>
+              <option value="standard">标准保留（standard）</option>
+              <option value="user_managed">用户管理（user_managed）</option>
+            </Select>
+          </Field>
+          <Field label="到期时间（可选，UTC 保存）" hint="留空表示不自动过期，可随时撤销">
+            <Input type="datetime-local" value={expiresAt} onChange={(e) => setExpiresAt(e.target.value)} />
           </Field>
         </div>
+        <Field label="绑定 Provider（可选）" hint="cloud.llm 授权绑定到具体 Provider 后，切换到其他 Provider 需重新授权">
+          <Input
+            value={providerId}
+            onChange={(e) => setProviderId(e.target.value)}
+            placeholder="如 openai_compatible，留空表示不限定"
+          />
+        </Field>
         <Button onClick={grant} loading={busy}>
           授予同意
         </Button>
@@ -193,7 +228,11 @@ export function Consents() {
                   </div>
                 </div>
                 {isOwner && c.active && (
-                  <Button variant="danger" onClick={() => revoke(c.id)}>
+                  <Button
+                    variant="danger"
+                    data-testid={`consent-revoke-${c.scopes.join('-')}`}
+                    onClick={() => void revoke(c)}
+                  >
                     撤销
                   </Button>
                 )}

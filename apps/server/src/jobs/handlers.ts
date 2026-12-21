@@ -433,10 +433,24 @@ registerJobHandler('interest.review', async (job) => {
 
 /** M6-3/M6-4：目标规划 → 预算检查 + Provider → proposeAction（不自动确认/执行）。 */
 registerJobHandler('goal.plan', async (job) => {
-  const p = job.payload as unknown as { goalId?: string; correlationId?: string | null };
+  const p = job.payload as unknown as {
+    goalId?: string;
+    correlationId?: string | null;
+    planVersion?: number;
+    triggerAt?: string;
+    attempt?: number;
+    manualRetry?: boolean;
+  };
   if (!p.goalId) throw new NonRetryableError('goal.plan 缺少 goalId');
   const correlationId = typeof p.correlationId === 'string' && isUuid(p.correlationId) ? p.correlationId : null;
-  const res = await runGoalPlan(job.tenant_id, p.goalId, { jobId: job.id, correlationId });
+  const res = await runGoalPlan(job.tenant_id, p.goalId, {
+    jobId: job.id,
+    correlationId,
+    ...(typeof p.planVersion === 'number' ? { planVersion: p.planVersion } : {}),
+    ...(typeof p.triggerAt === 'string' ? { triggerAt: p.triggerAt } : {}),
+    ...(typeof p.attempt === 'number' ? { attempt: p.attempt } : {}),
+    ...(p.manualRetry === true ? { manualRetry: true } : {}),
+  });
   logger.info('目标规划完成', {
     jobId: job.id,
     goalId: p.goalId,

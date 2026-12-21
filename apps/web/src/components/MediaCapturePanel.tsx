@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { uploadFormData } from '../api/client';
+import { ApiError, uploadFormData } from '../api/client';
 import {
   captureLabel,
   captureUploadQuery,
@@ -23,6 +23,7 @@ interface Props {
   /** U2：输入区麦克风短按入口/“＋”单次录音，每次数值递增触发开始录音（仍需预览确认才上传）。 */
   autoStartMicSignal?: number;
   onUploaded: (media: CapturedMedia) => void;
+  onConsentRequired?: (scope: 'media.image' | 'media.audio', retry: () => void) => void;
 }
 
 type CaptureSource = 'camera' | 'screen' | 'microphone';
@@ -55,7 +56,7 @@ async function captureVideoFrame(stream: MediaStream): Promise<Blob> {
   return blob;
 }
 
-export function MediaCapturePanel({ conversationId, disabled, autoStartMicSignal, onUploaded }: Props) {
+export function MediaCapturePanel({ conversationId, disabled, autoStartMicSignal, onUploaded, onConsentRequired }: Props) {
   const [busy, setBusy] = useState(false);
   const [recording, setRecording] = useState(false);
   const [recordingMs, setRecordingMs] = useState(0);
@@ -344,9 +345,15 @@ export function MediaCapturePanel({ conversationId, disabled, autoStartMicSignal
       );
     } catch (err) {
       if (isCurrentCaptureGeneration(gen, genRef.current)) {
-        const c = classifyCaptureError(err);
-        const message = err instanceof Error && err.message ? err.message : c.message;
-        setNote(`上传失败：${message}（可重试确认上传或取消，不影响文字聊天）。`);
+        if (err instanceof ApiError && err.code === 'CONSENT_REQUIRED' && onConsentRequired) {
+          const scope = p.kind === 'image' ? 'media.image' : 'media.audio';
+          setNote(`上传前需要授予「${scope}」同意：预览已保留、尚未上传；可取消，或在聊天内授权后重试。`);
+          onConsentRequired(scope, () => { void confirmUpload(); });
+        } else {
+          const c = classifyCaptureError(err);
+          const message = err instanceof Error && err.message ? err.message : c.message;
+          setNote(`上传失败：${message}（可重试确认上传或取消，不影响文字聊天）。`);
+        }
       }
     } finally {
       if (isCurrentCaptureGeneration(gen, genRef.current)) setBusy(false);

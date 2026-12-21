@@ -63,6 +63,11 @@ export interface PlanningMeta {
   jobId: string;
   correlationId?: string | null;
   now?: Date;
+  // M15.2 A2：执行前重读计划版本与触发时刻；改期/重排后的旧任务在这里失效。
+  planVersion?: number;
+  triggerAt?: string;
+  attempt?: number;
+  manualRetry?: boolean;
 }
 
 export interface PlanningOutcome {
@@ -395,7 +400,7 @@ async function settleInterestReview(
         jobId,
         produced: opts.produced,
         reasonCode: opts.reasonCode ?? null,
-        nextReviewAt: nextAt.toISOString(),
+        nextReviewAt: nextAt?.toISOString(),
       },
     });
     await writeAudit(client, {
@@ -411,7 +416,7 @@ async function settleInterestReview(
       metadata: {
         jobId,
         produced: opts.produced,
-        nextReviewAt: nextAt.toISOString(),
+        nextReviewAt: nextAt?.toISOString(),
         ...(opts.metadata ?? {}),
       },
     });
@@ -735,7 +740,7 @@ export async function runInterestReview(
         userId,
         agentId,
       });
-      return { status: 'skipped', reasonCode: 'CONSENT_REQUIRED', nextAt: settled.nextAt.toISOString() };
+      return { status: 'skipped', reasonCode: 'CONSENT_REQUIRED', nextAt: settled.nextAt?.toISOString() };
     }
     const settled = await settleInterestReview(tenantId, interestId, now, jobId, {
       produced: false,
@@ -749,7 +754,7 @@ export async function runInterestReview(
       status: 'failed',
       reasonCode: 'PROVIDER_UNAVAILABLE',
       error: err instanceof Error ? err.message : String(err),
-      nextAt: settled.nextAt.toISOString(),
+      nextAt: settled.nextAt?.toISOString(),
     };
   }
 
@@ -784,7 +789,7 @@ export async function runInterestReview(
       status: 'failed',
       reasonCode: code,
       error: err instanceof Error ? err.message : String(err),
-      nextAt: settled.nextAt.toISOString(),
+      nextAt: settled.nextAt?.toISOString(),
     };
   }
   void started;
@@ -803,7 +808,7 @@ export async function runInterestReview(
       status: 'invalid',
       reasonCode: 'INVALID_PLANNING_OUTPUT',
       error: '兴趣复审输出不是合法的 Goal 提案 JSON',
-      nextAt: settled.nextAt.toISOString(),
+      nextAt: settled.nextAt?.toISOString(),
     };
   }
   if (parsed.goals.length === 0) {
@@ -815,7 +820,7 @@ export async function runInterestReview(
       userId,
       agentId,
     });
-    return { status: 'no_goal', reasonCode: 'NO_GOAL', nextAt: settled.nextAt.toISOString() };
+    return { status: 'no_goal', reasonCode: 'NO_GOAL', nextAt: settled.nextAt?.toISOString() };
   }
 
   const defaults = await getBudgetDefaults(tenantId);
@@ -835,7 +840,7 @@ export async function runInterestReview(
         status: 'invalid',
         reasonCode: 'PLANNING_POLICY_VIOLATION',
         error: budgetErr,
-        nextAt: settled.nextAt.toISOString(),
+        nextAt: settled.nextAt?.toISOString(),
       };
     }
     const whitelist = ctx.snapshot ? new Set(ctx.evidenceIds) : null;
@@ -855,7 +860,7 @@ export async function runInterestReview(
           status: 'invalid',
           reasonCode: 'EVIDENCE_NOT_FOUND',
           error: `证据不存在或不在作用域内：${ref}`,
-          nextAt: settled.nextAt.toISOString(),
+          nextAt: settled.nextAt?.toISOString(),
         };
       }
     }
@@ -924,7 +929,7 @@ export async function runInterestReview(
           produced,
           reasonCode: produced ? null : 'INTEREST_GOAL_SKIPPED',
           goalIds,
-          nextReviewAt: nextAt.toISOString(),
+          nextReviewAt: nextAt?.toISOString(),
         },
       });
       await writeAudit(client, {
@@ -937,7 +942,7 @@ export async function runInterestReview(
         outcome: 'success',
         reasonCode: produced ? null : 'INTEREST_GOAL_SKIPPED',
         correlationId,
-        metadata: { jobId, produced, goalIds, nextReviewAt: nextAt.toISOString() },
+        metadata: { jobId, produced, goalIds, nextReviewAt: nextAt?.toISOString() },
       });
       return { nextAt, goalIds, produced };
     });
@@ -946,7 +951,7 @@ export async function runInterestReview(
         status: 'skipped',
         reasonCode: 'INTEREST_GOAL_SKIPPED',
         goalIds: [],
-        nextAt: result.nextAt.toISOString(),
+        nextAt: result.nextAt?.toISOString(),
       };
     }
     return {
@@ -954,7 +959,7 @@ export async function runInterestReview(
       reasonCode: null,
       goalId: result.goalIds[0],
       goalIds: result.goalIds,
-      nextAt: result.nextAt.toISOString(),
+      nextAt: result.nextAt?.toISOString(),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -968,12 +973,35 @@ async function rescheduleGoalPlan(
   goalId: string,
   now: Date,
   kind: 'produced' | 'no_action' | 'failure',
-): Promise<Date> {
+  reason?: string,
+): Promise<Date | null> {
+  const cur = await query<{ planning_mode: string; first_plan_at: Date | null }>(
+    `SELECT planning_mode, first_plan_at FROM goals WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL LIMIT 1`,
+    [goalId, tenantId],
+  );
+  const mode = cur.rows[0]?.planning_mode ?? 'legacy';
+  const status = kind === 'failure' ? 'failed' : kind === 'produced' ? 'proposed' : 'no_action';
+  const summary = reason ?? (kind === 'produced' ? '已生成待确认动作提案' : kind === 'no_action' ? '模型判断本轮无需行动' : '规划执行失败');
+  if (mode === 'record') {
+    return null;
+  }
+  if (mode === 'now_once' || mode === 'scheduled_once') {
+    // 单次目标：首次执行后不再自动规划；不进入自动退避循环，保留 first_plan_at 作为逻辑执行标识供手动重试。
+    await query(
+      `UPDATE goals
+       SET next_plan_at=NULL, last_plan_at=$3, last_plan_status=$4, last_plan_reason=$5, last_plan_summary=$6, updated_at=$3
+       WHERE id=$1 AND tenant_id=$2 AND state='active' AND deleted_at IS NULL`,
+      [goalId, tenantId, now, status, reason ?? null, summary],
+    );
+    return null;
+  }
   const nextAt = new Date(now.getTime() + goalPlanBackoffMs(kind));
   await query(
-    `UPDATE goals SET next_plan_at=$3, version=version+1, updated_at=$4
+    `UPDATE goals
+     SET next_plan_at=$3, last_plan_at=$4, last_plan_status=$5, last_plan_reason=$6, last_plan_summary=$7,
+         version=version+1, updated_at=$4
      WHERE id=$1 AND tenant_id=$2 AND state='active' AND deleted_at IS NULL`,
-    [goalId, tenantId, nextAt, now],
+    [goalId, tenantId, nextAt, now, status, reason ?? null, summary],
   );
   return nextAt;
 }
@@ -1016,6 +1044,57 @@ export async function runGoalPlan(
     });
     return { status: 'skipped', reasonCode: 'GOAL_NOT_ACTIVE' };
   }
+  const planningMode = String(goal.planning_mode ?? 'legacy');
+  const oneShotGoal = planningMode === 'now_once' || planningMode === 'scheduled_once';
+  if (planningMode === 'record') {
+    await writeAudit(db() as never, {
+      tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'goal_planner',
+      action: 'goal.plan',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'denied',
+      reasonCode: 'GOAL_RECORD_ONLY',
+      correlationId,
+      metadata: { jobId, planningMode },
+    });
+    return { status: 'skipped', reasonCode: 'GOAL_RECORD_ONLY' };
+  }
+  if (meta.planVersion !== undefined && Number(meta.planVersion) !== Number(goal.plan_version ?? 1)) {
+    await writeAudit(db() as never, {
+      tenantId,
+      actorType: 'agent_runtime',
+      actorId: 'goal_planner',
+      action: 'goal.plan',
+      targetType: 'goal',
+      targetId: goalId,
+      outcome: 'denied',
+      reasonCode: 'PLAN_VERSION_STALE',
+      correlationId,
+      metadata: { jobId, jobPlanVersion: meta.planVersion, currentPlanVersion: goal.plan_version ?? 1 },
+    });
+    return { status: 'skipped', reasonCode: 'PLAN_VERSION_STALE' };
+  }
+  // 单次目标：未手动重试时，已完成/已取消/已改期的旧任务不能再次执行；原子 claim 保证双 Worker/双击最多一次有效执行。
+  if (oneShotGoal && !meta.manualRetry) {
+    if (!goal.next_plan_at) {
+      return { status: 'skipped', reasonCode: 'GOAL_ALREADY_PLANNED' };
+    }
+    const claimed = await query(
+      `UPDATE goals
+       SET plan_attempt=plan_attempt+1, last_plan_status='running', updated_at=$3
+       WHERE id=$1 AND tenant_id=$2 AND state='active' AND deleted_at IS NULL
+         AND planning_mode IN ('now_once','scheduled_once') AND next_plan_at IS NOT NULL
+         AND plan_attempt = 0
+         AND plan_version=$4
+       RETURNING plan_attempt`,
+      [goalId, tenantId, now, Number(goal.plan_version ?? 1)],
+    );
+    if ((claimed.rowCount ?? 0) === 0) {
+      return { status: 'skipped', reasonCode: 'GOAL_ALREADY_PLANNED' };
+    }
+  }
 
   const relStatus = await getRelationshipStatus(tenantId, agentId, userId);
   if (!relationshipAllowsAutonomy(relStatus)) {
@@ -1030,15 +1109,23 @@ export async function runGoalPlan(
       outcome: 'denied',
       reasonCode: 'RELATIONSHIP_NOT_ACTIVE',
       correlationId,
-      metadata: { jobId, relationshipStatus: relStatus, nextPlanAt: nextAt.toISOString() },
+      metadata: { jobId, relationshipStatus: relStatus, nextPlanAt: nextAt?.toISOString() },
     });
-    return { status: 'skipped', reasonCode: 'RELATIONSHIP_NOT_ACTIVE', nextAt: nextAt.toISOString() };
+    return { status: 'skipped', reasonCode: 'RELATIONSHIP_NOT_ACTIVE', nextAt: nextAt?.toISOString() };
   }
 
   // M6-3：调用前预算检查；超限 → 目标置 blocked（并写审计/事件），不调用模型。
   const budget = await enforceGoalBudget(tenantId, agentId, goalId, { userId, correlationId });
   if (budget.missing) return { status: 'skipped', reasonCode: 'GOAL_NOT_FOUND' };
   if (!budget.ok) {
+    await query(
+      `UPDATE goals
+       SET last_plan_at=$3, last_plan_status='blocked', last_plan_reason=$4, last_plan_summary=$5,
+           next_plan_at=CASE WHEN planning_mode IN ('now_once','scheduled_once') THEN NULL ELSE next_plan_at END,
+           updated_at=$3
+       WHERE id=$1 AND tenant_id=$2`,
+      [goalId, tenantId, now, budget.code, budget.reason ?? '预算超限'],
+    );
     return {
       status: 'blocked',
       reasonCode: budget.code,
@@ -1074,13 +1161,13 @@ export async function runGoalPlan(
         outcome: 'failure',
         reasonCode: 'PROVIDER_UNAVAILABLE',
         correlationId,
-        metadata: { jobId, nextPlanAt: nextAt.toISOString() },
+        metadata: { jobId, nextPlanAt: nextAt?.toISOString() },
       });
       return {
         status: 'failed',
         reasonCode: 'PROVIDER_UNAVAILABLE',
         error: err instanceof Error ? err.message : String(err),
-        nextAt: nextAt.toISOString(),
+        nextAt: nextAt?.toISOString(),
       };
     }
   }
@@ -1096,9 +1183,9 @@ export async function runGoalPlan(
       outcome: 'denied',
       reasonCode: 'CONSENT_REQUIRED',
       correlationId,
-      metadata: { jobId, nextPlanAt: nextAt.toISOString() },
+      metadata: { jobId, nextPlanAt: nextAt?.toISOString() },
     });
-    return { status: 'skipped', reasonCode: 'CONSENT_REQUIRED', nextAt: nextAt.toISOString() };
+    return { status: 'skipped', reasonCode: 'CONSENT_REQUIRED', nextAt: nextAt?.toISOString() };
   }
 
   const ctx = await loadGoalPlanContext(tenantId, agentId, userId, goal, jobId);
@@ -1133,13 +1220,13 @@ export async function runGoalPlan(
       outcome: 'failure',
       reasonCode: code,
       correlationId,
-      metadata: { jobId, durationMs, nextPlanAt: nextAt.toISOString() },
+      metadata: { jobId, durationMs, nextPlanAt: nextAt?.toISOString() },
     });
     return {
       status: 'failed',
       reasonCode: code,
       error: err instanceof Error ? err.message : String(err),
-      nextAt: nextAt.toISOString(),
+      nextAt: nextAt?.toISOString(),
     };
   }
   const durationMs = Date.now() - started;
@@ -1167,13 +1254,13 @@ export async function runGoalPlan(
       outcome: 'failure',
       reasonCode: 'INVALID_PLANNING_OUTPUT',
       correlationId,
-      metadata: { jobId, usage, nextPlanAt: nextAt.toISOString() },
+      metadata: { jobId, usage, nextPlanAt: nextAt?.toISOString() },
     });
     return {
       status: 'invalid',
       reasonCode: 'INVALID_PLANNING_OUTPUT',
       error: '目标规划输出不是合法的 Action 提案 JSON',
-      nextAt: nextAt.toISOString(),
+      nextAt: nextAt?.toISOString(),
     };
   }
 
@@ -1190,7 +1277,7 @@ export async function runGoalPlan(
       outcome: 'success',
       reasonCode: 'NO_ACTION',
       correlationId,
-      metadata: { jobId, usage, nextPlanAt: nextAt.toISOString() },
+      metadata: { jobId, usage, nextPlanAt: nextAt?.toISOString() },
     });
     await appendEvent(db() as never, {
       tenantId,
@@ -1202,9 +1289,9 @@ export async function runGoalPlan(
       aggregateId: goalId,
       aggregateVersion: Number(goal.version ?? 1),
       idempotencyKey: `goal-plan-no-action:${jobId}`,
-      payload: { goalId, jobId, reason: 'no_action', nextPlanAt: nextAt.toISOString() },
+      payload: { goalId, jobId, reason: 'no_action', nextPlanAt: nextAt?.toISOString() },
     });
-    return { status: 'no_action', reasonCode: 'NO_ACTION', nextAt: nextAt.toISOString() };
+    return { status: 'no_action', reasonCode: 'NO_ACTION', nextAt: nextAt?.toISOString() };
   }
 
   // 策略/证据前置校验：未知工具、非法参数或作用域外证据 → 失败审计、不建 Action。
@@ -1221,13 +1308,13 @@ export async function runGoalPlan(
       outcome: 'failure',
       reasonCode: 'PLANNING_POLICY_VIOLATION',
       correlationId,
-      metadata: { jobId, toolName: action.toolName.slice(0, 80), nextPlanAt: nextAt.toISOString() },
+      metadata: { jobId, toolName: action.toolName.slice(0, 80), nextPlanAt: nextAt?.toISOString() },
     });
     return {
       status: 'invalid',
       reasonCode: 'PLANNING_POLICY_VIOLATION',
       error: `工具不在白名单：${action.toolName}`,
-      nextAt: nextAt.toISOString(),
+      nextAt: nextAt?.toISOString(),
     };
   }
   const argCheck = tool.parameters.safeParse(action.arguments);
@@ -1243,13 +1330,13 @@ export async function runGoalPlan(
       outcome: 'failure',
       reasonCode: 'PLANNING_POLICY_VIOLATION',
       correlationId,
-      metadata: { jobId, toolName: action.toolName, nextPlanAt: nextAt.toISOString() },
+      metadata: { jobId, toolName: action.toolName, nextPlanAt: nextAt?.toISOString() },
     });
     return {
       status: 'invalid',
       reasonCode: 'PLANNING_POLICY_VIOLATION',
       error: '工具参数不合法',
-      nextAt: nextAt.toISOString(),
+      nextAt: nextAt?.toISOString(),
     };
   }
   const allowedEvidence = new Set(ctx.evidenceIds);
@@ -1266,13 +1353,13 @@ export async function runGoalPlan(
         outcome: 'failure',
         reasonCode: 'EVIDENCE_NOT_FOUND',
         correlationId,
-        metadata: { jobId, evidenceRef: ref, nextPlanAt: nextAt.toISOString() },
+        metadata: { jobId, evidenceRef: ref, nextPlanAt: nextAt?.toISOString() },
       });
       return {
         status: 'invalid',
         reasonCode: 'EVIDENCE_NOT_FOUND',
         error: `证据不存在或不在作用域内：${ref}`,
-        nextAt: nextAt.toISOString(),
+        nextAt: nextAt?.toISOString(),
       };
     }
   }
@@ -1317,7 +1404,7 @@ export async function runGoalPlan(
           actionRequestId,
           state: actionState,
           decision: proposed.policy?.decision ?? null,
-          nextPlanAt: nextAt.toISOString(),
+          nextPlanAt: nextAt?.toISOString(),
         },
       });
       await writeAudit(client, {
@@ -1336,7 +1423,7 @@ export async function runGoalPlan(
           actionState,
           decision: proposed.policy?.decision ?? null,
           usage,
-          nextPlanAt: nextAt.toISOString(),
+          nextPlanAt: nextAt?.toISOString(),
         },
       });
     });
@@ -1345,7 +1432,7 @@ export async function runGoalPlan(
       reasonCode: null,
       actionRequestId,
       actionState,
-      nextAt: nextAt.toISOString(),
+      nextAt: nextAt?.toISOString(),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1360,9 +1447,9 @@ export async function runGoalPlan(
       outcome: 'failure',
       reasonCode: 'ACTION_PROPOSE_FAILED',
       correlationId,
-      metadata: { jobId, error: msg.slice(0, 200), nextPlanAt: nextAt.toISOString() },
+      metadata: { jobId, error: msg.slice(0, 200), nextPlanAt: nextAt?.toISOString() },
     });
-    return { status: 'failed', reasonCode: 'ACTION_PROPOSE_FAILED', error: msg, nextAt: nextAt.toISOString() };
+    return { status: 'failed', reasonCode: 'ACTION_PROPOSE_FAILED', error: msg, nextAt: nextAt?.toISOString() };
   }
 }
 

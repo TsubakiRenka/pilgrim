@@ -98,22 +98,11 @@ try {
   const goalShape = Object.keys(cognition.createGoalSchema?.shape ?? {});
   const hasPlanningMode = goalShape.includes('planningMode');
   const hasFirstPlanAt = goalShape.includes('firstPlanAt');
-  const migrations = read('apps/server/migrations/0041_m15_1_compat_repair.sql');
-  const allMigrationText = [
-    '0001_init.sql',
-    '0002_identity.sql',
-    '0003_chat_identity.sql',
-    '0020_goals.sql',
-  ]
-    .map((f) => {
-      try {
-        return read(`apps/server/migrations/${f}`);
-      } catch {
-        return '';
-      }
-    })
-    .join('\n');
-  const hasPlanningModeColumn = /planning_mode/.test(allMigrationText) || /planning_mode/.test(migrations);
+  const migrationFiles = readdirSync(join(root, 'apps/server/migrations')).filter(
+    (f) => f.endsWith('.sql') && !f.endsWith('_draft.sql') && !f.endsWith('.draft.sql'),
+  );
+  const allMigrationText = migrationFiles.map((f) => read(`apps/server/migrations/${f}`)).join('\n');
+  const hasPlanningModeColumn = /planning_mode/.test(allMigrationText);
   const schedulerSource = read('apps/server/src/domain/scheduler-service.ts');
   const schedulerFallbackLine = lineOf(schedulerSource, /AND COALESCE\(g\.next_plan_at, g\.due_at\) <=/);
   const planningSource = read('apps/server/src/domain/planning-service.ts');
@@ -398,15 +387,18 @@ try {
 // ---------- E 批次迁移/升级/回退 ----------
 {
   const migrations = read('apps/server/migrations/0041_m15_1_compat_repair.sql');
-  const nextMigrationExists = readdirSync(join(root, 'apps/server/migrations')).some((f) =>
-    f.startsWith('0042_'),
-  );
+  const migrationNames = readdirSync(join(root, 'apps/server/migrations'));
+  const m0042Exists = migrationNames.some((f) => f.startsWith('0042_'));
+  const m0043Exists = migrationNames.some((f) => f.startsWith('0043_'));
+  const verifySh = read('scripts/verify.sh');
   const ci = read('.github/workflows/ci.yml');
-  const status = nextMigrationExists ? 'partial' : 'missing';
+  const status = m0042Exists && m0043Exists ? 'partial' : 'missing';
   add('E', 'M15.2 迁移/升级回退/组合回归/验收记录与 CI 接入', status, {
-    nextMigration0042Exists: nextMigrationExists,
+    nextMigration0042Exists: m0042Exists,
+    nextMigration0043Exists: m0043Exists,
     migration0041Unmodified: /0041/.test(migrations),
-    ciHasM152Step: /m15\.2/i.test(ci),
+    verifyHasMigrationUpgradeTests: /test-migration-0042-upgrade\.mjs/.test(verifySh) && /test-migration-0043-upgrade\.mjs/.test(verifySh),
+    ciHasM152Step: /m15\.2/i.test(ci) && /test-migration-0042-upgrade\.mjs/.test(ci) && /test-migration-0043-upgrade\.mjs/.test(ci),
     progressDocExists: (() => {
       try {
         read('docs/progress/M15.2.md');
@@ -428,7 +420,7 @@ const summary = {
 const result = {
   generatedAt: new Date().toISOString(),
   branchBaselineCommit: '4bed584',
-  m15_2NextMigration: '0042 (not created yet)',
+  m15_2NextMigration: '0043 (current latest; 0042/0043 created)',
   note: '基线探针只读仓库源码/构建产物与纯函数，不连接数据库、不调用模型。',
   summary,
   checks,

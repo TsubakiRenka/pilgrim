@@ -368,10 +368,31 @@ const GOAL_STATES = [
   'rejected',
 ];
 
+const PLANNING_MODE_LABEL: Record<string, string> = {
+  legacy: '旧版默认（截止时间触发）',
+  record: '只记录',
+  now_once: '现在规划一次',
+  scheduled_once: '指定时间规划一次',
+};
+
+function localInputToIso(value: string): string | undefined {
+  if (!value.trim()) return undefined;
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) throw new Error('时间无效');
+  return d.toISOString();
+}
+
 export function Goals() {
+  const timezone = browserTimeZone();
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [priority, setPriority] = useState(50);
+  // M15.2 A2：规划时机（默认只记录，不会自行执行）+ 可选截止时间；按本地时区输入、UTC 存储。
+  const [planningMode, setPlanningMode] = useState<'record' | 'now' | 'scheduled'>('record');
+  const [firstPlanAt, setFirstPlanAt] = useState('');
+  const [dueAt, setDueAt] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
+  const [scheduleEdits, setScheduleEdits] = useState<Record<string, { mode: 'record' | 'now' | 'scheduled'; firstPlanAt: string }>>({});
   // M6：可选资源预算（留空则套用设置里的默认预算）。
   const [maxCalls, setMaxCalls] = useState('');
   const [maxTokens, setMaxTokens] = useState('');
@@ -382,6 +403,7 @@ export function Goals() {
   const list = useList<Record<string, any>>('goals', '/goals');
 
   const create = () => {
+    setFormError(null);
     const resourceBudget: Record<string, number> = {};
     if (maxCalls !== '' && Number.isFinite(Number(maxCalls))) resourceBudget.maxModelCalls = Number(maxCalls);
     if (maxTokens !== '' && Number.isFinite(Number(maxTokens))) resourceBudget.maxTokens = Number(maxTokens);
@@ -389,12 +411,44 @@ export function Goals() {
     if (maxDuration !== '' && Number.isFinite(Number(maxDuration))) {
       resourceBudget.maxDurationSeconds = Number(maxDuration);
     }
+    let firstIso: string | undefined;
+    let dueIso: string | undefined;
+    try {
+      firstIso = localInputToIso(firstPlanAt);
+      dueIso = localInputToIso(dueAt);
+    } catch (e) {
+      setFormError(e instanceof Error ? e.message : '时间无效');
+      return Promise.resolve();
+    }
+    const nowMs = Date.now();
+    if (planningMode === 'scheduled') {
+      if (!firstIso) {
+        setFormError('“指定时间规划”需要填写规划时间（时区：' + timezone + '）');
+        return Promise.resolve();
+      }
+      if (new Date(firstIso).getTime() <= nowMs) {
+        setFormError('规划时间必须晚于当前时间；如需立即执行请选择“现在规划一次”。');
+        return Promise.resolve();
+      }
+    }
+    if (dueIso && new Date(dueIso).getTime() <= nowMs) {
+      setFormError('截止时间必须晚于当前时间。');
+      return Promise.resolve();
+    }
+    if (firstIso && dueIso && new Date(firstIso).getTime() > new Date(dueIso).getTime()) {
+      setFormError('规划时间不能晚于截止时间。');
+      return Promise.resolve();
+    }
     return run(
       () =>
         api.post('/goals', {
           title,
           description,
           priority: Number(priority),
+          planningMode,
+          timezone,
+          ...(planningMode === 'scheduled' && firstIso ? { firstPlanAt: firstIso } : {}),
+          ...(dueIso ? { dueAt: dueIso } : {}),
           ...(Object.keys(resourceBudget).length ? { resourceBudget } : {}),
         }),
       ['goals'],
@@ -405,8 +459,39 @@ export function Goals() {
       setMaxTokens('');
       setMaxCost('');
       setMaxDuration('');
+      setFirstPlanAt('');
+      setDueAt('');
+      setPlanningMode('record');
     });
   };
+
+  const saveSchedule = (g: Record<string, any>) => {
+    const edit = scheduleEdits[g.id];
+    if (!edit) return Promise.resolve();
+    let firstIso: string | undefined;
+    try {
+      firstIso = localInputToIso(edit.firstPlanAt);
+    } catch (e) {
+      setFormError(e instanceof Error ? e.message : '时间无效');
+      return Promise.resolve();
+    }
+    if (edit.mode === 'scheduled' && !firstIso) {
+      setFormError('指定时间规划需要填写规划时间');
+      return Promise.resolve();
+    }
+    return run(
+      () =>
+        api.post(`/goals/${g.id}/schedule`, {
+          planningMode: edit.mode,
+          ...(edit.mode === 'scheduled' && firstIso ? { firstPlanAt: firstIso } : {}),
+          expectedVersion: g.version,
+        }),
+      ['goals'],
+    );
+  };
+
+  const retryPlan = (g: Record<string, any>) =>
+    run(() => api.post(`/goals/${g.id}/retry`), ['goals']);
 
   const move = (g: Record<string, any>) => {
     const toState = target[g.id];
@@ -423,15 +508,56 @@ export function Goals() {
 
   return (
     <div>
-      <PageHeader title="目标" description="目标状态迁移受状态机约束，需携带当前版本号防止并发覆盖。" />
+      <PageHeader title="目标" description="目标状态迁移受状态机约束，需携带当前版本号防止并发覆盖。可区分只记录、现在规划一次与指定时间规划一次。" />
       <Card className="mb-4 space-y-3">
-        <ErrorText error={error} />
+        <ErrorText error={error ?? (formError ? new Error(formError) : null)} />
         <Field label="目标标题">
           <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="例如：完成本周胶片整理" />
         </Field>
         <Field label="描述">
           <Textarea value={description} onChange={(e) => setDescription(e.target.value)} />
         </Field>
+        <div className="grid gap-3 md:grid-cols-3">
+          <Field label="规划时机">
+            <Select
+              aria-label="规划时机"
+              data-testid="goal-planning-mode"
+              value={planningMode}
+              onChange={(e) => setPlanningMode(e.target.value as 'record' | 'now' | 'scheduled')}
+            >
+              <option value="record">只记录（不会自行规划执行）</option>
+              <option value="now">现在规划一次</option>
+              <option value="scheduled">指定时间规划一次</option>
+            </Select>
+          </Field>
+          <Field label={`首次规划时间（本地时区 ${timezone}）`}>
+            <Input
+              type="datetime-local"
+              data-testid="goal-first-plan-at"
+              aria-label="首次规划时间"
+              disabled={planningMode !== 'scheduled'}
+              value={firstPlanAt}
+              onChange={(e) => setFirstPlanAt(e.target.value)}
+            />
+          </Field>
+          <Field label="截止时间（可选，不影响只记录是否调度）">
+            <Input
+              type="datetime-local"
+              data-testid="goal-due-at"
+              aria-label="截止时间"
+              value={dueAt}
+              onChange={(e) => setDueAt(e.target.value)}
+            />
+          </Field>
+        </div>
+        <div data-testid="goal-planning-hint" className="rounded-lg border border-slate-100 bg-slate-50/70 px-3 py-2 text-xs text-slate-600">
+          {planningMode === 'record'
+            ? '“只记录”不会自行执行或进入定时规划；即使填写截止时间也不会触发模型调用。'
+            : planningMode === 'now'
+              ? `保存后立即规划一次（当前时区 ${timezone}，UTC 存储）；首次完成后不再自动规划，失败可在目标详情手动重试。`
+              : `将在 ${firstPlanAt ? formatDate(new Date(firstPlanAt).toISOString()) : '指定时间'}（${timezone}）首次规划一次；首次完成后不再自动规划，改期会使旧任务失效。`}
+          {' '}当前时区：{timezone}；所有时间按本地时区输入、UTC 存储。
+        </div>
         <Field label={`优先级：${priority}`}>
           <input
             type="range"
@@ -498,8 +624,59 @@ export function Goals() {
                       </span>
                     </div>
                   )}
-                  {g.nextPlanAt && (
-                    <div className="mt-1 text-xs text-slate-600">下次规划：{formatDate(g.nextPlanAt)}</div>
+                  {g.nextPlanAt ? (
+                    <div data-testid="goal-next-plan" className="mt-1 text-xs text-slate-600">
+                      预计下次规划：{formatDate(g.nextPlanAt)}（{timezone}）
+                    </div>
+                  ) : (
+                    <div data-testid="goal-next-plan" className="mt-1 text-xs text-slate-600">
+                      下一步：{g.planningMode === 'record' ? '仅记录，不会自行规划或执行' : g.planningMode === 'now_once' || g.planningMode === 'scheduled_once' ? '单次规划已结束或尚未入队，不再自动重复；可在下方手动重试或改期' : '暂无下一触发时间'}
+                    </div>
+                  )}
+                  <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600">
+                    <span>规划时机：{PLANNING_MODE_LABEL[String(g.planningMode ?? 'legacy')] ?? g.planningMode}</span>
+                    <span>计划版本：v{g.planVersion ?? 1}</span>
+                    {g.firstPlanAt && <span>首次计划：{formatDate(g.firstPlanAt)}</span>}
+                    {g.dueAt && <span>截止：{formatDate(g.dueAt)}</span>}
+                  </div>
+                  {(g.lastPlanStatus || g.lastPlanAt) && (
+                    <div data-testid="goal-last-plan" className="mt-1 rounded-lg border border-slate-100 bg-slate-50/60 px-2 py-1 text-xs text-slate-600">
+                      最近结果：{g.lastPlanStatus ?? '—'}
+                      {g.lastPlanReason ? ` · 受阻/原因：${g.lastPlanReason}` : ''}
+                      {g.lastPlanSummary ? ` · ${g.lastPlanSummary}` : ''}
+                      {g.lastPlanAt ? ` · ${formatDate(g.lastPlanAt)}` : ''}
+                    </div>
+                  )}
+                  {(g.state === 'active') && (
+                    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                      <Select
+                        aria-label={`改期模式 ${g.title ?? g.id}`}
+                        className="w-36"
+                        value={scheduleEdits[g.id]?.mode ?? String(g.planningMode === 'now_once' ? 'now' : g.planningMode === 'scheduled_once' ? 'scheduled' : 'record')}
+                        onChange={(e) => setScheduleEdits((cur) => ({
+                          ...cur,
+                          [g.id]: { mode: e.target.value as 'record' | 'now' | 'scheduled', firstPlanAt: cur[g.id]?.firstPlanAt ?? '' },
+                        }))}
+                      >
+                        <option value="record">只记录</option>
+                        <option value="now">现在规划一次</option>
+                        <option value="scheduled">指定时间规划一次</option>
+                      </Select>
+                      {(scheduleEdits[g.id]?.mode ?? (g.planningMode === 'scheduled_once' ? 'scheduled' : '')) === 'scheduled' && (
+                        <Input
+                          type="datetime-local"
+                          aria-label={`改期时间 ${g.title ?? g.id}`}
+                          className="w-52"
+                          value={scheduleEdits[g.id]?.firstPlanAt ?? ''}
+                          onChange={(e) => setScheduleEdits((cur) => ({
+                            ...cur,
+                            [g.id]: { mode: 'scheduled', firstPlanAt: e.target.value },
+                          }))}
+                        />
+                      )}
+                      <Button variant="secondary" loading={busy} onClick={() => saveSchedule(g)}>保存改期</Button>
+                      <Button variant="secondary" loading={busy} onClick={() => retryPlan(g)}>手动重试规划</Button>
+                    </div>
                   )}
                   <div className="mt-2">
                     <VersionLine version={g.version} updatedAt={g.updatedAt} />

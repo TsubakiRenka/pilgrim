@@ -1,72 +1,71 @@
 {
-  "generatedAt": "2026-12-21T18:53:02.959Z",
+  "generatedAt": "2026-12-21T19:55:37.631Z",
   "branchBaselineCommit": "4bed584",
-  "m15_2NextMigration": "0042 (not created yet)",
+  "m15_2NextMigration": "0043 (current latest; 0042/0043 created)",
   "note": "基线探针只读仓库源码/构建产物与纯函数，不连接数据库、不调用模型。",
   "summary": {
     "total": 12,
-    "pass": 2,
+    "pass": 4,
     "partial": 2,
-    "fail": 2,
+    "fail": 0,
     "missing": 6
   },
   "checks": [
     {
       "id": "A1",
       "title": "聊天内完成媒体授权（含拒绝/撤权/到期/云端回退）",
-      "status": "fail",
+      "status": "pass",
       "evidence": {
         "contractConsentScopes": [
           "cloud.llm",
           "cloud.vision",
           "cloud.audio",
-          "cloud.vision",
           "media.image",
           "media.audio",
           "web.fetch",
           "memory.processing",
           "data.export"
         ],
-        "duplicateScopes": [
-          "cloud.vision"
-        ],
+        "duplicateScopes": [],
         "missingScopesFromContract": [],
         "governanceUiScopes": [
           "cloud.llm",
+          "cloud.vision",
+          "cloud.audio",
+          "media.image",
+          "media.audio",
           "web.fetch",
           "memory.processing",
           "data.export"
         ],
-        "governanceUiMissingScopes": [
-          "cloud.vision",
-          "cloud.audio",
-          "media.image",
-          "media.audio"
-        ],
-        "governanceUiHasExpiryInput": false,
-        "chatHasInlineConsentGrant": false,
-        "chatConsentRequiredHandlerLine": 642,
+        "governanceUiMissingScopes": [],
+        "governanceUiHasExpiryInput": true,
+        "chatHasInlineConsentGrant": true,
+        "chatConsentRequiredHandlerLine": 661,
         "serverWebUploadRejectLine": 250
       }
     },
     {
       "id": "A2",
       "title": "目标创建可选只记录/现在一次/指定一次，并与调度/完成退避一致",
-      "status": "fail",
+      "status": "pass",
       "evidence": {
         "createGoalSchemaKeys": [
           "title",
           "description",
           "priority",
           "dueAt",
+          "planningMode",
+          "firstPlanAt",
+          "timezone",
           "resourceBudget"
         ],
-        "hasPlanningMode": false,
-        "hasFirstPlanAt": false,
-        "hasPlanningModeColumn": false,
-        "schedulerDueFallbackLine": 153,
-        "planningBackoffUseLine": 88,
-        "planningNextPlanUpdateLine": 974
+        "hasPlanningMode": true,
+        "hasFirstPlanAt": true,
+        "hasPlanningModeColumn": true,
+        "schedulerDueFallbackLine": null,
+        "planningBackoffUseLine": 93,
+        "planningNextPlanUpdateLine": 992
       }
     },
     {
@@ -280,7 +279,9 @@
       "status": "partial",
       "evidence": {
         "nextMigration0042Exists": true,
+        "nextMigration0043Exists": true,
         "migration0041Unmodified": true,
+        "verifyHasMigrationUpgradeTests": true,
         "ciHasM152Step": true,
         "progressDocExists": true
       }

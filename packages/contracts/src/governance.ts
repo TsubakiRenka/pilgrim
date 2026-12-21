@@ -4,7 +4,6 @@ export const consentScopes = [
   'cloud.llm',
   'cloud.vision',
   'cloud.audio',
-  'cloud.vision',
   'media.image',
   'media.audio',
   'web.fetch',
