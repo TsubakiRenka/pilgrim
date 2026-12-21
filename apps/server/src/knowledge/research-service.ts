@@ -1456,10 +1456,66 @@ async function executeResearchRun(
     });
   } catch (err) {
     if (err instanceof ResearchRollbackSignal) {
+      if (err.reason === 'expired') {
+        // 预算检查发现 deadline 已过：run 事务已完整回滚，必须在回滚外单独提交 expired，
+        // 否则问题行会停留在 researching 且调度器不会再扫描，永久卡死。
+        return finalizeExpiredResearchAfterRollback(tenantId, questionId, now, correlationId);
+      }
       return { skipped: true, reason: err.reason };
     }
     throw err;
   }
+}
+
+/**
+ * M15.1 第三轮复核：处理“问题已在 researching，但本轮预算检查发现超过 deadline”的路径。
+ * 原 run 事务因 ResearchRollbackSignal 回滚后问题仍为 researching；这里另开事务锁行并落 expired。
+ */
+async function finalizeExpiredResearchAfterRollback(
+  tenantId: string,
+  questionId: string,
+  now: Date,
+  correlationId?: string | null,
+): Promise<Record<string, unknown>> {
+  return withTransaction(async (client) => {
+    const r = await client.query<QuestionRow>(
+      `SELECT * FROM research_questions WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
+      [questionId, tenantId],
+    );
+    const row = r.rows[0];
+    if (!row) return { skipped: true, reason: 'not_found' };
+    if (row.state !== 'researching') return { skipped: true, reason: `state_${row.state}` };
+    // 仅当截止时间仍然已过时才过期；若期间被人工延长则保留 researching 供后续重试。
+    if (new Date(row.deadline_at).getTime() > now.getTime()) {
+      return { skipped: true, reason: 'deadline_extended' };
+    }
+    const updated = await client.query<QuestionRow>(
+      `UPDATE research_questions
+          SET state='expired', reason_code='deadline_exceeded', conclusion=NULL, missing_evidence=NULL,
+              remaining_questions='[]'::jsonb, answered_at=NULL, next_review_at=NULL,
+              version=version+1, updated_at=$2
+        WHERE id=$1 AND state='researching' RETURNING *`,
+      [row.id, now],
+    );
+    const expired = updated.rows[0];
+    if (!expired) return { skipped: true, reason: 'state_changed' };
+    await client.query(`DELETE FROM research_question_evidence WHERE tenant_id=$1 AND question_id=$2`, [
+      tenantId,
+      row.id,
+    ]);
+    await audit(client, tenantId, null, 'research.question_expired', row.id, {
+      questionId: row.id,
+      state: 'expired',
+      reasonCode: 'deadline_exceeded',
+      repairedAfterRollback: true,
+    }, correlationId);
+    return {
+      skipped: true,
+      kind: 'expired',
+      reason: 'deadline_exceeded',
+      question: researchQuestionDto(expired),
+    };
+  });
 }
 
 class ResearchRollbackSignal extends Error {

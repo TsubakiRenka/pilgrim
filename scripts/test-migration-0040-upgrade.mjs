@@ -3,7 +3,9 @@
  * 真实 PostgreSQL 升级测试：
  * A) 全新旧库：0001–0039 → 0040 → 0041（完整旧片段回填/隔离/结算/台账/预算表）；
  * B) 已应用旧版 0040 的库（scripts/fixtures/legacy-0040.sql，schema_migrations 记录 0040）→ 0041：
- *    模拟旧 0040 缺少 request 台账/预算预留表/budget_reservation_id/完整结算与隔离，验证 0041 能补齐且不重复消费。
+ *    模拟旧 0040 缺少 request 台账/预算预留表/budget_reservation_id/完整结算与隔离，验证 0041 能补齐且不重复消费；
+ * C) 真实先运行 scripts/m15.1-upgrade-preflight.mjs（--dry-run 与 --apply），模拟旧库缺少 reason_code 列时
+ *    预检遗留 failed + reason_code IS NULL + interrupted_at IS NOT NULL，再运行 0041 验证接管为 upgrade_interrupted。
  *
  * 用法：DATABASE_URL=postgres://... node scripts/test-migration-0040-upgrade.mjs
  * 需要数据库用户具备 CREATEDB 权限（测试结束会删除临时库）。
@@ -11,6 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 
@@ -18,6 +21,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const migrationsDir = path.join(repoRoot, 'apps', 'server', 'migrations');
 const legacy0040Path = path.join(__dirname, 'fixtures', 'legacy-0040.sql');
+const preflightPath = path.join(__dirname, 'm15.1-upgrade-preflight.mjs');
 const adminUrl = process.env.DATABASE_URL;
 if (!adminUrl) {
   console.error('缺少 DATABASE_URL 环境变量');
@@ -48,7 +52,7 @@ async function withTempDb(label, fn) {
     testUrl.pathname = `/${dbName}`;
     client = new pg.Client({ connectionString: testUrl.toString() });
     await client.connect();
-    const result = await fn(client);
+    const result = await fn(client, testUrl.toString());
     return { database: dbName, ...result };
   } finally {
     if (client) await client.end().catch(() => {});
@@ -311,6 +315,95 @@ try {
     return { ...result, legacyLedgerMissingBefore: true };
   });
 
+  const preflight = await withTempDb('preflight', async (client, testUrl) => {
+    await applyBaseThrough0039(client);
+    const ids = makeIds();
+    const turnIds = await seedLegacyRows(client, ids);
+    await client.query(fs.readFileSync(legacy0040Path, 'utf8'));
+    await client.query(`INSERT INTO schema_migrations(version) VALUES ($1)`, [m0040]);
+    // 模拟更早的旧版 0040 库：缺少 reason_code 列，预检只能先写 failed + interrupted_at。
+    await client.query(`ALTER TABLE media_session_turns DROP COLUMN reason_code`);
+
+    const runPreflight = (mode) =>
+      JSON.parse(
+        execFileSync(process.execPath, [preflightPath, mode], {
+          cwd: repoRoot,
+          env: { ...process.env, DATABASE_URL: testUrl },
+          encoding: 'utf8',
+        }).trim(),
+      );
+
+    const dryRunResult = runPreflight('--dry-run');
+    assert(
+      dryRunResult.mode === 'dry-run' && dryRunResult.settledSessions === 1 && dryRunResult.settledTurns === 3,
+      `preflight: --dry-run 计数不符：${JSON.stringify(dryRunResult)}`,
+    );
+    const afterDryRun = await client.query(
+      `SELECT
+         (SELECT count(*)::int FROM media_sessions WHERE id=$1 AND state='active') AS active_sessions,
+         (SELECT count(*)::int FROM media_session_turns WHERE id=ANY($2::uuid[]) AND state IN ('pending','generating')) AS open_turns`,
+      [ids.sessionActive, [turnIds.pending, turnIds.generating, turnIds.activePending]],
+    );
+    assert(
+      afterDryRun.rows[0].active_sessions === 1 && afterDryRun.rows[0].open_turns === 3,
+      `preflight: --dry-run 不应落库：${JSON.stringify(afterDryRun.rows[0])}`,
+    );
+
+    const applyResult = runPreflight('--apply');
+    assert(
+      applyResult.mode === 'apply' && applyResult.settledSessions === 1 && applyResult.settledTurns === 3,
+      `preflight: --apply 计数不符：${JSON.stringify(applyResult)}`,
+    );
+    const reasonCol = await client.query(
+      `SELECT count(*)::int AS cnt FROM information_schema.columns
+       WHERE table_schema=current_schema() AND table_name='media_session_turns' AND column_name='reason_code'`,
+    );
+    assert(reasonCol.rows[0].cnt === 0, 'preflight: 旧库预检前应缺少 reason_code 列');
+    const preflightTurns = await client.query(
+      `SELECT id, state, completion_at, interrupted_at FROM media_session_turns WHERE id=ANY($1::uuid[])`,
+      [[turnIds.pending, turnIds.generating, turnIds.activePending]],
+    );
+    for (const row of preflightTurns.rows) {
+      assert(
+        row.state === 'failed' && row.completion_at != null && row.interrupted_at != null,
+        `preflight: 预检后轮次 ${row.id} 应为 failed 且写入结算时间：${JSON.stringify(row)}`,
+      );
+    }
+    const preflightSession = await client.query(
+      `SELECT state, end_reason, ended_at FROM media_sessions WHERE id=$1`,
+      [ids.sessionActive],
+    );
+    assert(
+      preflightSession.rows[0].state === 'expired' &&
+        preflightSession.rows[0].end_reason === 'upgrade_stop' &&
+        preflightSession.rows[0].ended_at != null,
+      `preflight: 预检后 active 会话应结算为 expired/upgrade_stop：${JSON.stringify(preflightSession.rows[0])}`,
+    );
+
+    // 0041 会先 ADD COLUMN reason_code；此处仅提前补列以观测迁移前的真实遗留形态。
+    await client.query(`ALTER TABLE media_session_turns ADD COLUMN reason_code text`);
+    const legacyNullRows = await client.query(
+      `SELECT count(*)::int AS cnt FROM media_session_turns
+       WHERE state='failed' AND reason_code IS NULL AND interrupted_at IS NOT NULL`,
+    );
+    assert(
+      legacyNullRows.rows[0].cnt === 3,
+      `preflight: 应观测到 3 条 failed + reason_code IS NULL + interrupted_at IS NOT NULL，实际 ${JSON.stringify(legacyNullRows.rows[0])}`,
+    );
+
+    await client.query(fs.readFileSync(path.join(migrationsDir, m0041), 'utf8'));
+    await client.query(`INSERT INTO schema_migrations(version) VALUES ($1)`, [m0041]);
+    const result = await verifyUpgradedSchema(client, ids, turnIds, 'preflight-legacy-0041');
+    return {
+      ...result,
+      dryRunSettledSessions: dryRunResult.settledSessions,
+      dryRunSettledTurns: dryRunResult.settledTurns,
+      preflightSettledSessions: applyResult.settledSessions,
+      preflightSettledTurns: applyResult.settledTurns,
+      legacyNullReasonRows: legacyNullRows.rows[0].cnt,
+    };
+  });
+
   console.log(
     JSON.stringify(
       {
@@ -318,10 +411,13 @@ try {
         migrationsApplied: before.length + 2,
         fresh,
         legacy0040: legacy,
+        preflight,
         checks: [
           'fresh 0001-0039 -> 0040 -> 0041',
           'legacy applied 0040 -> 0041 compatible tables/columns/settlement',
-          'processed chunks all bound / uncovered quarantined (both cases)',
+          'real preflight --dry-run/--apply -> 0041',
+          'failed + reason_code IS NULL + interrupted_at IS NOT NULL -> upgrade_interrupted by 0041',
+          'processed chunks all bound / uncovered quarantined (all cases)',
           'pending + preflight-settled turns reason_code=upgrade_interrupted',
           'active session expired/upgrade_stop',
           'request ledger unique + budget reservation table + next_review_at',

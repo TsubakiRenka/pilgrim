@@ -26,6 +26,12 @@ node --check plugins/first-party/audio-transcribe/dist/index.js
 node --check plugins/first-party/voice-output/dist/index.js
 
 if [[ -n "${DATABASE_URL:-}" ]]; then
+  if [[ "${VERIFY_SKIP_MIGRATION_UPGRADE_TEST:-0}" != "1" ]]; then
+    echo "==> M15.1 迁移升级兼容测试（fresh / legacy 0040 / 真实 preflight）"
+    node scripts/test-migration-0040-upgrade.mjs
+  else
+    echo "==> M15.1 迁移升级兼容测试已由调用方步骤单独执行（跳过重复执行）"
+  fi
   echo "==> npm run test:integration（目标库：已设置 DATABASE_URL，请确保是隔离测试库）"
   npm run test:integration
   if command -v pg_dump >/dev/null 2>&1 && command -v pg_restore >/dev/null 2>&1 && [[ -n "${ADMIN_DATABASE_URL:-}" ]]; then

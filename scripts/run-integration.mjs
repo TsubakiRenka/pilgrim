@@ -8437,6 +8437,54 @@ async function main() {
       const expiredRow = await db.query(`SELECT state, reason_code FROM research_questions WHERE id=$1`, [expiredId]);
       assert(expiredRow.rows[0]?.state === 'expired' && expiredRow.rows[0]?.reason_code === 'deadline_exceeded', `M12：过期问题未转 expired/deadline_exceeded：${JSON.stringify(expiredRow.rows[0])}`);
 
+      // 期限过期回归（M15.1 第三轮复核）：问题已处于 researching，但本轮预算检查发现 deadline 已过。
+      // run 事务必须回滚，同时回滚外必须单独提交 expired，不能让问题永久卡在 researching。
+      const sStuck = await seedSource('stuck');
+      const kStuck = await seedKnowledge('stuck', { status: 'supported', statement: 'm12stuck 超时回滚结论。' });
+      const eStuck = await seedEvidence(kStuck, sStuck, { group: 'm12-stuck-g1' });
+      const stuckId = randomUUID();
+      await db.query(
+        `INSERT INTO research_questions(id, tenant_id, agent_id, user_id, question, question_key, stop_condition,
+           state, max_rounds, rounds_used, max_model_calls, model_calls_used, deadline_at, version)
+         VALUES ($1,$2,$3,$4,'m12stuck 研究问题的结论是什么？',$5,'超时回滚后转 expired','researching',3,1,1,0, now() - interval '1 hour',2)`,
+        [stuckId, t, aid, u, randomUUID().replace(/-/g, '').repeat(2).slice(0, 64)],
+      );
+      await db.query(
+        `INSERT INTO research_question_evidence(id, tenant_id, question_id, knowledge_item_id,
+           knowledge_evidence_id, external_source_id, role, knowledge_status, citation_index, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,'support','supported',1,now())`,
+        [randomUUID(), t, stuckId, kStuck, eStuck, sStuck],
+      );
+      const stuckRes = await researchMod.runResearchJob(t, { questionId: stuckId }, { now: new Date() });
+      const stuckRow = await db.query(
+        `SELECT state, reason_code, version, next_review_at FROM research_questions WHERE id=$1`,
+        [stuckId],
+      );
+      const stuckEvidence = await db.query(
+        `SELECT count(*)::int AS cnt FROM research_question_evidence WHERE tenant_id=$1 AND question_id=$2`,
+        [t, stuckId],
+      );
+      assert(
+        stuckRes.skipped === true && stuckRes.reason === 'deadline_exceeded',
+        `M12：researching 超时回滚应返回 skipped/deadline_exceeded：${JSON.stringify(stuckRes)}`,
+      );
+      assert(
+        stuckRow.rows[0]?.state === 'expired' &&
+          stuckRow.rows[0]?.reason_code === 'deadline_exceeded' &&
+          stuckRow.rows[0]?.next_review_at == null &&
+          stuckRow.rows[0]?.version === 3,
+        `M12：researching 超时回滚后未在回滚外提交 expired/deadline_exceeded：${JSON.stringify(stuckRow.rows[0])}`,
+      );
+      assert(
+        stuckEvidence.rows[0].cnt === 0,
+        `M12：researching 超时回滚后仍残留问题证据：${JSON.stringify(stuckEvidence.rows[0])}`,
+      );
+      const stuckReplay = await researchMod.runResearchJob(t, { questionId: stuckId }, { now: new Date() });
+      assert(
+        stuckReplay.skipped === true && stuckReplay.reason === 'state_expired',
+        `M12：已转 expired 的超时问题后续 job 应跳过：${JSON.stringify(stuckReplay)}`,
+      );
+
       // 成功重跑：轮次 2/2，仍只生成答案一次
       const sR = await seedSource('rerun');
       const kR = await seedKnowledge('rerun', { status: 'supported', statement: 'm12rerun 重跑结论。' });

@@ -76,7 +76,7 @@ function MessageAttachmentView({ attachment }: { attachment: MessageAttachment }
       href={`/api/media/${attachment.mediaId}`}
       target="_blank"
       rel="noreferrer"
-      className="underline underline-offset-2"
+      className="inline-link underline underline-offset-2"
     >
       📎 查看附件
     </a>
@@ -497,7 +497,7 @@ export function MessageBubble({
                     </Badge>{' '}
                     <Badge tone={c.knowledgeStatus === 'conflicted' ? 'amber' : 'blue'}>{knowledgeStatusLabel[c.knowledgeStatus] ?? '证据状态未知'}</Badge>{' '}
                     {safeUrl ? (
-                      <a href={safeUrl} target="_blank" rel="noreferrer noopener" className="text-indigo-600 underline">
+                      <a href={safeUrl} target="_blank" rel="noreferrer noopener" className="inline-link text-indigo-600 underline">
                         {c.sourceTitle || c.sourceType || '来源'}
                       </a>
                     ) : (

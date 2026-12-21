@@ -686,6 +686,39 @@ async function run() {
   await composer.waitFor({ timeout: 15_000 });
   await page.waitForTimeout(300);
   check('移动端显示伙伴切换与四区底栏', (await page.getByTestId('partner-switcher').first().isVisible()) && (await page.locator('nav[aria-label="移动端四区主导航"] a').count()) === 4, '移动端导航/伙伴入口不匹配');
+  const anchorLayout = await page.evaluate(() => {
+    const navLink = document.querySelector('nav[aria-label="移动端四区主导航"] a[href]');
+    const navRect = navLink ? navLink.getBoundingClientRect() : null;
+    const navStyle = navLink ? getComputedStyle(navLink) : null;
+    const probe = document.createElement('ol');
+    probe.id = 'e2e-inline-link-layout-probe';
+    probe.style.cssText = 'position:absolute;left:0;top:0;width:320px;visibility:hidden;';
+    probe.innerHTML =
+      '<li><span>[1]</span> <a class="inline-link text-indigo-600 underline" href="/knowledge">引用来源标题</a><div>证据陈述</div></li>';
+    document.body.appendChild(probe);
+    const inlineLink = probe.querySelector('a');
+    const inlineRect = inlineLink ? inlineLink.getBoundingClientRect() : null;
+    const inlineDisplay = inlineLink ? getComputedStyle(inlineLink).display : null;
+    const liRect = probe.querySelector('li')?.getBoundingClientRect() ?? null;
+    probe.remove();
+    return {
+      nav: navRect && navStyle ? { w: navRect.width, h: navRect.height, display: navStyle.display } : null,
+      inline: inlineRect ? { h: inlineRect.height, display: inlineDisplay, liH: liRect?.height ?? null } : null,
+    };
+  });
+  check(
+    '导航链接保持≥44px 且正文/引用内联链接不撑高行距',
+    !!anchorLayout.nav &&
+      anchorLayout.nav.w >= 44 &&
+      anchorLayout.nav.h >= 44 &&
+      (anchorLayout.nav.display === 'inline-flex' || anchorLayout.nav.display === 'flex') &&
+      !!anchorLayout.inline &&
+      anchorLayout.inline.display === 'inline' &&
+      anchorLayout.inline.h < 44 &&
+      anchorLayout.inline.liH != null &&
+      anchorLayout.inline.liH < 56,
+    JSON.stringify(anchorLayout),
+  );
   const mobile = await page.evaluate(() => {
     const t = document.querySelector('textarea[aria-label="输入消息"]');
     const rect = t ? t.getBoundingClientRect() : null;
