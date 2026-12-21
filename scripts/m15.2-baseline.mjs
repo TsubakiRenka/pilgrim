@@ -410,7 +410,7 @@ try {
     mockHostExists: exists('scripts/plugin-mock-host.mjs'),
     mockHostInCi: /plugin-mock-host\.mjs/.test(ciText),
     sandboxRealRunCiExists: /docker.*plugin|plugin.*sandbox/i.test(ciText),
-    evidenceBoundary: '模拟宿主与纯资源校验通过；真实 Docker/Podman 容器沙箱未在当前环境验证，Actions 未能读取',
+    evidenceBoundary: '模拟宿主与纯资源校验通过（模拟协议/本机子进程，非容器）；当前云主机为 Kata sandbox，只读 cgroup/proc，真实 Docker/Podman 容器沙箱未验证/不通过（环境阻塞），Actions 未能读取',
   });
   const characterFiles = [
     'docs/characters/CHARACTER_PACK.md',
@@ -428,7 +428,8 @@ try {
     expectedFiles: characterFiles.map((f) => ({ file: f, exists: exists(f) })),
     migrationAddsCharacterPack: /character_packs/.test(migration0047),
     fixtures: ['characters/examples/static-demo/dist/static-demo-1.0.0.zip', 'characters/examples/sprites-demo/dist/sprite-demo-1.0.0.zip', 'characters/tests/bad-path/dist/bad-path-demo-1.0.0.zip'].map((f) => ({ file: f, exists: exists(f) })),
-    evidenceBoundary: '静态示例 ZIP、资源校验与迁移脚本；真实浏览器动画/导入点击 E2E 仍待补证',
+    fiveViewportRetestCovered: /D 五视口/.test(read('scripts/e2e-browser.mjs')),
+    evidenceBoundary: '静态示例 ZIP、资源校验、迁移脚本与 Chromium 合成包真实点击（预览不绑定/导入/单选绑定/聊天立绘/恢复默认头像）+ D 形象与声音面板五视口单独重测（375×667/390×844/768×1024/1366×768/1440×900，91 项 E2E 失败 0）；真实渲染器动画、真实 TTS 与真实模型效果未验证',
   });
 }
 
@@ -455,9 +456,12 @@ try {
     nextMigration0047Exists: m0047Exists,
     migration0041Unmodified: /0041/.test(migrations),
     verifyHasMigrationUpgradeTests: migrationTests.every((n) => verifySh.includes(`test-migration-${n}-upgrade.mjs`)),
+    partialRollbackDrillExists: existsSync(join(root, 'scripts/test-migration-0047-partial-rollback.mjs')),
+    verifyHasPartialRollbackDrill: /test-migration-0047-partial-rollback\.mjs/.test(verifySh),
+    ciHasPartialRollbackDrill: /test-migration-0047-partial-rollback\.mjs/.test(ci),
     ciHasM152Step: migrationTests.every((n) => ci.includes(`test-migration-${n}-upgrade.mjs`)) && /plugin-mock-host\.mjs/.test(ci) && /validate-character-pack\.mjs/.test(ci),
     githubActionsReadable: false,
-    evidenceBoundary: '本轮本地/VM 已实跑旧库升级；Actions 结果未能读取，缺失最终云端证据',
+    evidenceBoundary: '本地/VM 已实跑 0042–0047 旧库升级、0047 部分回退恢复演练（旧数据完整/安全约束保留/未结项可查）与全新库 91 项 Chromium E2E（失败 0）；CI 已补 build:contracts 与 E2E APP_MASTER_KEY 注入；Actions 真实结果仍未能读取，真实容器/模型/TTS/设备边界未验证',
     progressDocExists: (() => {
       try {
         read('docs/progress/M15.2.md');

@@ -33,6 +33,7 @@ jobs:
           node --check scripts/test-migration-0045-upgrade.mjs
           node --check scripts/test-migration-0046-upgrade.mjs
           node --check scripts/test-migration-0047-upgrade.mjs
+          node --check scripts/test-migration-0047-partial-rollback.mjs
           node --check scripts/m15.2-cost-compare.mjs
           node --check scripts/m15.1-upgrade-preflight.mjs
           node --check scripts/m15.2-baseline.mjs
@@ -91,8 +92,9 @@ jobs:
       # 和 0001-0043 旧库 -> 0044（插件创建幂等/实例额度/用量归属/调用流水）
       # 和 0001-0044 旧库 -> 0045（callId/attemptId、多作用域预算、未知结果对账、job 根关联回填）
       # 和 0001-0045 旧库 -> 0046（上下文增量提取/感知降频/TTS 复用/隔离缓存）
-      # 和 0001-0046 旧库 -> 0047（角色形象包/绑定/本地显示偏好）。
-      - name: Migration upgrade compatibility (0040/0041 fresh+legacy+preflight, 0042-0047 schema upgrades)
+      # 和 0001-0046 旧库 -> 0047（角色形象包/绑定/本地显示偏好），
+      # 以及 0001-0041 旧绑定/无时间目标/旧账/旧头像组合升级、幂等重跑、部分回退（0046/0047）与恢复演练。
+      - name: Migration upgrade compatibility (0040/0041 fresh+legacy+preflight, 0042-0047 schema upgrades + partial rollback)
         run: |
           node scripts/test-migration-0040-upgrade.mjs
           node scripts/test-migration-0042-upgrade.mjs
@@ -101,6 +103,7 @@ jobs:
           node scripts/test-migration-0045-upgrade.mjs
           node scripts/test-migration-0046-upgrade.mjs
           node scripts/test-migration-0047-upgrade.mjs
+          node scripts/test-migration-0047-partial-rollback.mjs
       - name: M15.2 plugin SDK templates/photo example (mock host, non-container)
         run: |
           for d in plugins/templates/input-processor plugins/templates/output-executor plugins/templates/tool plugins/templates/input-channel plugins/examples/photo-note-demo; do

@@ -2521,6 +2521,233 @@ async function run() {
     }
   });
 
+  // 6.9b D 形象与声音面板五视口单独重测（真实 Chromium + 本地示例包；非真实模型/TTS）
+  await recordM15('D 浏览器：形象与声音面板五视口单独重测（无横向溢出/关键操作可达/触控≥44px）', async () => {
+    const pgMod = await import('pg');
+    const PgClient = pgMod.Client ?? pgMod.default?.Client;
+    const dbV = new PgClient({ connectionString: process.env.DATABASE_URL });
+    await dbV.connect();
+    const ts = Date.now();
+    const version = `1.0.0-vp.${ts}`;
+    const packName = '形象与声音五视口 E2E';
+    let packId = null;
+    try {
+      const ownerRow = (await dbV.query(
+        `SELECT id, tenant_id FROM users WHERE lower(username)=lower($1)`,
+        [USERNAME],
+      )).rows[0];
+      if (!ownerRow) throw new Error('D 五视口：未找到 E2E 所有者');
+      const T = ownerRow.tenant_id;
+      const U = ownerRow.id;
+      await dbV.query(`DELETE FROM agent_appearance_bindings WHERE tenant_id=$1 AND agent_id=$2`, [T, agentId]);
+      await dbV.query(
+        `DELETE FROM user_character_display_prefs WHERE tenant_id=$1 AND user_id=$2 AND agent_id=$3`,
+        [T, U, agentId],
+      );
+
+      const makeStoredZip = (filesMap) => {
+        const localParts = [];
+        const centralParts = [];
+        let offset = 0;
+        const names = Object.keys(filesMap);
+        for (const name of names) {
+          const data = Buffer.isBuffer(filesMap[name]) ? filesMap[name] : Buffer.from(String(filesMap[name]), 'utf8');
+          const nameBuf = Buffer.from(name, 'utf8');
+          const local = Buffer.alloc(30);
+          local.writeUInt32LE(0x04034b50, 0);
+          local.writeUInt16LE(20, 4);
+          local.writeUInt32LE(data.length, 18);
+          local.writeUInt32LE(data.length, 22);
+          local.writeUInt16LE(nameBuf.length, 26);
+          localParts.push(local, nameBuf, data);
+          const cd = Buffer.alloc(46);
+          cd.writeUInt32LE(0x02014b50, 0);
+          cd.writeUInt16LE(20, 4);
+          cd.writeUInt16LE(20, 6);
+          cd.writeUInt32LE(data.length, 20);
+          cd.writeUInt32LE(data.length, 24);
+          cd.writeUInt16LE(nameBuf.length, 28);
+          cd.writeUInt32LE(offset, 42);
+          centralParts.push(cd, nameBuf);
+          offset += 30 + nameBuf.length + data.length;
+        }
+        const central = Buffer.concat(centralParts);
+        const end = Buffer.alloc(22);
+        end.writeUInt32LE(0x06054b50, 0);
+        end.writeUInt16LE(names.length, 8);
+        end.writeUInt16LE(names.length, 10);
+        end.writeUInt32LE(central.length, 12);
+        end.writeUInt32LE(offset, 16);
+        return Buffer.concat([...localParts, central, end]);
+      };
+      const fixtureDir = join(root, 'characters/examples/sprites-demo');
+      const rawManifest = JSON.parse(readFileSync(join(fixtureDir, 'character.json'), 'utf8'));
+      rawManifest.version = version;
+      rawManifest.name = packName;
+      const zipFiles = { 'character.json': Buffer.from(JSON.stringify(rawManifest), 'utf8') };
+      for (const rel of [
+        'illustrations/calm.png', 'expressions/calm.png', 'expressions/happy.png', 'expressions/smile.png',
+        'expressions/thinking.png', 'expressions/surprised.png', 'expressions/sad.png', 'expressions/apologetic.png',
+        'expressions/excited.png', 'expressions/speaking.png', 'avatar.png', 'preview.png', 'LICENSE.txt',
+        'mapping.json', 'voice.json',
+      ]) {
+        zipFiles[rel] = readFileSync(join(fixtureDir, rel));
+      }
+      const zipBuf = makeStoredZip(zipFiles);
+
+      await page.setViewportSize({ width: 1366, height: 768 });
+      await page.goto(`${webBase}/partners`, { waitUntil: 'domcontentloaded' });
+      await page.getByText('我的伙伴', { exact: true }).waitFor({ timeout: 15_000 });
+      await page.getByRole('button', { name: '形象与声音', exact: true }).click();
+      await page.getByTestId('character-pack-file').waitFor({ timeout: 15_000 });
+      await page.getByTestId('character-pack-file').setInputFiles({
+        name: `sprite-demo-vp-${ts}.zip`,
+        mimeType: 'application/zip',
+        buffer: zipBuf,
+      });
+      await page.getByRole('button', { name: '导入（不自动绑定）', exact: true }).click();
+      await page.getByText('形象包已导入（尚未应用到伙伴）', { exact: false }).waitFor({ timeout: 15_000 });
+      packId = (await dbV.query(
+        `SELECT id FROM character_packs WHERE tenant_id=$1 AND pack_key='sprite-demo' AND version=$2 AND deleted_at IS NULL`,
+        [T, version],
+      )).rows[0]?.id ?? null;
+      if (!packId) throw new Error('D 五视口：导入后未找到形象包记录');
+      await page.locator('label').filter({ hasText: version }).locator('input[name="pack"]').check();
+      await page.getByRole('button', { name: /应用到当前伙伴/ }).click();
+      await page.getByText('已应用到当前伙伴；对话、人格版本、记忆与关系不变', { exact: false }).waitFor({ timeout: 15_000 });
+      await page.getByTestId('character-stage').waitFor({ timeout: 10_000 });
+      await page.waitForFunction(() => {
+        const img = document.querySelector('[data-testid="character-image"]');
+        return !!img && img.complete && img.naturalWidth > 0;
+      }, null, { timeout: 10_000 });
+
+      const viewportList = [[375, 667], [390, 844], [768, 1024], [1366, 768], [1440, 900]];
+      const viewportSummaries = [];
+      for (const [width, height] of viewportList) {
+        await page.setViewportSize({ width, height });
+        await page.goto(`${webBase}/partners`, { waitUntil: 'domcontentloaded' });
+        await page.getByText('我的伙伴', { exact: true }).waitFor({ timeout: 15_000 });
+        await page.getByRole('button', { name: '形象与声音', exact: true }).click();
+        await page.getByTestId('character-pack-file').waitFor({ timeout: 15_000 });
+        await page.getByText(`当前：${packName} v${version}`, { exact: false }).waitFor({ timeout: 15_000 });
+        await page.waitForFunction(() => {
+          const img = document.querySelector('[data-testid="character-image"]');
+          return !!img && img.complete && img.naturalWidth > 0;
+        }, null, { timeout: 10_000 });
+        const measured = await page.evaluate(({ version: v }) => {
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          const rectOf = (el) => {
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            return {
+              left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top),
+              bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height),
+            };
+          };
+          const isVisible = (el) => {
+            if (!el) return false;
+            const s = getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+          };
+          const buttons = [...document.querySelectorAll('button')];
+          const findButton = (text) => buttons.find((b) => (b.textContent || '').trim().includes(text)) || null;
+          const previewBtn = findButton('预览');
+          const importBtn = findButton('导入（不自动绑定）');
+          const applyBtn = buttons.find((b) => (b.textContent || '').includes('应用到当前伙伴')) || null;
+          const clearBtn = findButton('恢复默认头像');
+          const readBtn = findButton('模拟朗读');
+          const expressionButtons = [...document.querySelectorAll('button[data-testid^="character-expression-"]')];
+          const packLabel = [...document.querySelectorAll('label')].find((l) => (l.textContent || '').includes(v)) || null;
+          const stage = document.querySelector('[data-testid="character-stage"]');
+          const stageImg = stage?.querySelector('[data-testid="character-image"]');
+          const controls = { preview: previewBtn, import: importBtn, apply: applyBtn, clear: clearBtn, read: readBtn, packLabel, stage };
+          const rects = Object.fromEntries(Object.entries(controls).map(([k, el]) => [k, rectOf(el)]));
+          const inHorizontalViewport = Object.fromEntries(
+            Object.entries(controls).map(([k, el]) => [
+              k,
+              !!el && isVisible(el) && (() => {
+                const r = el.getBoundingClientRect();
+                return r.left >= -1 && r.right <= vw + 1;
+              })(),
+            ]),
+          );
+          const hitTest = {};
+          for (const [k, el] of Object.entries({ preview: previewBtn, import: importBtn, apply: applyBtn, clear: clearBtn })) {
+            if (!el || !isVisible(el)) { hitTest[k] = false; continue; }
+            el.scrollIntoView({ block: 'center', inline: 'center' });
+            const r = el.getBoundingClientRect();
+            const x = Math.min(vw - 2, Math.max(1, r.left + r.width / 2));
+            const y = Math.min(vh - 2, Math.max(1, r.top + r.height / 2));
+            const hit = document.elementFromPoint(x, y);
+            hitTest[k] = !!(hit && (hit === el || el.contains(hit)));
+          }
+          const targetEls = [previewBtn, importBtn, applyBtn, clearBtn, readBtn, ...expressionButtons, packLabel].filter(isVisible);
+          const minTarget = targetEls.reduce((acc, el) => {
+            const r = el.getBoundingClientRect();
+            return { width: Math.min(acc.width, r.width), height: Math.min(acc.height, r.height) };
+          }, { width: Infinity, height: Infinity });
+          const expressionsAllVisible = expressionButtons.length === 8 && expressionButtons.every(isVisible);
+          const expressionsInViewport = expressionButtons.every((el) => {
+            const r = el.getBoundingClientRect();
+            return r.left >= -1 && r.right <= vw + 1;
+          });
+          return {
+            viewport: `${vw}×${vh}`,
+            documentOverflowPx: document.documentElement.scrollWidth - vw,
+            bodyOverflowPx: document.body.scrollWidth - vw,
+            rects,
+            inHorizontalViewport,
+            hitTest,
+            minTarget: { width: Math.round(minTarget.width * 10) / 10, height: Math.round(minTarget.height * 10) / 10 },
+            controlsCount: targetEls.length,
+            expressionButtons: expressionButtons.length,
+            expressionsAllVisible,
+            expressionsInViewport,
+            stageVisible: isVisible(stage),
+            stageImageLoaded: !!stageImg && stageImg.complete && stageImg.naturalWidth > 0,
+            stageWidth: Math.round(stage?.getBoundingClientRect().width ?? 0),
+          };
+        }, { version });
+        const allKeyControls = ['preview', 'import', 'apply', 'clear', 'packLabel', 'stage'];
+        const ok =
+          measured.documentOverflowPx <= 1 &&
+          measured.bodyOverflowPx <= 1 &&
+          allKeyControls.every((k) => measured.inHorizontalViewport[k]) &&
+          ['preview', 'import', 'apply', 'clear'].every((k) => measured.hitTest[k]) &&
+          measured.minTarget.width >= 43.5 && measured.minTarget.height >= 43.5 &&
+          measured.expressionsAllVisible && measured.expressionsInViewport &&
+          measured.stageVisible && measured.stageImageLoaded;
+        viewportSummaries.push(
+          `${width}×${height}:overflow=${measured.documentOverflowPx}px/body=${measured.bodyOverflowPx}px,min=${measured.minTarget.width}×${measured.minTarget.height},hit=${Object.values(measured.hitTest).every(Boolean) ? '4/4' : JSON.stringify(measured.hitTest)},expr=${measured.expressionButtons},stage=${measured.stageVisible && measured.stageImageLoaded}`,
+        );
+        check(
+          `D 五视口 ${width}×${height}：形象与声音面板无横向溢出、关键操作可达、触控≥44px、立绘正常`,
+          ok,
+          JSON.stringify(measured),
+        );
+      }
+      return { ok: true, detail: `五视口真实 Chromium 实测（本地示例包/合成素材，非真实模型/TTS）：${viewportSummaries.join('；')}` };
+    } finally {
+      await page.setViewportSize({ width: 1280, height: 900 }).catch(() => undefined);
+      const ownerRowCleanup = (await dbV.query(
+        `SELECT tenant_id FROM users WHERE lower(username)=lower($1)`,
+        [USERNAME],
+      ).catch(() => ({ rows: [] }))).rows[0];
+      if (ownerRowCleanup?.tenant_id) {
+        await dbV.query(
+          `DELETE FROM agent_appearance_bindings WHERE tenant_id=$1 AND agent_id=$2`,
+          [ownerRowCleanup.tenant_id, agentId],
+        ).catch(() => undefined);
+      }
+      if (packId) {
+        await apiCall(apiBase, `/api/characters/packs/${packId}`, { method: 'DELETE', cookie, csrf, agentId }).catch(() => undefined);
+      }
+      await dbV.end().catch(() => undefined);
+    }
+  });
+
   // 6.10 A2 浏览器 E2E：目标创建（只记录不误触发）→界面改期触发一次规划→界面手动重试
   await recordM15('A2 浏览器：目标创建只记录不误触发/界面改期立即规划/手动重试', async () => {
     const pgMod = await import('pg');

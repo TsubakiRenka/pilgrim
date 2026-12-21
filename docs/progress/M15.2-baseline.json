@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-21T23:21:05.160Z",
+  "generatedAt": "2026-12-21T23:53:48.923Z",
   "branchBaselineCommit": "4bed584",
   "m15_2NextMigration": "0047 (current latest; 0042-0047 created)",
   "note": "基线探针只读仓库源码/构建产物与纯函数，不连接数据库、不调用模型。",
@@ -282,7 +282,7 @@
         "mockHostExists": true,
         "mockHostInCi": true,
         "sandboxRealRunCiExists": false,
-        "evidenceBoundary": "模拟宿主与纯资源校验通过；真实 Docker/Podman 容器沙箱未在当前环境验证，Actions 未能读取"
+        "evidenceBoundary": "模拟宿主与纯资源校验通过（模拟协议/本机子进程，非容器）；当前云主机为 Kata sandbox，只读 cgroup/proc，真实 Docker/Podman 容器沙箱未验证/不通过（环境阻塞），Actions 未能读取"
       }
     },
     {
@@ -339,7 +339,8 @@
             "exists": true
           }
         ],
-        "evidenceBoundary": "静态示例 ZIP、资源校验、迁移脚本与 Chromium 合成包真实点击（预览不绑定/导入/单选绑定/聊天立绘/恢复默认头像，85 项 E2E 失败 0）；真实渲染器动画、真实 TTS 与真实模型效果未验证"
+        "fiveViewportRetestCovered": true,
+        "evidenceBoundary": "静态示例 ZIP、资源校验、迁移脚本与 Chromium 合成包真实点击（预览不绑定/导入/单选绑定/聊天立绘/恢复默认头像）+ D 形象与声音面板五视口单独重测（375×667/390×844/768×1024/1366×768/1440×900，91 项 E2E 失败 0）；真实渲染器动画、真实 TTS 与真实模型效果未验证"
       }
     },
     {
@@ -355,9 +356,12 @@
         "nextMigration0047Exists": true,
         "migration0041Unmodified": true,
         "verifyHasMigrationUpgradeTests": true,
+        "partialRollbackDrillExists": true,
+        "verifyHasPartialRollbackDrill": true,
+        "ciHasPartialRollbackDrill": true,
         "ciHasM152Step": true,
         "githubActionsReadable": false,
-        "evidenceBoundary": "本轮本地/VM 已实跑旧库升级与全新库 85 项 Chromium E2E（失败 0）；CI 已补 build:contracts 与 E2E APP_MASTER_KEY 注入；Actions 真实结果仍未能读取，缺失最终云端证据",
+        "evidenceBoundary": "本地/VM 已实跑 0042–0047 旧库升级、0047 部分回退恢复演练（旧数据完整/安全约束保留/未结项可查）与全新库 91 项 Chromium E2E（失败 0）；CI 已补 build:contracts 与 E2E APP_MASTER_KEY 注入；Actions 真实结果仍未能读取，真实容器/模型/TTS/设备边界未验证",
         "progressDocExists": true
       }
     }
