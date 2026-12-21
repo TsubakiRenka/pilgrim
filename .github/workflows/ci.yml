@@ -31,9 +31,9 @@ jobs:
           node --check scripts/test-migration-0043-upgrade.mjs
           node --check scripts/test-migration-0044-upgrade.mjs
           node --check scripts/test-migration-0045-upgrade.mjs
-              node --check scripts/test-migration-0046-upgrade.mjs
-              node --check scripts/test-migration-0047-upgrade.mjs
-              node --check scripts/m15.2-cost-compare.mjs
+          node --check scripts/test-migration-0046-upgrade.mjs
+          node --check scripts/test-migration-0047-upgrade.mjs
+          node --check scripts/m15.2-cost-compare.mjs
           node --check scripts/m15.1-upgrade-preflight.mjs
           node --check scripts/m15.2-baseline.mjs
 
@@ -66,6 +66,8 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci --no-audit --no-fund
+      - name: Build contracts before migration/plugin/character validation
+        run: npm run build:contracts
       - name: Use PostgreSQL 16 client tools
         run: |
           if [ ! -x /usr/lib/postgresql/16/bin/pg_dump ]; then
