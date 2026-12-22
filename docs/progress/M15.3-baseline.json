@@ -1,0 +1,70 @@
+{
+  "stage": "M15.3",
+  "generatedAt": "2026-12-22",
+  "branch": "feat/m15.3",
+  "commits": ["46285fe", "e227ddc", "1de28fa"],
+  "note": "仅记录可复现本地验证与明确未验证项；模拟/规则夹具通过不等于真实模型、真实容器或真实平台验收通过。",
+  "summary": {
+    "localPass": [
+      "build:contracts",
+      "build:server",
+      "tsc apps/web --noEmit",
+      "build:web (TEMP/TMP=.tmp_esbuild)",
+      "npm test 36 files / 393 tests",
+      "targeted m15-3-repairs/m15-3-daily/m75/m77 36 tests",
+      "node --check QQ/Bilibili plugin modules and 0048/0049 migration scripts"
+    ],
+    "notExecuted": [
+      "bash -n scripts/verify.sh (本机无 bash)",
+      "真实 PostgreSQL 执行 0048/0049 迁移升级/幂等/回退",
+      "verify.sh 全流程",
+      "Docker/Podman 第三方容器沙箱"
+    ],
+    "unverified": [
+      "GitHub Actions 真实运行结果（未能读取）",
+      "真实模型/真实计费对照（R04/R12）",
+      "真实 TTS/手机语音闭环（Q3）",
+      "真实 QQ 账号/群/空间（Q5）",
+      "真实 B站平台播放/评论/私信写入（B5）",
+      "真实浏览器 E2E：今天卡/审批卡/语音表情回归/S4 打断"
+    ]
+  },
+  "items": {
+    "R01": {"status": "partial", "covered": "群聊隔离代码与回归单测", "missing": "真实群聊 E2E"},
+    "R02": {"status": "partial", "covered": "原子领取/回执校验/单测", "missing": "真实故障注入"},
+    "R03": {"status": "partial", "covered": "0048 列与透传", "missing": "真实 PG 升级"},
+    "R04": {"status": "partial", "covered": "maxOutputTokens/币种守卫单测", "missing": "真实计费"},
+    "R05": {"status": "partial", "covered": "预留/结算事务与表", "missing": "真实 PG 并发"},
+    "R06": {"status": "partial", "covered": "触发规则与最老消息游标", "missing": "真实时钟回放"},
+    "R07": {"status": "partial", "covered": "planGuard", "missing": "真实并发 E2E"},
+    "R08": {"status": "partial", "covered": "召回副作用移除/权重透传", "missing": "真实模型上下文"},
+    "R09": {"status": "partial", "covered": "前端 RGB16 签名/PNG 上传", "missing": "后端 JPEG/WebP 近似指纹、真实格式"},
+    "R10": {"status": "partial", "covered": "移除强制表情动作、只维护 speaking", "missing": "浏览器 E2E 迟到回调"},
+    "R11": {"status": "blocked", "covered": "显式处理器选择/路由失败不回退/config.get 过滤/trial 分离", "missing": "真实容器指定第三方摄影样例与账目"},
+    "R12": {"status": "partial", "covered": "duplicate attempt 拒绝", "missing": "真实执行前后对照（脚本仍为合成夹具）"},
+    "S1": {"status": "partial", "covered": "GET /growth/day、TodayCard、日记投影/防重复/暂停", "missing": "真实 DB/浏览器、跨午夜修订"},
+    "S2": {"status": "partial", "covered": "growth_activities API 状态机", "missing": "调度器续接、隔天换模型沿用约束"},
+    "S3": {"status": "partial", "covered": "去重键/策略/规则", "missing": "多来源归并/反思提案全流程"},
+    "S4": {"status": "missing", "covered": "", "missing": "合并窗/turnId+generation/两段取消/群私聊独立代次"},
+    "S5": {"status": "partial", "covered": "规则先筛后取/预算沿用", "missing": "taskPurpose 分级绑定与整体预算"},
+    "S6": {"status": "partial", "covered": "草稿版本/审批快照/模拟 social.publish", "missing": "审批卡完整 UI、真实外发、执行前复核接线"},
+    "S7": {"status": "partial", "covered": "TodayCard/文案", "missing": "四区浏览器 E2E/审批投影"},
+    "H1": {"status": "partial", "covered": "QQ 移入 first-party、B站插件、名称与语法接线", "missing": "真实 PG 既有实例兼容/升级验证"},
+    "H2": {"status": "partial", "covered": "external_participants/social_inbound_events 模式", "missing": "渠道 ingest 第三方发言人独立上下文"},
+    "H3": {"status": "partial", "covered": "接收/选择纯规则与去重键", "missing": "六阶段 outbox/jobs 流水"},
+    "H4": {"status": "partial", "covered": "social-capabilities/policy/replay/drafts/activities 接口", "missing": "真实账号证据、执行前复核接线"},
+    "H5": {"status": "partial", "covered": "0049 Expand、0048/0049 测试脚本接入 verify/CI", "missing": "真实 PG 执行与回退、旧唯一索引作用域迁移"},
+    "Q1": {"status": "partial", "covered": "目录/manifest 名称/版本", "missing": "连接向导五状态真实流程"},
+    "Q2": {"status": "partial", "covered": "段保留/先筛后取纯规则/插件不再预下载", "missing": "宿主二次筛选与短期媒体句柄链路"},
+    "Q3": {"status": "blocked", "covered": "语音跟随规则/record 载荷", "missing": "离线 media.put 上下文限制、真实手机播放与转写合成闭环"},
+    "Q4": {"status": "simulated", "covered": "能力未验证登记/仅好友失败关闭", "missing": "真实空间接口"},
+    "Q5": {"status": "unverified", "covered": "", "missing": "真实手机/群/账号验收"},
+    "B1": {"status": "partial", "covered": "能力清单/离线导入默认", "missing": "真实平台许可核实"},
+    "B2": {"status": "partial", "covered": "区间并集/续看/覆盖纯函数与测试", "missing": "真实媒体播放/字幕/关键帧"},
+    "B3": {"status": "partial", "covered": "真实来源证据门槛纯函数", "missing": "真实存储写入链路"},
+    "B4": {"status": "simulated", "covered": "评论树校验/通知去重/冷却纯函数", "missing": "真实 B站接口"},
+    "B5": {"status": "simulated", "covered": "私信隔离/陌生人/权限约束纯函数", "missing": "真实私信与平台证据"},
+    "P04": {"status": "local_fixture_pass", "covered": "10,000 事件夹具规则计数（重复100/规则跳过9820/兴趣50/直接30/候选60窗/直接20窗/未选中媒体0）", "missing": "真实模型调用/漏判率/Token 未计算"},
+    "ci": {"status": "unverified", "covered": "workflow 已写入 0048/0049 步骤", "missing": "未能读取 GitHub Actions 真实结果"}
+  }
+}
