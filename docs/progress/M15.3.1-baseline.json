@@ -1,0 +1,78 @@
+{
+  "stage": "M15.3.1",
+  "generatedAt": "2026-12-22",
+  "branch": "feat/m15.3",
+  "baselineCommit": "25992f934661e6e1cdcc8ee8a974edfb0acf5079d02b4e7281dc402a3b1e736d",
+  "previousStageCommits": [
+    "0217f13"
+  ],
+  "implementationCommit": "8c6bebc2e17efe8e03261acb186309f7da6fa8fdae6b6402ee02a7369a00b983",
+  "specFile": "docs/design/UI_STANDARD.md",
+  "migrations": [],
+  "note": "仅记录实际执行证据；fake/local 模型、合成夹具与本地 Chromium 结果不等同真实模型、真实容器沙箱、真实 TTS、真实 QQ/B站账号能力或 GitHub Actions。",
+  "environment": {
+    "windows": {
+      "node": "v22.23.2",
+      "npm": "10.9.8",
+      "build": "exit 0",
+      "unitTests": "38 files / 398 tests passed"
+    },
+    "vm": {
+      "node": "v22.24.0",
+      "postgres": "PostgreSQL 16 + pgvector @127.0.0.1:55433 (fresh isolated db pilgrim_m1531_full)",
+      "browser": "Chromium /usr/local/bin/chromium (Playwright)",
+      "fullVerifyCommand": "RUN_BROWSER_E2E=1 bash scripts/verify.sh",
+      "fullVerifyExit": 0,
+      "verifyLog": "docs/progress/M15.3.1-verify.txt"
+    }
+  },
+  "testEvidence": {
+    "build": "npm run build exit 0",
+    "unit": "38 test files / 398 tests passed",
+    "migrations": "verify.sh 12 legacy/upgrade/rollback scripts all exit 0 (0040, 0042-0049, 0049 rollback, 0050)",
+    "integration": "run-integration 通过；m15.3-integration / m15.3-budget-concurrency / m15.3-cost-quality 通过",
+    "restoreDrill": "companion_restore_drill 通过并清理",
+    "browserE2E": {
+      "total": 92,
+      "failed": 0,
+      "report": "docs/progress/m15.3.1-browser-e2e.json"
+    },
+    "uiVerify": {
+      "total": 19,
+      "failed": 0,
+      "report": "docs/progress/m15.3.1-ui-verify.json",
+      "screenshots": "docs/progress/m15.3.1-ui-screenshots (23 PNG; desktop 1440x900 + mobile 390x844)"
+    }
+  },
+  "uiAcceptance": {
+    "UI01": "browser_passed_with_source_review",
+    "UI02": "browser_passed_real_soft_keyboard_unverified",
+    "UI03": "browser_passed_dynamic_catalog",
+    "UI04": "browser_partial_network_failure_retry_not_simulated",
+    "UI05": "source_and_unit_partial_no_secret_browser_case",
+    "UI06": "browser_passed",
+    "UI07": "browser_passed_fake_local_models_only",
+    "UI08": "browser_and_service_partial_expiry_conflict_not_browser_clicked",
+    "UI09": "browser_and_service_partial_memory_delete_not_reclicked",
+    "UI10": "browser_passed_core_isolation",
+    "UI11": "browser_passed",
+    "UI12": "browser_passed",
+    "UI13": "browser_partial_axe_responsive_esc_passed_full_keyboard_screenreader_unverified",
+    "UI14": "postgres_via_verify_passed_no_ui_upgrade_snapshot",
+    "UI15": "browser_passed_local_boundaries",
+    "UI16": "local_verify_sh_passed_actions_pending_read"
+  },
+  "externalBoundaries": {
+    "thirdPartyContainerSandbox": "UNVERIFIED_BLOCKED (no working Docker/Podman daemon; not covered by local Node child process or mock host)",
+    "realModelAndBilling": "UNVERIFIED (fake/local providers and deterministic simulated provider only)",
+    "realTTSAndPhoneAudio": "UNVERIFIED (fake TTS fixture only)",
+    "realQQAndBilibiliAccounts": "UNVERIFIED_BLOCKED (offline rules/fixtures only; no authorized external posting/comments/DMs)",
+    "githubActions": "pending push then read; must not be written as passed if unreadable",
+    "realMobileSoftKeyboardAndScreenReader": "UNVERIFIED"
+  },
+  "localRegression": {
+    "verifyShFullEntry": "passed exit 0 on fresh PostgreSQL 16",
+    "uiVerifyWiredIntoVerifyShAndCI": true,
+    "rootUntrackedMaterialsUntouched": true
+  }
+}
