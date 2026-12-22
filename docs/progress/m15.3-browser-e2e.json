@@ -1,7 +1,7 @@
 {
   "base": {
-    "webPort": 40833,
-    "apiPort": 46163
+    "webPort": 42541,
+    "apiPort": 37981
   },
   "routes": [
     "/chat",
@@ -468,6 +468,11 @@
       "detail": ""
     },
     {
+      "name": "S1/S6/S7 浏览器：她的今天展开/草稿审批卡真实点击确认/仅模拟回执不标记已发送/单一入口导航",
+      "ok": true,
+      "detail": ""
+    },
+    {
       "name": "账户菜单退出入口可正常退出到 /login",
       "ok": true,
       "detail": ""
@@ -512,7 +517,7 @@
       {
         "name": "M15 浏览器：会话暂停/恢复/结束/断线/重连控件行为与停止采集不再发送新分片",
         "ok": true,
-        "detail": "{\"timerStartSec\":0,\"timerAfterSec\":1,\"timerAppearedAndAdvanced\":true,\"pausedTimerVisible\":true,\"pausedTimerStartSec\":4,\"pausedTimerEndSec\":8,\"pausedTimerContinued\":true,\"disconnectedTimerVisible\":true,\"disconnectedTimerStillVisible\":true,\"timerVisibleAfterReconnect\":true,\"afterPauseSnap\":1,\"afterPauseWait\":1,\"captureStopped\":true,\"stillDisconnected\":true,\"reconnectVisible\":true,\"chunkRequests\":1,\"m15SessionId\":\"01a29bf1-98d0-766f-bdd5-5c2aa9403e6c\"}"
+        "detail": "{\"timerStartSec\":0,\"timerAfterSec\":1,\"timerAppearedAndAdvanced\":true,\"pausedTimerVisible\":true,\"pausedTimerStartSec\":4,\"pausedTimerEndSec\":8,\"pausedTimerContinued\":true,\"disconnectedTimerVisible\":true,\"disconnectedTimerStillVisible\":true,\"timerVisibleAfterReconnect\":true,\"afterPauseSnap\":1,\"afterPauseWait\":1,\"captureStopped\":true,\"stillDisconnected\":true,\"reconnectVisible\":true,\"chunkRequests\":1,\"m15SessionId\":\"01a29c5b-284d-7330-bc73-b4b522337835\"}"
       },
       {
         "name": "M15 浏览器：TTS 播放保持现有表情不强制 happy/calm（暂停/打断/结束立即停播）",
@@ -522,7 +527,7 @@
       {
         "name": "M15 浏览器：删除媒体的影响预览与确认传播",
         "ok": true,
-        "detail": "{\"deleteMediaId\":\"a641f38e-1d22-47eb-826b-39f2ce626c96\",\"stillExists\":true,\"metaAfter\":404,\"fileAfter\":404}"
+        "detail": "{\"deleteMediaId\":\"45deec94-9096-4b89-a67a-aebbc9876f79\",\"stillExists\":true,\"metaAfter\":404,\"fileAfter\":404}"
       },
       {
         "name": "M15 浏览器：TTS 播放中撤销媒体同意立即停播",
@@ -532,7 +537,7 @@
       {
         "name": "T03 浏览器：235 条同时间戳消息分页、上翻保位、新消息缺口桥接与自动滚动",
         "ok": true,
-        "detail": "{\"t03Id\":\"01a29be6-bbcc-7cc5-b9c4-798e5b0eea61\",\"initialWindowOk\":true,\"initial\":{\"count\":100,\"bubbleCount\":100,\"first\":136,\"last\":235,\"has135\":false,\"nearBottom\":true},\"olderLoaded\":true,\"afterOlder\":{\"count\":200,\"bubbleCount\":200,\"first\":36,\"last\":235,\"has136\":true},\"scrollPreserved\":true,\"scrollBefore\":{\"top\":7768,\"height\":8451},\"scrollAfter\":{\"top\":16143,\"height\":16826},\"bridgeOk\":true,\"afterSend\":{\"count\":235,\"bubbleCount\":285,\"first\":1,\"last\":235,\"missingBridge\":[],\"strictlyAscendingAfterSend\":true,\"nearBottom\":true},\"fullHistoryOk\":true,\"afterAllOlder\":{\"count\":235,\"bubbleCount\":285,\"first\":1,\"last\":235,\"missingAll\":[],\"strictlyAscendingAll\":true}}"
+        "detail": "{\"t03Id\":\"01a29c5a-1cb4-7330-bc70-7f05330912ef\",\"initialWindowOk\":true,\"initial\":{\"count\":100,\"bubbleCount\":100,\"first\":136,\"last\":235,\"has135\":false,\"nearBottom\":true},\"olderLoaded\":true,\"afterOlder\":{\"count\":200,\"bubbleCount\":200,\"first\":36,\"last\":235,\"has136\":true},\"scrollPreserved\":true,\"scrollBefore\":{\"top\":7768,\"height\":8451},\"scrollAfter\":{\"top\":16143,\"height\":16826},\"bridgeOk\":true,\"afterSend\":{\"count\":235,\"bubbleCount\":253,\"first\":1,\"last\":235,\"missingBridge\":[],\"strictlyAscendingAfterSend\":true,\"nearBottom\":true},\"fullHistoryOk\":true,\"afterAllOlder\":{\"count\":235,\"bubbleCount\":253,\"first\":1,\"last\":235,\"missingAll\":[],\"strictlyAscendingAll\":true}}"
       },
       {
         "name": "U1-U7 浏览器：成员角色 owner-only 页面/入口被隐藏或拒绝，授权与知识库只读",
@@ -578,6 +583,11 @@
         "name": "A1 浏览器：本地视觉不可用不静默迁云端（云端同意拦截/零云端调用/零推断）",
         "ok": true,
         "detail": "本地视觉候选不可用后尝试云端候选时被 cloud.vision 同意校验拦截（本地 CONNECTION_DISABLED；云端 CONSENT_REQUIRED；usage 云端增量 0；观察 0）；仅本地 fake/夹具连接，不代表真实视觉模型效果"
+      },
+      {
+        "name": "S1/S6/S7 浏览器：她的今天展开/草稿审批卡真实点击确认/仅模拟回执不标记已发送/单一入口导航",
+        "ok": true,
+        "detail": "{\"draftId\":\"01a29c5c-aeb3-7330-bc7d-f276fce6e0ba\",\"todayOk\":true,\"noteText\":\"已确认执行：当前版本仅返回模拟回执（未真实外发），草稿不会标记为已发送。\",\"stateAfter\":\"approved\",\"platform\":\"qq\"}"
       }
     ]
   }

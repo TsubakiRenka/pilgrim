@@ -1,0 +1,1 @@
+{"ok":true,"evidenceScope":"real PostgreSQL 16 concurrent transactions; service-level quota atomic reservation","dailyLimit":{"limit":1,"concurrent":20,"succeeded":1,"rejected":19,"codes":["RESOURCE_BUDGET_EXCEEDED"]},"releaseAllowsNext":true,"backgroundHourlyLimit":{"limit":1,"concurrent":20,"succeeded":1,"rejected":19}}

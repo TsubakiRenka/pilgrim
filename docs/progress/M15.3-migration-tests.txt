@@ -212,3 +212,7 @@ EXIT=0 scripts/test-migration-0049-upgrade.mjs
 {"ok":true,"migration":"0050_m15_3_scope_compat.sql","legacyConflictBeforeUpgrade":true,"crossAccountSameExternalIdAccepted":true,"sameScopeDuplicateRejected":true,"legacyAccountBackfilled":true,"taskPurposeUnique":true,"partialRollbackAndReupgrade":true,"idempotentReapply":true}
 EXIT=0 scripts/test-migration-0050-upgrade.mjs
 ALL_DONE
+
+=== scripts/test-migration-0049-rollback.mjs
+{"ok":true,"migration":"0049_m15_3_social_growth.sql","downgradeScript":"scripts/rollback-0049.sql","tablesDropped":["external_participants","social_inbound_events","plugin_social_policies","growth_activities","growth_day_journals","growth_day_journal_settings","social_drafts"],"indexDropped":true,"existingDataPreserved":true,"reapplyAfterRollback":true}
+EXIT=0 scripts/test-migration-0049-rollback.mjs

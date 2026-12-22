@@ -3201,6 +3201,52 @@ async function run() {
     }
   });
 
+  // 6.12 S1/S6/S7 浏览器真实点击：她的今天 + 公开草稿审批卡 + 单一入口导航
+  await recordM15('S1/S6/S7 浏览器：她的今天展开/草稿审批卡真实点击确认/仅模拟回执不标记已发送/单一入口导航', async () => {
+    const draftText = `E2E-S6 草稿审批 ${Date.now()}`;
+    const created = await apiCall(apiBase, '/api/social/drafts', {
+      method: 'POST', cookie, csrf, agentId,
+      body: { platform: 'qq', action: 'social.publish', content: draftText, expiresAt: new Date(Date.now() + 3600_000).toISOString() },
+    });
+    const draftId = String(created.data?.id ?? '');
+    if (created.res.status >= 300 || !draftId) throw new Error(`创建草稿失败：${created.res.status} ${JSON.stringify(created.data)}`);
+    const submitted = await apiCall(apiBase, `/api/social/drafts/${draftId}/submit`, { method: 'POST', cookie, csrf, agentId, body: {} });
+    if (submitted.res.status >= 300) throw new Error(`提交草稿失败：${submitted.res.status} ${JSON.stringify(submitted.data)}`);
+    // 前序成员角色用例可能切换了浏览器会话；清 Cookie 后用 owner 账号重新真实 UI 登录。
+    await page.context().clearCookies();
+    await page.goto(`${webBase}/login`, { waitUntil: 'domcontentloaded' });
+    await page.getByLabel('用户名').fill(USERNAME);
+    await page.getByLabel('密码').fill(PASSWORD);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await page.waitForURL((u) => !u.pathname.startsWith('/login') && !u.pathname.startsWith('/setup'), { timeout: 20_000 });
+    await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+    await waitComposerReady(page);
+    const growthLink = page.locator('a[href="/growth"]:visible').first();
+    await growthLink.click();
+    await page.waitForURL((u) => u.pathname === '/growth', { timeout: 15_000 });
+    const todayCard = page.getByTestId('growth-today');
+    await todayCard.waitFor({ timeout: 15_000 });
+    const expand = todayCard.getByRole('button', { name: '展开今天', exact: true });
+    if (await expand.count()) await expand.click();
+    await todayCard.getByText('本地日期', { exact: false }).waitFor({ timeout: 15_000 });
+    const card = todayCard.locator('[data-testid^="draft-approval-"]').filter({ hasText: draftText }).first();
+    await card.waitFor({ timeout: 15_000 });
+    const confirmBtn = card.getByRole('button', { name: '确认最终文案并执行', exact: true });
+    await confirmBtn.waitFor({ timeout: 10_000 });
+    await confirmBtn.click();
+    const note = page.getByTestId('draft-approval-note');
+    await note.getByText('模拟回执', { exact: false }).waitFor({ timeout: 15_000 });
+    const noteText = (await note.textContent()) || '';
+    const draftAfter = await apiCall(apiBase, `/api/social/drafts/${draftId}`, { cookie, agentId });
+    const stateAfter = String(draftAfter.data?.state ?? '');
+    const todayApi = await apiCall(apiBase, '/api/growth/day', { cookie, agentId });
+    const todayOk = todayApi.res.ok && typeof todayApi.data?.date === 'string' && todayApi.data?.modelCalls === 0;
+    return {
+      ok: todayOk && noteText.includes('模拟回执') && stateAfter !== 'sent' && stateAfter !== 'queued',
+      detail: JSON.stringify({ draftId, todayOk, noteText, stateAfter, platform: draftAfter.data?.platform }),
+    };
+  });
+
   // 6.13 账户菜单退出入口（桌面）
   {
     await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });

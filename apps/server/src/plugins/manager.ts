@@ -944,7 +944,7 @@ interface PluginQuotaReservation {
 }
 
 /** R05：同一实例的次数/后台频率/金额额度在事务内原子预留，20 并发也只能有一个取得执行权。 */
-async function reservePluginQuota(
+export async function reservePluginQuota(
   tenantId: string,
   instanceId: string,
   source: 'plugin' | 'background',

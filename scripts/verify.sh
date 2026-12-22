@@ -74,6 +74,7 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
     node scripts/test-migration-0047-partial-rollback.mjs
     node scripts/test-migration-0048-upgrade.mjs
     node scripts/test-migration-0049-upgrade.mjs
+    node scripts/test-migration-0049-rollback.mjs
     node scripts/test-migration-0050-upgrade.mjs
   else
     echo "==> 迁移升级兼容测试已由调用方步骤单独执行（跳过重复执行）"
@@ -82,6 +83,8 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
   npm run test:integration
   echo "==> M15.3 S2/S5/S6/H2/H3/H5 服务级真实 PG 流程验证（不替代 HTTP/浏览器/真实平台）"
   node scripts/m15.3-integration.mjs > /tmp/m15.3-integration.json
+  echo "==> M15.3 R05 插件额度真实 PG 20 并发争用（每日/后台每小时额度各 1 名额）"
+  node scripts/m15.3-budget-concurrency.mjs > /tmp/m15.3-budget-concurrency.json
   echo "==> M15.3 R12 费用与效果对照（真实 PG 账本 + 确定性模拟供应商，非真实模型质量）"
   node scripts/m15.3-cost-quality.mjs --out docs/progress/m15.3-cost-quality.json
   if command -v pg_dump >/dev/null 2>&1 && command -v pg_restore >/dev/null 2>&1 && [[ -n "${ADMIN_DATABASE_URL:-}" ]]; then

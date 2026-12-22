@@ -38,12 +38,13 @@ export function PageHeader({
 export function Card({
   children,
   className,
-}: {
+  ...rest
+}: React.HTMLAttributes<HTMLDivElement> & {
   children: React.ReactNode;
   className?: string;
 }) {
   return (
-    <div className={cn('rounded-xl border border-slate-200 bg-white p-5 shadow-sm', className)}>
+    <div {...rest} className={cn('rounded-xl border border-slate-200 bg-white p-5 shadow-sm', className)}>
       {children}
     </div>
   );

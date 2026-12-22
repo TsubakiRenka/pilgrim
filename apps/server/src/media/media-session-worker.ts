@@ -19,6 +19,7 @@ import { analyzeMediaBuffer } from './multimodal-service.js';
 import {
   analyzeAudioBuffer,
   fingerprintFrame,
+  fingerprintFrameAsync,
   shouldSkipFrame,
   type ImageFingerprint,
 } from './perception-rules.js';
@@ -336,7 +337,7 @@ export async function processMediaSessionChunk(
       return { chunkId: claimed.id, sessionId: s.id, outcome: 'discarded', observationId: null, reason: activity.reason };
     }
   } else {
-    frameFingerprint = fingerprintFrame(buffer);
+    frameFingerprint = await fingerprintFrameAsync(buffer);
     let previous: ImageFingerprint | null = null;
     if (s.last_processed_frame_fingerprint) {
       try {

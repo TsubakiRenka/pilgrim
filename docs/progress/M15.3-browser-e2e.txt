@@ -86,8 +86,9 @@
 [e2e] PASS A1 本地失败：界面明确提示部分附件未能理解且含云端同意要求，消息未卡死
 [e2e] PASS A1 本地失败：网关先记录本地 CONNECTION_DISABLED，再对云端候选以 CONSENT_REQUIRED 拦截，零云端用量/零观测/无 cloud.vision 授权
 [e2e] PASS A1 浏览器：本地视觉不可用不静默迁云端（云端同意拦截/零云端调用/零推断）
+[e2e] PASS S1/S6/S7 浏览器：她的今天展开/草稿审批卡真实点击确认/仅模拟回执不标记已发送/单一入口导航
 [e2e] PASS 账户菜单退出入口可正常退出到 /login
 [e2e] PASS 无未捕获前端异常（pageerror）
 [e2e] PASS 无 API 5xx 响应
-[e2e] 完成：91 项检查，失败 0 项
+[e2e] 完成：92 项检查，失败 0 项
 E2E_EXIT=0

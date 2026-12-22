@@ -1,7 +1,7 @@
 /**
  * M15.2 B5：本地感知降频纯函数（不调用模型）。
  * - 音频：WAV PCM 静音检测；短促高能量片段（如“嗯/停/不要”）保留。
- * - 画面：PNG/JPEG(baseline) 8x8 平均哈希近似去重；未支持格式保守退化为精确 sha256。
+ * - 画面：PNG/JPEG(baseline) 同步 8x8 平均哈希；JPEG(任意)/WebP 经 sharp 受限解码近似去重；失败保守退化精确 sha256。
  */
 import { createHash } from 'node:crypto';
 import { inflateSync } from 'node:zlib';
@@ -454,6 +454,46 @@ export function fingerprintFrame(buffer: Buffer): ImageFingerprint {
     if (jpegHash) return jpegHash;
   }
   return { algorithm: 'sha256', hash: exactHash, exact: true };
+}
+
+export async function fingerprintFrameAsync(buffer: Buffer): Promise<ImageFingerprint> {
+  const sync = fingerprintFrame(buffer);
+  if (sync.algorithm === 'ahash8') return sync;
+  try {
+    const mod = await import('sharp');
+    const sharp = mod.default;
+    const resized = await sharp(buffer, { limitInputPixels: 4096 * 4096, failOn: 'none' })
+      .rotate()
+      .resize(8, 8, { fit: 'fill' })
+      .flatten({ background: '#000000' })
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const { data, info } = resized;
+    if (!info.width || !info.height || info.width !== 8 || info.height !== 8 || info.channels < 3) return sync;
+    const cells: number[] = [];
+    let sumLum = 0, sumR = 0, sumG = 0, sumB = 0;
+    for (let i = 0; i < 64; i++) {
+      const r = data[i * info.channels]!, g = data[i * info.channels + 1]!, b = data[i * info.channels + 2]!;
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      cells.push(lum); sumLum += lum; sumR += r; sumG += g; sumB += b;
+    }
+    const avg = cells.reduce((a, b) => a + b, 0) / 64;
+    let bits = '';
+    for (let i = 0; i < 64; i++) bits += (cells[i] ?? avg) >= avg ? '1' : '0';
+    return {
+      algorithm: 'ahash8',
+      hash: BigInt(`0b${bits}`).toString(16).padStart(16, '0'),
+      exact: false,
+      meanLuma: Math.round((sumLum / 64) * 100) / 100,
+      meanColor: [
+        Math.round((sumR / 64) * 100) / 100,
+        Math.round((sumG / 64) * 100) / 100,
+        Math.round((sumB / 64) * 100) / 100,
+      ],
+    };
+  } catch {
+    return sync;
+  }
 }
 
 export function hammingDistanceHex(a: string, b: string): number {
