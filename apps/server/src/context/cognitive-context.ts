@@ -13,7 +13,6 @@ import {
   loadMemoryCardForContext,
   MEMORY_CARD_BUDGET_TOKENS,
 } from '../domain/memory-card-service.js';
-import { recordMemoryRecall } from '../domain/memory-decay-service.js';
 import { getMessageForContext, getRecentMessages } from '../domain/chat-service.js';
 import { retrieveKnowledge } from '../knowledge/retrieval-service.js';
 import { planContextPartition } from './partition.js';
@@ -140,9 +139,27 @@ function allocateTaskOptionalBudgets(
   optionalBudget: number,
   config: ReturnType<typeof getConfig>,
   keys: Array<keyof typeof OPTIONAL_SECTION_WEIGHTS>,
+  partitionWeights?: Record<string, number>,
 ): Record<string, number> {
+  const keyToPartition: Partial<Record<keyof typeof OPTIONAL_SECTION_WEIGHTS, string>> = {
+    identity_extras: 'identity',
+    relationship: 'relationship',
+    preferences: 'preferences',
+    world_state: 'worldState',
+    goals: 'goals',
+    interests: 'interests',
+    knowledge: 'knowledge',
+    memories: 'memories',
+    recent_messages: 'recentMessages',
+  };
   const weights: Record<string, number> = {};
   for (const key of keys) {
+    const partitionKey = keyToPartition[key];
+    const partitionWeight = partitionKey ? Number(partitionWeights?.[partitionKey]) : undefined;
+    if (partitionWeights && partitionKey && Number.isFinite(partitionWeight)) {
+      weights[key] = Math.max(0, partitionWeight as number);
+      continue;
+    }
     weights[key] =
       key === 'knowledge'
         ? Math.max(0.02, Math.min(0.3, Number(config.KNOWLEDGE_CONTEXT_BUDGET_RATIO) || 0.12))
@@ -393,7 +410,7 @@ export async function buildUnifiedConversationContext(params: {
     (m) => !(m.role === 'assistant' && (m.meta as Record<string, unknown> | undefined)?.citationInvalidatedAt),
   );
   // 必要项：身份核心/关系边界/权限读取失败直接抛出，调用方必须 0 模型调用并保留重试。
-  const anchor = await loadCognitiveAnchors(params.tenantId, params.agentId, params.userId);
+  const anchor = await loadCognitiveAnchors(params.tenantId, params.agentId, params.userId, audience);
   const triggerMeta = (trigger.meta ?? {}) as Record<string, unknown>;
   const triggerMediaIds = Array.from(
     new Set([
@@ -431,13 +448,22 @@ export async function buildUnifiedConversationContext(params: {
     'memories',
     'recent_messages',
     'current_observations',
-  ]);
+  ], partition.budget.weights);
   if (partition.taskClass === 'greeting') {
     budgets.knowledge = 0;
     budgets.memories = 0;
     budgets.world_state = 0;
     budgets.goals = 0;
     budgets.interests = 0;
+  }
+  // R01：群聊受众只允许公开人格、当前场合资料和命中当前受众的知识；私域偏好/关系/世界/目标/兴趣/记忆不加载。
+  if (audience.scope === 'group') {
+    budgets.relationship = 0;
+    budgets.preferences = 0;
+    budgets.world_state = 0;
+    budgets.goals = 0;
+    budgets.interests = 0;
+    budgets.memories = 0;
   }
   const identityBudgetMain = identitySectionBudget(identityCoreTokens, budgets);
   const relationshipBudget = budgets.relationship ?? 0;
@@ -739,12 +765,7 @@ export async function buildUnifiedConversationContext(params: {
     selectedRefs.memory.push(id);
     provenanceRefs.push(`memory:${id}`);
   }
-  if (selectedRefs.memory.length > 0) {
-    await recordMemoryRecall(params.tenantId, selectedRefs.memory, {
-      userId: params.userId,
-      agentId: params.agentId,
-    }).catch(() => undefined);
-  }
+  // R08：召回统计推迟到请求实际发出后由调用方执行，预览/预算拒绝/发送前取消不得刷新记忆。
   sections.push(
     sectionMeta('memories', memoryTrim.text, memoryBudget, selectedRefs.memory.map((id) => `memory:${id}`), memoryTrim.trimmed, memoryTrim.trimReason),
   );

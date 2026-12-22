@@ -3,7 +3,8 @@ import { ensureIdentity } from '../domain/identity-service.js';
 import { stableStringify } from '../lib/crypto.js';
 import { estimateTokens } from '../llm/gateway.js';
 import { clampToTokens } from './budget.js';
-import type { CognitiveContextAnchor } from './types.js';
+import type { CognitiveContextAnchor, ContextAudience } from './types.js';
+import { validateAudience } from './visibility.js';
 
 export const UNIFIED_SYSTEM_POLICY = `[TRUSTED SYSTEM POLICY | 系统策略，永不被裁剪]
 你是用户的长期陪伴型 AI。必须遵守：
@@ -32,13 +33,34 @@ export async function loadCognitiveAnchors(
   tenantId: string,
   agentId: string,
   userId: string,
+  audience: ContextAudience = { scope: 'private' },
 ): Promise<CognitiveContextAnchor> {
+  const normalizedAudience = validateAudience(audience);
   await ensureIdentity(tenantId, agentId);
+  const groupAudience = normalizedAudience.scope === 'group';
   const { rows } = await query<{
     identity: Record<string, unknown> | null;
     relationship: Record<string, unknown> | null;
   }>(
-    `SELECT
+    groupAudience
+      ? `SELECT
+           (SELECT json_build_object(
+              'id', i.id,
+              'version', i.version,
+              'display_name', i.display_name,
+              'tagline', i.tagline,
+              'personality_traits', i.personality_traits,
+              'speaking_style', i.speaking_style,
+              'boundaries', i.boundaries,
+              'scene_tones', i.scene_tones,
+              'invariants', i.invariants
+            )
+            FROM identity_snapshots i
+            WHERE i.tenant_id=$1 AND i.agent_id=$2 AND i.deleted_at IS NULL
+            ORDER BY i.version DESC
+            LIMIT 1) AS identity,
+           NULL::jsonb AS relationship`
+      : `SELECT
        (SELECT json_build_object(
           'id', i.id,
           'version', i.version,
@@ -69,7 +91,7 @@ export async function loadCognitiveAnchors(
         FROM relationship_states r
         WHERE r.tenant_id=$1 AND r.agent_id=$2 AND r.user_id=$3
         LIMIT 1) AS relationship`,
-    [tenantId, agentId, userId],
+    groupAudience ? [tenantId, agentId] : [tenantId, agentId, userId],
   );
   const identityRow = rows[0]?.identity ?? null;
   if (!identityRow) {

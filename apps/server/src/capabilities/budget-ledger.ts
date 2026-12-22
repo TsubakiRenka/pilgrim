@@ -110,7 +110,8 @@ export function estimateBudgetReserve(
       case 'llm.chat': {
         if (typeof pricing.inputPer1k !== 'number' || typeof pricing.outputPer1k !== 'number') return fallback;
         const inTokens = Math.max(1, estimateTokensFromText(JSON.stringify(data.messages ?? data)).valueOf());
-        const maxOut = positiveNum(data.maxOutputTokens) ?? 1024;
+        const maxOut = positiveNum(data.maxOutputTokens);
+        if (maxOut === null) return fallback;
         return {
           reserveUsd: roundUsd6((inTokens / 1000) * pricing.inputPer1k + (maxOut / 1000) * pricing.outputPer1k),
           pricingKnown: true,
@@ -250,7 +251,7 @@ function scopeFilterSql(limit: BudgetLimitRow): { sql: string; param: string | n
     case 'user':
       return { sql: 'AND u.user_id=$4::uuid', param: limit.scopeId };
     case 'task_category':
-      return { sql: 'AND u.task_type=$4', param: limit.scopeId };
+      return { sql: 'AND COALESCE(u.budget_category, u.task_type)=$4', param: limit.scopeId };
     case 'goal':
       return { sql: 'AND u.goal_id=$4::uuid', param: limit.scopeId };
     case 'plugin_instance':
@@ -275,11 +276,11 @@ async function spentForLimit(
   unknownReserve: number,
 ): Promise<number> {
   const filter = scopeFilterSql(limit);
-  const params: unknown[] = [tenantId, periodStart, periodEnd, unknownReserve];
+  const params: unknown[] = [tenantId, periodStart, periodEnd, unknownReserve, limit.currency];
   let scopeSql = filter.sql;
   if (filter.param !== null) {
     params.push(filter.param);
-    scopeSql = scopeSql.replace('$4', '$5');
+    scopeSql = scopeSql.replace('$4', '$6');
   }
   const { rows } = await client.query<{ spent: number }>(
     `SELECT COALESCE(sum(CASE
@@ -287,39 +288,11 @@ async function spentForLimit(
          ELSE $4::numeric
        END),0)::float8 AS spent
        FROM usage_records u
-       LEFT JOIN connections c ON c.id = u.connection_id AND c.tenant_id = u.tenant_id
       WHERE u.tenant_id=$1
         AND u.created_at >= $2::timestamptz AND u.created_at < $3::timestamptz
+        AND COALESCE(u.cost_currency, 'USD') = $5
         AND COALESCE(u.result_status,'succeeded') <> 'pending_reconcile'
-        ${scopeSql}
-        AND NOT (
-          COALESCE(c.adapter, '') = 'fake'
-          OR COALESCE(c.data_policy->>'processingLocation', c.data_policy->>'processing_location', '') = 'local_only'
-          OR (
-            c.config->'pricing'->>'version' IS NOT NULL
-            AND c.config->'pricing'->>'currency' IS NOT NULL
-            AND CASE u.capability_key
-              WHEN 'llm.chat' THEN
-                jsonb_typeof(c.config->'pricing'->'inputPer1k') = 'number'
-                AND (c.config->'pricing'->>'inputPer1k')::numeric = 0
-                AND jsonb_typeof(c.config->'pricing'->'outputPer1k') = 'number'
-                AND (c.config->'pricing'->>'outputPer1k')::numeric = 0
-              WHEN 'embedding' THEN
-                jsonb_typeof(c.config->'pricing'->'inputPer1k') = 'number'
-                AND (c.config->'pricing'->>'inputPer1k')::numeric = 0
-              WHEN 'vision.analyze' THEN
-                jsonb_typeof(c.config->'pricing'->'perImage') = 'number'
-                AND (c.config->'pricing'->>'perImage')::numeric = 0
-              WHEN 'audio.transcribe' THEN
-                jsonb_typeof(c.config->'pricing'->'perAudioSecond') = 'number'
-                AND (c.config->'pricing'->>'perAudioSecond')::numeric = 0
-              WHEN 'audio.synthesize' THEN
-                jsonb_typeof(c.config->'pricing'->'perCharacter') = 'number'
-                AND (c.config->'pricing'->>'perCharacter')::numeric = 0
-              ELSE false
-            END
-          )
-        )`,
+        ${scopeSql}`,
     params,
   );
   return Number(rows[0]?.spent ?? 0);
@@ -364,11 +337,17 @@ export async function reserveBudgetForAttempt(args: {
 }): Promise<BudgetReservation | null> {
   const { tenantId, ctx, capabilityKey, conn, input, callId, attemptId } = args;
   if (budgetExempt(conn, capabilityKey)) return null;
+  const pricing = extractPricing(conn.config);
+  if (pricing?.currency && pricing.currency !== 'USD') {
+    throw new AppError('BUDGET_EXCEEDED', '首版付费硬限额仅支持 USD 定价；请切换为 USD 或本地/免费连接', {
+      retryable: false,
+      details: { reason: 'unsupported_currency', currency: pricing.currency },
+    });
+  }
   const estimate = estimateBudgetReserve(conn, capabilityKey, input);
   const unknownReserve = getConfig().PAID_UNKNOWN_COST_RESERVE_USD;
   const reserveUsd = Math.max(0, estimate.reserveUsd);
   const background = isBackground(ctx, capabilityKey);
-  const pricing = extractPricing(conn.config);
 
   try {
     return await withTransaction(async (client) => {

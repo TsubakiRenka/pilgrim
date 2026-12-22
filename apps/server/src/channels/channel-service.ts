@@ -13,6 +13,8 @@ import { appendObservationCreatedEvent } from '../events/observation-events.js';
 import { enqueueJob } from '../jobs/queue.js';
 import { ensureCanonicalConversationInTx, recordAssistantMessage } from '../domain/chat-service.js';
 import { buildConversationContext } from '../context/builder.js';
+import { buildUnifiedConversationContext } from '../context/cognitive-context.js';
+import { recordMemoryRecall } from '../domain/memory-decay-service.js';
 import { completeChat } from '../capabilities/gateway.js';
 import { deliverViaPluginInstance } from '../plugins/manager.js';
 
@@ -406,19 +408,33 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
         inbound.rows[0].visibility_scope === 'group' && inbound.rows[0].group_id
           ? ({ scope: 'group', groupId: inbound.rows[0].group_id } as const)
           : null;
-      const context = await buildConversationContext({
-        tenantId,
-        agentId,
-        userId,
-        conversationId,
-        triggerMessageId: messageId,
-        visibility,
-      });
+      const context =
+        visibility?.scope === 'group'
+          ? await buildUnifiedConversationContext({
+              tenantId,
+              agentId,
+              userId,
+              conversationId,
+              triggerMessageId: messageId,
+              visibility,
+            })
+          : await buildConversationContext({
+              tenantId,
+              agentId,
+              userId,
+              conversationId,
+              triggerMessageId: messageId,
+              visibility,
+            });
       const result = await completeChat(
         tenantId,
         { userId, agentId, taskType: 'conversation', source: 'channel', correlationId },
         { messages: context.messages, taskType: 'conversation' },
       );
+      // R08：实际模型请求已返回后才记录召回统计。
+      if (context.selectedMemoryRefs.length > 0) {
+        await recordMemoryRecall(tenantId, context.selectedMemoryRefs, { userId, agentId }).catch(() => undefined);
+      }
       const saved = await recordAssistantMessage({
         tenantId,
         agentId,
@@ -533,37 +549,47 @@ export async function handleChannelDeliverJob(payload: Record<string, unknown>):
   const idempotencyKey = `channel-deliver:${messageId}`;
 
   const receipt = await withTransaction(async (client) => {
+    const receiptId = newId();
+    // R02：用稳定幂等唯一键原子领取执行权；只有真正插入成功的 Worker 才能外发。
+    const claimed = await client.query<{ id: string }>(
+      `INSERT INTO channel_delivery_receipts(
+         id, tenant_id, plugin_instance_id, message_id, external_conversation_id, idempotency_key, status, attempts
+       ) VALUES ($1,$2,$3,$4,$5,$6,'pending',1)
+       ON CONFLICT (tenant_id, plugin_instance_id, message_id) DO NOTHING
+       RETURNING id`,
+      [receiptId, tenantId, pluginInstanceId, messageId, externalConversationId, idempotencyKey],
+    );
+    if (claimed.rows[0]) {
+      return { skip: false as const, receiptId: claimed.rows[0].id };
+    }
     const prior = await client.query<{ id: string; status: string; error_code: string | null }>(
       `SELECT id, status, error_code FROM channel_delivery_receipts
        WHERE tenant_id=$1 AND plugin_instance_id=$2 AND message_id=$3 FOR UPDATE`,
       [tenantId, pluginInstanceId, messageId],
     );
-    if (prior.rows[0]) {
-      if (prior.rows[0].status === 'sent') return { skip: true as const, status: 'sent' as const };
-      if (prior.rows[0].status === 'unknown' || prior.rows[0].error_code === 'unknown_external_outcome') {
-        return { skip: true as const, status: 'unknown' as const };
-      }
-      await client.query(
-        `UPDATE channel_delivery_receipts SET status='pending', attempts=attempts+1, updated_at=now()
-         WHERE id=$1 AND tenant_id=$2`,
-        [prior.rows[0].id, tenantId],
-      );
-      return { skip: false as const, receiptId: prior.rows[0].id };
+    const row = prior.rows[0];
+    if (!row) throw new AppError('INTERNAL_ERROR', '渠道投递回执并发冲突');
+    if (row.status === 'sent') return { skip: true as const, status: 'sent' as const };
+    if (row.status === 'unknown' || row.error_code === 'unknown_external_outcome') {
+      return { skip: true as const, status: 'unknown' as const };
     }
-    const receiptId = newId();
+    if (row.status === 'pending') {
+      return { skip: true as const, status: 'in_progress' as const };
+    }
     await client.query(
-      `INSERT INTO channel_delivery_receipts(
-         id, tenant_id, plugin_instance_id, message_id, external_conversation_id, idempotency_key, status, attempts
-       ) VALUES ($1,$2,$3,$4,$5,$6,'pending',1)
-       ON CONFLICT (tenant_id, plugin_instance_id, message_id) DO UPDATE SET attempts=channel_delivery_receipts.attempts+1, updated_at=now()`,
-      [receiptId, tenantId, pluginInstanceId, messageId, externalConversationId, idempotencyKey],
+      `UPDATE channel_delivery_receipts SET status='pending', attempts=attempts+1, error_code=NULL, updated_at=now()
+       WHERE id=$1 AND tenant_id=$2`,
+      [row.id, tenantId],
     );
-    return { skip: false as const, receiptId };
+    return { skip: false as const, receiptId: row.id };
   });
 
   if (receipt.skip) {
     if (receipt.status === 'unknown') {
       throw new AppError('UNKNOWN_EXTERNAL_OUTCOME', '外部投递结果未知，需人工对账，禁止自动重试');
+    }
+    if (receipt.status === 'in_progress') {
+      return { messageId, status: 'in_progress', idempotentReplay: true };
     }
     return { messageId, status: 'sent', idempotentReplay: true };
   }
@@ -582,6 +608,9 @@ export async function handleChannelDeliverJob(payload: Record<string, unknown>):
       result = { ok: false, errorCode: 'INVALID_DELIVERY_RESULT', retryable: false };
     } else {
       result = parsed.data;
+    }
+    if (result.ok && !result.externalMessageId?.trim()) {
+      result = { ok: false, errorCode: 'unknown_external_outcome', unknownOutcome: true, retryable: false };
     }
   } catch (err) {
     const code = err instanceof AppError ? err.code : 'DELIVERY_FAILED';

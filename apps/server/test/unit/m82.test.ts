@@ -165,6 +165,25 @@ beforeEach(() => {
     if (s.includes('AS identity') && s.includes('relationship_states')) {
       return { rows: [ANCHOR_ROW], rowCount: 1 };
     }
+    if (s.includes('AS identity') && s.includes('NULL::jsonb AS relationship')) {
+      return {
+        rows: [{
+          identity: {
+            id: IDENTITY_ID,
+            version: 2,
+            display_name: 'Pilgrim',
+            tagline: '克制而可靠',
+            personality_traits: ['温和'],
+            speaking_style: { tone: '简洁' },
+            boundaries: ['不打扰'],
+            scene_tones: { default: '平静' },
+            invariants: ['尊重用户自主权', '不泄露隐私'],
+          },
+          relationship: null,
+        }],
+        rowCount: 1,
+      };
+    }
     if (s.includes('FROM identity_snapshots')) {
       return {
         rows: [
@@ -559,9 +578,9 @@ describe('M8.2 对话统一上下文（可信锚点 + 不可信数据 + 审计�
     expect((pkgs[0]!.pkg.sections as Array<Record<string, unknown>>)[0]).not.toHaveProperty('content');
   });
 
-  it('群聊上下文请求知识 ACL 排除 user，且记忆读取使用 group 受众', async () => {
+  it('R01 群聊只加载公开人格与知识 ACL，不加载关系/偏好/世界/目标/兴趣/私域记忆', async () => {
     setupConversationMocks();
-    await buildConversationContext({
+    const built = await buildConversationContext({
       tenantId: TENANT,
       agentId: AGENT,
       userId: USER,
@@ -569,9 +588,19 @@ describe('M8.2 对话统一上下文（可信锚点 + 不可信数据 + 审计�
       triggerMessageId: MSG_ID,
       visibility: { scope: 'group', groupId: GROUP },
     });
-    expect(loadMemoryCardForContext).toHaveBeenCalledWith(
-      expect.objectContaining({ audience: { scope: 'group', groupId: GROUP } }),
-    );
+    const allText = built.messages.map((m) => m.content).join('\n');
+    expect(loadMemoryCardForContext).not.toHaveBeenCalled();
+    expect(searchMemories).not.toHaveBeenCalled();
+    expect(recordMemoryRecall).not.toHaveBeenCalled();
+    expect(allText).not.toContain(`relationship:${REL_ID}`);
+    expect(allText).not.toContain('按时提醒');
+    expect(allText).not.toContain('夜间勿扰');
+    expect(allText).not.toContain('长期陪伴者背景正文');
+    expect(allText).not.toContain('世界事实正文');
+    expect(allText).not.toContain('目标正文');
+    expect(allText).not.toContain('摄影');
+    expect(allText).not.toContain('记忆卡正文');
+    expect(allText).toContain('尊重用户自主权');
     expect(retrieveKnowledge).toHaveBeenCalledWith(
       expect.objectContaining({
         visibilityContext: expect.objectContaining({
@@ -580,7 +609,6 @@ describe('M8.2 对话统一上下文（可信锚点 + 不可信数据 + 审计�
         }),
       }),
     );
-    expect(searchMemories).not.toHaveBeenCalled();
   });
 
   it('强制部分超预算时拒绝调用模型（可重试）且持久化 mandatoryOverflow 快照', async () => {

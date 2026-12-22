@@ -24,6 +24,9 @@ export function normalizePluginBindingInput(
   trustLevel: 'first_party' | 'third_party',
   input: { capabilityKey: string; mode?: PluginBindingMode; routeId?: string | null },
 ): PluginBindingIntent {
+  if (input.mode !== undefined && !['fixed', 'default', 'deny'].includes(String(input.mode))) {
+    throw AppError.validation(`${input.capabilityKey}：未知的绑定模式`);
+  }
   if (input.mode === 'fixed') {
     if (!input.routeId) {
       throw AppError.validation(`${input.capabilityKey}：fixed 模式必须选择具体路由`);
@@ -59,8 +62,21 @@ export function effectiveStoredBinding(
       routeId: null,
     };
   }
-  const mode = (stored.mode || 'fixed') as PluginBindingEffectiveMode;
-  return { mode, routeId: stored.routeId ?? null };
+  const rawMode = typeof stored.mode === 'string' ? stored.mode.trim() : '';
+  if (!rawMode) {
+    // R11：缺 mode 的旧记录按是否有明确 routeId 区分，空绑定不再猜成 fixed。
+    if (stored.routeId) return { mode: 'fixed', routeId: stored.routeId };
+    return {
+      mode: trustLevel === 'first_party' ? 'default' : 'pending_confirmation',
+      routeId: null,
+    };
+  }
+  if (rawMode === 'fixed') return { mode: 'fixed', routeId: stored.routeId ?? null };
+  if (rawMode === 'default') return { mode: 'default', routeId: null };
+  if (rawMode === 'deny') return { mode: 'deny', routeId: null };
+  if (rawMode === 'pending_confirmation') return { mode: 'pending_confirmation', routeId: null };
+  // 未知存储模式 fail closed，避免当作 default 扩大权限。
+  return { mode: 'deny', routeId: null };
 }
 
 export interface RouteResolutionCandidate {

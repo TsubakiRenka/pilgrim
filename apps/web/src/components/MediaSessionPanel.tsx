@@ -589,7 +589,13 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
         sctx.drawImage(v, 0, 0, 16, 16);
         const sigData = sctx.getImageData(0, 0, 16, 16).data;
         let sig = '';
-        for (let i = 0; i < sigData.length; i += 32) sig += String(sigData[i]! >> 4);
+        // R09：对完整 16×16 的 RGB 三通道量化签名，蓝通道单独变化也必须触发新帧。
+        for (let i = 0; i < sigData.length; i += 4) {
+          sig +=
+            (sigData[i]! >> 4).toString(16) +
+            (sigData[i + 1]! >> 4).toString(16) +
+            (sigData[i + 2]! >> 4).toString(16);
+        }
         if (sig === lastFrameSig) return;
         lastFrameSig = sig;
         tick += 1;
@@ -600,8 +606,8 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
         canvas.toBlob((blob) => {
           if (!blob) return;
           if (token !== captureTokenRef.current || stateRef.current !== 'active') return;
-          void uploadChunk(blob, `frame-${tick}.jpg`, 'frame');
-        }, 'image/jpeg', 0.82);
+          void uploadChunk(blob, `frame-${tick}.png`, 'frame');
+        }, 'image/png');
       }, 2200);
       setNote(`视频会话进行中（本场授权至 ${new Date(s.expiresAt).toLocaleTimeString()}）：画面与语音仅作模型推断，不会写成用户事实。`);
     } catch (err) {

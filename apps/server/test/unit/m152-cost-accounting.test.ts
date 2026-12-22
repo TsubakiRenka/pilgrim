@@ -61,6 +61,9 @@ describe('M15.2 B1/B2 费用归属与预算契约', () => {
     const unknown = estimateBudgetReserve({ id: 'c4', adapter: 'openai_compatible', config: {}, data_policy: null }, 'llm.chat', {});
     expect(unknown.pricingKnown).toBe(false);
     expect(unknown.reserveUsd).toBeGreaterThan(0);
+    const missingMax = estimateBudgetReserve(paid, 'llm.chat', { messages: [{ role: 'user', content: 'x' }] });
+    expect(missingMax.pricingKnown).toBe(false);
+    expect(missingMax.reserveUsd).toBeGreaterThan(0);
   });
 
   it('预算限额契约拒绝 call 作用域与 day 周期混用，并要求对账金额一致', () => {

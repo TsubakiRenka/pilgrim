@@ -187,6 +187,13 @@ export async function handleMemoryExtractJob(job: JobLike): Promise<void> {
       ? ` AND m.visibility_scope='group' AND m.group_id=$3`
       : ` AND m.visibility_scope='private' AND (m.owner_user_id=$3 OR m.owner_user_id IS NULL)`;
   const visParam = derivedVis === 'group' ? conv.group_id ?? '' : conv.owner_user_id ?? conv.user_id;
+  const messageParams: unknown[] = [conversationId, job.tenant_id, visParam, assistantMessageId];
+  let cursorSql = '';
+  if (progress?.last_created_at) {
+    messageParams.push(progress.last_created_at, progress.last_message_id ?? '00000000-0000-0000-0000-000000000000');
+    cursorSql = ` AND (m.created_at > $5::timestamptz OR (m.created_at = $5::timestamptz AND m.id > $6::uuid))`;
+  }
+  // R06：按时间正序读取进度游标之后的最老连续区间，避免只取最后 12 条导致多轮跳过更早消息。
   const messagesRes = await query<{ id: string; role: string; content: string; meta: Record<string, unknown> | null; created_at: Date }>(
     `SELECT m.id, m.role, m.content, m.meta, m.created_at FROM messages m
      WHERE m.conversation_id=$1 AND m.tenant_id=$2 AND m.deleted_at IS NULL${visSql}
@@ -195,10 +202,11 @@ export async function handleMemoryExtractJob(job: JobLike): Promise<void> {
        AND COALESCE((m.meta->>'skipMemoryExtract')::boolean, false) = false
        AND COALESCE(m.meta->>'inputProvenance', '') NOT IN ('system_context','agent_inference')
        AND m.created_at <= (SELECT m2.created_at FROM messages m2 WHERE m2.id=$4 AND m2.conversation_id=$1 AND m2.tenant_id=$2)
-     ORDER BY m.created_at DESC, m.id DESC LIMIT 12`,
-    [conversationId, job.tenant_id, visParam, assistantMessageId],
+       ${cursorSql}
+     ORDER BY m.created_at ASC, m.id ASC LIMIT 200`,
+    messageParams,
   );
-  const ordered = [...messagesRes.rows].reverse();
+  const ordered = messagesRes.rows;
   const progressAt = progress?.last_created_at ? new Date(progress.last_created_at).getTime() : null;
   const isNew = (m: { id: string; created_at: Date }) => {
     if (progressAt === null) return true;
@@ -221,12 +229,13 @@ export async function handleMemoryExtractJob(job: JobLike): Promise<void> {
     return;
   }
 
+  const firstNew = newMessages[0]!;
+  const lastNew = newMessages[newMessages.length - 1]!;
   const decision = decideMemoryExtraction({
     userTexts: newMessages.filter((m) => m.role === 'user').map((m) => m.content),
     now: new Date(),
+    oldestPendingAt: new Date(firstNew.created_at),
   });
-  const firstNew = newMessages[0]!;
-  const lastNew = newMessages[newMessages.length - 1]!;
   if (!decision.shouldExtract) {
     await writeRunReceipt({
       tenantId: job.tenant_id,
@@ -332,6 +341,7 @@ export async function handleMemoryExtractJob(job: JobLike): Promise<void> {
   let conflicted = 0;
   if (candidates.length > 0) {
     await withTransaction(async (client) => {
+      const evidenceRefs = Array.from(new Set([assistantMessageId, ...newMessages.map((m) => m.id)]));
       for (const c of candidates) {
         const res = await createMemoryCandidate(client, {
           tenantId: job.tenant_id,
@@ -339,7 +349,7 @@ export async function handleMemoryExtractJob(job: JobLike): Promise<void> {
           userId: conv.user_id,
           content: c.content,
           memoryType: c.memoryType,
-          evidenceRefs: [assistantMessageId],
+          evidenceRefs,
           visibilityScope: derivedVis,
           groupId: derivedVis === 'group' ? conv.group_id : null,
         });

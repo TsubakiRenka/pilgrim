@@ -46,13 +46,13 @@ const MAX_BASE64_INPUT = 28 * 1024 * 1024;
 
 async function callVisionDirect(
   tenantId: string,
-  ctx: { agentId: string; userId: string; correlationId?: string | null },
+  ctx: { agentId: string; userId: string; correlationId?: string | null; mediaSessionId?: string | null },
   mimeType: string,
   buffer: Buffer,
 ): Promise<{ text: string; model: string | null }> {
   const res = await callCapability<{ text: string; model: string }>(
     tenantId,
-    { agentId: ctx.agentId, userId: ctx.userId, taskType: 'conversation', source: 'chat.vision', correlationId: ctx.correlationId ?? null },
+    { agentId: ctx.agentId, userId: ctx.userId, mediaSessionId: ctx.mediaSessionId ?? undefined, taskType: 'conversation', source: 'chat.vision', correlationId: ctx.correlationId ?? null },
     'vision.analyze',
     { image: { mimeType, dataBase64: buffer.toString('base64') }, prompt: VISION_PROMPT },
   );
@@ -61,13 +61,13 @@ async function callVisionDirect(
 
 async function callTranscribeDirect(
   tenantId: string,
-  ctx: { agentId: string; userId: string; correlationId?: string | null },
+  ctx: { agentId: string; userId: string; correlationId?: string | null; mediaSessionId?: string | null },
   mimeType: string,
   buffer: Buffer,
 ): Promise<{ text: string; model: string | null }> {
   const res = await callCapability<{ text: string; model: string }>(
     tenantId,
-    { agentId: ctx.agentId, userId: ctx.userId, taskType: 'conversation', source: 'chat.audio', correlationId: ctx.correlationId ?? null },
+    { agentId: ctx.agentId, userId: ctx.userId, mediaSessionId: ctx.mediaSessionId ?? undefined, taskType: 'conversation', source: 'chat.audio', correlationId: ctx.correlationId ?? null },
     'audio.transcribe',
     { audio: { mimeType, dataBase64: buffer.toString('base64') } },
   );
@@ -77,7 +77,7 @@ async function callTranscribeDirect(
 /** M15：供实时会话分片处理器复用同一能力网关/已启用插件实例路径。 */
 export async function analyzeMediaBuffer(
   tenantId: string,
-  ctx: { agentId: string; userId: string; correlationId?: string | null },
+  ctx: { agentId: string; userId: string; correlationId?: string | null; mediaSessionId?: string | null },
   modality: 'image' | 'audio',
   mediaRef: MediaRef,
   mimeType: string,

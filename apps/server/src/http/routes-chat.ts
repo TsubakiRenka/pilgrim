@@ -18,6 +18,7 @@ import {
 } from '../domain/chat-service.js';
 import { processChatMedia } from '../media/multimodal-service.js';
 import { buildConversationContext } from '../context/builder.js';
+import { recordMemoryRecall } from '../domain/memory-decay-service.js';
 import { preflightCapability, streamChatCapability, type CapabilityCallMeta } from '../capabilities/gateway.js';
 import type { Usage } from '../llm/gateway.js';
 import { requestDeletion } from '../privacy/deletion-service.js';
@@ -520,6 +521,12 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
         { userId: auth.userId, agentId, taskType: 'conversation', source: 'chat', correlationId: req.correlationId },
         { messages: context.messages, taskType: 'conversation', signal: controller.signal },
       );
+      // R08：请求已真实交给供应商后才记录本轮实际装包发送的记忆 ID。
+      if (context.selectedMemoryRefs.length > 0) {
+        await recordMemoryRecall(auth.tenantId, context.selectedMemoryRefs, { userId: auth.userId, agentId }).catch(
+          () => undefined,
+        );
+      }
       for await (const chunk of handle.stream) {
         if (controller.signal.aborted) break;
         const mNow = handle.current();

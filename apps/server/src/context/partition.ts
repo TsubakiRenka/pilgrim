@@ -226,7 +226,7 @@ export function decideMemoryExtraction(input: ExtractionDecisionInput): Extracti
   const batchCountThreshold = Math.max(1, input.batchCountThreshold ?? 6);
   const batchWaitMs = Math.max(0, input.batchWaitMs ?? 30 * 60 * 1000);
   const priority = texts.some(
-    (t) => hasPriorityMemorySignal(t) || needsConversationCarryover(t) || hasExplicitUserFact(t) || t.includes('？') || t.includes('?'),
+    (t) => hasPriorityMemorySignal(t) || hasExplicitUserFact(t) || needsConversationCarryover(t),
   );
   if (priority) {
     return { shouldExtract: true, reason: 'priority_memory_or_correction', priority: true, greetingOnly: false, batchReady: true };

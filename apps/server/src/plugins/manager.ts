@@ -51,6 +51,9 @@ interface RuntimeEntry {
 
 const runtimes = new Map<string, RuntimeEntry>();
 const failureCounts = new Map<string, number>();
+const instanceEpoch = new Map<string, number>();
+const restartTimers = new Map<string, NodeJS.Timeout>();
+const startingInstances = new Map<string, Promise<void>>();
 
 export function pluginsRoot(): string {
   if (process.env.PLUGINS_DIR) return resolve(process.env.PLUGINS_DIR);
@@ -701,7 +704,14 @@ function buildProcessEnvOverrides(trustLevel: 'first_party' | 'third_party'): Re
 /** 启动实例进程（启用时调用）。 */
 export async function startInstance(tenantId: string, instanceId: string): Promise<void> {
   if (runtimes.has(instanceId) && runtimes.get(instanceId)!.proc.running) return;
+  const existingStart = startingInstances.get(instanceId);
+  if (existingStart) return existingStart;
+  const pending = (async () => {
+  const epoch = (instanceEpoch.get(instanceId) ?? 0) + 1;
+  instanceEpoch.set(instanceId, epoch);
   const instance = await getInstance(tenantId, instanceId);
+  if (instance.enabled !== true) throw new AppError('PLUGIN_NOT_FOUND', '插件实例已停用，不能启动');
+  if (instanceEpoch.get(instanceId) !== epoch) return;
   const installation = await getInstallation(tenantId, String(instance.installation_id));
   const manifest = parseManifest(installation.manifest);
   const trustLevel = String(installation.trust_level) as 'first_party' | 'third_party';
@@ -786,6 +796,11 @@ export async function startInstance(tenantId: string, instanceId: string): Promi
   if (platformInjected) initParams.platform = platformInjected;
   try {
     await proc.start(initParams, 10_000);
+    // R10：异步启动期间实例被 stop/restart/禁用时，不再把旧进程写回运行表或健康状态。
+    if (instanceEpoch.get(instanceId) !== epoch) {
+      await proc.stop().catch(() => undefined);
+      return;
+    }
     runtimes.set(instanceId, {
       instanceId,
       proc,
@@ -798,6 +813,15 @@ export async function startInstance(tenantId: string, instanceId: string): Promi
       restarts: 0,
     });
     failureCounts.delete(instanceId);
+    const enabledCheck = await query<{ enabled: boolean }>(
+      `SELECT enabled FROM plugin_instances WHERE id=$1 AND tenant_id=$2`,
+      [instanceId, tenantId],
+    );
+    if (instanceEpoch.get(instanceId) !== epoch || enabledCheck.rows[0]?.enabled !== true) {
+      runtimes.delete(instanceId);
+      await proc.stop().catch(() => undefined);
+      return;
+    }
     await query(
       `UPDATE plugin_instances SET health=$3::jsonb, updated_at=now() WHERE id=$1 AND tenant_id=$2`,
       [instanceId, tenantId, JSON.stringify({ status: 'ok', checkedAt: new Date().toISOString(), error: null })],
@@ -816,6 +840,7 @@ export async function startInstance(tenantId: string, instanceId: string): Promi
     }
   } catch (err) {
     await proc.stop().catch(() => undefined);
+    if (instanceEpoch.get(instanceId) !== epoch) return;
     const message = err instanceof Error ? err.message.slice(0, 300) : '启动失败';
     await query(
       `UPDATE plugin_instances SET health=$3::jsonb, updated_at=now() WHERE id=$1 AND tenant_id=$2`,
@@ -823,9 +848,23 @@ export async function startInstance(tenantId: string, instanceId: string): Promi
     ).catch(() => undefined);
     throw new AppError('PLUGIN_INSTALL_INVALID', `插件实例启动失败：${message}`);
   }
+  })();
+  startingInstances.set(instanceId, pending);
+  try {
+    await pending;
+  } finally {
+    if (startingInstances.get(instanceId) === pending) startingInstances.delete(instanceId);
+  }
 }
 
 export async function stopInstance(instanceId: string): Promise<void> {
+  instanceEpoch.set(instanceId, (instanceEpoch.get(instanceId) ?? 0) + 1);
+  const timer = restartTimers.get(instanceId);
+  if (timer) {
+    clearTimeout(timer);
+    restartTimers.delete(instanceId);
+  }
+  failureCounts.delete(instanceId);
   const entry = runtimes.get(instanceId);
   if (!entry) return;
   runtimes.delete(instanceId);
@@ -881,59 +920,127 @@ async function recordPluginCall(
   ).catch(() => undefined);
 }
 
-/** 实例额度：NULL=未设置，0=额度为零；费用未知在硬额度下按保守拒绝处理。 */
-async function assertPluginQuota(tenantId: string, instanceId: string, source: 'plugin' | 'background'): Promise<void> {
-  const q = await query<{
-    max_calls_per_day: number | null;
-    max_background_per_hour: number | null;
-    max_cost_usd_per_day: string | null;
-  }>(
-    `SELECT max_calls_per_day, max_background_per_hour, max_cost_usd_per_day
-     FROM plugin_instance_quotas WHERE tenant_id=$1 AND instance_id=$2`,
-    [tenantId, instanceId],
-  );
-  const row = q.rows[0];
-  if (!row) return;
-  const [callRes, costRes] = await Promise.all([
-    query<{ calls_today: number; background_last_hour: number }>(
-      `SELECT count(*) FILTER (WHERE created_at >= date_trunc('day', now()))::int AS calls_today,
-              count(*) FILTER (WHERE source='background' AND created_at >= now() - interval '1 hour')::int AS background_last_hour
-       FROM plugin_call_logs WHERE tenant_id=$1 AND plugin_instance_id=$2`,
+interface PluginQuotaReservation {
+  reservationId: string | null;
+  tenantId: string;
+}
+
+/** R05：同一实例的次数/后台频率/金额额度在事务内原子预留，20 并发也只能有一个取得执行权。 */
+async function reservePluginQuota(
+  tenantId: string,
+  instanceId: string,
+  source: 'plugin' | 'background',
+): Promise<PluginQuotaReservation> {
+  return withTransaction(async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+      `m152-plugin-quota:${tenantId}:${instanceId}`,
+    ]);
+    const q = await client.query<{
+      max_calls_per_day: number | null;
+      max_background_per_hour: number | null;
+      max_cost_usd_per_day: string | null;
+    }>(
+      `SELECT max_calls_per_day, max_background_per_hour, max_cost_usd_per_day
+       FROM plugin_instance_quotas WHERE tenant_id=$1 AND instance_id=$2`,
       [tenantId, instanceId],
-    ),
-    query<{ cost_today: string; unknown_calls: number }>(
-      `SELECT COALESCE(SUM(CASE WHEN cost_known THEN cost ELSE 0 END), 0) AS cost_today,
-              count(*) FILTER (WHERE NOT cost_known)::int AS unknown_calls
-       FROM usage_records
-       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND created_at >= date_trunc('day', now())`,
-      [tenantId, instanceId],
-    ),
-  ]);
-  const usage = callRes.rows[0];
-  if (row.max_calls_per_day !== null && Number(usage?.calls_today ?? 0) >= row.max_calls_per_day) {
-    throw new AppError('RESOURCE_BUDGET_EXCEEDED', '插件实例今日调用额度已用尽', {
-      details: { reason: 'plugin_quota_exceeded', quota: 'maxCallsPerDay', limit: row.max_calls_per_day, used: Number(usage?.calls_today ?? 0) },
-    });
-  }
-  if (source === 'background' && row.max_background_per_hour !== null && Number(usage?.background_last_hour ?? 0) >= row.max_background_per_hour) {
-    throw new AppError('RESOURCE_BUDGET_EXCEEDED', '插件实例后台调用频率已达上限', {
-      details: { reason: 'plugin_quota_exceeded', quota: 'maxBackgroundPerHour', limit: row.max_background_per_hour },
-    });
-  }
-  if (row.max_cost_usd_per_day !== null) {
-    const limit = Number(row.max_cost_usd_per_day);
+    );
+    const row = q.rows[0];
+    if (!row) return { reservationId: null, tenantId };
+    const [callRes, activeRes, costRes] = await Promise.all([
+      client.query<{ calls_today: number; background_last_hour: number }>(
+        `SELECT count(*) FILTER (WHERE created_at >= date_trunc('day', now()))::int AS calls_today,
+                count(*) FILTER (WHERE source='background' AND created_at >= now() - interval '1 hour')::int AS background_last_hour
+         FROM plugin_call_logs WHERE tenant_id=$1 AND plugin_instance_id=$2`,
+        [tenantId, instanceId],
+      ),
+      client.query<{ calls_today: number; background_last_hour: number; reserved_usd: number }>(
+        `SELECT count(*) FILTER (WHERE created_at >= date_trunc('day', now()))::int AS calls_today,
+                count(*) FILTER (WHERE source='background' AND created_at >= now() - interval '1 hour')::int AS background_last_hour,
+                COALESCE(SUM(CASE WHEN created_at >= date_trunc('day', now()) THEN reserved_usd ELSE 0 END),0)::float8 AS reserved_usd
+         FROM plugin_instance_quota_reservations
+         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND status IN ('reserved','pending_reconcile')`,
+        [tenantId, instanceId],
+      ),
+      client.query<{ cost_today: string; unknown_calls: number }>(
+        `SELECT COALESCE(SUM(CASE WHEN cost_known THEN cost ELSE 0 END), 0) AS cost_today,
+                count(*) FILTER (WHERE NOT cost_known)::int AS unknown_calls
+         FROM usage_records
+         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND created_at >= date_trunc('day', now())`,
+        [tenantId, instanceId],
+      ),
+    ]);
+    const usage = callRes.rows[0];
+    const active = activeRes.rows[0];
     const cost = costRes.rows[0];
-    if (Number(cost?.unknown_calls ?? 0) > 0) {
-      throw new AppError('RESOURCE_BUDGET_EXCEEDED', '插件实例存在费用未知的调用，硬费用上限下暂停新的付费请求', {
-        details: { reason: 'plugin_cost_unknown', quota: 'maxCostUsdPerDay', limit },
+    const callsToday = Number(usage?.calls_today ?? 0) + Number(active?.calls_today ?? 0);
+    const backgroundLastHour =
+      Number(usage?.background_last_hour ?? 0) + Number(active?.background_last_hour ?? 0);
+    if (row.max_calls_per_day !== null && callsToday >= row.max_calls_per_day) {
+      throw new AppError('RESOURCE_BUDGET_EXCEEDED', '插件实例今日调用额度已用尽', {
+        details: { reason: 'plugin_quota_exceeded', quota: 'maxCallsPerDay', limit: row.max_calls_per_day, used: callsToday },
       });
     }
-    if (Number(cost?.cost_today ?? 0) >= limit) {
-      throw new AppError('RESOURCE_BUDGET_EXCEEDED', '插件实例今日费用额度已用尽', {
-        details: { reason: 'plugin_quota_exceeded', quota: 'maxCostUsdPerDay', limit, used: Number(cost?.cost_today ?? 0) },
+    if (source === 'background' && row.max_background_per_hour !== null && backgroundLastHour >= row.max_background_per_hour) {
+      throw new AppError('RESOURCE_BUDGET_EXCEEDED', '插件实例后台调用频率已达上限', {
+        details: { reason: 'plugin_quota_exceeded', quota: 'maxBackgroundPerHour', limit: row.max_background_per_hour },
       });
     }
-  }
+    let reservedUsd = 0;
+    if (row.max_cost_usd_per_day !== null) {
+      const limit = Number(row.max_cost_usd_per_day);
+      if (Number(cost?.unknown_calls ?? 0) > 0) {
+        throw new AppError('RESOURCE_BUDGET_EXCEEDED', '插件实例存在费用未知的调用，硬费用上限下暂停新的付费请求', {
+          details: { reason: 'plugin_cost_unknown', quota: 'maxCostUsdPerDay', limit },
+        });
+      }
+      reservedUsd = Math.max(0, Number(getConfig().PAID_UNKNOWN_COST_RESERVE_USD) || 0);
+      const committed = Number(cost?.cost_today ?? 0) + Number(active?.reserved_usd ?? 0);
+      if (committed + reservedUsd > limit + 1e-9) {
+        throw new AppError('RESOURCE_BUDGET_EXCEEDED', '插件实例今日费用额度已用尽', {
+          details: { reason: 'plugin_quota_exceeded', quota: 'maxCostUsdPerDay', limit, used: committed, requested: reservedUsd },
+        });
+      }
+    }
+    const reservationId = newId();
+    await client.query(
+      `INSERT INTO plugin_instance_quota_reservations(
+         id, tenant_id, plugin_instance_id, source, reserved_calls, reserved_usd, status, expires_at
+       ) VALUES ($1,$2,$3,$4,1,$5,'reserved',now()+interval '15 minutes')`,
+      [reservationId, tenantId, instanceId, source, reservedUsd],
+    );
+    return { reservationId, tenantId };
+  });
+}
+
+async function finalizePluginQuota(
+  reservation: PluginQuotaReservation,
+  outcome: 'settled' | 'released' | 'pending_reconcile',
+  log?: {
+    tenantId: string;
+    instanceId: string;
+    capabilityKey: string | null;
+    source: 'host' | 'plugin' | 'trial' | 'background';
+    status: 'succeeded' | 'failed' | 'denied';
+    errorCode: string | null;
+    durationMs: number | null;
+  },
+): Promise<void> {
+  if (!reservation.reservationId && !log) return;
+  await withTransaction(async (client) => {
+    if (log) {
+      await client.query(
+        `INSERT INTO plugin_call_logs(id, tenant_id, plugin_instance_id, capability_key, source, status, error_code, duration_ms)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [newId(), log.tenantId, log.instanceId, log.capabilityKey, log.source, log.status, log.errorCode, log.durationMs],
+      );
+    }
+    if (reservation.reservationId) {
+      await client.query(
+        `UPDATE plugin_instance_quota_reservations SET status=$3, updated_at=now() WHERE id=$1 AND tenant_id=$2`,
+        [reservation.reservationId, reservation.tenantId, outcome],
+      );
+    }
+  }).catch(() => undefined);
 }
 
 export async function getInstanceUsage(tenantId: string, instanceId: string) {
@@ -1126,7 +1233,7 @@ export async function executePluginCapabilityCall(
     routeId = effective.routeId;
   }
   // default 模式 routeId 必须为空，交给网关只按 is_default=true 解析；fixed 只走指定路由，不回退默认。
-  await assertPluginQuota(tenantId, instanceId, source);
+  const reservation = await reservePluginQuota(tenantId, instanceId, source);
   const startedAt = Date.now();
   try {
     const res = await callCapability(
@@ -1143,11 +1250,31 @@ export async function executePluginCapabilityCall(
       input,
       { recordUsage: true },
     );
-    await recordPluginCall(tenantId, instanceId, capabilityKey, source, 'succeeded', null, Date.now() - startedAt);
+    await finalizePluginQuota(reservation, 'settled', {
+      tenantId,
+      instanceId,
+      capabilityKey,
+      source,
+      status: 'succeeded',
+      errorCode: null,
+      durationMs: Date.now() - startedAt,
+    });
     return { output: res.output, meta: res.meta };
   } catch (err) {
     const code = err instanceof AppError ? err.code : 'PROVIDER_UNAVAILABLE';
-    await recordPluginCall(tenantId, instanceId, capabilityKey, source, 'failed', code, Date.now() - startedAt);
+    const unknownOutcome =
+      code === 'UNKNOWN_EXTERNAL_OUTCOME' ||
+      code === 'PROVIDER_TIMEOUT' ||
+      /timeout|超时|unknown/i.test(err instanceof Error ? err.message : '');
+    await finalizePluginQuota(reservation, unknownOutcome ? 'pending_reconcile' : 'released', {
+      tenantId,
+      instanceId,
+      capabilityKey,
+      source,
+      status: 'failed',
+      errorCode: code,
+      durationMs: Date.now() - startedAt,
+    });
     throw err;
   }
 }
@@ -2039,8 +2166,11 @@ export async function setInstanceBindings(
 
 export async function healthCheckInstance(tenantId: string, id: string) {
   const instance = await getInstance(tenantId, id);
+  const epochAtStart = instanceEpoch.get(id) ?? 0;
   const entry = runtimes.get(id);
   if (!instance.enabled) {
+    const timer = restartTimers.get(id);
+    if (timer) { clearTimeout(timer); restartTimers.delete(id); }
     await query(`UPDATE plugin_instances SET health=$3::jsonb, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [
       id,
       tenantId,
@@ -2073,12 +2203,17 @@ export async function healthCheckInstance(tenantId: string, id: string) {
       if (count >= 2) {
         const next = Math.min(10, Math.pow(2, Math.min(count - 2, 3)));
         await stopInstance(id);
-        setTimeout(() => {
+        const timer = setTimeout(() => {
+          restartTimers.delete(id);
           startInstance(tenantId, id).catch(() => undefined);
-        }, next * 1000).unref?.();
+        }, next * 1000);
+        timer.unref?.();
+        restartTimers.set(id, timer);
       }
     }
   }
+  // R10：健康检查期间发生 stop/restart 时，旧检查结果不得覆盖新状态。
+  if ((instanceEpoch.get(id) ?? 0) !== epochAtStart) return health;
   await query(`UPDATE plugin_instances SET health=$3::jsonb, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [
     id,
     tenantId,

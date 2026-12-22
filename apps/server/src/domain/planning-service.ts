@@ -974,11 +974,21 @@ async function rescheduleGoalPlan(
   now: Date,
   kind: 'produced' | 'no_action' | 'failure',
   reason?: string,
+  guard?: { planVersion: number; attempt: number },
 ): Promise<Date | null> {
-  const cur = await query<{ planning_mode: string; first_plan_at: Date | null }>(
-    `SELECT planning_mode, first_plan_at FROM goals WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL LIMIT 1`,
+  const cur = await query<{ planning_mode: string; first_plan_at: Date | null; plan_version: number | null; plan_attempt: number | null }>(
+    `SELECT planning_mode, first_plan_at, plan_version, plan_attempt FROM goals WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL LIMIT 1`,
     [goalId, tenantId],
   );
+  if (!cur.rows[0]) return null;
+  if (
+    guard &&
+    (Number(cur.rows[0].plan_version ?? 1) !== guard.planVersion ||
+      Number(cur.rows[0].plan_attempt ?? 0) !== guard.attempt)
+  ) {
+    // R07：执行期间被改期/重试/取消的旧运行不得回写 next_plan_at 或最近结果。
+    return null;
+  }
   const mode = cur.rows[0]?.planning_mode ?? 'legacy';
   const status = kind === 'failure' ? 'failed' : kind === 'produced' ? 'proposed' : 'no_action';
   const summary = reason ?? (kind === 'produced' ? '已生成待确认动作提案' : kind === 'no_action' ? '模型判断本轮无需行动' : '规划执行失败');
@@ -990,8 +1000,10 @@ async function rescheduleGoalPlan(
     await query(
       `UPDATE goals
        SET next_plan_at=NULL, last_plan_at=$3, last_plan_status=$4, last_plan_reason=$5, last_plan_summary=$6, updated_at=$3
-       WHERE id=$1 AND tenant_id=$2 AND state='active' AND deleted_at IS NULL`,
-      [goalId, tenantId, now, status, reason ?? null, summary],
+       WHERE id=$1 AND tenant_id=$2 AND state='active' AND deleted_at IS NULL
+         AND ($7::int IS NULL OR plan_version=$7::int)
+         AND ($8::int IS NULL OR plan_attempt=$8::int)`,
+      [goalId, tenantId, now, status, reason ?? null, summary, guard?.planVersion ?? null, guard?.attempt ?? null],
     );
     return null;
   }
@@ -1000,8 +1012,10 @@ async function rescheduleGoalPlan(
     `UPDATE goals
      SET next_plan_at=$3, last_plan_at=$4, last_plan_status=$5, last_plan_reason=$6, last_plan_summary=$7,
          version=version+1, updated_at=$4
-     WHERE id=$1 AND tenant_id=$2 AND state='active' AND deleted_at IS NULL`,
-    [goalId, tenantId, nextAt, now, status, reason ?? null, summary],
+     WHERE id=$1 AND tenant_id=$2 AND state='active' AND deleted_at IS NULL
+       AND ($8::int IS NULL OR plan_version=$8::int)
+       AND ($9::int IS NULL OR plan_attempt=$9::int)`,
+    [goalId, tenantId, nextAt, now, status, reason ?? null, summary, guard?.planVersion ?? null, guard?.attempt ?? null],
   );
   return nextAt;
 }
@@ -1096,9 +1110,12 @@ export async function runGoalPlan(
     }
   }
 
+  const expectedPlanAttempt =
+    Number(goal.plan_attempt ?? 0) + (oneShotGoal && !meta.manualRetry ? 1 : 0);
+  const planGuard = { planVersion: Number(goal.plan_version ?? 1), attempt: expectedPlanAttempt };
   const relStatus = await getRelationshipStatus(tenantId, agentId, userId);
   if (!relationshipAllowsAutonomy(relStatus)) {
-    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure', undefined, planGuard);
     await writeAudit(db() as never, {
       tenantId,
       actorType: 'agent_runtime',
@@ -1150,7 +1167,7 @@ export async function runGoalPlan(
     if (err instanceof AppError && err.code === 'CONSENT_REQUIRED') {
       preflightConsentDenied = true;
     } else {
-      const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+      const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure', undefined, planGuard);
       await writeAudit(db() as never, {
         tenantId,
         actorType: 'agent_runtime',
@@ -1172,7 +1189,7 @@ export async function runGoalPlan(
     }
   }
   if (preflightConsentDenied) {
-    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure', undefined, planGuard);
     await writeAudit(db() as never, {
       tenantId,
       actorType: 'agent_runtime',
@@ -1198,6 +1215,7 @@ export async function runGoalPlan(
       {
         agentId,
         userId,
+        goalId,
         taskType: 'planning',
         usageTaskType: 'goal_plan',
         source: 'goal.plan',
@@ -1209,7 +1227,7 @@ export async function runGoalPlan(
     const code = (err as { code?: string } | null)?.code ?? 'LLM_CALL_FAILED';
     const durationMs = Date.now() - started;
     await recordGoalUsage(tenantId, agentId, goalId, { modelCalls: 1, durationMs }).catch(() => undefined);
-    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure', undefined, planGuard);
     await writeAudit(db() as never, {
       tenantId,
       actorType: 'agent_runtime',
@@ -1243,7 +1261,7 @@ export async function runGoalPlan(
 
   const parsed = parseGoalPlanOutput(res.text);
   if (!parsed.ok) {
-    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure', undefined, planGuard);
     await writeAudit(db() as never, {
       tenantId,
       actorType: 'agent_runtime',
@@ -1266,7 +1284,7 @@ export async function runGoalPlan(
 
   const action = parsed.action;
   if (!action) {
-    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'no_action');
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'no_action', undefined, planGuard);
     await writeAudit(db() as never, {
       tenantId,
       actorType: 'agent_runtime',
@@ -1297,7 +1315,7 @@ export async function runGoalPlan(
   // 策略/证据前置校验：未知工具、非法参数或作用域外证据 → 失败审计、不建 Action。
   const tool = getTool(action.toolName);
   if (!tool) {
-    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure', undefined, planGuard);
     await writeAudit(db() as never, {
       tenantId,
       actorType: 'agent_runtime',
@@ -1319,7 +1337,7 @@ export async function runGoalPlan(
   }
   const argCheck = tool.parameters.safeParse(action.arguments);
   if (!argCheck.success) {
-    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure', undefined, planGuard);
     await writeAudit(db() as never, {
       tenantId,
       actorType: 'agent_runtime',
@@ -1342,7 +1360,7 @@ export async function runGoalPlan(
   const allowedEvidence = new Set(ctx.evidenceIds);
   for (const ref of action.evidenceRefs) {
     if (!allowedEvidence.has(ref) || !(await evidenceExists(tenantId, agentId, userId, ref))) {
-      const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+      const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure', undefined, planGuard);
       await writeAudit(db() as never, {
         tenantId,
         actorType: 'agent_runtime',
@@ -1364,6 +1382,17 @@ export async function runGoalPlan(
     }
   }
 
+  // R07：提案前先按版本/尝试/活跃状态做条件领取，旧运行不得在用户改期或重试后生成提案。
+  const claimedForProposal = await query(
+    `UPDATE goals SET last_plan_status='producing', updated_at=$3
+     WHERE id=$1 AND tenant_id=$2 AND state='active' AND deleted_at IS NULL
+       AND plan_version=$4 AND plan_attempt=$5`,
+    [goalId, tenantId, now, planGuard.planVersion, planGuard.attempt],
+  );
+  if ((claimedForProposal.rowCount ?? 0) === 0) {
+    return { status: 'skipped', reasonCode: 'PLAN_VERSION_STALE' };
+  }
+
   try {
     const proposed = await proposeAction(
       tenantId,
@@ -1381,7 +1410,7 @@ export async function runGoalPlan(
     const request = proposed.request as Record<string, unknown>;
     const actionRequestId = String(request.id);
     const actionState = String(request.state ?? 'proposed');
-    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'produced');
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'produced', undefined, planGuard);
     await withTransaction(async (client) => {
       const g = await client.query(
         `SELECT version FROM goals WHERE id=$1 AND tenant_id=$2 LIMIT 1`,
@@ -1436,7 +1465,7 @@ export async function runGoalPlan(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure');
+    const nextAt = await rescheduleGoalPlan(tenantId, goalId, now, 'failure', undefined, planGuard);
     await writeAudit(db() as never, {
       tenantId,
       actorType: 'agent_runtime',

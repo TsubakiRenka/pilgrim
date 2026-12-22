@@ -664,8 +664,9 @@ async function recordCapabilityUsage(args: {
   const outputTokens = Math.max(0, Math.floor(usage.outputTokens || args.outputTokensFallback || 0));
   const totalTokens = Math.max(inputTokens + outputTokens, Math.floor(usage.totalTokens || 0));
   const cachedInputTokens = Math.min(inputTokens, Math.max(0, Math.floor(usage.cacheInputTokens ?? 0)));
-  const taskType =
-    ctx.usageTaskType ?? ctx.taskType ?? (capabilityKey === 'llm.chat' ? 'conversation' : capabilityKey);
+  const budgetCategory =
+    ctx.taskType ?? (capabilityKey === 'llm.chat' ? 'conversation' : capabilityKey);
+  const taskType = ctx.usageTaskType ?? budgetCategory;
   const inputData = args.inputData ?? {};
   const audioSeconds =
     typeof inputData.durationSeconds === 'number'
@@ -699,12 +700,12 @@ async function recordCapabilityUsage(args: {
   const resultStatus = args.pendingReconcile ? 'pending_reconcile' : args.failure ? 'failed' : 'succeeded';
   const insertSql = `INSERT INTO usage_records(
          id, tenant_id, agent_id, user_id, provider_id, connection_id, capability_key,
-         model, task_type, input_tokens, output_tokens, total_tokens, latency_ms, usage_estimated,
+         model, task_type, budget_category, input_tokens, output_tokens, total_tokens, latency_ms, usage_estimated,
          cost, cost_currency, price_version, cost_known, correlation_id, budget_reservation_id, plugin_instance_id,
          call_id, attempt_id, goal_id, media_session_id, route_id, source,
          cache_input_tokens, image_count, audio_seconds, tts_characters, measurement_source, result_status
        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,
-                 $22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33)
+                 $22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34)
        ON CONFLICT (tenant_id, attempt_id) WHERE attempt_id IS NOT NULL DO NOTHING
        RETURNING id`;
   const values = [
@@ -717,6 +718,7 @@ async function recordCapabilityUsage(args: {
     capabilityKey,
     meta.model,
     taskType,
+    budgetCategory,
     inputTokens,
     outputTokens,
     totalTokens,
@@ -870,6 +872,12 @@ export async function callCapability<T = unknown>(
           ? { temperature: mergedParams.temperature }
           : {}),
       };
+      if (capabilityKey === 'llm.chat') {
+        const declared = effectiveInput.maxOutputTokens;
+        const valid = typeof declared === 'number' && Number.isFinite(declared) && declared > 0;
+        // R04：预算估算与真实请求必须共享同一个显式输出上限。
+        effectiveInput.maxOutputTokens = valid ? Math.floor(declared) : 1024;
+      }
       const candidateModel =
         candidate.model ??
         (typeof routeParams.model === 'string' && routeParams.model.trim() ? routeParams.model.trim() : null);
@@ -884,6 +892,11 @@ export async function callCapability<T = unknown>(
         callId,
         attemptId,
       });
+      if (reservation?.duplicate) {
+        throw new AppError('IDEMPOTENCY_CONFLICT', '相同 attemptId 已执行或正在执行，拒绝重复调用供应商', {
+          retryable: false,
+        });
+      }
       reservationId = reservation?.id ?? null;
       started = Date.now();
       adapterInvoked = true;
@@ -1170,10 +1183,17 @@ export async function streamChatCapability(
           args.temperature ??
           (typeof routeParams.temperature === 'number' ? routeParams.temperature : undefined) ??
           (typeof constraints.temperature === 'number' ? constraints.temperature : undefined);
-        const maxOutputTokens =
+        const requestedMaxOutputTokens =
           args.maxOutputTokens ??
           (typeof routeParams.maxOutputTokens === 'number' ? routeParams.maxOutputTokens : undefined) ??
           (typeof constraints.maxOutputTokens === 'number' ? constraints.maxOutputTokens : undefined);
+        // R04：始终下发显式上限，并让预算估算与实际请求使用同一个值。
+        const maxOutputTokens =
+          typeof requestedMaxOutputTokens === 'number' &&
+          Number.isFinite(requestedMaxOutputTokens) &&
+          requestedMaxOutputTokens > 0
+            ? Math.floor(requestedMaxOutputTokens)
+            : 1024;
         const meta: CapabilityCallMeta = {
           capabilityKey: 'llm.chat',
           connectionId: conn.id,
@@ -1195,11 +1215,16 @@ export async function streamChatCapability(
           conn,
           input: {
             messages: args.messages,
-            ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+            maxOutputTokens,
           },
           callId,
           attemptId,
         });
+        if (reservation?.duplicate) {
+          throw new AppError('IDEMPOTENCY_CONFLICT', '相同 attemptId 已执行或正在执行，拒绝重复调用供应商', {
+            retryable: false,
+          });
+        }
         reservationId = reservation?.id ?? null;
         const provider = toResolvedProvider(conn, 'llm.chat', model);
         const llm = getLlm(provider);

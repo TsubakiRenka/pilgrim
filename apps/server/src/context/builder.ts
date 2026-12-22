@@ -7,7 +7,6 @@ import {
   loadMemoryCardForContext,
   MEMORY_CARD_BUDGET_TOKENS,
 } from '../domain/memory-card-service.js';
-import { recordMemoryRecall } from '../domain/memory-decay-service.js';
 import { getMessageForContext, getRecentMessages } from '../domain/chat-service.js';
 import { AppError } from '../lib/errors.js';
 import { retrieveKnowledge } from '../knowledge/retrieval-service.js';
@@ -102,6 +101,10 @@ export async function buildConversationContextLegacy(params: {
   currentObservations?: Array<{ id: string; modality: string; content: string; label: string; mediaId: string }>;
   mediaFailures?: Array<{ mediaId: string; code: string; message: string }>;
 }): Promise<BuiltContext> {
+  // R01：旧构建器缺少群聊私域隔离，非私域禁止走 legacy，强制定向统一构建器。
+  if (params.visibility?.scope === 'group') {
+    throw AppError.validation('群聊上下文必须使用统一受众隔离构建器');
+  }
   const cfg = getConfig();
   const budget = cfg.CONTEXT_TOKEN_BUDGET;
   const policyVersion = cfg.POLICY_VERSION;
@@ -374,11 +377,7 @@ export async function buildConversationContextLegacy(params: {
       provenanceRefs.push(`memory:${m.id}`);
     }
     if (selectedMemoryRefs.length > 0) {
-      // 召回即刷新 last_seen_at / recall_count，并恢复一级清晰度（最多 clear）。
-      await recordMemoryRecall(params.tenantId, selectedMemoryRefs, {
-        userId: params.userId,
-        agentId: params.agentId,
-      }).catch(() => undefined);
+      // R08：召回副作用已移到模型请求实际发出之后由调用方执行。
     }
   } else if (partition.budget.allowMemory) {
     // 兼容旧数据：记忆卡为空时回退关键词检索。

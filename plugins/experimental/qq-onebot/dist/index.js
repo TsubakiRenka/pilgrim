@@ -299,16 +299,29 @@ async function deliverOneBot(params) {
         retryable: res.status >= 500 || res.status === 429,
       };
     }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { ok: false, errorCode: 'unknown_external_outcome', unknownOutcome: true, retryable: false };
+    }
     const retcode = data?.retcode;
     const status = data?.status;
-    if (retcode !== 0 && retcode !== undefined) {
+    if (retcode !== undefined && retcode !== 0) {
       return { ok: false, errorCode: `ONEBOT_RETCODE_${String(retcode)}`, retryable: false };
     }
-    if (status && status !== 'ok') {
+    if (status !== undefined && status !== 'ok') {
       return { ok: false, errorCode: `ONEBOT_${String(status).slice(0, 40)}`, retryable: false };
     }
-    const externalMessageId = data?.data?.message_id !== undefined ? String(data.data.message_id) : undefined;
-    return { ok: true, ...(externalMessageId ? { externalMessageId } : {}) };
+    if (status !== 'ok' || retcode !== 0) {
+      return { ok: false, errorCode: 'unknown_external_outcome', unknownOutcome: true, retryable: false };
+    }
+    const rawId = data?.data && typeof data.data === 'object' ? data.data.message_id : undefined;
+    const externalMessageId =
+      (typeof rawId === 'string' && rawId.trim()) || (typeof rawId === 'number' && Number.isFinite(rawId))
+        ? String(rawId).trim()
+        : '';
+    if (!externalMessageId) {
+      return { ok: false, errorCode: 'unknown_external_outcome', unknownOutcome: true, retryable: false };
+    }
+    return { ok: true, externalMessageId };
   } catch (err) {
     // 超时/网络中断无法确认外部是否已发送：返回 unknown_external_outcome，绝不盲重试。
     const name = err?.name ?? '';

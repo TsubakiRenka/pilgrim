@@ -403,7 +403,7 @@ export async function processMediaSessionChunk(
       };
       const out = await analyzeMediaBuffer(
         claimed.tenant_id,
-        { agentId: claimed.agent_id, userId: claimed.user_id, correlationId: deps.correlationId ?? null },
+        { agentId: claimed.agent_id, userId: claimed.user_id, correlationId: deps.correlationId ?? null, mediaSessionId: s.id },
         modality,
         mediaRef,
         claimed.mime,
