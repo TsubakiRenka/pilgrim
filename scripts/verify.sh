@@ -20,8 +20,18 @@ node scripts/m15.2-cost-compare.mjs --out docs/progress/m15.2-cost-compare.json
 
 echo "==> plugin syntax"
 node --check plugins/sdk/index.js
-node --check plugins/experimental/qq-onebot/dist/index.js
-node --check plugins/experimental/qq-onebot/lib.js
+node --check plugins/first-party/qq-onebot/dist/index.js
+node --check plugins/first-party/qq-onebot/lib.js
+node --check plugins/first-party/qq-onebot/segments.js
+node --check plugins/first-party/qq-onebot/group-filter.js
+node --check plugins/first-party/qq-onebot/voice.js
+node --check plugins/first-party/qq-onebot/qzone.js
+node --check plugins/first-party/bilibili/dist/index.js
+node --check plugins/first-party/bilibili/lib/catalog.js
+node --check plugins/first-party/bilibili/lib/watch.js
+node --check plugins/first-party/bilibili/lib/evidence.js
+node --check plugins/first-party/bilibili/lib/comments.js
+node --check plugins/first-party/bilibili/lib/dm.js
 node --check plugins/first-party/web-expression/dist/index.js
 node --check plugins/first-party/fake-device/dist/index.js
 node --check plugins/first-party/vision-analyze/dist/index.js
@@ -58,6 +68,8 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
     node scripts/test-migration-0046-upgrade.mjs
     node scripts/test-migration-0047-upgrade.mjs
     node scripts/test-migration-0047-partial-rollback.mjs
+    node scripts/test-migration-0048-upgrade.mjs
+    node scripts/test-migration-0049-upgrade.mjs
   else
     echo "==> 迁移升级兼容测试已由调用方步骤单独执行（跳过重复执行）"
   fi

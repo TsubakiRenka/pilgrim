@@ -356,7 +356,7 @@ export default function Plugins() {
       <div>
         <h1 className="text-xl font-semibold text-slate-800">插件管理</h1>
         <p className="mt-1 text-sm text-slate-600">
-          第一方插件在 API 进程内以受控子进程运行；第三方插件仅允许容器沙箱（无网络、只读根、drop ALL），且必须由所有者批准权限后才能启用。
+          第一方插件在 API 进程内以受控子进程运行；第三方插件仅允许容器沙箱（无网络、只读根、drop ALL），且必须由所有者批准权限后才能启用。QQ插件 / B站插件默认未启用；真实发送与模拟预览分开标注，平台写入未验证的能力只生成草稿或模拟回执。
         </p>
       </div>
 

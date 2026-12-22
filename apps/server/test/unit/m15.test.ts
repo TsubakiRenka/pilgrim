@@ -241,7 +241,8 @@ it('会话按需 TTS：客户端/服务端状态门禁、绑定 session/turn/epo
     expect(panel).not.toContain('autoPlay');
     const chat = read('apps/web/src/pages/Chat.tsx');
     expect(chat).toContain('onVoiceChange={handleVoiceChange}');
-    expect(chat).toContain("toolName: 'expression.play'");
+    expect(chat).not.toContain("toolName: 'expression.play'");
+    expect(chat).toContain('setSpeakingMeta(speaking ? meta ?? null : null)');
     expect(chat).toContain('正在说话');
     const routes = src('http/routes-media-sessions.ts');
     expect(routes).toContain('/media/sessions/:id/turns/:turnId/tts');

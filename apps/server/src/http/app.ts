@@ -26,6 +26,7 @@ import feedbackRoutes from './routes-feedback.js';
 import preferencesRoutes from './routes-preferences.js';
 import contactControlsRoutes from './routes-contact-controls.js';
 import autonomyRoutes from './routes-autonomy.js';
+import m153Routes from './routes-m153.js';
 
 export async function buildApp() {
   const config = getConfig();
@@ -144,6 +145,7 @@ await api.register(knowledgeRoutes);
       await api.register(preferencesRoutes);
       await api.register(contactControlsRoutes);
       await api.register(autonomyRoutes);
+      await api.register(m153Routes);
       await api.register(partnerRoutes);
       await api.register(opsRoutes);
     },

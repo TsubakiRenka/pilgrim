@@ -181,7 +181,7 @@ export default function Channels() {
   return (
     <div className="space-y-4">
       <div className="rounded border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900" role="status">
-        渠道接入（含 QQ OneBot v11）为实验性后续内容，本轮主干验收未启用，不提供安装引导；此页面仅保留兼容直达。
+        渠道接入（QQ插件 / B站插件）为第一方可选能力，默认未启用；QQ私聊/授权群收发依赖账号连接与平台实测，B站插件第一版仅离线导入/草稿/模拟。此页仅保留兼容深链，配置主入口在「插件」页（实验性兼容说明保留）。
       </div>
       <Card>
         <div className="mb-2 font-semibold">渠道与消息（实验性，未启用）</div>
@@ -193,7 +193,7 @@ export default function Channels() {
         {!data && <div className="text-sm text-slate-600">加载中…</div>}
         {data && data.instances.length === 0 && (
           <div className="rounded border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
-            尚未安装/启用渠道插件。渠道适配器（QQ OneBot 等）本轮延后，暂不提供安装与配置引导。
+            尚未安装/启用渠道插件。可在插件页找到「QQ插件」「B站插件」；真实发送与模拟预览分开标注，平台写入未验证的能力只生成草稿/模拟回执。
           </div>
         )}
         <div className="mb-4 space-y-2">

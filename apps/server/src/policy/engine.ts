@@ -98,6 +98,20 @@ async function executeExpression(args: Record<string, unknown>): Promise<unknown
   };
 }
 
+const socialPublishArgsSchema = z.object({
+  draftId: z.string().uuid(),
+  version: z.number().int().min(1),
+  platform: z.enum(['qq', 'bilibili']),
+  action: z.string().min(1).max(80),
+  content: z.string().max(20000),
+  contentHash: z.string().min(16).max(128),
+  audience: z.record(z.unknown()).optional(),
+  targetRef: z.record(z.unknown()).optional(),
+  mediaRefs: z.array(z.unknown()).optional(),
+  riskSummary: z.record(z.unknown()).optional(),
+  expiresAt: z.string().nullable().optional(),
+});
+
 async function executeDeviceControl(): Promise<unknown> {
   // 策略层对 physical 始终 deny，正常路径不应到达；双保险直接拒绝。
   throw new Error('device.control 默认禁止，不接入真实设备');
@@ -163,6 +177,27 @@ export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
     description: '真实设备控制（高风险，默认禁止；仅保留接口与模拟器契约）',
     parameters: deviceControlArgsSchema,
     execute: executeDeviceControl,
+  },
+  'social.publish': {
+    name: 'social.publish',
+    impactLevel: 'external_irreversible',
+    description: '公开草稿逐稿审批后的受控外发；第一版仅模拟投递并绑定版本/内容摘要，不连接真实平台',
+    parameters: socialPublishArgsSchema,
+    execute: async (args) => {
+      const parsed = socialPublishArgsSchema.parse(args);
+      return {
+        outputSummary: {
+          simulated: true,
+          delivered: false,
+          platform: parsed.platform,
+          action: parsed.action,
+          draftId: parsed.draftId,
+          version: parsed.version,
+          contentHash: parsed.contentHash,
+          note: '第一版未接入真实平台写入接口；仅返回模拟回执，不宣称已发送。',
+        },
+      };
+    },
   },
 };
 

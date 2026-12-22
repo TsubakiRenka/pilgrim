@@ -204,7 +204,7 @@ describe('M7.5 Phase 5 Operations / Channels / Autonomy', () => {
     expect(svc).toContain("if (pol.decision === 'deny')");
     expect(svc).toContain('channel-delivery-job:${assistantMessageId}');
     expect(svc).toContain('channel-deliver:${messageId}');
-    expect(svc).toContain("if (prior.rows[0].status === 'sent') return { skip: true");
+    expect(svc).toContain("if (row.status === 'sent') return { skip: true");
     expect(svc).toContain("status='unknown', error_code='unknown_external_outcome'");
     expect(svc).toContain("throw new AppError('UNKNOWN_EXTERNAL_OUTCOME'");
     const handlers = serverSrc('jobs/handlers.ts');
@@ -218,12 +218,12 @@ describe('M7.5 Phase 5 Operations / Channels / Autonomy', () => {
   });
 
   it('QQ OneBot v11 插件：first_party/input_channel 清单、无敏感 config、OneBot 解析与消息段归一化', () => {
-    const manifest = JSON.parse(readFileSync(join(root, 'plugins/experimental/qq-onebot/plugin.json'), 'utf8'));
+    const manifest = JSON.parse(readFileSync(join(root, 'plugins/first-party/qq-onebot/plugin.json'), 'utf8'));
     const parsed = pluginManifestSchema.parse(manifest);
     expect(parsed.kind).toBe('input_channel');
     expect(parsed.provides?.channel).toBe('qq');
     expect(JSON.stringify(parsed.configSchema)).not.toMatch(/token|secret|password/i);
-    const lib = require(join(root, 'plugins/experimental/qq-onebot/lib.js')) as {
+    const lib = require(join(root, 'plugins/first-party/qq-onebot/lib.js')) as {
       parseOneBotMessage: (e: unknown) => { text: string; media: Array<{ kind: string; url: string }> };
       normalizeConversation: (e: unknown) => { type: string; id: string; groupId: string | null };
       decodeClientFrames: (b: Buffer) => { frames: string[]; rest: Buffer };
@@ -246,7 +246,7 @@ describe('M7.5 Phase 5 Operations / Channels / Autonomy', () => {
     const masked = Buffer.from(payload.map((b, i) => b ^ mask[i % 4]!));
     const decoded = lib.decodeClientFrames(Buffer.concat([head, mask, masked]));
     expect(decoded.frames).toEqual(['{"post_type":"message"}']);
-    const plugin = readFileSync(join(root, 'plugins/experimental/qq-onebot/dist/index.js'), 'utf8');
+    const plugin = readFileSync(join(root, 'plugins/first-party/qq-onebot/dist/index.js'), 'utf8');
     expect(plugin).toContain('plugin.ingest(envelope)');
     expect(plugin).toContain('unknown_external_outcome');
     expect(plugin).toContain('/send_private_msg');

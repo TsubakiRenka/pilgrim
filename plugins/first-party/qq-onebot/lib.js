@@ -38,22 +38,33 @@ export function decodeClientFrames(buffer) {
 
 export function parseOneBotMessage(event) {
   const message = event?.message;
-  const segments = Array.isArray(message)
+  const segments = [];
+  const rawSegments = Array.isArray(message)
     ? message
     : typeof message === 'string'
       ? [{ type: 'text', data: { text: message } }]
       : [];
   let text = '';
   const media = [];
-  for (const seg of segments) {
+  for (const seg of rawSegments) {
     if (!seg || typeof seg !== 'object') continue;
     const type = String(seg.type ?? '');
     const data = seg.data && typeof seg.data === 'object' ? seg.data : {};
     if (type === 'text') {
-      text += String(data.text ?? '');
+      const t = String(data.text ?? '');
+      if (t) {
+        text += t;
+        segments.push({ kind: 'text', text: t });
+      }
     } else if (type === 'at') {
       const qq = String(data.qq ?? '');
-      if (qq) text += ` @${qq} `;
+      if (qq) {
+        text += ` @${qq} `;
+        segments.push({ kind: 'at', target: qq });
+      }
+    } else if (type === 'reply') {
+      const id = String(data.id ?? '');
+      if (id) segments.push({ kind: 'reply', messageId: id });
     } else if (type === 'image' || type === 'record') {
       const url =
         typeof data.url === 'string'
@@ -61,11 +72,16 @@ export function parseOneBotMessage(event) {
           : typeof data.file === 'string' && /^https?:\/\//.test(data.file)
             ? data.file
             : null;
+      const handle = String(data.file ?? data.url ?? data.id ?? '');
+      if (handle) segments.push({ kind: type === 'record' ? 'audio' : 'image', handle, source: url ? 'url' : 'file_id' });
       if (url) media.push({ kind: type === 'record' ? 'audio' : 'image', url });
+    } else if (type === 'file') {
+      const handle = String(data.file_id ?? data.id ?? data.file ?? '');
+      if (handle) segments.push({ kind: 'file', handle });
     }
   }
   if (!text.trim() && typeof event?.raw_message === 'string') text = event.raw_message;
-  return { text: text.trim(), media };
+  return { text: text.trim(), media, segments };
 }
 
 export function normalizeConversation(event) {

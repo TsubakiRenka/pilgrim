@@ -125,15 +125,12 @@ async function handleOneBotEvent(event) {
   if (event.self_id && senderId === String(event.self_id)) return;
   const conv = normalizeConversation(event);
   const parsed = parseOneBotMessage(event);
+  // Q2：先筛选后取媒体。插件不再在宿主判断前下载附件；把结构化句柄/元数据交给宿主，
+  // 未入选群消息的附件下载、转写与视觉调用均为 0。
   const media = [];
-  for (const m of parsed.media.slice(0, 4)) {
-    try {
-      media.push(await downloadMedia(m.url, m.kind));
-    } catch (err) {
-      safeLog('warn', 'channel.media_download_failed', { code: err instanceof Error ? err.message.slice(0, 80) : 'error' });
-    }
-  }
-  if (!parsed.text && media.length === 0) return;
+  const structured = Array.isArray(parsed.segments) ? parsed.segments : [];
+  const hasMediaHandle = structured.some((s) => s.kind === 'image' || s.kind === 'audio' || s.kind === 'file');
+  if (!parsed.text && media.length === 0 && !hasMediaHandle) return;
   const externalMessageId = String(event.message_id ?? event.message_seq ?? '');
   if (!externalMessageId) return;
   const envelope = {
@@ -152,6 +149,11 @@ async function handleOneBotEvent(event) {
       messageType: event.message_type,
       groupId: conv.groupId,
       subType: event.sub_type ?? null,
+      segments: structured,
+      accountRef: String(event.self_id ?? config.selfId ?? ''),
+      platform: 'qq',
+      actorRef: senderId,
+      sourceVersion: 'onebot-v11',
     },
   };
   try {

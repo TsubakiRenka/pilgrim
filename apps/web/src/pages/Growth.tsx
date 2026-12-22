@@ -533,6 +533,72 @@ function ContactControlsCard() {
   );
 }
 
+function TodayCard() {
+  const [open, setOpen] = useState(false);
+  const q = useQuery({
+    queryKey: ['growth-day'],
+    enabled: open,
+    queryFn: () =>
+      api.get<{
+        date: string;
+        timeZone: string;
+        today: Array<{ id: string; title: string; occurredAt: string }>;
+        leftForTomorrow: Array<{ id: string; title: string; state: string; pauseReason?: string | null }>;
+        pendingDecisions: Array<{ id: string; toolName: string; state: string }>;
+        diary: { content: string; facts: unknown[] } | null;
+        diaryStatus: string;
+      }>('/growth/day'),
+  });
+  return (
+    <Card className="space-y-3" data-testid="growth-today">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="text-base font-semibold text-slate-800">今天 · 她的今天</div>
+          <p className="mt-1 text-xs text-slate-600">按本地日期聚合客观时间线、留到明天、待你决定与可回看日记；不调用模型，不拿首页前三条冒充整天。</p>
+        </div>
+        <Button variant="secondary" onClick={() => setOpen((v) => !v)}>{open ? '收起' : '展开今天'}</Button>
+      </div>
+      {open && (q.isLoading ? (
+        <Spinner />
+      ) : q.isError ? (
+        <div className="text-sm text-rose-700">读取“今天”失败：{q.error instanceof Error ? q.error.message : '未知错误'}</div>
+      ) : q.data ? (
+        <div className="space-y-3 text-sm">
+          <div className="text-xs text-slate-500">本地日期 {q.data.date}（{q.data.timeZone}）</div>
+          <div>
+            <div className="font-medium text-slate-700">今天做了什么（{q.data.today.length}）</div>
+            {q.data.today.length ? (
+              <ul className="mt-1 list-disc space-y-0.5 pl-5 text-xs text-slate-600">
+                {q.data.today.slice(0, 12).map((t) => <li key={t.id}>{t.title}</li>)}
+              </ul>
+            ) : <p className="mt-1 text-xs text-slate-500">今天还没有可展示的事实；允许空白。</p>}
+          </div>
+          <div>
+            <div className="font-medium text-slate-700">留到明天（{q.data.leftForTomorrow.length}）</div>
+            {q.data.leftForTomorrow.map((a) => (
+              <div key={a.id} className="mt-1 text-xs text-slate-600">{a.title}（{a.state}{a.pauseReason ? `：${a.pauseReason}` : ''}）</div>
+            ))}
+          </div>
+          <div>
+            <div className="font-medium text-slate-700">等你想决定（{q.data.pendingDecisions.length}）</div>
+            {q.data.pendingDecisions.map((d) => (
+              <div key={d.id} className="mt-1 text-xs text-slate-600">审批对象 {d.id} · {d.toolName} · {d.state}</div>
+            ))}
+          </div>
+          <div>
+            <div className="font-medium text-slate-700">她想和你说（日记）</div>
+            {q.data.diary?.content ? (
+              <p className="mt-1 whitespace-pre-wrap text-xs text-slate-600">{q.data.diary.content}</p>
+            ) : (
+              <p className="mt-1 text-xs text-slate-500">尚未生成日记（{q.data.diaryStatus}）；可按需生成，无素材保持空白。</p>
+            )}
+          </div>
+        </div>
+      ) : null)}
+    </Card>
+  );
+}
+
 export default function Growth() {
   const { me } = useAuth();
   const isOwner = me?.user.role === 'owner';
@@ -555,6 +621,7 @@ export default function Growth() {
         description="这里只展示真实来源的 4–6 类摘要（近期经历、当前关注、未完成目标、新知识、变化、待确认），每条都可追溯；没有数据时明确显示空状态，不虚构内容。"
       />
       <WorldSummary />
+      {isOwner && <TodayCard />}
       {isOwner && (
         <div className="flex flex-wrap gap-2">
           {(

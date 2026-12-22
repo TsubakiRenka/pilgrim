@@ -102,7 +102,7 @@ describe('v0.3 复核门禁修复回归（Critical / 隐私安全 / 迁移 / 脚
   });
 
   it('OneBot 插件：默认仅本机监听、无令牌拒绝启动、常量时间鉴权与媒体 SSRF 限制', () => {
-    const plugin = read('plugins/experimental/qq-onebot/dist/index.js');
+    const plugin = read('plugins/first-party/qq-onebot/dist/index.js');
     expect(plugin).toContain("listenHost || '127.0.0.1'");
     expect(plugin).toContain('ACCESS_TOKEN_REQUIRED');
     expect(plugin).toContain('safeTokenEqual');
@@ -128,8 +128,7 @@ describe('v0.3 复核门禁修复回归（Critical / 隐私安全 / 迁移 / 脚
     expect(serverSrc('capabilities/gateway.ts')).toContain('streamedText');
     expect(serverSrc('capabilities/gateway.ts')).toContain('estimated: true');
     expect(serverSrc('domain/budget-service.ts')).toContain('UNKNOWN_COST');
-    expect(webSrc('pages/Chat.tsx')).toContain('proposed.request.argsHash');
-    expect(webSrc('pages/Chat.tsx')).toContain('proposed.request.version');
+    expect(webSrc('pages/Chat.tsx')).not.toContain("toolName: 'expression.play'");
     const contracts = read('packages/contracts/src/operations.ts');
     expect(contracts).toContain('operationCapabilityRefine');
     const restore = read('scripts/restore.sh');

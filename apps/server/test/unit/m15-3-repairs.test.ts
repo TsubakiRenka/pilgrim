@@ -26,7 +26,7 @@ describe('M15.3 修复回归（R01/R02/R04/R06/R09/R11/R12）', () => {
     const channel = read('apps/server/src/channels/channel-service.ts');
     expect(channel).toContain('ON CONFLICT (tenant_id, plugin_instance_id, message_id) DO NOTHING');
     expect(channel).toContain("status: 'in_progress'");
-    const qq = read('plugins/experimental/qq-onebot/dist/index.js');
+    const qq = read('plugins/first-party/qq-onebot/dist/index.js');
     expect(qq).toContain("status !== 'ok' || retcode !== 0");
     expect(qq).toContain('unknown_external_outcome');
   });
