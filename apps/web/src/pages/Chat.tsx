@@ -1137,7 +1137,7 @@ export default function Chat() {
         </div>
       )}
 
-      <div ref={scrollRef} onScroll={onScroll} data-testid="message-scroll" className="relative min-h-0 flex-1 space-y-4 overflow-y-auto px-3 py-4 md:px-4">
+      <div ref={scrollRef} onScroll={onScroll} data-testid="message-scroll" className="pilgrim-chat-thread relative min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-5 md:px-8">
         {convQuery.isLoading || switching ? (
           <Spinner text="加载当前伙伴的历史消息…" />
         ) : convQuery.isError ? (
@@ -1181,6 +1181,7 @@ export default function Chat() {
                 )}
                 <MessageBubble
                   id={m.id}
+                  createdAt={m.createdAt}
                   role={m.role}
                   content={m.unavailable ? '该消息内容已不可见或已删除。' : m.content}
                   attachments={Array.isArray(m.meta?.attachments) ? (m.meta!.attachments as MessageAttachment[]) : []}

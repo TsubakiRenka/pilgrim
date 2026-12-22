@@ -11,12 +11,12 @@ import {
   type ConnectionTestResultDTO,
 } from '@pilgrim/contracts';
 import { api } from '../api/client';
-import { Button, Card, Field, Input, Select, Badge, Spinner, ErrorText } from '../components/ui';
+import { Button, Card, Field, Input, Select, Badge, Spinner, ErrorText, InfoBanner } from '../components/ui';
 import OperationCapabilitiesPanel from './OperationCapabilities';
 
 const CAPABILITY_LABELS: Record<CapabilityKey, string> = {
-  'llm.chat': '大语言模型对话',
-  embedding: '文本向量嵌入',
+  'llm.chat': '主对话模型',
+  embedding: '记忆向量检索',
   'vision.analyze': '图像理解',
   'audio.transcribe': '语音转写',
   'audio.synthesize': '语音合成',
@@ -113,6 +113,12 @@ export function ModelCapabilitiesPanel() {
   const qc = useQueryClient();
   const [notice, setNotice] = useState<unknown>(null);
   const [connBusy, setConnBusy] = useState(false);
+  const [showConnectionForm, setShowConnectionForm] = useState(false);
+  const [showRouteForm, setShowRouteForm] = useState(() => window.location.hash === '#model-routes');
+  const [showDiagnostics, setShowDiagnostics] = useState(() => window.location.hash === '#model-capabilities');
+  const [quickCapability, setQuickCapability] = useState<CapabilityKey>('llm.chat');
+  const [quickConnection, setQuickConnection] = useState('');
+  const [quickBusy, setQuickBusy] = useState(false);
   const [editingConn, setEditingConn] = useState<ConnectionDTO | null>(null);
   const [connForm, setConnForm] = useState<ConnectionFormState>(EMPTY_CONNECTION);
   const [testResults, setTestResults] = useState<Record<string, ConnectionTestResultDTO>>({});
@@ -149,12 +155,13 @@ export function ModelCapabilitiesPanel() {
     queryFn: () => api.get<{ items: CapabilityRouteDTO[] }>('/capability-routes'),
   });
 
-  const connItems = connections.data?.items ?? [];
+  const connItems = (connections.data?.items ?? []).filter(c => c.kind !== 'channel');
+  const defaultRoutes = (routes.data?.items ?? []).filter(r => r.isDefault && !r.taskType);
   const routeItems = routes.data?.items ?? [];
 
   useEffect(() => {
-    if (!routePrimary && connItems.length > 0) setRoutePrimary(connItems[0].id);
-  }, [connItems, routePrimary]);
+    if (!routePrimary) { const first = connItems.find(c => c.enabled && c.declaredCapabilities.includes(routeCapability)); if (first) setRoutePrimary(first.id); }
+  }, [connItems, routePrimary, routeCapability]);
 
   const refreshAll = () => {
     qc.invalidateQueries({ queryKey: ['capabilities'] });
@@ -165,13 +172,19 @@ export function ModelCapabilitiesPanel() {
   const resetConnForm = () => {
     setEditingConn(null);
     setConnForm(EMPTY_CONNECTION);
+    setShowConnectionForm(false);
   };
 
   const submitConnection = async () => {
     setNotice(null);
     setConnBusy(true);
     try {
-      const cfg: Record<string, unknown> = {};
+      if (!connForm.displayName.trim()) throw new Error('请填写服务商名称');
+      if (connForm.adapter !== 'fake' && !connForm.baseUrl.trim()) throw new Error('请填写 API 地址');
+      if (connForm.secret.trim() && connForm.clearSecret) throw new Error('不能同时填写和清除密钥');
+      if (editingConn?.hasSecret && (editingConn.baseUrl !== connForm.baseUrl.trim() || editingConn.adapter !== connForm.adapter) && !connForm.secret.trim() && !connForm.clearSecret) throw new Error('服务地址或协议已更改，请重新填写密钥或明确清除旧密钥');
+      const cfg: Record<string, unknown> = { ...editingConn?.config };
+      delete cfg.chatModel; delete cfg.embeddingModel;
       if (connForm.chatModel.trim()) cfg.chatModel = connForm.chatModel.trim();
       if (connForm.embeddingModel.trim()) cfg.embeddingModel = connForm.embeddingModel.trim();
       const common = {
@@ -197,10 +210,10 @@ export function ModelCapabilitiesPanel() {
       } else {
         await api.post('/connections', {
           ...common,
-          connectionKey: connForm.connectionKey.trim(),
+          connectionKey: connForm.connectionKey.trim() || `model-${Array.from(crypto.getRandomValues(new Uint8Array(8)), n => n.toString(16).padStart(2, '0')).join('')}`,
           secret: connForm.secret.trim() || undefined,
         });
-        setNotice('连接已创建');
+        setNotice('服务商已添加。请在「模型用途」中选择它作为默认服务。');
       }
       resetConnForm();
       refreshAll();
@@ -243,17 +256,46 @@ export function ModelCapabilitiesPanel() {
     }
   };
 
+  const saveQuickRoute = async () => {
+    setNotice(null); setQuickBusy(true);
+    try {
+      const conn = connItems.find(c => c.id === quickConnection && c.enabled && c.declaredCapabilities.includes(quickCapability));
+      if (!conn) throw new Error('请选择已启用且支持此用途的服务商');
+      // Existing route constraints and fallback remain untouched. A provider change uses the connection's own configured model.
+      const current = defaultRoutes.find(r => r.capabilityKey === quickCapability);
+      if (current) {
+        if (current.primaryConnectionId === conn.id) {
+          if (!current.enabled) {
+            if (!window.confirm('确认启用当前默认路由？')) return;
+            await api.put(`/capability-routes/${current.id}`, { expectedVersion: current.version, enabled: true });
+            setNotice('默认路由已启用'); refreshAll(); return;
+          }
+          setNotice('该服务已是默认服务'); return;
+        }
+        if (!current.enabled || current.fallbackChain.length || Object.keys(current.primaryParams ?? {}).length || current.primaryModel) throw new Error('该默认路由包含自定义模型、回退链或参数，请使用高级路由编辑，避免覆盖现有设置');
+        if (!window.confirm('确认更换此用途的默认服务？既有约束将保留，主模型将使用新连接的默认模型。')) return;
+        await api.put(`/capability-routes/${current.id}`, { expectedVersion: current.version, primaryConnectionId: conn.id, primaryModel: null, primaryParams: {} });
+      } else {
+        if (routeItems.some(r => r.capabilityKey === quickCapability && !r.taskType && r.isDefault)) throw new Error('已存在默认路由，请刷新后重试');
+        await api.post('/capability-routes', { routeName: CAPABILITY_LABELS[quickCapability], capabilityKey: quickCapability, primaryConnectionId: conn.id, isDefault: true, enabled: true });
+      }
+      setQuickConnection(''); setNotice('默认模型用途已保存'); refreshAll();
+    } catch (e) { setNotice(e); } finally { setQuickBusy(false); }
+  };
+
   const submitRoute = async () => {
     setNotice(null);
     setRouteBusy(true);
     try {
-      const constraints: Record<string, unknown> = {};
+      const constraints: Record<string, unknown> = { ...editingRoute?.constraints };
+      delete constraints.timeoutMs; delete constraints.maxOutputTokens; delete constraints.temperature;
       if (routeTimeoutMs.trim()) constraints.timeoutMs = Number(routeTimeoutMs);
       if (routeMaxOutputTokens.trim()) constraints.maxOutputTokens = Number(routeMaxOutputTokens);
       if (routeTemperature.trim()) constraints.temperature = Number(routeTemperature);
       const fallbackChain = [routeFallback1, routeFallback2]
         .filter(Boolean)
-        .map((connectionId) => ({ connectionId }));
+        .map((connectionId) => editingRoute?.fallbackChain.find(f => f.connectionId === connectionId) ?? { connectionId });
+      if (editingRoute && editingRoute.fallbackChain.length > 2) fallbackChain.push(...editingRoute.fallbackChain.slice(2));
       if (editingRoute) {
         await api.put(`/capability-routes/${editingRoute.id}`, {
           routeName: routeName.trim(),
@@ -282,6 +324,7 @@ export function ModelCapabilitiesPanel() {
         setNotice('能力路由已创建');
       }
       setEditingRoute(null);
+      setShowRouteForm(false);
       setRouteName('');
       setRouteModel('');
       setRouteIsDefault(false);
@@ -356,7 +399,8 @@ export function ModelCapabilitiesPanel() {
   return (
     <div className="flex flex-col gap-5">
       <div className="order-0 space-y-3">
-        <ErrorText error={notice} />
+        <ErrorText error={typeof notice === 'string' ? null : notice} />
+        <ErrorText error={connections.error ?? routes.error ?? capabilities.error} />
         {typeof notice === 'string' && (
           <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
             {notice}
@@ -365,7 +409,8 @@ export function ModelCapabilitiesPanel() {
       </div>
 
       {/* 能力状态 */}
-      <Card id="model-capabilities" className="order-3 space-y-4">
+      <Card id="model-capabilities" className="order-4 space-y-4">
+        <details open={showDiagnostics} onToggle={(e) => setShowDiagnostics(e.currentTarget.open)}><summary className="cursor-pointer py-3 font-semibold text-slate-800">高级能力诊断</summary>
         <div>
           <div className="text-base font-semibold text-slate-800">能力中心</div>
           <p className="mt-1 text-xs text-slate-600">
@@ -444,66 +489,29 @@ export function ModelCapabilitiesPanel() {
             })}
           </div>
         )}
+        </details>
       </Card>
 
       {/* 连接管理 */}
       <Card id="model-connections" className="order-1 space-y-4">
         <div>
-          <div className="text-base font-semibold text-slate-800">服务连接</div>
+          <div className="flex flex-wrap items-center justify-between gap-2"><div className="text-base font-semibold text-slate-800">模型服务商</div><Button onClick={() => { setEditingConn(null); setConnForm(EMPTY_CONNECTION); setShowConnectionForm(true); }}>添加服务商</Button></div>
           <p className="mt-1 text-xs text-slate-600">
-            先配置服务地址、适配器、数据策略与密钥（AES-256-GCM 加密，仅显示掩码，只写不回显）。fake/local 连接仅用于离线测试，不代表真实模型效果已验证。
+            每个服务商只配置一次 API 地址、密钥和模型名称。密钥加密保存；模型测试不代表实际质量。
           </p>
         </div>
 
-        <div className="space-y-3 rounded-xl border border-slate-200 p-3">
+        {showConnectionForm && <div className="space-y-3 rounded-xl border border-slate-200 p-4">
           <div className="text-sm font-medium text-slate-700">
-            {editingConn ? `编辑连接：${editingConn.connectionKey}` : '新建连接'}
+            {editingConn ? `编辑连接：${editingConn.displayName}` : '新建连接'}
           </div>
-          <div className="grid gap-3 md:grid-cols-3">
-            <Field label="连接 Key" hint="小写字母、数字、点、下划线、连字符">
-              <Input
-                value={connForm.connectionKey}
-                disabled={!!editingConn}
-                onChange={(e) => setConnForm((s) => ({ ...s, connectionKey: e.target.value }))}
-                placeholder="my-openai"
-              />
-            </Field>
+          <div className="grid gap-3 md:grid-cols-2">
             <Field label="显示名称">
               <Input
                 value={connForm.displayName}
                 onChange={(e) => setConnForm((s) => ({ ...s, displayName: e.target.value }))}
                 placeholder="OpenAI 兼容服务"
               />
-            </Field>
-            <Field label="Kind">
-              <Select
-                value={connForm.kind}
-                onChange={(e) => setConnForm((s) => ({ ...s, kind: e.target.value }))}
-              >
-                <option value="model_api">model_api</option>
-                <option value="tool_api">tool_api</option>
-                <option value="media_api">media_api</option>
-                <option value="channel">channel</option>
-              </Select>
-            </Field>
-            <Field label="适配器">
-              <Select
-                value={connForm.adapter}
-                onChange={(e) => {
-                  const adapter = e.target.value;
-                  const allowed = allowedCapabilitiesForAdapter(adapter);
-                  setConnForm((s) => ({
-                    ...s,
-                    adapter,
-                    declaredCapabilities: s.declaredCapabilities.filter((k) => allowed.includes(k)),
-                    authType: adapter === 'fake' ? 'none' : s.authType === 'none' ? 'bearer' : s.authType,
-                    processingLocation: adapter === 'fake' ? 'local_only' : s.processingLocation,
-                  }));
-                }}
-              >
-                <option value="openai_compatible">openai_compatible</option>
-                <option value="fake">fake（离线测试）</option>
-              </Select>
             </Field>
             <Field label="Base URL" hint="默认仅 https 公网；本地/局域网需数据策略勾选允许私有网络">
               <Input
@@ -512,19 +520,6 @@ export function ModelCapabilitiesPanel() {
                 onChange={(e) => setConnForm((s) => ({ ...s, baseUrl: e.target.value }))}
                 placeholder="https://api.openai.com/v1"
               />
-            </Field>
-            <Field label="认证方式">
-              <Select
-                value={connForm.authType}
-                disabled={connForm.adapter === 'fake'}
-                onChange={(e) => setConnForm((s) => ({ ...s, authType: e.target.value }))}
-              >
-                <option value="bearer">bearer</option>
-                <option value="none">none</option>
-                <option value="api_key_header">api_key_header</option>
-                <option value="api_key_query">api_key_query</option>
-                <option value="basic">basic</option>
-              </Select>
             </Field>
             <Field label="API Key / Secret" hint={editingConn ? '留空表示不修改已保存密钥' : '将使用 AES-256-GCM 加密存储'}>
               <Input
@@ -535,20 +530,12 @@ export function ModelCapabilitiesPanel() {
                 autoComplete="new-password"
               />
             </Field>
-            <Field label="对话模型名（config.chatModel）">
+            <Field label="对话模型名">
               <Input
                 value={connForm.chatModel}
                 disabled={connForm.adapter === 'fake'}
                 onChange={(e) => setConnForm((s) => ({ ...s, chatModel: e.target.value }))}
                 placeholder="gpt-4o-mini"
-              />
-            </Field>
-            <Field label="嵌入模型名（config.embeddingModel）">
-              <Input
-                value={connForm.embeddingModel}
-                disabled={connForm.adapter === 'fake'}
-                onChange={(e) => setConnForm((s) => ({ ...s, embeddingModel: e.target.value }))}
-                placeholder="text-embedding-3-small"
               />
             </Field>
             <Field label="处理位置策略">
@@ -558,15 +545,15 @@ export function ModelCapabilitiesPanel() {
               >
                 {PROCESSING_LOCATIONS.map((loc) => (
                   <option key={loc} value={loc}>
-                    {loc}
+                    {loc === 'local_only' ? '仅本地' : loc === 'approved_cloud' ? '已授权云端' : '本地或已授权云端'}
                   </option>
                 ))}
               </Select>
             </Field>
           </div>
-
+          <div className="space-y-2">
           <div className="space-y-1">
-            <div className="text-xs font-medium text-slate-600">声明能力</div>
+            <div className="text-sm font-medium text-slate-700">这个服务支持哪些用途？</div>
             <div className="flex flex-wrap gap-3">
               {capabilityKeys
                 .filter((key) => allowedCapabilitiesForAdapter(connForm.adapter).includes(key))
@@ -585,12 +572,21 @@ export function ModelCapabilitiesPanel() {
                     }
                   />
                   {CAPABILITY_LABELS[key]}
-                  <span className="font-mono text-xs text-slate-600">{key}</span>
+
                 </label>
               ))}
             </div>
           </div>
 
+          {connForm.declaredCapabilities.includes('embedding') &&             <Field label="嵌入模型名">
+              <Input
+                value={connForm.embeddingModel}
+                disabled={connForm.adapter === 'fake'}
+                onChange={(e) => setConnForm((s) => ({ ...s, embeddingModel: e.target.value }))}
+                placeholder="text-embedding-3-small"
+              />
+            </Field>}
+          </div>
           <div className="flex flex-wrap gap-5 text-sm text-slate-600">
             <label className="flex items-center gap-2">
               <input
@@ -620,17 +616,66 @@ export function ModelCapabilitiesPanel() {
             )}
           </div>
 
+          <details className="rounded-lg border border-slate-200 px-3"><summary className="cursor-pointer py-3 text-sm font-medium text-slate-600">高级连接设置</summary><div className="grid gap-3 pb-3 md:grid-cols-2">
+            <Field label="连接标识（自动生成）" hint="小写字母、数字、点、下划线、连字符">
+              <Input
+                value={connForm.connectionKey}
+                disabled={!!editingConn}
+                onChange={(e) => setConnForm((s) => ({ ...s, connectionKey: e.target.value }))}
+                placeholder="my-openai"
+              />
+            </Field>
+            <Field label="连接用途（高级）">
+              <Select
+                value={connForm.kind}
+                onChange={(e) => setConnForm((s) => ({ ...s, kind: e.target.value }))}
+              >
+                <option value="model_api">model_api</option>
+                <option value="tool_api">tool_api</option>
+                <option value="media_api">media_api</option>
+                <option value="channel">channel</option>
+              </Select>
+            </Field>
+            <Field label="适配器">
+              <Select
+                value={connForm.adapter}
+                onChange={(e) => {
+                  const adapter = e.target.value;
+                  const allowed = allowedCapabilitiesForAdapter(adapter);
+                  setConnForm((s) => ({
+                    ...s,
+                    adapter,
+                    declaredCapabilities: s.declaredCapabilities.filter((k) => allowed.includes(k)),
+                    authType: adapter === 'fake' ? 'none' : s.authType === 'none' ? 'bearer' : s.authType,
+                    processingLocation: adapter === 'fake' ? 'local_only' : s.processingLocation,
+                  }));
+                }}
+              >
+                <option value="openai_compatible">openai_compatible</option>
+                <option value="fake">fake（离线测试）</option>
+              </Select>
+            </Field>
+            <Field label="认证方式">
+              <Select
+                value={connForm.authType}
+                disabled={connForm.adapter === 'fake'}
+                onChange={(e) => setConnForm((s) => ({ ...s, authType: e.target.value }))}
+              >
+                <option value="bearer">bearer</option>
+                <option value="none">none</option>
+                <option value="api_key_header">api_key_header</option>
+                <option value="api_key_query">api_key_query</option>
+                <option value="basic">basic</option>
+              </Select>
+            </Field>
+          </div></details>
           <div className="flex gap-2">
             <Button onClick={submitConnection} loading={connBusy}>
               {editingConn ? '保存连接' : '创建连接'}
             </Button>
-            {editingConn && (
-              <Button variant="secondary" onClick={resetConnForm}>
-                取消编辑
-              </Button>
-            )}
+            <Button variant="secondary" onClick={resetConnForm}>取消</Button>
           </div>
-        </div>
+        </div>}
 
         {connections.isLoading ? (
           <Spinner text="加载连接…" />
@@ -648,19 +693,16 @@ export function ModelCapabilitiesPanel() {
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium text-slate-800">{c.displayName}</span>
-                      <span className="font-mono text-xs text-slate-600">{c.connectionKey}</span>
-                      <Badge>{c.kind}</Badge>
-                      <Badge>{c.adapter}</Badge>
+
                       <Badge tone={c.adapter === 'fake' ? 'amber' : 'blue'}>
                         {c.adapter === 'fake' ? 'fake 测试提供方' : c.dataPolicy.processingLocation === 'local_only' ? '本地处理' : '云端处理'}
                       </Badge>
                       <Badge tone={c.enabled ? 'green' : 'gray'}>{c.enabled ? '启用' : '停用'}</Badge>
-                      {c.hasSecret ? <Badge tone="green">密钥 {c.secretHint ?? '已保存'}</Badge> : <Badge>无密钥</Badge>}
+                      {c.hasSecret ? <Badge tone="green">密钥已保存</Badge> : <Badge>无密钥</Badge>}
                     </div>
                     <div className="text-xs text-slate-600">
-                      {c.baseUrl ?? '本地离线/无外部地址'} · 数据策略 {c.dataPolicy.processingLocation}
-                      {c.dataPolicy.allowPrivateNetwork ? ' · 允许私有网络' : ''} · 能力{' '}
-                      {c.declaredCapabilities.length ? c.declaredCapabilities.join('、') : '无'}
+                      {c.baseUrl ?? '本地离线/无外部地址'} · {typeof c.config.chatModel === 'string' ? c.config.chatModel : '未填写对话模型'}
+                      {c.declaredCapabilities.length ? ' · ' + c.declaredCapabilities.map(k => CAPABILITY_LABELS[k as CapabilityKey] ?? k).join('、') : ''}
                     </div>
                     <div className="text-xs text-slate-600">
                       {c.pricing
@@ -682,6 +724,8 @@ export function ModelCapabilitiesPanel() {
                       onClick={() => {
                         setEditingConn(c);
                         setConnForm(connectionToForm(c));
+                        setShowConnectionForm(true);
+                        document.getElementById('model-connections')?.scrollIntoView({ block: 'start' });
                       }}
                     >
                       编辑
@@ -697,8 +741,30 @@ export function ModelCapabilitiesPanel() {
         )}
       </Card>
 
+      <Card className="order-2 space-y-4">
+        <div><h2 className="text-base font-semibold text-slate-900">模型用途</h2><p className="mt-1 text-xs text-slate-600">选择日常对话、记忆、图片与语音所使用的默认服务。单独的任务路由和插件权限仍按原规则生效。</p></div>
+        <div className="divide-y divide-slate-100">
+          {capabilityKeys.map(key => {
+            const route = defaultRoutes.find(r => r.capabilityKey === key);
+            const provider = route && connById.get(route.primaryConnectionId);
+            const cap = capabilities.data?.items.find(c => c.capabilityKey === key);
+            return <div key={key} className="flex min-h-16 flex-wrap items-center justify-between gap-2 py-3">
+              <div className="min-w-0"><div className="text-sm font-medium">{CAPABILITY_LABELS[key]}</div><div className="break-all text-xs text-slate-500">{route ? `${provider?.displayName ?? '连接不可用'}${route.primaryModel ? ' / ' + route.primaryModel : ''}` : '尚未配置默认服务'}</div></div>
+              <div className="flex items-center gap-2"><Badge tone={cap?.available ? 'green' : route ? 'amber' : 'gray'}>{capabilities.isError ? '状态未知' : cap?.available ? '可用' : route ? '待检查' : '未配置'}</Badge><Button variant="secondary" onClick={() => { setQuickCapability(key); setQuickConnection(route?.primaryConnectionId ?? ''); document.getElementById('quick-model-use')?.scrollIntoView({block: 'nearest'}); }}>设置</Button></div>
+            </div>;
+          })}
+        </div>
+        <div id="quick-model-use" className="grid gap-3 rounded-xl bg-slate-50 p-3 md:grid-cols-2">
+          <Field label="设置用途"><Select value={quickCapability} onChange={e => { setQuickCapability(e.target.value as CapabilityKey); setQuickConnection(''); }}>{capabilityKeys.map(k => <option key={k} value={k}>{CAPABILITY_LABELS[k]}</option>)}</Select></Field>
+          <Field label="选择服务商"><Select value={quickConnection} onChange={e => setQuickConnection(e.target.value)}><option value="">请选择</option>{connItems.filter(c => c.enabled && c.declaredCapabilities.includes(quickCapability)).map(c => <option key={c.id} value={c.id}>{c.displayName}{c.adapter === 'fake' ? '（离线测试）' : ''}</option>)}</Select></Field>
+          <div className="md:col-span-2"><Button loading={quickBusy} disabled={!quickConnection || routes.isError || routes.isLoading} onClick={() => void saveQuickRoute()}>保存默认服务</Button></div>
+        </div>
+        <InfoBanner tone="gray">主模型不等于所有能力：语音、视觉、向量检索需对应服务支持；未配置的能力不会伪装成已启用。</InfoBanner>
+      </Card>
+
       {/* 路由管理 */}
-      <Card id="model-routes" className="order-2 space-y-4">
+      <Card id="model-routes" className="order-3 space-y-4">
+        <details open={showRouteForm} onToggle={e => setShowRouteForm(e.currentTarget.open)}><summary className="cursor-pointer py-3 font-semibold text-slate-800">高级路由 · 任务覆盖、回退与参数</summary>
         <div>
           <div className="text-base font-semibold text-slate-800">模型与默认路由</div>
           <p className="mt-1 text-xs text-slate-600">
@@ -882,6 +948,7 @@ export function ModelCapabilitiesPanel() {
                       variant="secondary"
                       onClick={() => {
                         setEditingRoute(r);
+                        setShowRouteForm(true);
                         setRouteName(r.routeName);
                         setRouteCapability(r.capabilityKey);
                         setRouteTaskType(r.taskType ?? '');
@@ -910,10 +977,9 @@ export function ModelCapabilitiesPanel() {
             })}
           </div>
         )}
+        </details>
       </Card>
-      <div id="model-operations" className="order-4">
-        <OperationCapabilitiesPanel />
-      </div>
+      <details id="model-operations" open={window.location.hash === '#model-operations' || undefined} className="order-5 rounded-xl border border-slate-200 bg-white p-4"><summary className="cursor-pointer font-semibold text-slate-800">高级操作能力</summary><OperationCapabilitiesPanel /></details>
     </div>
   );
 }

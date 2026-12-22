@@ -31,7 +31,8 @@ export type IconName =
   | 'lock'
   | 'clock'
   | 'edit'
-  | 'close';
+  | 'close'
+  | 'more';
 
 const PATHS: Record<IconName, React.ReactNode> = {
   chat: <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v7A2.5 2.5 0 0 1 17.5 15H11l-4.5 4v-4H6.5A2.5 2.5 0 0 1 4 12.5z" />,
@@ -116,6 +117,7 @@ const PATHS: Record<IconName, React.ReactNode> = {
     </>
   ),
   edit: <path d="M4 20h4l11-11-4-4L4 16zM13.5 6.5l4 4" />,
+  more: <><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></>,
   close: <path d="m6 6 12 12M18 6 6 18" />,
 };
 

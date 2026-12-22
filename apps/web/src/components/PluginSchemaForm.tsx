@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Field, InfoBanner, Input, Select, Textarea } from './ui';
 
 export interface PluginConfigProperty {
@@ -33,6 +33,19 @@ export function schemaProperties(schema: unknown): Record<string, PluginConfigPr
   if (!schema || typeof schema !== 'object') return {};
   const props = (schema as PluginConfigSchema).properties;
   return props && typeof props === 'object' && !Array.isArray(props) ? props : {};
+}
+
+/** Display-only hints for existing first-party QQ manifests (including already installed versions). */
+export function presentationSchema(schema: unknown, pluginId: string): unknown {
+  if (pluginId !== 'qq-onebot' || !schema || typeof schema !== 'object') return schema;
+  const presentation: Record<string, Partial<PluginConfigProperty>> = {
+    selfId: { title: '机器人 QQ 号', description: '可选，用于识别并忽略自己的消息。' },
+    accountKey: { title: '账号标识', 'x-advanced': true },
+    listenHost: { title: '反向连接监听地址', description: '默认仅监听本机。若需外部 OneBot 连接，请确认部署网络并配置访问令牌。', 'x-advanced': true },
+    listenPort: { title: '反向连接监听端口', minimum: 1, maximum: 65535, type: 'integer', 'x-advanced': true },
+    wsPath: { title: '反向连接路径', 'x-advanced': true },
+  };
+  return { ...schema, properties: Object.fromEntries(Object.entries(schemaProperties(schema)).map(([key, prop]) => [key, { ...prop, ...presentation[key] }])) };
 }
 
 export function isSensitiveProperty(prop: PluginConfigProperty): boolean {
@@ -71,6 +84,8 @@ export function validateConfigAgainstSchema(
     if (prop.enum && !prop.enum.some((opt) => String(opt) === String(v))) {
       errors.push(`${label} 不在允许的选项中`);
     }
+    if ((prop.type === 'object' || prop.properties) && (typeof v !== 'object' || Array.isArray(v))) errors.push(`${label} 必须是有效的 JSON 对象`);
+    if (prop.type === 'array' && !Array.isArray(v)) errors.push(`${label} 必须是列表`);
     if (prop.type === 'number' || prop.type === 'integer') {
       const n = Number(v);
       if (!Number.isFinite(n)) errors.push(`${label} 必须是数字`);
@@ -101,6 +116,7 @@ function ArrayStringField({
 }) {
   const text = Array.isArray(value) ? value.map((x) => String(x)).join(', ') : '';
   const [draft, setDraft] = useState(text);
+  useEffect(() => { setDraft((previous) => previous.split(/[,，\n]/).map((v) => v.trim()).filter(Boolean).join(', ') === text ? previous : text); }, [text]);
   return (
     <Input
       value={draft}
@@ -139,7 +155,8 @@ export function PluginSchemaForm({
   const groups = useMemo(() => {
     const ordered: Array<{ name: string; fields: Array<[string, PluginConfigProperty]> }> = [];
     for (const entry of entries) {
-      const g = String(entry[1]['x-group'] ?? entry[1].group ?? '基本设置');
+      const advanced = entry[1]['x-advanced'] === true && !(schema as PluginConfigSchema)?.required?.includes(entry[0]);
+      const g = advanced ? '高级设置' : String(entry[1]['x-group'] ?? entry[1].group ?? '基本设置');
       let found = ordered.find((x) => x.name === g);
       if (!found) {
         found = { name: g, fields: [] };
@@ -162,10 +179,8 @@ export function PluginSchemaForm({
 
   return (
     <div className="space-y-4">
-      {groups.map((group) => (
-        <fieldset key={group.name} className="space-y-3 rounded-xl border border-slate-200 p-3">
-          <legend className="px-1 text-xs font-semibold text-slate-700">{group.name}</legend>
-          <div className="grid gap-3 md:grid-cols-2">
+      {groups.sort((a, b) => Number(a.name === '高级设置') - Number(b.name === '高级设置')).map((group) => {
+        const fields = <div className="grid gap-3 md:grid-cols-2">
             {group.fields.map(([key, prop]) => {
               const label = prop.title || key;
               const required = Boolean(
@@ -176,16 +191,7 @@ export function PluginSchemaForm({
               const current = value[key];
               let control: ReactNode;
               if (sensitive) {
-                control = (
-                  <Input
-                    type="password"
-                    value=""
-                    disabled
-                    autoComplete="new-password"
-                    aria-label={label}
-                    placeholder="请在连接中心配置凭据；这里不回显也不保存"
-                  />
-                );
+                control = <div role="note" className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600">敏感凭据必须通过受支持的安全连接表单保存；此字段不回显、不写入普通插件配置。</div>;
               } else if (Array.isArray(prop.enum)) {
                 control = (
                   <Select
@@ -265,8 +271,10 @@ export function PluginSchemaForm({
                       try {
                         const parsed = JSON.parse(e.target.value || '{}');
                         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) setKey(key, parsed);
+                        else setKey(key, e.target.value);
                       } catch {
-                        // 非法 JSON 不写回配置；交由校验错误提示，输入保留在文本框中。
+                        // 标记无效草稿，保存时由校验拒绝而不是静默保存旧值。
+                        setKey(key, e.target.value);
                       }
                     }}
                   />
@@ -288,13 +296,15 @@ export function PluginSchemaForm({
                   <Field label={label} hint={description} required={required}>
                     {control}
                   </Field>
-                  <div className="mt-0.5 text-[11px] text-slate-400">字段键：{key}</div>
+
                 </div>
               );
             })}
-          </div>
-        </fieldset>
-      ))}
+          </div>;
+        return group.name === '高级设置' ? (
+          <details key={group.name} className="rounded-xl border border-slate-200 px-3"><summary className="cursor-pointer py-3 text-sm font-medium text-slate-600">高级配置</summary><div className="pb-3">{fields}</div></details>
+        ) : <fieldset key={group.name} className="space-y-3"><legend className="mb-2 text-sm font-semibold text-slate-700">{group.name}</legend>{fields}</fieldset>;
+      })}
       {entries.some(([, prop]) => isSensitiveProperty(prop)) && (
         <InfoBanner tone="amber">
           此插件声明了敏感配置字段。密钥只应写入连接中心/安全凭据接口（AES-256-GCM 加密、只写不回显），不会保存在普通实例配置 JSON 中。

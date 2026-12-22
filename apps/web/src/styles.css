@@ -120,3 +120,15 @@ th a[href] {
 ::-webkit-scrollbar-track {
   background: transparent;
 }
+
+/* M15.3.2 — companion conversation: message text and occasional actions are separate. */
+.pilgrim-chat-thread { background: #f6f8fb; }
+.pilgrim-chat-thread > div:not([role="alert"]) { width: min(100%, 760px); margin-inline: auto; }
+.pilgrim-message-row { align-items: flex-start; }
+.pilgrim-message-tools { min-height: 44px; }
+.pilgrim-message-tools summary::-webkit-details-marker { display: none; }
+@media (hover: hover) and (pointer: fine) {
+  .pilgrim-message-tools:not(:has(details[open])) > details { opacity: 0; }
+  .pilgrim-message-row:hover .pilgrim-message-tools > details,
+  .pilgrim-message-row:focus-within .pilgrim-message-tools > details { opacity: 1; }
+}

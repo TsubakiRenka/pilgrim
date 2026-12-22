@@ -3,6 +3,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { Badge, Button } from '../components/ui';
+import { Icon } from '../components/icons';
+import { splitMessageProvenance } from '../lib/message-presentation';
 
 export interface MessageAttachment {
   mediaId: string;
@@ -95,6 +97,7 @@ export function MessageBubble({
   citations,
   citationInvalidated,
   conversationId,
+  createdAt,
 }: {
   id?: string;
   role: string;
@@ -107,8 +110,10 @@ export function MessageBubble({
   citations?: CitationItem[];
   citationInvalidated?: boolean;
   conversationId?: string | null;
+  createdAt?: string;
 }) {
   const isUser = role === 'user';
+  const { text: displayContent, provenance } = splitMessageProvenance(content, role);
   const { me } = useAuth();
   const isOwner = me?.user.role === 'owner';
   const knowledgeStatusLabel: Record<string, string> = {
@@ -306,7 +311,7 @@ export function MessageBubble({
         '/actions/proposals',
         {
           toolName: 'voice.speak',
-          arguments: { text: content.slice(0, 5000), messageId: id },
+          arguments: { text: displayContent.slice(0, 5000), messageId: id },
           rationale: '用户明确点击消息气泡的朗读按钮',
         },
       );
@@ -397,14 +402,11 @@ export function MessageBubble({
   );
 
   return (
-    <div className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
+    <div className={`pilgrim-message-row group flex ${isUser ? 'justify-end' : 'justify-start'}`}>
       <div
-        className={`max-w-[80%] whitespace-pre-wrap break-words rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
-          isUser
-            ? 'rounded-br-sm bg-indigo-600 text-white'
-            : 'rounded-bl-sm bg-slate-100 text-slate-800'
-        }`}
+        className="min-w-0 max-w-[90%] sm:max-w-[76%]"
       >
+        <div className={`whitespace-pre-wrap break-words rounded-2xl px-4 py-3 text-[15px] leading-[1.75] ${isUser ? 'rounded-br-md bg-brand-600 text-white' : 'rounded-bl-md bg-white text-slate-800 border border-slate-200/70'}`}>
         {proactive && (
           <div className="mb-1">
             <Badge tone="violet">主动关心</Badge>
@@ -424,7 +426,7 @@ export function MessageBubble({
             ))}
           </div>
         )}
-        {content}
+        {displayContent}
         {streaming && <span className="ml-0.5 inline-block animate-pulse">▍</span>}
         {!isUser && role === 'assistant' && citationInvalidated && !streaming && (
           <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800">
@@ -511,100 +513,33 @@ export function MessageBubble({
             </ol>
           </details>
         )}
-        {!isUser && role === 'assistant' && id && !streaming && content.trim() && (
-          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
-            <button
-              type="button"
-              data-testid="message-copy"
-              onClick={() => void navigator.clipboard?.writeText(content).catch(() => undefined)}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white"
-            >
-              复制
-            </button>
-            <button
-              type="button"
-              onClick={() => void speak()}
-              disabled={ttsBusy}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
-            >
-              {ttsBusy ? '生成语音…' : '🔊 朗读'}
-            </button>
-            <button
-              type="button"
-              disabled={feedbackBusy}
-              onClick={() => void sendFeedback('positive')}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
-              title="这条回复有帮助"
-            >
-              👍
-            </button>
-            <button
-              type="button"
-              disabled={feedbackBusy}
-              onClick={() => {
-                setPanel(panel === 'negative' ? null : 'negative');
-                setFeedbackError(null);
-              }}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
-              title="这条回复不满意"
-            >
-              👎
-            </button>
-            <button
-              type="button"
-              disabled={feedbackBusy}
-              onClick={() => {
-                setPanel(panel === 'correction' ? null : 'correction');
-                setFeedbackError(null);
-              }}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
-              title="纠正这条回复或已有记忆/偏好"
-            >
-              ✏️ 纠正
-            </button>
-            <button
-              type="button"
-              disabled={feedbackBusy}
-              onClick={() => {
-                setPanel(panel === 'preference' ? null : 'preference');
-                setFeedbackError(null);
-              }}
-              className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
-              title="表达一条偏好"
-            >
-              ⚙ 偏好
-            </button>
+        </div>
+        {id && !streaming && (
+          <div className="pilgrim-message-tools relative flex flex-wrap items-center gap-1 text-xs text-slate-500">
             <details className="relative" data-testid="feedback-more-menu">
-              <summary className="cursor-pointer list-none rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white">
-                更多反馈 ▾
+              <summary aria-label="消息操作" title="消息操作" className="flex w-11 cursor-pointer list-none items-center justify-center rounded-full hover:bg-slate-200">
+                <Icon name="more" className="h-5 w-5" />
               </summary>
-              <div className="absolute left-0 top-full z-20 mt-1 w-56 space-y-1 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg">
-                <button
-                  type="button"
-                  disabled={feedbackBusy}
-                  onClick={() => { setPanel('negative'); setFeedbackError(null); }}
-                  className="block min-h-[40px] w-full rounded-lg px-2.5 py-1.5 text-left text-slate-700 hover:bg-slate-50"
-                >
-                  这句话不准确
-                </button>
-                <button
-                  type="button"
-                  disabled={feedbackBusy}
-                  onClick={() => { setCorrectionTarget('memory'); setPanel('correction'); setFeedbackError(null); }}
-                  className="block min-h-[40px] w-full rounded-lg px-2.5 py-1.5 text-left text-slate-700 hover:bg-slate-50"
-                >
-                  纠正一条记忆
-                </button>
-                <button
-                  type="button"
-                  disabled={feedbackBusy}
-                  onClick={() => { setPanel('preference'); setFeedbackError(null); }}
-                  className="block min-h-[40px] w-full rounded-lg px-2.5 py-1.5 text-left text-slate-700 hover:bg-slate-50"
-                >
-                  以后按这个偏好回复
-                </button>
+              <div className="relative z-10 mt-1 grid w-52 max-w-full gap-0.5 rounded-xl border border-slate-200 bg-white p-1.5 shadow-sm">
+                <button type="button" data-testid="message-copy" onClick={() => void navigator.clipboard?.writeText(displayContent).catch(() => undefined)} className="rounded-lg px-3 text-left hover:bg-slate-50">复制</button>
+                {!isUser && role === 'assistant' && displayContent.trim() && <>
+                  <button type="button" disabled={ttsBusy} onClick={() => void speak()} className="rounded-lg px-3 text-left hover:bg-slate-50 disabled:opacity-50">{ttsBusy ? '生成语音…' : '朗读'}</button>
+                  <button type="button" disabled={feedbackBusy} onClick={() => void sendFeedback('positive')} className="rounded-lg px-3 text-left hover:bg-slate-50">正向反馈</button>
+                  <button type="button" disabled={feedbackBusy} onClick={() => { setPanel('negative'); setFeedbackError(null); }} className="rounded-lg px-3 text-left hover:bg-slate-50">负向反馈 / 这句话不准确</button>
+                  <button type="button" disabled={feedbackBusy} onClick={() => { setCorrectionTarget('memory'); setPanel('correction'); setFeedbackError(null); }} className="rounded-lg px-3 text-left hover:bg-slate-50">纠正一条记忆</button>
+                  <button type="button" disabled={feedbackBusy} onClick={() => { setPanel('preference'); setFeedbackError(null); }} className="rounded-lg px-3 text-left hover:bg-slate-50">表达偏好</button>
+                </>}
+                <details className="border-t border-slate-100 px-2">
+                  <summary className="cursor-pointer leading-[44px]">消息详情</summary>
+                  <div className="space-y-1 break-all pb-2 text-xs">
+                    <div>消息 ID：{id}</div>
+                    {createdAt && <div>时间：{new Date(createdAt).toLocaleString()}</div>}
+                    {provenance && <div>{provenance}</div>}
+                  </div>
+                </details>
               </div>
             </details>
+            {createdAt && <time className="text-[11px]" dateTime={createdAt}>{new Date(createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>}
             {feedbackDone && (
               <span className="text-emerald-700">
                 {feedbackDone.endsWith(':proposal')

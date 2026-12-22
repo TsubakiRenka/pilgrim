@@ -22,6 +22,7 @@ import { Icon } from '../components/icons';
 import {
   PluginSchemaForm,
   initialConfigFromSchema,
+  presentationSchema,
   schemaProperties,
   validateConfigAgainstSchema,
 } from '../components/PluginSchemaForm';
@@ -353,6 +354,48 @@ function isTestingCategory(p: ProductView): boolean {
   return categoryOf(p) === 'testing' || p.uiSchema.displayGroup === 'developer';
 }
 
+function InstanceConfigEditor({ instance, schema, onSaved }: { instance: PluginInstance; schema: unknown; onSaved: () => Promise<unknown> }) {
+  const hasFields = Object.keys(schemaProperties(schema)).length > 0;
+  const [config, setConfig] = useState(() => ({ ...initialConfigFromSchema(schema), ...instance.config }));
+  const [raw, setRaw] = useState(() => JSON.stringify(instance.config ?? {}, null, 2));
+  const [version, setVersion] = useState(instance.version);
+  const [savedConfig, setSavedConfig] = useState(JSON.stringify(instance.config ?? {}));
+  useEffect(() => { if (JSON.stringify(instance.config ?? {}) === savedConfig) setVersion(instance.version); }, [instance.version, instance.config, savedConfig]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState('');
+  const save = async () => {
+    setError(null); setNotice(''); setBusy(true);
+    try {
+      const value = hasFields ? config : JSON.parse(raw);
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('配置必须是 JSON 对象');
+      const issues = validateConfigAgainstSchema(schema, value);
+      if (issues.length) throw new Error(issues.join('；'));
+      const saved = await api.put<PluginInstance>(`/plugins/instances/${instance.id}`, { expectedVersion: version, config: value });
+      setVersion(saved.version);
+      setSavedConfig(JSON.stringify(saved.config ?? value));
+      setNotice(instance.enabled ? '配置已保存。运行中的插件需重启后应用新配置。' : '配置已保存，下次启用时生效。');
+      await onSaved();
+    } catch (e) { setError(e instanceof Error ? e.message : '保存失败'); }
+    finally { setBusy(false); }
+  };
+  return <div className="space-y-3" data-testid="plugin-instance-config">
+    {hasFields ? <PluginSchemaForm schema={schema} value={config} onChange={setConfig} disabled={busy} /> : <details><summary className="cursor-pointer py-3 text-sm">高级 JSON 配置（禁止写入密钥）</summary><Textarea aria-label="实例配置 JSON" value={raw} onChange={(e) => setRaw(e.target.value)} disabled={busy} className="font-mono" /></details>}
+    <ErrorText error={error ? new Error(error) : null} />
+    {version !== instance.version && <div className="text-sm text-amber-700">配置已被其他操作修改。<Button variant="secondary" onClick={() => { setConfig({ ...initialConfigFromSchema(schema), ...instance.config }); setRaw(JSON.stringify(instance.config ?? {}, null, 2)); setVersion(instance.version); setSavedConfig(JSON.stringify(instance.config ?? {})); setError(null); }}>重新加载已保存配置</Button></div>}
+    {notice && <p role="status" className="text-sm text-emerald-700">{notice}</p>}
+    <div className="flex flex-wrap items-center gap-2">
+      <Button loading={busy} onClick={() => void save()}>保存配置</Button>
+      {instance.enabled && <Button variant="secondary" loading={busy} onClick={async () => {
+        if (!window.confirm('确认重启该插件以加载已保存配置？连接将短暂中断。')) return;
+        setBusy(true); setError(null); setNotice('');
+        try { await api.post(`/plugins/instances/${instance.id}/restart`, {}); setNotice('重启请求已完成，请检查连接状态。'); await onSaved(); }
+        catch (e) { setError(e instanceof Error ? e.message : '重启失败'); } finally { setBusy(false); }
+      }}>重启插件</Button>}
+    </div>
+  </div>;
+}
+
 /** 安装向导：选择→确认权限→填写配置/默认实例键→预检→确认启用；失败保留步骤与输入可重试。 */
 function PluginInstallWizard({
   product,
@@ -388,7 +431,7 @@ function PluginInstallWizard({
   }, [existingInstance, product.pluginId, allInstanceKeys]);
   const [instanceKey, setInstanceKey] = useState(defaultKey);
   const selectedIns = product.installations.find((i) => i.id === installationId) ?? null;
-  const selectedSchema = selectedIns?.manifest.configSchema ?? product.configSchema;
+  const selectedSchema = presentationSchema(selectedIns?.manifest.configSchema ?? product.configSchema, product.pluginId);
   const hasSchemaFields = Object.keys(schemaProperties(selectedSchema)).length > 0;
   const [config, setConfig] = useState<Record<string, unknown>>(() =>
     existingInstance?.config
@@ -480,11 +523,12 @@ function PluginInstallWizard({
     setBusy('instance');
     try {
       if (existingInstance) {
-        await api.put(`/plugins/instances/${existingInstance.id}`, {
-          expectedVersion: existingInstance.version,
+        const updated = await api.put<PluginInstance>(`/plugins/instances/${existingInstance.id}`, {
+          expectedVersion: freshInstance?.version ?? existingInstance.version,
           displayName: displayName.trim(),
           config: parsedConfig,
         });
+        setFreshInstance(updated);
         setInstanceId(existingInstance.id);
       } else {
         const created = await api.post<{ id: string; replayed?: boolean }>('/plugins/instances', {
@@ -650,7 +694,7 @@ function PluginInstallWizard({
 
           {step === 3 && selectedIns && (
             <div className="space-y-3">
-              <div className="grid gap-3 md:grid-cols-2">
+              <details className="rounded-lg border border-slate-200 px-3"><summary className="cursor-pointer py-3 text-sm">高级：实例名称与标识</summary><div className="grid gap-3 pb-3 md:grid-cols-2">
                 <Field label="实例显示名称" required>
                   <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
                 </Field>
@@ -662,7 +706,7 @@ function PluginInstallWizard({
                     onChange={(e) => setInstanceKey(e.target.value)}
                   />
                 </Field>
-              </div>
+              </div></details>
               {hasSchemaFields ? (
                 <PluginSchemaForm schema={selectedSchema} value={config} onChange={setConfig} />
               ) : (
@@ -806,6 +850,7 @@ export default function Plugins() {
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [detail, setDetail] = useState<{ pluginId: string; tab: string } | null>(null);
   const [wizardProduct, setWizardProduct] = useState<ProductView | null>(null);
+  const [maintenanceOpen, setMaintenanceOpen] = useState(false);
 
   const plugins = useQuery({
     queryKey: ['plugins'],
@@ -1012,6 +1057,7 @@ export default function Plugins() {
 
   const scrollToInstance = (instanceId: string) => {
     setDetail(null);
+    setMaintenanceOpen(true);
     setTimeout(() => document.getElementById(`instance-${instanceId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
   };
 
@@ -1027,7 +1073,7 @@ export default function Plugins() {
       <PageHeader
         eyebrow="设置 · 插件中心"
         title="插件中心"
-        description="按插件产品聚合安装、权限、连接、能力路由与实例维护。第一方插件在受控子进程中运行；第三方插件仅在容器沙箱可用时允许启动。"
+        description="安装插件、连接账号并管理她可以使用的能力。"
         action={
           <>
             <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-lg bg-brand-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-brand-700">
@@ -1068,8 +1114,7 @@ export default function Plugins() {
           {data.sandbox.reason && <span className="text-xs text-slate-600">{data.sandbox.reason}</span>}
         </div>
         <p className="text-xs leading-5 text-slate-600">
-          未配置容器沙箱时仍可安装与审阅权限，但不能启用。QQ 插件 / B站 插件默认未启用；真实发送与模拟预览分开标注，平台写入未验证的能力只生成草稿或模拟回执。
-          右上角「导入本地 ZIP」用于安装前预览（≤20MB）；第一方插件目录来自后端可信 manifest，不再硬编码条目。
+          第三方插件启动需要容器沙箱。平台未验证的写入能力只能生成草稿或模拟回执。
         </p>
         {zipPreview && (
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700" data-testid="plugin-zip-preview">
@@ -1118,7 +1163,7 @@ export default function Plugins() {
             <Input
               aria-label="搜索插件"
               className="pl-9"
-              placeholder="搜索插件名称、标识或用途…"
+              placeholder="搜索插件…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -1151,7 +1196,6 @@ export default function Plugins() {
             {filteredProducts.map((p) => {
               const status = productStatus(p);
               const cat = categoryOf(p);
-              const enabledInstances = p.instances.filter((i) => i.enabled);
               const primaryAction = () => {
                 if (p.installations.length === 0) {
                   return (
@@ -1160,10 +1204,10 @@ export default function Plugins() {
                     </Button>
                   );
                 }
-                if (enabledInstances.length > 0) {
+                if (p.instances.length > 0 && p.installations.some(isApprovedInstallation)) {
                   return (
                     <Button onClick={() => setDetail({ pluginId: p.pluginId, tab: 'overview' })}>
-                      查看状态
+                      配置
                     </Button>
                   );
                 }
@@ -1182,7 +1226,7 @@ export default function Plugins() {
                         <Badge tone={CATEGORY_TONE[cat] ?? 'gray'}>{CATEGORY_LABEL[cat] ?? '其他'}</Badge>
                         {isTestingCategory(p) && <Badge tone="amber">测试/模拟</Badge>}
                       </div>
-                      <div className="mt-1 font-mono text-[11px] text-slate-500">{p.pluginId} · v{p.version}</div>
+                      <div className="mt-1 text-[11px] text-slate-500">v{p.version}</div>
                     </div>
                     <Badge tone={status.tone}>{status.label}</Badge>
                   </div>
@@ -1203,6 +1247,7 @@ export default function Plugins() {
         )}
       </section>
 
+      <details open={maintenanceOpen} onToggle={(e) => setMaintenanceOpen(e.currentTarget.open)} className="space-y-4"><summary className="cursor-pointer rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700">高级维护 · 安装版本、实例与额度</summary>
       {/* 安装与权限审批 */}
       <section className="space-y-3">
         <SectionHeader
@@ -1763,6 +1808,7 @@ export default function Plugins() {
         )}
       </section>
 
+      </details>
       {detail && detailProduct && (() => {
         const p = detailProduct;
         const tabs = detailTabsFor(p);
@@ -1778,7 +1824,7 @@ export default function Plugins() {
             onClose={() => setDetail(null)}
           >
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
-              <span className="font-mono">{p.pluginId} · v{p.version}</span>
+              <span>v{p.version}</span>
               <Badge tone={CATEGORY_TONE[category] ?? 'gray'}>{CATEGORY_LABEL[category] ?? '其他'}</Badge>
               <Badge tone={productStatus(p).tone}>{productStatus(p).label}</Badge>
               {p.uiSchema.recommended === false && <Badge tone="amber">非默认推荐</Badge>}
@@ -1803,31 +1849,27 @@ export default function Plugins() {
                 </div>
                 {p.provides.channel && (
                   <div className="space-y-2">
-                    <SectionHeader icon="link" title="连接与身份绑定" description="与旧 /channels 兼容页共用同一个唯一写入组件。" />
+                    <SectionHeader icon="link" title="连接与身份绑定" description="填写连接信息并绑定你的账号与伙伴。" />
                     <ChannelConnectionPanel pluginId={p.pluginId} />
                   </div>
                 )}
                 {p.instances.length > 0 && (
                   <div className="space-y-2">
-                    <SectionHeader icon="sliders" title="实例配置" description="配置修改统一通过安装向导完成，避免重复写入路径。" />
-                    {p.instances.map((inst) => (
-                      <div key={inst.id} className="rounded-lg border border-slate-200 p-3 text-xs text-slate-600">
-                        <div className="flex flex-wrap items-center gap-2">
+                    <SectionHeader icon="sliders" title="插件配置" />
+                    {p.instances.map((inst) => {
+                      const schema = presentationSchema(p.installations.find((i) => i.id === inst.installationId)?.manifest.configSchema ?? p.configSchema, p.pluginId);
+                      return <div key={inst.id} className="rounded-xl border border-slate-200 p-3 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="font-medium text-slate-900">{inst.displayName}</span>
-                          <span className="font-mono">{inst.instanceKey}</span>
                           <Badge tone={inst.enabled ? 'green' : 'gray'}>{inst.enabled ? '已启用' : '已停用'}</Badge>
                         </div>
-                        <pre className="mt-2 max-h-28 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-50 p-2 font-mono text-[11px]">
-                          {JSON.stringify(inst.config ?? {}, null, 2)}
-                        </pre>
-                        <div className="mt-2 flex flex-wrap gap-2">
-                          <Button variant="secondary" onClick={() => { setDetail(null); setWizardProduct(p); }}>
-                            打开安装向导配置
-                          </Button>
-                          <Button variant="secondary" onClick={() => scrollToInstance(inst.id)}>前往实例维护</Button>
+                        <InstanceConfigEditor key={inst.id} instance={inst} schema={schema} onSaved={refresh} />
+                        <div className="flex flex-wrap gap-2">
+                          {!inst.enabled && <Button variant="secondary" onClick={() => { setDetail(null); setWizardProduct(p); }}>启用向导</Button>}
+                          <Button variant="secondary" onClick={() => scrollToInstance(inst.id)}>高级维护</Button>
                         </div>
-                      </div>
-                    ))}
+                      </div>;
+                    })}
                   </div>
                 )}
                 {p.installations.length === 0 && (
@@ -1849,23 +1891,8 @@ export default function Plugins() {
                     {p.provides.tools?.length ? <li>工具：{p.provides.tools.map((t) => t.name).join('、')}</li> : null}
                     {!p.provides.actions?.length && !p.provides.tools?.length && p.kind !== 'input_channel' && <li>无声明动作/工具</li>}
                   </ul>
-                  <div className="mt-2 font-semibold text-slate-800">配置字段</div>
-                  {Object.keys(schemaProperties(p.configSchema)).length ? (
-                    <ul className="mt-1 grid gap-1 md:grid-cols-2">
-                      {Object.entries(schemaProperties(p.configSchema)).map(([key, prop]) => (
-                        <li key={key} className="rounded bg-white px-2 py-1">
-                          <span className="font-medium text-slate-700">{prop.title || key}</span>
-                          <span className="ml-1 font-mono text-[11px] text-slate-500">{key} · {prop.type ?? 'any'}</span>
-                          {prop.enum && <span className="ml-1">枚举：{prop.enum.map(String).join(' / ')}</span>}
-                          {(prop.minimum !== undefined || prop.maximum !== undefined) && (
-                            <span className="ml-1">范围：{String(prop.minimum ?? '—')} ~ {String(prop.maximum ?? '—')}</span>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <div className="mt-1 text-slate-600">该插件未声明配置 schema，使用 JSON 高级配置。</div>
-                  )}
+                  {(p.pluginId === 'qq-onebot' || p.pluginId === 'bilibili') && <p className="mt-2 text-sm text-amber-700">群聊筛选及平台写入的真实执行链尚需验证。此版不提供未经证实可生效的开关；QQ 空间发布、语音发送及 B站写入仍按服务端限制处理。</p>}
+                  <Button variant="secondary" onClick={() => setDetail({ pluginId: p.pluginId, tab: 'overview' })}>编辑插件配置</Button>
                 </div>
                 {isTestingCategory(p) && (
                   <InfoBanner tone="amber">此为开发/测试或模拟插件，不代表真实设备、真实模型或真实平台能力已验证。</InfoBanner>
@@ -1948,6 +1975,7 @@ export default function Plugins() {
                         onClick={() => {
                           setDetail(null);
                           setHighlightInstallationId(ins.id);
+                          setMaintenanceOpen(true);
                           setTimeout(() => document.getElementById(`installation-${ins.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
                         }}
                       >
@@ -1977,6 +2005,7 @@ export default function Plugins() {
                         onClick={() => {
                           setDetail(null);
                           setHighlightInstallationId(ins.id);
+                          setMaintenanceOpen(true);
                           setTimeout(() => document.getElementById(`installation-${ins.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
                         }}
                       >
