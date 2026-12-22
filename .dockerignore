@@ -1,5 +1,8 @@
 **/node_modules
 **/dist
+# 第一方插件 dist 已提交入库，Docker 构建上下文需保留其入口文件
+!plugins/first-party/*/dist
+!plugins/first-party/*/dist/index.js
 **/coverage
 **/*.tsbuildinfo
 .git
