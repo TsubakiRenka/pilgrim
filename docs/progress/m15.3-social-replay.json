@@ -1,0 +1,110 @@
+{
+  "simulated": true,
+  "transport": "disabled",
+  "modelCalls": 0,
+  "mediaDownloads": 0,
+  "mainFixture": {
+    "total": 10000,
+    "duplicate": 100,
+    "skipped": 9820,
+    "interest": 50,
+    "direct": 30,
+    "interestWindows": 50,
+    "directWindows": 20,
+    "candidateWindows": 60,
+    "directWindowsInCandidate": 20
+  },
+  "edgeCases": [
+    {
+      "name": "手打号码不算真 @",
+      "decision": "drop",
+      "reasons": [
+        "no_direct_or_interest_signal"
+      ],
+      "directSignal": false,
+      "interestSignal": false,
+      "mediaSelected": 0
+    },
+    {
+      "name": "@全体不算点名",
+      "decision": "drop",
+      "reasons": [
+        "no_direct_or_interest_signal"
+      ],
+      "directSignal": false,
+      "interestSignal": false,
+      "mediaSelected": 0
+    },
+    {
+      "name": "真 @ 命中",
+      "decision": "observe",
+      "reasons": [
+        "trial_run_direct_match"
+      ],
+      "directSignal": true,
+      "interestSignal": false,
+      "mediaSelected": 0
+    },
+    {
+      "name": "同群引用本人消息命中",
+      "decision": "observe",
+      "reasons": [
+        "trial_run_direct_match"
+      ],
+      "directSignal": true,
+      "interestSignal": false,
+      "mediaSelected": 0
+    },
+    {
+      "name": "跨群引用不误触发",
+      "decision": "drop",
+      "reasons": [
+        "no_direct_or_interest_signal"
+      ],
+      "directSignal": false,
+      "interestSignal": false,
+      "mediaSelected": 0
+    },
+    {
+      "name": "未授权群整体丢弃且零媒体",
+      "decision": "drop",
+      "reasons": [
+        "group_not_allowed"
+      ],
+      "directSignal": false,
+      "interestSignal": false,
+      "mediaSelected": 0
+    },
+    {
+      "name": "安静模式只观察、零媒体",
+      "decision": "observe",
+      "reasons": [
+        "quiet_observe"
+      ],
+      "directSignal": true,
+      "interestSignal": false,
+      "mediaSelected": 0
+    },
+    {
+      "name": "仅点名模式兴趣不触发",
+      "decision": "drop",
+      "reasons": [
+        "not_mentioned"
+      ],
+      "directSignal": false,
+      "interestSignal": true,
+      "mediaSelected": 0
+    },
+    {
+      "name": "仅兴趣模式命中但试运行不外发",
+      "decision": "observe",
+      "reasons": [
+        "trial_run_interest_match"
+      ],
+      "directSignal": false,
+      "interestSignal": true,
+      "mediaSelected": 0
+    }
+  ],
+  "note": "验证生产规则筛选与零附件下载；60 候选窗口不等于 60 次模型回复，真实模型调用量/漏判率未验证。"
+}

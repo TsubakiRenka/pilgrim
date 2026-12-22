@@ -578,8 +578,10 @@ describe('M8.2 对话统一上下文（可信锚点 + 不可信数据 + 审计�
     expect((pkgs[0]!.pkg.sections as Array<Record<string, unknown>>)[0]).not.toHaveProperty('content');
   });
 
-  it('R01 群聊只加载公开人格与知识 ACL，不加载关系/偏好/世界/目标/兴趣/私域记忆', async () => {
+  it('R01 群聊只加载公开人格与知识 ACL，不加载关系/偏好/世界/目标/兴趣/私域记忆；记忆卡按 group 受众请求且无回退搜索', async () => {
     setupConversationMocks();
+    // 模拟 A6 装载器按 group 受众过滤后没有任何同群/公开记忆卡可返回。
+    loadMemoryCardForContext.mockResolvedValue([]);
     const built = await buildConversationContext({
       tenantId: TENANT,
       agentId: AGENT,
@@ -589,7 +591,11 @@ describe('M8.2 对话统一上下文（可信锚点 + 不可信数据 + 审计�
       visibility: { scope: 'group', groupId: GROUP },
     });
     const allText = built.messages.map((m) => m.content).join('\n');
-    expect(loadMemoryCardForContext).not.toHaveBeenCalled();
+    expect(loadMemoryCardForContext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        audience: expect.objectContaining({ scope: 'group', groupId: GROUP }),
+      }),
+    );
     expect(searchMemories).not.toHaveBeenCalled();
     expect(recordMemoryRecall).not.toHaveBeenCalled();
     expect(allText).not.toContain(`relationship:${REL_ID}`);

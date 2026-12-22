@@ -142,6 +142,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
   const epochRef = useRef(0);
   const turnTokenRef = useRef(0);
   const captureTokenRef = useRef(0);
+  const lookNowRef = useRef(false);
   const uploadAbortRef = useRef<AbortController | null>(null);
   const pollFailuresRef = useRef(0);
   const graceDeadlineRef = useRef<number | null>(null);
@@ -577,6 +578,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
       setCapturing(true);
       let tick = 0;
       let lastFrameSig = '';
+      let lastFrameSentAt = 0;
       frameTimerRef.current = window.setInterval(() => {
         if (token !== captureTokenRef.current || stateRef.current !== 'active' || uploadingRef.current || !videoRef.current) return;
         const v = videoRef.current;
@@ -596,8 +598,14 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
             (sigData[i + 1]! >> 4).toString(16) +
             (sigData[i + 2]! >> 4).toString(16);
         }
-        if (sig === lastFrameSig) return;
+        const forceNow = lookNowRef.current;
+        lookNowRef.current = false;
+        const nowMs = Date.now();
+        // R09：相同画面也至少每 30 秒刷新一次；“看看现在”强制立即刷新。
+        // 撤权/停止/预算和上传中限制优先于刷新（上面已检查）。
+        if (!forceNow && sig === lastFrameSig && nowMs - lastFrameSentAt < 30_000) return;
         lastFrameSig = sig;
+        lastFrameSentAt = nowMs;
         tick += 1;
         const canvas = document.createElement('canvas');
         canvas.width = v.videoWidth || 640;
@@ -1009,6 +1017,20 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
             <div className="ml-auto flex flex-wrap gap-1.5">
               {session.state === 'active' && (
                 <>
+                  {session.mode === 'video' && (
+                    <button
+                      type="button"
+                      data-testid="session-look-now"
+                      className="rounded border border-indigo-300 bg-white px-2 py-1 text-indigo-700"
+                      disabled={acting !== null || uploadingRef.current}
+                      onClick={() => {
+                        lookNowRef.current = true;
+                        setNote('已请求立即看一帧（“看看现在”），将忽略相似帧去重。');
+                      }}
+                    >
+                      看看现在
+                    </button>
+                  )}
                   <button
                     type="button"
                     data-testid="session-pause"

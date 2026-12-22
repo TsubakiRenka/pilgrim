@@ -1,0 +1,214 @@
+=== scripts/test-migration-0040-upgrade.mjs
+{
+  "ok": true,
+  "migrationsApplied": 40,
+  "fresh": {
+    "database": "pilgrim_upgrade_fresh_e3123696",
+    "processedBound": true,
+    "settled": 3,
+    "quarantine": 1
+  },
+  "legacy0040": {
+    "database": "pilgrim_upgrade_legacy0040_e5559baa",
+    "processedBound": true,
+    "settled": 3,
+    "quarantine": 1,
+    "legacyLedgerMissingBefore": true
+  },
+  "preflight": {
+    "database": "pilgrim_upgrade_preflight_6271f337",
+    "processedBound": true,
+    "settled": 3,
+    "quarantine": 1,
+    "dryRunSettledSessions": 1,
+    "dryRunSettledTurns": 3,
+    "preflightSettledSessions": 1,
+    "preflightSettledTurns": 3,
+    "legacyNullReasonRows": 3
+  },
+  "checks": [
+    "fresh 0001-0039 -> 0040 -> 0041",
+    "legacy applied 0040 -> 0041 compatible tables/columns/settlement",
+    "real preflight --dry-run/--apply -> 0041",
+    "failed + reason_code IS NULL + interrupted_at IS NOT NULL -> upgrade_interrupted by 0041",
+    "processed chunks all bound / uncovered quarantined (all cases)",
+    "pending + preflight-settled turns reason_code=upgrade_interrupted",
+    "active session expired/upgrade_stop",
+    "request ledger unique + budget reservation table + next_review_at"
+  ]
+}
+EXIT=0 scripts/test-migration-0040-upgrade.mjs
+=== scripts/test-migration-0042-upgrade.mjs
+{
+  "ok": true,
+  "migrationsApplied": 41,
+  "migration": "0042_m15_2_route_binding_modes.sql",
+  "legacyFixedRows": 1,
+  "pendingConfirmationRows": 1,
+  "defaultRows": 1,
+  "constraintsVerified": {
+    "fixedNullRejected": true,
+    "denyWithRouteRejected": true
+  }
+}
+EXIT=0 scripts/test-migration-0042-upgrade.mjs
+=== scripts/test-migration-0043-upgrade.mjs
+{
+  "ok": true,
+  "migrationsApplied": 42,
+  "migration": "0043_m15_2_goal_planning_modes.sql",
+  "legacyRows": 2,
+  "preservedDueAt": true,
+  "preservedNextPlanAt": true,
+  "indexVerified": true,
+  "constraintsVerified": {
+    "invalidPlanningModeRejected": true
+  },
+  "idempotentReapply": true
+}
+EXIT=0 scripts/test-migration-0043-upgrade.mjs
+=== scripts/test-migration-0044-upgrade.mjs
+{
+  "ok": true,
+  "migrationsApplied": 43,
+  "migration": "0044_m15_2_plugin_lifecycle_quota.sql",
+  "legacyInstancePreserved": true,
+  "legacyUsagePreserved": true,
+  "indexVerified": true,
+  "constraintsVerified": {
+    "negativeQuotaRejected": true
+  },
+  "idempotentReapply": true
+}
+EXIT=0 scripts/test-migration-0044-upgrade.mjs
+=== scripts/test-migration-0045-upgrade.mjs
+{"ok":true,"migrationsApplied":43,"migration":"0045_m15_2_cost_accounting_budget.sql","legacyUsagePreserved":true,"legacyReservationPreserved":true,"legacyJobBackfilled":true,"columnsVerified":8,"indexesVerified":true,"constraintsVerified":{"negativeLimitRejected":true,"duplicateAttemptRejected":true,"pendingReconcileAccepted":true},"idempotentReapply":true}
+EXIT=0 scripts/test-migration-0045-upgrade.mjs
+=== scripts/test-migration-0046-upgrade.mjs
+{"ok":true,"migration":"0046_m15_2_context_incremental_media_cost.sql","tables":["context_reuse_cache","memory_extraction_progress","memory_extraction_runs"],"columnsVerified":7,"idempotentReapply":true,"duplicateProgressRejected":true}
+EXIT=0 scripts/test-migration-0046-upgrade.mjs
+=== scripts/test-migration-0047-upgrade.mjs
+{"ok":true,"migration":"0047_m15_2_character_packs.sql","tables":["agent_appearance_bindings","character_pack_assets","character_packs","user_character_display_prefs"],"idempotentReapply":true,"duplicatePackVersionRejected":true,"crossTenantBindingRejected":true}
+EXIT=0 scripts/test-migration-0047-upgrade.mjs
+=== scripts/test-migration-0047-partial-rollback.mjs
+{
+  "ok": true,
+  "legacyBaseline": {
+    "migrations": 40,
+    "oldBindings": 1,
+    "oldAvatarPreserved": true,
+    "goalWithoutTimePreserved": true,
+    "oldUsageRows": 2,
+    "oldPendingJob": true
+  },
+  "upgraded": {
+    "ledger": 46,
+    "goal": {
+      "planning_mode": "legacy",
+      "plan_version": 1,
+      "plan_attempt": 0,
+      "first_plan_at": null,
+      "last_plan_at": null,
+      "last_plan_status": null,
+      "due_at": null,
+      "next_plan_at": null
+    },
+    "bindings": {
+      "fixed": "fixed",
+      "pendingThirdParty": "pending_confirmation",
+      "missingFirstParty": "default"
+    },
+    "usage": {
+      "unknown": "estimated",
+      "provider": "provider"
+    },
+    "reservation": {
+      "status": "reserved",
+      "periodBackfilled": true
+    },
+    "safety": {
+      "invalidPlanningModeRejected": true,
+      "fixedNullRejected": true,
+      "denyWithRouteRejected": true,
+      "invalidGoalStateCheck": true,
+      "negativeBudgetLimitRejected": true,
+      "negativeQuotaRejected": true,
+      "duplicateAttemptRejected": true
+    },
+    "unfinished": {
+      "pendingGoalWithoutTime": 1,
+      "pendingConfirmationBindings": 1,
+      "unresolvedReservations": 1,
+      "pendingJobs": 1,
+      "unknownOldUsage": 1
+    },
+    "idempotentReapply": true,
+    "oldDataUnchanged": true,
+    "noHistorySideEffects": true
+  },
+  "partialRollback": {
+    "rolledBackMigrations": [
+      "0047_m15_2_character_packs.sql",
+      "0046_m15_2_context_incremental_media_cost.sql"
+    ],
+    "keptMigrations": [
+      "0042",
+      "0043",
+      "0044",
+      "0045"
+    ],
+    "oldDataUnchanged": true,
+    "safetyConstraintsRetained": {
+      "invalidPlanningModeRejected": true,
+      "fixedNullRejected": true,
+      "denyWithRouteRejected": true,
+      "invalidGoalStateCheck": true,
+      "negativeBudgetLimitRejected": true,
+      "negativeQuotaRejected": true,
+      "duplicateAttemptRejected": true
+    },
+    "unfinishedQueryable": {
+      "pendingGoalWithoutTime": 1,
+      "pendingConfirmationBindings": 1,
+      "unresolvedReservations": 1,
+      "pendingJobs": 1,
+      "unknownOldUsage": 1
+    }
+  },
+  "recovery": {
+    "reappliedMigrations": [
+      "0046_m15_2_context_incremental_media_cost.sql",
+      "0047_m15_2_character_packs.sql"
+    ],
+    "tablesRestored": 7,
+    "oldDataUnchanged": true,
+    "noHistorySideEffects": true,
+    "safetyConstraintsRetained": {
+      "invalidPlanningModeRejected": true,
+      "fixedNullRejected": true,
+      "denyWithRouteRejected": true,
+      "invalidGoalStateCheck": true,
+      "negativeBudgetLimitRejected": true,
+      "negativeQuotaRejected": true,
+      "duplicateAttemptRejected": true
+    },
+    "unfinishedQueryable": {
+      "pendingGoalWithoutTime": 1,
+      "pendingConfirmationBindings": 1,
+      "unresolvedReservations": 1,
+      "pendingJobs": 1,
+      "unknownOldUsage": 1
+    }
+  }
+}
+EXIT=0 scripts/test-migration-0047-partial-rollback.mjs
+=== scripts/test-migration-0048-upgrade.mjs
+{"ok":true,"migration":"0048_m15_3_repair_ledgers.sql","columns":[{"table_name":"usage_records","column_name":"budget_category"},{"table_name":"usage_budget_reservations","column_name":"budget_category"}],"idempotentReapply":true}
+EXIT=0 scripts/test-migration-0048-upgrade.mjs
+=== scripts/test-migration-0049-upgrade.mjs
+{"ok":true,"migration":"0049_m15_3_social_growth.sql","tables":["external_participants","growth_activities","growth_day_journal_settings","growth_day_journals","plugin_social_policies","social_drafts","social_inbound_events"],"idempotentReapply":true,"socialDedupeRejected":true}
+EXIT=0 scripts/test-migration-0049-upgrade.mjs
+=== scripts/test-migration-0050-upgrade.mjs
+{"ok":true,"migration":"0050_m15_3_scope_compat.sql","legacyConflictBeforeUpgrade":true,"crossAccountSameExternalIdAccepted":true,"sameScopeDuplicateRejected":true,"legacyAccountBackfilled":true,"taskPurposeUnique":true,"partialRollbackAndReupgrade":true,"idempotentReapply":true}
+EXIT=0 scripts/test-migration-0050-upgrade.mjs
+ALL_DONE

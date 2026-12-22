@@ -876,6 +876,48 @@ export async function executeAction(
       await assertScopeConsent(tenantId, actor.userId, tool.requiredConsentScope, {}, client);
     }
 
+    // S6：公开草稿执行前复核（版本、内容摘要、有效期、审批绑定）；不一致直接失效并拒绝执行。
+    if (action.tool_name === 'social.publish') {
+      const args = (action.arguments ?? {}) as Record<string, unknown>;
+      const draftId = typeof args.draftId === 'string' ? args.draftId : '';
+      const draftVersion = Number(args.version);
+      const contentHash = typeof args.contentHash === 'string' ? args.contentHash : '';
+      const draftRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM social_drafts WHERE tenant_id=$1 AND user_id=$2 AND id=$3 FOR UPDATE`,
+        [tenantId, actor.userId, draftId],
+      );
+      const draft = draftRes.rows[0];
+      let reason: string | null = null;
+      if (!draft) reason = '草稿不存在';
+      else if (Number(draft.version) !== draftVersion) reason = '草稿版本已变化，旧审批失效';
+      else if (String(draft.content_hash ?? '') !== contentHash) reason = '草稿内容摘要已变化，旧审批失效';
+      else if (draft.expires_at && new Date(String(draft.expires_at)).getTime() < Date.now()) reason = '草稿已过期';
+      else if (draft.approval_action_id && String(draft.approval_action_id) !== actionId) reason = '审批动作与草稿当前绑定不一致';
+      else if (!['pending_confirmation', 'approved'].includes(String(draft.state ?? ''))) reason = `草稿当前状态 ${String(draft.state ?? '')} 不可外发`;
+      if (reason) {
+        if (draft) {
+          await client.query(
+            `UPDATE social_drafts
+             SET state = CASE WHEN expires_at IS NOT NULL AND expires_at < now() THEN 'expired' ELSE 'invalid' END,
+                 approval_snapshot = approval_snapshot || $4::jsonb, updated_at=now()
+             WHERE tenant_id=$1 AND user_id=$2 AND id=$3`,
+            [tenantId, actor.userId, draftId, JSON.stringify({ dispatchBlockedAt: new Date().toISOString(), dispatchBlockedReason: reason })],
+          );
+        }
+        return persistDeny(client, {
+          tenantId,
+          agentId,
+          userId: actor.userId,
+          actionId,
+          expectedVersion: action.version,
+          decisionId: action.policy_decision_id,
+          auditAction: 'action.execute',
+          message: `公开草稿执行前复核失败：${reason}`,
+          correlationId: actor.correlationId,
+        });
+      }
+    }
+
     if (idemKey) {
       const inserted = await insertIdem(client);
       if (!inserted) {
@@ -1054,6 +1096,36 @@ export async function executeAction(
       correlationId: actor.correlationId ?? null,
       metadata: { status },
     });
+    // S6：动作结果回写草稿状态；模拟投递（delivered=false）只记为 approved，绝不写成 sent。
+    if (action.tool_name === 'social.publish') {
+      const args = (action.arguments ?? {}) as Record<string, unknown>;
+      const draftId = typeof args.draftId === 'string' ? args.draftId : '';
+      if (draftId) {
+        const summary = (output as { summary?: Record<string, unknown> }).summary ?? {};
+        const delivered = summary.delivered === true;
+        const draftState =
+          status === 'succeeded' ? (delivered ? 'sent' : 'approved') : status === 'unknown_external_outcome' ? 'unknown' : 'failed';
+        await client.query(
+          `UPDATE social_drafts
+           SET state=$4, approval_snapshot = approval_snapshot || $5::jsonb, updated_at=now()
+           WHERE tenant_id=$1 AND user_id=$2 AND id=$3`,
+          [
+            tenantId,
+            actor.userId,
+            draftId,
+            draftState,
+            JSON.stringify({
+              executedAt: new Date().toISOString(),
+              actionResultId: resultId,
+              actionStatus: status,
+              delivered,
+              simulated: summary.simulated === true,
+              externalMessageId: summary.externalMessageId ?? null,
+            }),
+          ],
+        );
+      }
+    }
     const payload = {
       idempotentReplay: false,
       result: { id: resultId, status, outputSummary: output, errorCode, retryable },

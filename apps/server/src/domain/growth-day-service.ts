@@ -72,7 +72,23 @@ export interface GrowthDayResult {
   range: { start: string; end: string };
   today: Array<{ id: string; source: string; title: string; occurredAt: string; refs: unknown[] }>;
   leftForTomorrow: Array<{ id: string; title: string; state: string; pauseReason: string | null; resumeAfter: string | null; progress: unknown }>;
-  pendingDecisions: Array<{ id: string; toolName: string; state: string; createdAt: string }>;
+  pendingDecisions: Array<{
+    id: string;
+    draftId?: string;
+    toolName: string;
+    state: string;
+    createdAt: string;
+    platform?: string;
+    action?: string;
+    content?: string;
+    audience?: Record<string, unknown>;
+    contentHash?: string;
+    draftVersion?: number;
+    actionState?: string | null;
+    argsHash?: string | null;
+    actionVersion?: number | null;
+    expiresAt?: string | null;
+  }>;
   diary: { state: string; version: number; content: string; facts: unknown[]; feelings: unknown[]; speculation: unknown[]; evidenceRefs: unknown[] } | null;
   diaryStatus: 'available' | 'not_generated' | 'paused';
   modelCalls: 0;
@@ -145,7 +161,9 @@ export async function getGrowthDay(tenantId: string, agentId: string, userId: st
   let pendingDecisions: GrowthDayResult['pendingDecisions'] = [];
   if (await tableExists('social_drafts')) {
     const drafts = await query(
-      `SELECT d.id, d.action, d.state, d.created_at, d.approval_action_id, a.tool_name
+      `SELECT d.id, d.platform, d.action, d.audience, d.content, d.content_hash, d.version AS draft_version,
+              d.expires_at, d.state, d.created_at, d.approval_action_id, a.tool_name,
+              a.state AS action_state, a.args_hash, a.version AS action_version
        FROM social_drafts d LEFT JOIN action_requests a ON a.id = d.approval_action_id
        WHERE d.tenant_id=$1 AND d.agent_id=$2 AND d.user_id=$3 AND d.state IN ('pending_confirmation','approved','queued')
        ORDER BY d.updated_at DESC LIMIT 50`,
@@ -153,9 +171,20 @@ export async function getGrowthDay(tenantId: string, agentId: string, userId: st
     );
     pendingDecisions = drafts.rows.map((r) => ({
       id: String(r.approval_action_id ?? r.id),
+      draftId: String(r.id),
       toolName: String(r.tool_name ?? r.action),
       state: String(r.state),
       createdAt: new Date(String(r.created_at)).toISOString(),
+      platform: String(r.platform ?? ''),
+      action: String(r.action ?? ''),
+      content: String(r.content ?? ''),
+      audience: (r.audience ?? {}) as Record<string, unknown>,
+      contentHash: String(r.content_hash ?? ''),
+      draftVersion: Number(r.draft_version ?? 1),
+      actionState: r.action_state === null || r.action_state === undefined ? null : String(r.action_state),
+      argsHash: r.args_hash === null || r.args_hash === undefined ? null : String(r.args_hash),
+      actionVersion: r.action_version === null || r.action_version === undefined ? null : Number(r.action_version),
+      expiresAt: r.expires_at ? new Date(String(r.expires_at)).toISOString() : null,
     }));
   }
 
@@ -284,14 +313,17 @@ export async function createGrowthActivity(
     evidenceRefs?: unknown[];
     inputVersion?: string;
     resumeAfter?: string | null;
+    groupKey?: string | null;
+    constraints?: unknown[];
+    mediaRefs?: unknown[];
   },
 ) {
   const id = newId();
   const res = await query(
     `INSERT INTO growth_activities(
        id, tenant_id, agent_id, user_id, goal_id, interest_id, kind, title, step, progress,
-       evidence_refs, input_version, state, resume_after
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,'active',$13)
+       evidence_refs, input_version, state, resume_after, group_key, constraints, media_refs
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13,$14,$15,$16::jsonb,$17::jsonb)
      RETURNING *`,
     [
       id,
@@ -306,10 +338,44 @@ export async function createGrowthActivity(
       JSON.stringify(input.progress ?? {}),
       JSON.stringify(input.evidenceRefs ?? []),
       input.inputVersion ?? 'v1',
+      'active',
       input.resumeAfter ?? null,
+      input.groupKey ?? null,
+      JSON.stringify(input.constraints ?? []),
+      JSON.stringify(input.mediaRefs ?? []),
     ],
   );
   return res.rows[0];
+}
+
+/** S2：同日/同组约束续接；不同组或换模型不泛化（只返回 scope 匹配的约束）。 */
+export function effectiveActivityConstraints(
+  row: { group_key?: string | null; constraints?: unknown },
+  currentGroupKey: string | null,
+): Array<{ text?: string; scope?: string | null; [key: string]: unknown }> {
+  if (!row.group_key || row.group_key !== currentGroupKey) return [];
+  const list = Array.isArray(row.constraints) ? row.constraints : [];
+  return list.filter((c): c is Record<string, unknown> => !!c && typeof c === 'object') as Array<{ text?: string; scope?: string | null }>;
+}
+
+/** S2：跨隔天/重启扫描到期暂停活动；目标取消不补跑，过期媒体只提示重选。 */
+export async function resumeDueGrowthActivities(tenantId: string, now = new Date(), limit = 50) {
+  const due = await query(
+    `SELECT id, agent_id, user_id FROM growth_activities
+     WHERE tenant_id=$1 AND state='paused' AND resume_after IS NOT NULL AND resume_after <= $2
+     ORDER BY resume_after ASC, id ASC LIMIT $3`,
+    [tenantId, now, Math.max(1, Math.min(200, limit))],
+  );
+  const result = { resumed: 0, pausedForMedia: 0, cancelledForGoal: 0 };
+  for (const r of due.rows) {
+    const after = await transitionGrowthActivity(tenantId, String(r.agent_id), String(r.user_id), String(r.id), 'resume', {
+      resumeAfter: null,
+    });
+    if (after?.state === 'cancelled') result.cancelledForGoal += 1;
+    else if (after?.state === 'paused') result.pausedForMedia += 1;
+    else if (after?.state === 'active') result.resumed += 1;
+  }
+  return result;
 }
 
 export async function transitionGrowthActivity(
@@ -340,13 +406,53 @@ export async function transitionGrowthActivity(
   }
   if (action === 'pause') {
     const res = await query(
-      `UPDATE growth_activities SET state='paused', pause_reason=$4, updated_at=now()
+      `UPDATE growth_activities
+       SET state='paused', pause_reason=$4, resume_after=$6,
+           step=COALESCE($7, step), progress=COALESCE($8::jsonb, progress), updated_at=now()
        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id=$5 RETURNING *`,
-      [tenantId, agentId, userId, input.reason ?? 'paused', activityId],
+      [
+        tenantId, agentId, userId, input.reason ?? 'paused', activityId,
+        input.resumeAfter ?? null,
+        input.step ?? null,
+        input.progress ? JSON.stringify(input.progress) : null,
+      ],
     );
     return res.rows[0];
   }
   if (row.state === 'completed') return row;
+  // S2：目标已取消/归档则不再补跑；用户取消或拒绝也不恢复。
+  if (row.goal_id) {
+    const goal = await query(`SELECT state, deleted_at FROM goals WHERE tenant_id=$1 AND id=$2`, [tenantId, row.goal_id]);
+    const g = goal.rows[0];
+    if (g && (g.deleted_at || ['cancelled', 'archived'].includes(String(g.state)))) {
+      const cancelled = await query(
+        `UPDATE growth_activities SET state='cancelled', pause_reason='goal_cancelled', updated_at=now()
+         WHERE tenant_id=$1 AND id=$2 RETURNING *`,
+        [tenantId, activityId],
+      );
+      return cancelled.rows[0];
+    }
+  }
+  // S2：媒体引用过期只提示重新选择，不假装仍能看到。
+  const mediaRefs = Array.isArray(row.media_refs) ? row.media_refs : [];
+  const mediaIds = mediaRefs
+    .map((m) => (typeof m === 'string' ? m : m && typeof m === 'object' && typeof (m as Record<string, unknown>).mediaId === 'string' ? (m as Record<string, unknown>).mediaId as string : ''))
+    .filter(Boolean);
+  if (mediaIds.length > 0) {
+    const live = await query(`SELECT id FROM media_objects WHERE tenant_id=$1 AND id = ANY($2::uuid[]) AND deleted_at IS NULL`, [tenantId, mediaIds]);
+    const liveSet = new Set(live.rows.map((m) => String(m.id)));
+    if (mediaIds.some((id) => !liveSet.has(id))) {
+      const paused = await query(
+        `UPDATE growth_activities
+         SET state='paused', pause_reason='media_expired', resume_after=NULL,
+             progress = COALESCE(progress, '{}'::jsonb) || '{"requiresReselect":true}'::jsonb,
+             updated_at=now()
+         WHERE tenant_id=$1 AND id=$2 RETURNING *`,
+        [tenantId, activityId],
+      );
+      return paused.rows[0];
+    }
+  }
   const res = await query(
     `UPDATE growth_activities
      SET state='active', pause_reason=NULL, resume_after=$4, step=COALESCE($5, step),

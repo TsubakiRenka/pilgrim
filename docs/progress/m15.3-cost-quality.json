@@ -1,0 +1,43 @@
+{
+  "simulatedProvider": true,
+  "realModelQualityVerified": false,
+  "billingPath": "openai_compatible + approved_cloud + explicit pricing + real PostgreSQL budget/usage ledger",
+  "baseline": {
+    "calls": 6,
+    "factsHit": 3,
+    "factsTotal": 3,
+    "quality": 1,
+    "costUsd": 0.002853
+  },
+  "current": {
+    "calls": 3,
+    "factsHit": 3,
+    "factsTotal": 3,
+    "quality": 1,
+    "costUsd": 0.001427
+  },
+  "comparison": {
+    "callReduction": "6 -> 3",
+    "outboundCaptured": 18,
+    "currentMaxOutputTokens": [
+      1024
+    ],
+    "usageRecords": 18,
+    "totalTokens": 785,
+    "inputTokens": 714,
+    "outputTokens": 71,
+    "costUsd": 0.00856,
+    "unknownCostRows": 0,
+    "reservations": [
+      {
+        "status": "settled",
+        "n": 18
+      }
+    ]
+  },
+  "degradationGuards": {
+    "droppedFactQualityDrop": true,
+    "extraCallDetected": true
+  },
+  "note": "确定性模拟供应商仅验证请求出站包、计量账本、预算预留/结算与对照脚本退化检测；不代表真实模型效果或真实厂商账单。"
+}

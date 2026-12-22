@@ -5,10 +5,12 @@ import {
   createGrowthActivity,
   generateGrowthDayDiary,
   getGrowthDay,
+  resumeDueGrowthActivities,
   setGrowthDiaryPaused,
   transitionGrowthActivity,
 } from '../domain/growth-day-service.js';
 import {
+  advanceSocialPipeline,
   createSocialDraft,
   getSocialPolicy,
   listSocialCapabilities,
@@ -96,7 +98,18 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
       evidenceRefs: Array.isArray(body.evidenceRefs) ? body.evidenceRefs : [],
       inputVersion: typeof body.inputVersion === 'string' ? body.inputVersion : undefined,
       resumeAfter: typeof body.resumeAfter === 'string' ? body.resumeAfter : null,
+      groupKey: typeof body.groupKey === 'string' ? body.groupKey : null,
+      constraints: Array.isArray(body.constraints) ? body.constraints : [],
+      mediaRefs: Array.isArray(body.mediaRefs) ? body.mediaRefs : [],
     });
+  });
+
+  app.post('/growth/activities/resume-due', async (req) => {
+    if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可触发到期活动恢复扫描');
+    const body = asRecord(req.body);
+    const now = typeof body.now === 'string' && body.now ? new Date(body.now) : new Date();
+    if (Number.isNaN(now.getTime())) throw AppError.validation('now 不是有效时间');
+    return resumeDueGrowthActivities(req.auth!.tenantId, now);
   });
 
   const activityAction = async (req: { auth?: { tenantId: string; userId: string; agentId?: string | null }; params: unknown; body: unknown }, action: 'pause' | 'resume' | 'cancel') => {
@@ -176,6 +189,25 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
   });
 
   // S6：公开草稿与逐稿审批绑定
+  app.post('/social/outbox/advance', async (req) => {
+    const a = req.auth!;
+    const agentId = agentOf(req);
+    const body = asRecord(req.body);
+    const stages = ['received', 'selected', 'decided', 'dispatched', 'reconciled', 'failed', 'dropped'];
+    if (!stages.includes(String(body.toStage ?? ''))) throw AppError.validation('非法 toStage');
+    if (typeof body.idempotencyKey !== 'string' || !body.idempotencyKey.trim()) throw AppError.validation('缺少 idempotencyKey');
+    return advanceSocialPipeline(a.tenantId, agentId, {
+      idempotencyKey: body.idempotencyKey,
+      eventId: typeof body.eventId === 'string' ? body.eventId : null,
+      pluginInstanceId: typeof body.pluginInstanceId === 'string' ? body.pluginInstanceId : null,
+      direction: body.direction === 'inbound' ? 'inbound' : 'outbound',
+      toStage: body.toStage as 'received' | 'selected' | 'decided' | 'dispatched' | 'reconciled' | 'failed' | 'dropped',
+      payload: asRecord(body.payload),
+      receipt: asRecord(body.receipt),
+      decidedBy: a.userId,
+    });
+  });
+
   app.post('/social/drafts', async (req) => {
     const a = req.auth!;
     const agentId = agentOf(req);
@@ -194,6 +226,24 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
       riskSummary: asRecord(body.riskSummary),
       expiresAt: typeof body.expiresAt === 'string' ? body.expiresAt : null,
     });
+  });
+
+  app.get('/social/drafts', async (req) => {
+    const a = req.auth!;
+    const agentId = agentOf(req);
+    const q = asRecord(req.query);
+    const state = typeof q.state === 'string' && q.state.trim() ? q.state.trim() : null;
+    const rows = await query(
+      `SELECT id, plugin_instance_id, platform, action, audience, target_ref, content, content_hash,
+              media_refs, risk_summary, state, version, approval_action_id, approval_snapshot,
+              expires_at, created_at, updated_at
+       FROM social_drafts
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
+         AND ($4::text IS NULL OR state=$4)
+       ORDER BY updated_at DESC LIMIT 50`,
+      [a.tenantId, agentId, a.userId, state],
+    );
+    return { items: rows.rows };
   });
 
   app.get('/social/drafts/:id', async (req) => {

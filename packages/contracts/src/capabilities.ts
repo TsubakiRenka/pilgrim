@@ -378,6 +378,8 @@ export const pluginBindingsSchema = z.object({
           capabilityKey: capabilityKeyIdentifierSchema,
           mode: z.enum(pluginBindingModes).optional(),
           routeId: z.string().uuid().nullable().optional(),
+          /** S5：可选任务用途精确绑定（如 group.triage）；省略继承实例原绑定。 */
+          taskPurpose: z.string().trim().max(120).optional(),
         })
         .superRefine((b, ctx) => {
           if (b.mode === 'fixed' && !b.routeId) {

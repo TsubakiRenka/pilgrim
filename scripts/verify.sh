@@ -18,6 +18,10 @@ npm run replay
 echo "==> M15.2 B6 费用与效果对照（合成夹具，非真实模型/账单）"
 node scripts/m15.2-cost-compare.mjs --out docs/progress/m15.2-cost-compare.json
 
+echo "==> M15.3 社交规则离线回放（一万条群事件夹具，无 DB/无外网/不调用模型）"
+node scripts/m15.3-social-replay.mjs > /tmp/m15.3-social-replay.json
+node -e "const r=require('/tmp/m15.3-social-replay.json'); if(r.mainFixture.total!==10000||r.mainFixture.candidateWindows!==60||r.mainFixture.directWindowsInCandidate!==20) process.exit(1);"
+
 echo "==> plugin syntax"
 node --check plugins/sdk/index.js
 node --check plugins/first-party/qq-onebot/dist/index.js
@@ -59,7 +63,7 @@ fi
 
 if [[ -n "${DATABASE_URL:-}" ]]; then
   if [[ "${VERIFY_SKIP_MIGRATION_UPGRADE_TEST:-0}" != "1" ]]; then
-    echo "==> M15.1/M15.2 迁移升级兼容测试（fresh / legacy 0040 / preflight / 0042 路由三态 / 0043 目标规划时机 / 0044 插件生命周期额度 / 0045 调用归属与预算 / 0046 上下文与感知 / 0047 形象包及部分回退恢复演练）"
+    echo "==> M15.1/M15.2/M15.3 迁移升级兼容测试（fresh / legacy 0040 / preflight / 0042 路由三态 / 0043 目标规划时机 / 0044 插件生命周期额度 / 0045 调用归属与预算 / 0046 上下文与感知 / 0047 形象包及部分回退恢复演练 / 0048–0050 社交增长与作用域兼容）"
     node scripts/test-migration-0040-upgrade.mjs
     node scripts/test-migration-0042-upgrade.mjs
     node scripts/test-migration-0043-upgrade.mjs
@@ -70,11 +74,16 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
     node scripts/test-migration-0047-partial-rollback.mjs
     node scripts/test-migration-0048-upgrade.mjs
     node scripts/test-migration-0049-upgrade.mjs
+    node scripts/test-migration-0050-upgrade.mjs
   else
     echo "==> 迁移升级兼容测试已由调用方步骤单独执行（跳过重复执行）"
   fi
   echo "==> npm run test:integration（目标库：已设置 DATABASE_URL，请确保是隔离测试库）"
   npm run test:integration
+  echo "==> M15.3 S2/S5/S6/H2/H3/H5 服务级真实 PG 流程验证（不替代 HTTP/浏览器/真实平台）"
+  node scripts/m15.3-integration.mjs > /tmp/m15.3-integration.json
+  echo "==> M15.3 R12 费用与效果对照（真实 PG 账本 + 确定性模拟供应商，非真实模型质量）"
+  node scripts/m15.3-cost-quality.mjs --out docs/progress/m15.3-cost-quality.json
   if command -v pg_dump >/dev/null 2>&1 && command -v pg_restore >/dev/null 2>&1 && [[ -n "${ADMIN_DATABASE_URL:-}" ]]; then
     echo "==> 备份/恢复演练（隔离库 drill）"
     SOURCE_DATABASE_URL="$DATABASE_URL" ADMIN_DATABASE_URL="$ADMIN_DATABASE_URL" bash ./scripts/restore-drill.sh

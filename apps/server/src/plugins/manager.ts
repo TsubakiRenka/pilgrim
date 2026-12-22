@@ -422,9 +422,9 @@ async function insertInitialBindingRows(
   await withTransaction(async (client) => {
     for (const capabilityKey of declaredCaps) {
       await client.query(
-        `INSERT INTO plugin_route_bindings(id, tenant_id, plugin_instance_id, capability_key, route_id, mode)
-         VALUES ($1,$2,$3,$4,NULL,$5)
-         ON CONFLICT (plugin_instance_id, capability_key) DO NOTHING`,
+        `INSERT INTO plugin_route_bindings(id, tenant_id, plugin_instance_id, capability_key, route_id, mode, task_purpose)
+         VALUES ($1,$2,$3,$4,NULL,$5,'')
+         ON CONFLICT (plugin_instance_id, capability_key, task_purpose) DO NOTHING`,
         [newId(), tenantId, instanceId, capabilityKey, mode],
       );
     }
@@ -716,7 +716,7 @@ function buildProcessEnvOverrides(trustLevel: 'first_party' | 'third_party'): Re
 }
 
 /** 启动实例进程（启用时调用）。 */
-export async function startInstance(tenantId: string, instanceId: string): Promise<void> {
+export async function startInstance(tenantId: string, instanceId: string, opts: { allowDisabled?: boolean } = {}): Promise<void> {
   if (runtimes.has(instanceId) && runtimes.get(instanceId)!.proc.running) return;
   const existingStart = startingInstances.get(instanceId);
   if (existingStart) return existingStart;
@@ -724,7 +724,7 @@ export async function startInstance(tenantId: string, instanceId: string): Promi
   const epoch = (instanceEpoch.get(instanceId) ?? 0) + 1;
   instanceEpoch.set(instanceId, epoch);
   const instance = await getInstance(tenantId, instanceId);
-  if (instance.enabled !== true) throw new AppError('PLUGIN_NOT_FOUND', '插件实例已停用，不能启动');
+  if (instance.enabled !== true && opts.allowDisabled !== true) throw new AppError('PLUGIN_NOT_FOUND', '插件实例已停用，不能启动');
   if (instanceEpoch.get(instanceId) !== epoch) return;
   const installation = await getInstallation(tenantId, String(instance.installation_id));
   const manifest = parseManifest(installation.manifest);
@@ -832,7 +832,10 @@ export async function startInstance(tenantId: string, instanceId: string): Promi
       `SELECT enabled FROM plugin_instances WHERE id=$1 AND tenant_id=$2`,
       [instanceId, tenantId],
     );
-    if (instanceEpoch.get(instanceId) !== epoch || enabledCheck.rows[0]?.enabled !== true) {
+    if (
+      instanceEpoch.get(instanceId) !== epoch ||
+      (enabledCheck.rows[0]?.enabled !== true && opts.allowDisabled !== true)
+    ) {
       runtimes.delete(instanceId);
       await proc.stop().catch(() => undefined);
       return;
@@ -1220,11 +1223,15 @@ export async function executePluginCapabilityCall(
   input: unknown,
   correlationId: string | null = null,
   source: 'plugin' | 'background' = 'plugin',
+  taskPurpose = '',
 ) {
-  const row = await query<{ mode: string | null; route_id: string | null }>(
-    `SELECT mode, route_id FROM plugin_route_bindings
-     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND capability_key=$3`,
-    [tenantId, instanceId, capabilityKey],
+  const purpose = taskPurpose.trim();
+  const row = await query<{ mode: string | null; route_id: string | null; task_purpose: string }>(
+    `SELECT mode, route_id, task_purpose FROM plugin_route_bindings
+     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND capability_key=$3
+       AND task_purpose IN ('', $4)
+     ORDER BY (task_purpose=$4) DESC LIMIT 1`,
+    [tenantId, instanceId, capabilityKey, purpose],
   );
   const effective = effectiveStoredBinding(
     row.rows[0] ? { mode: row.rows[0].mode, routeId: row.rows[0].route_id } : null,
@@ -1330,6 +1337,7 @@ async function handleHostRequest(
       params.input,
       null,
       hostContext.taskType === 'background' ? 'background' : 'plugin',
+      typeof hostContext.taskPurpose === 'string' ? hostContext.taskPurpose : '',
     );
     return { output: res.output, meta: res.meta };
   }
@@ -1502,12 +1510,16 @@ export async function resolveInstanceCapabilityBinding(
   instanceId: string,
   trustLevel: 'first_party' | 'third_party',
   capabilityKey: string,
+  taskPurpose = '',
 ): Promise<ResolvedPluginBinding> {
+  const purpose = taskPurpose.trim();
   const [bindingRows, routeCandidates] = await Promise.all([
-    query<{ mode: string | null; route_id: string | null }>(
-      `SELECT mode, route_id FROM plugin_route_bindings
-       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND capability_key=$3`,
-      [tenantId, instanceId, capabilityKey],
+    query<{ mode: string | null; route_id: string | null; task_purpose: string }>(
+      `SELECT mode, route_id, task_purpose FROM plugin_route_bindings
+       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND capability_key=$3
+         AND task_purpose IN ('', $4)
+       ORDER BY (task_purpose=$4) DESC LIMIT 1`,
+      [tenantId, instanceId, capabilityKey, purpose],
     ),
     loadRouteResolutionCandidates(tenantId),
   ]);
@@ -1524,7 +1536,8 @@ export async function selectRequestedProcessorInstance(
   tenantId: string,
   instanceId: string,
   capabilityKey: string,
-): Promise<{ instanceId: string; manifest: PluginManifest }> {
+  taskPurpose = '',
+): Promise<{ instanceId: string; manifest: PluginManifest; taskPurpose: string }> {
   const { rows } = await query(
     `SELECT i.id, i.enabled, i.installation_id, p.manifest, p.trust_level, p.approved_permissions, p.deleted_at
      FROM plugin_instances i JOIN plugin_installations p ON p.id=i.installation_id
@@ -1550,11 +1563,11 @@ export async function selectRequestedProcessorInstance(
   if (!isApproved({ trust_level: row.trust_level, approved_permissions: row.approved_permissions } as never, manifest)) {
     return fail('permissions_not_approved', '指定处理器实例权限尚未获批准');
   }
-  const binding = await resolveInstanceCapabilityBinding(tenantId, instanceId, trustLevel, capabilityKey);
+  const binding = await resolveInstanceCapabilityBinding(tenantId, instanceId, trustLevel, capabilityKey, taskPurpose);
   if (!binding.available) {
     return fail(binding.reason ?? 'route_unavailable', `指定处理器实例的模型路由不可用：${binding.reason ?? 'unknown'}`);
   }
-  return { instanceId, manifest };
+  return { instanceId, manifest, taskPurpose: taskPurpose.trim() };
 }
 
 export async function findEnabledInstanceByProvider(
@@ -1727,7 +1740,8 @@ export async function updateInstance(
         { details: { preflight } },
       );
     }
-    await startInstance(tenantId, id);
+    // 预检已通过；启动过程中实例的 enabled 字段随后才更新为 true。
+    await startInstance(tenantId, id, { allowDisabled: true });
     if (input.config) {
       // 热更新配置（非敏感）
       await runtimes.get(id)?.proc.request('configure', { config: input.config }, 5000).catch(() => undefined);
@@ -1891,7 +1905,8 @@ export async function trialRunInstance(
         { details: { preflight } },
       );
     }
-    await startInstance(tenantId, instanceId);
+    // 临时样例运行不改变持久 enabled 状态，但需要允许启动停用实例，结束后 stopInstance。
+    await startInstance(tenantId, instanceId, { allowDisabled: true });
     temporary = true;
   } else if (!runtimes.get(instanceId)?.proc.running) {
     await startInstance(tenantId, instanceId);
@@ -2189,6 +2204,7 @@ export async function setInstanceBindings(
     capabilityKey: string;
     mode?: PluginBindingMode;
     routeId?: string | null;
+    taskPurpose?: string;
   }>,
   actor: { userId: string; correlationId?: string | null },
 ) {
@@ -2198,15 +2214,17 @@ export async function setInstanceBindings(
   const trustLevel = installation.trust_level === 'first_party' ? 'first_party' : 'third_party';
   const declared = new Set(manifest.requires.capabilities.map((c) => c.key));
   const seen = new Set<string>();
-  const nextRows: Array<{ capabilityKey: string; mode: PluginBindingMode; routeId: string | null }> = [];
+  const nextRows: Array<{ capabilityKey: string; mode: PluginBindingMode; routeId: string | null; taskPurpose: string }> = [];
   for (const b of bindings) {
     if (!declared.has(b.capabilityKey as never)) {
       throw AppError.validation(`插件未声明能力 ${b.capabilityKey}`);
     }
-    if (seen.has(b.capabilityKey)) {
-      throw AppError.validation(`重复的能力绑定：${b.capabilityKey}`);
+    const taskPurpose = (b.taskPurpose ?? '').trim();
+    const seenKey = `${b.capabilityKey}::${taskPurpose}`;
+    if (seen.has(seenKey)) {
+      throw AppError.validation(`重复的能力绑定：${b.capabilityKey}${taskPurpose ? ` (${taskPurpose})` : ''}`);
     }
-    seen.add(b.capabilityKey);
+    seen.add(seenKey);
     const intent = normalizePluginBindingInput(trustLevel, b);
     if (intent.mode === 'fixed') {
       const route = await getCapabilityRouteRow(tenantId, intent.routeId!);
@@ -2215,12 +2233,12 @@ export async function setInstanceBindings(
         throw AppError.validation('路由能力与绑定能力不一致');
       }
     }
-    nextRows.push({ capabilityKey: b.capabilityKey, mode: intent.mode, routeId: intent.routeId });
+    nextRows.push({ capabilityKey: b.capabilityKey, mode: intent.mode, routeId: intent.routeId, taskPurpose });
   }
-  // 显式更新未列出的声明能力一律清零为 deny，避免“省略即默认/待确认”扩大权限。
+  // 显式更新未列出的声明能力一律清零为 deny（默认作用域），避免“省略即默认/待确认”扩大权限。
   for (const capabilityKey of declared) {
-    if (!seen.has(capabilityKey)) {
-      nextRows.push({ capabilityKey, mode: 'deny', routeId: null });
+    if (!seen.has(`${capabilityKey}::`)) {
+      nextRows.push({ capabilityKey, mode: 'deny', routeId: null, taskPurpose: '' });
     }
   }
   await withTransaction(async (client) => {
@@ -2228,9 +2246,9 @@ export async function setInstanceBindings(
     await client.query(`DELETE FROM plugin_route_bindings WHERE tenant_id=$1 AND plugin_instance_id=$2`, [tenantId, instanceId]);
     for (const r of nextRows) {
       await client.query(
-        `INSERT INTO plugin_route_bindings(id, tenant_id, plugin_instance_id, capability_key, route_id, mode)
-         VALUES ($1,$2,$3,$4,$5,$6)`,
-        [newId(), tenantId, instanceId, r.capabilityKey, r.routeId, r.mode],
+        `INSERT INTO plugin_route_bindings(id, tenant_id, plugin_instance_id, capability_key, route_id, mode, task_purpose)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+        [newId(), tenantId, instanceId, r.capabilityKey, r.routeId, r.mode, r.taskPurpose],
       );
     }
     await writeAudit(client, {

@@ -2565,7 +2565,13 @@ async function main() {
         const meta = row.package?.meta ?? {};
         const expectedRelId = row.user_id === u2 ? u2RelId : relId;
         assert(meta.identitySnapshotRef === identRow.id && meta.identityVersion === identRow.version, `M8.2：${row.task_type} identity 版本不一致：${JSON.stringify(meta)}`);
-        assert(meta.relationshipRef === expectedRelId && meta.relationshipVersion === relRow.version && meta.relationshipStatus === relRow.status, `M8.2：${row.task_type} 关系版本不一致：${JSON.stringify(meta)}`);
+        // R01：群聊受众不得携带私聊关系引用/版本；私聊与 internal 保持原关系版本核对。
+        const isGroupAudience = meta?.audience?.scope === 'group';
+        if (isGroupAudience) {
+          assert(meta.relationshipRef === null && meta.relationshipVersion === null, `M8.2/R01：${row.task_type} 群聊上下文不应带关系引用：${JSON.stringify(meta)}`);
+        } else {
+          assert(meta.relationshipRef === expectedRelId && meta.relationshipVersion === relRow.version && meta.relationshipStatus === relRow.status, `M8.2：${row.task_type} 关系版本不一致：${JSON.stringify(meta)}`);
+        }
         assert(meta.engine === 'unified' && Array.isArray(meta.triggerRefs) && meta.triggerRefs.length > 0, `M8.2：${row.task_type} 审计缺失 engine/triggerRefs`);
         for (const section of row.package?.sections ?? []) {
           assert(

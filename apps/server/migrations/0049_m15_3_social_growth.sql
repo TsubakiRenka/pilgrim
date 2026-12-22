@@ -49,7 +49,10 @@ CREATE TABLE IF NOT EXISTS social_inbound_events (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS social_inbound_events_dedupe_uq
-  ON social_inbound_events (tenant_id, agent_id, plugin_instance_id, platform, account_ref, dedupe_key);
+  ON social_inbound_events (
+    tenant_id, agent_id, COALESCE(plugin_instance_id, '00000000-0000-0000-0000-000000000000'::uuid),
+    platform, account_ref, dedupe_key
+  );
 CREATE INDEX IF NOT EXISTS social_inbound_events_audience_idx
   ON social_inbound_events (tenant_id, agent_id, conversation_ref, occurred_at DESC);
 
@@ -158,6 +161,6 @@ DO $$
 BEGIN
   IF to_regclass('public.plugin_instance_quota_reservations') IS NOT NULL THEN
     CREATE INDEX IF NOT EXISTS plugin_quota_res_state_idx
-      ON plugin_instance_quota_reservations (tenant_id, plugin_instance_id, state, created_at DESC);
+      ON plugin_instance_quota_reservations (tenant_id, plugin_instance_id, status, created_at DESC);
   END IF;
 END $$;

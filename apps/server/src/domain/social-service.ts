@@ -110,6 +110,8 @@ export interface SocialSelectInput {
   segments: SocialSegment[];
   seenMessageIds?: Set<string>;
   sentBySelfIds?: Set<string>;
+  /** S3/H2：按场合隔离自己已发出的平台消息 ID；给出时不再使用全局 sentBySelfIds，跨群引用不误触发。 */
+  sentBySelfIdsByConversation?: Record<string, string[]>;
   interestTerms?: string[];
   maxMedia?: number;
   maxChars?: number;
@@ -171,7 +173,11 @@ export function evaluateSocialSelect(input: SocialSelectInput): SocialSelectResu
     Boolean(input.selfId) &&
     atTargets.some((a) => a.target === String(input.selfId));
   // @全体 永不算点名；reply 必须匹配同账号、同群、她自己发出的已发回执。
-  const realReply = input.platform === 'qq' && replySegs.some((r) => input.sentBySelfIds?.has(r.messageId));
+  // 给出按场合索引的已发 ID 时严格限定当前会话；旧调用方仍可使用全局集合。
+  const scopedSelfIds = input.sentBySelfIdsByConversation
+    ? new Set(input.sentBySelfIdsByConversation[input.conversationRef] ?? [])
+    : input.sentBySelfIds;
+  const realReply = input.platform === 'qq' && replySegs.some((r) => scopedSelfIds?.has(r.messageId));
   const directSignal = realAt || realReply;
   const terms = input.interestTerms ?? [];
   const interestSignal = terms.some((t) => t.length > 0 && text.includes(t));
@@ -243,7 +249,7 @@ export async function recordInboundSocialEvent(
        external_event_id, external_message_id, conversation_ref, actor_ref, audience,
        event_type, occurred_at, reply_to, root_id, segments, source_version, consent_version, correlation_id
      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17::jsonb,$18,$19,$20)
-     ON CONFLICT (tenant_id, agent_id, plugin_instance_id, platform, account_ref, dedupe_key) DO NOTHING
+     ON CONFLICT DO NOTHING
      RETURNING id`,
     [
       id,
@@ -605,7 +611,7 @@ export async function submitSocialDraftForApproval(
     contentHash: row.content_hash,
     mediaRefs: row.media_refs,
     riskSummary: row.risk_summary,
-    expiresAt: row.expires_at,
+    expiresAt: row.expires_at ? new Date(String(row.expires_at)).toISOString() : null,
   };
   const proposed = await proposeAction(tenantId, agentId, { userId, correlationId: actor.correlationId ?? undefined }, {
     toolName: 'social.publish',
@@ -630,5 +636,98 @@ export async function verifyDraftForDispatch(tenantId: string, userId: string, d
   if (Number(row.version) !== version) return { ok: false, reason: 'draft_version_changed' };
   if (String(row.content_hash) !== contentHash) return { ok: false, reason: 'draft_content_changed' };
   if (row.expires_at && new Date(String(row.expires_at)).getTime() < Date.now()) return { ok: false, reason: 'draft_expired' };
+  // S6：平台全局暂停（subject_type=global 且 mode=deny）时拒绝派发；不静默改投。
+  const paused = await query<{ mode: string }>(
+    `SELECT mode FROM plugin_social_policies
+     WHERE tenant_id=$1 AND subject_type='global'
+       AND subject_ref IN ('', '*') AND action=$3
+       AND ($2::uuid IS NULL OR plugin_instance_id=$2)
+     LIMIT 1`,
+    [tenantId, row.plugin_instance_id, row.action],
+  );
+  if (paused.rows[0]?.mode === 'deny') return { ok: false, reason: 'global_paused' };
   return { ok: true, reason: null };
+}
+
+/**
+ * H3：社交六段式流水。固定顺序 received → selected → decided → dispatched → reconciled；
+ * 幂等键冲突时仅当同事件返回已存在记录，不重复派发。dispatch 第一版只写模拟回执，不宣称真实发送。
+ */
+export async function advanceSocialPipeline(
+  tenantId: string,
+  agentId: string,
+  input: {
+    idempotencyKey: string;
+    eventId?: string | null;
+    pluginInstanceId?: string | null;
+    direction?: 'inbound' | 'outbound';
+    toStage: 'received' | 'selected' | 'decided' | 'dispatched' | 'reconciled' | 'failed' | 'dropped';
+    payload?: Record<string, unknown>;
+    receipt?: Record<string, unknown>;
+    decidedBy?: string | null;
+  },
+) {
+  if (!input.idempotencyKey.trim()) throw AppError.validation('缺少 idempotencyKey');
+  const order = ['received', 'selected', 'decided', 'dispatched', 'reconciled'] as const;
+  return withTransaction(async (client) => {
+    const cur = await client.query<Record<string, unknown>>(
+      `SELECT * FROM social_outbox_jobs WHERE tenant_id=$1 AND idempotency_key=$2 FOR UPDATE`,
+      [tenantId, input.idempotencyKey],
+    );
+    const row = cur.rows[0];
+    if (row) {
+      if (String(row.event_id ?? '') !== String(input.eventId ?? '')) {
+        throw AppError.conflict('IDEMPOTENCY_CONFLICT', '同一幂等键被用于不同社交事件');
+      }
+      if (String(row.stage) === input.toStage) return { row, idempotentReplay: true };
+      const fromIdx = order.indexOf(String(row.stage) as (typeof order)[number]);
+      const toIdx = order.indexOf(input.toStage as (typeof order)[number]);
+      const allowed = input.toStage === 'failed' || input.toStage === 'dropped' || (fromIdx >= 0 && toIdx === fromIdx + 1);
+      if (!allowed) {
+        throw AppError.conflict('VERSION_CONFLICT', `流水阶段不可从 ${row.stage} 跳到 ${input.toStage}`);
+      }
+      const receiptPatch =
+        input.toStage === 'dispatched' && !input.receipt
+          ? { simulated: true, delivered: false, note: '未接入真实平台，仅模拟回执' }
+          : input.receipt ?? {};
+      const upd = await client.query<Record<string, unknown>>(
+        `UPDATE social_outbox_jobs
+         SET stage=$3, payload=payload || $4::jsonb, receipt=receipt || $5::jsonb,
+             decided_by=COALESCE($6, decided_by), updated_at=now()
+         WHERE tenant_id=$1 AND idempotency_key=$2 RETURNING *`,
+        [
+          tenantId,
+          input.idempotencyKey,
+          input.toStage,
+          JSON.stringify(input.payload ?? {}),
+          JSON.stringify(receiptPatch),
+          input.decidedBy ?? null,
+        ],
+      );
+      return { row: upd.rows[0]!, idempotentReplay: false };
+    }
+    if (input.toStage !== 'received') {
+      throw AppError.conflict('VERSION_CONFLICT', '流水首阶段必须为 received');
+    }
+    const id = newId();
+    const ins = await client.query<Record<string, unknown>>(
+      `INSERT INTO social_outbox_jobs(
+         id, tenant_id, agent_id, plugin_instance_id, event_id, idempotency_key, direction, stage, payload, receipt, decided_by
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,'received',$8::jsonb,$9::jsonb,$10)
+       RETURNING *`,
+      [
+        id,
+        tenantId,
+        agentId,
+        input.pluginInstanceId ?? null,
+        input.eventId ?? null,
+        input.idempotencyKey,
+        input.direction ?? 'outbound',
+        JSON.stringify(input.payload ?? {}),
+        JSON.stringify(input.receipt ?? {}),
+        input.decidedBy ?? null,
+      ],
+    );
+    return { row: ins.rows[0]!, idempotentReplay: false };
+  });
 }

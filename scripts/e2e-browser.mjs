@@ -1323,7 +1323,7 @@ async function run() {
   });
 
   // 6.5.5 按需 TTS + 说话/表情状态同步 + 暂停/打断/结束停播
-  await recordM15('M15 浏览器：TTS 播放与说话/表情状态同步（暂停/打断/结束立即停播）', async () => {
+  await recordM15('M15 浏览器：TTS 播放保持现有表情不强制 happy/calm（暂停/打断/结束立即停播）', async () => {
     if (!m15SessionId) throw new Error('缺少前一步的活跃会话');
     const ready3 = await waitProcessedChunk(m15SessionId, 3);
     if (!ready3) throw new Error('epoch3 分片未处理完成');
@@ -1339,30 +1339,41 @@ async function run() {
     );
     await page.getByTestId('session-tts-play').waitFor({ timeout: 10_000 });
     const autoPlayedBeforeClick = await page.getByTestId('session-tts-audio').count();
+    const exprText = async () => {
+      const loc = page.locator('[data-testid="expression-status"]');
+      return (await loc.count()) > 0 ? ((await loc.first().textContent()) || '') : '';
+    };
+    const exprBefore = await exprText();
     const sinceHappy1 = new Date(Date.now() - 50).toISOString();
     await page.getByTestId('session-tts-play').click();
     const playing1 = await waitSpeakingAndPlaying();
     const audioEl = page.getByTestId('session-tts-audio');
     const ttsSrc1 = await audioEl.getAttribute('src');
+    await page.waitForTimeout(400);
+    const exprAfterPlay = await exprText();
+    const playKeptExpression = exprAfterPlay === exprBefore;
     const happyUi = await page
       .locator('[data-testid="expression-status"]')
       .filter({ hasText: '开心' })
-      .waitFor({ timeout: 6000 })
+      .waitFor({ timeout: 500 })
       .then(() => true)
       .catch(() => false);
-    const happyBackend = await waitExpressionEffect('happy', sinceHappy1);
-    // 暂停立即停播
+    const happyBackend = await latestEffectIs('happy', sinceHappy1);
+    // 暂停立即停播（R10：不强制切换 calm，保持现有表情）
     const sinceCalm1 = new Date(Date.now() - 50).toISOString();
     await page.getByTestId('session-pause').click();
     await waitPanelState('paused', 3);
     const pauseStopped = await waitPlaybackStopped();
+    await page.waitForTimeout(400);
+    const exprAfterPause = await exprText();
+    const pauseKeptExpression = exprAfterPause === exprBefore;
     const calmUiPause = await page
       .locator('[data-testid="expression-status"]')
       .filter({ hasText: '平静' })
-      .waitFor({ timeout: 6000 })
+      .waitFor({ timeout: 500 })
       .then(() => true)
       .catch(() => false);
-    const calmBackendPause = await waitExpressionEffect('calm', sinceCalm1);
+    const calmBackendPause = await latestEffectIs('calm', sinceCalm1);
     const pauseAudio404 = await audioUrlGone(ttsSrc1);
 
     // 恢复 epoch4 -> 新轮次 -> 播放中打断
@@ -1391,13 +1402,16 @@ async function run() {
       { timeout: 10_000 },
     );
     const interruptStopped = await waitPlaybackStopped();
+    await page.waitForTimeout(400);
+    const exprAfterInterrupt = await exprText();
+    const interruptKeptExpression = exprAfterInterrupt === exprBefore;
     const calmUiInterrupt = await page
       .locator('[data-testid="expression-status"]')
       .filter({ hasText: '平静' })
-      .waitFor({ timeout: 6000 })
+      .waitFor({ timeout: 500 })
       .then(() => true)
       .catch(() => false);
-    const calmBackendInterrupt = await waitExpressionEffect('calm', sinceCalm2);
+    const calmBackendInterrupt = await latestEffectIs('calm', sinceCalm2);
     const interruptAudio404 = await audioUrlGone(ttsSrc2);
     const interruptActive = (await panelLoc.getAttribute('data-session-state')) === 'active';
 
@@ -1410,13 +1424,16 @@ async function run() {
     await page.getByTestId('session-end').click();
     await waitPanelState('ended', 4);
     const endStopped = await waitPlaybackStopped();
+    await page.waitForTimeout(400);
+    const exprAfterEnd = await exprText();
+    const endKeptExpression = exprAfterEnd === exprBefore;
     const calmUiEnd = await page
       .locator('[data-testid="expression-status"]')
       .filter({ hasText: '平静' })
-      .waitFor({ timeout: 6000 })
+      .waitFor({ timeout: 500 })
       .then(() => true)
       .catch(() => false);
-    const calmBackendEnd = await waitExpressionEffect('calm', sinceCalm3);
+    const calmBackendEnd = await latestEffectIs('calm', sinceCalm3);
     const endAudio404 = await audioUrlGone(ttsSrc3);
     const startButtonBack = await page.getByTestId('session-start-audio').isVisible();
     const timerHiddenAfterEnd = !(await page.getByTestId('session-timer').isVisible().catch(() => false));
@@ -1437,22 +1454,23 @@ async function run() {
       ok:
         autoPlayedBeforeClick === 0 &&
         playing1 &&
-        happyUi &&
-        happyBackend &&
+        !happyUi &&
+        !happyBackend &&
+        playKeptExpression &&
         pauseStopped &&
-        calmUiPause &&
-        calmBackendPause &&
+        !calmBackendPause &&
+        pauseKeptExpression &&
         pauseAudio404 &&
         playing2 &&
         interruptStopped &&
-        calmUiInterrupt &&
-        calmBackendInterrupt &&
+        !calmBackendInterrupt &&
+        interruptKeptExpression &&
         interruptAudio404 &&
         interruptActive &&
         playing3 &&
         endStopped &&
-        calmUiEnd &&
-        calmBackendEnd &&
+        !calmBackendEnd &&
+        endKeptExpression &&
         endAudio404 &&
         startButtonBack &&
         timerHiddenAfterEnd &&
@@ -1464,14 +1482,19 @@ async function run() {
         playing1,
         happyUi,
         happyBackend,
+        playKeptExpression,
+        exprBefore,
+        exprAfterPlay,
         pauseStopped,
         calmUiPause,
         calmBackendPause,
+        pauseKeptExpression,
         pauseAudio404,
         playing2,
         interruptStopped,
         calmUiInterrupt,
         calmBackendInterrupt,
+        interruptKeptExpression,
         interruptAudio404,
         interruptActive,
         playing3,
@@ -1538,6 +1561,11 @@ async function run() {
       null,
       { timeout: 20_000 },
     );
+    const exprTextRevoke = async () => {
+      const loc = page.locator('[data-testid="expression-status"]');
+      return (await loc.count()) > 0 ? ((await loc.first().textContent()) || '') : '';
+    };
+    const exprBeforeRevokePlay = await exprTextRevoke();
     await page.getByTestId('session-tts-play').waitFor({ timeout: 10_000 });
     await page.getByTestId('session-tts-play').click();
     const playing = await waitSpeakingAndPlaying();
@@ -1546,20 +1574,16 @@ async function run() {
     await page.getByTestId('session-revoke').click();
     await waitPanelState('revoked', 1);
     const stopped = await waitPlaybackStopped();
-    const calmUi = await page
-      .locator('[data-testid="expression-status"]')
-      .filter({ hasText: '平静' })
-      .waitFor({ timeout: 6000 })
-      .then(() => true)
-      .catch(() => false);
-    const calmBackend = await waitExpressionEffect('calm', sinceCalmRevoke, 3000);
+    await page.waitForTimeout(400);
+    const exprAfterRevoke = await exprTextRevoke();
+    const revokeKeptExpression = exprAfterRevoke === exprBeforeRevokePlay;
+    const calmBackend = await latestEffectIs('calm', sinceCalmRevoke);
     const audio404 = await audioUrlGone(ttsSrc);
     const noteText = (await panelLoc.textContent()) || '';
-    // 撤销媒体同意后，服务端按既有 FIX-15 安全语义会取消依赖 cloud.llm 的未执行动作；
-    // 此时 UI 必须立即本地恢复普通表情（平静），不要求服务端再落一条 calm 表情动作。
+    // R10：撤销同意立即停播；只清当次播放/说话状态，不强制写入平静表情动作。
     return {
-      ok: playing && stopped && calmUi && audio404 && noteText.includes('已撤销'),
-      detail: JSON.stringify({ playing, stopped, calmUi, calmBackend, audio404, revokedNote: noteText.includes('已撤销') }),
+      ok: playing && stopped && revokeKeptExpression && !calmBackend && audio404 && noteText.includes('已撤销'),
+      detail: JSON.stringify({ playing, stopped, revokeKeptExpression, exprBeforeRevokePlay, exprAfterRevoke, calmBackend, audio404, revokedNote: noteText.includes('已撤销') }),
     };
   });
 

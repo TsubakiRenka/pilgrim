@@ -7,6 +7,7 @@ import { enqueueJob, backoffMs } from './queue.js';
 import { reconcileStaleExecutingActions } from '../actions/gateway.js';
 import { now as clockNow } from '../lib/clock.js';
 import { scanSchedulesForTenant, recordSchedulerError } from '../domain/scheduler-service.js';
+import { resumeDueGrowthActivities } from '../domain/growth-day-service.js';
 import { sweepMediaSessions } from '../media/media-session-service.js';
 
 export interface JobRow {
@@ -385,6 +386,10 @@ async function schedulerTick(): Promise<void> {
       // M15：媒体会话空闲断线/暂停超时/断线宽限/最大时长到期扫描。
       await sweepMediaSessions(now, t.id).catch((err) =>
         logger.warn('媒体会话扫描失败', { tenantId: t.id, error: errorDetail(err) }),
+      );
+      // M15.3 S2：到期暂停的兴趣活动续接（目标取消不补跑、过期媒体只提示重选）。
+      await resumeDueGrowthActivities(t.id, now).catch((err) =>
+        logger.warn('成长活动恢复扫描失败', { tenantId: t.id, error: errorDetail(err) }),
       );
     }
     await client.query(

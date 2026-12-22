@@ -456,14 +456,15 @@ export async function buildUnifiedConversationContext(params: {
     budgets.goals = 0;
     budgets.interests = 0;
   }
-  // R01：群聊受众只允许公开人格、当前场合资料和命中当前受众的知识；私域偏好/关系/世界/目标/兴趣/记忆不加载。
+  // R01：群聊受众只允许公开人格、当前场合资料和命中当前受众的知识；
+  // 私域偏好/关系/世界/目标/兴趣不加载；memories 保留预算但由 loadMemoryCardForContext 按 group 受众
+  // 二次过滤，仅允许 public/同群记忆，绝不读 private/他人记忆（保留既有同群记忆卡行为）。
   if (audience.scope === 'group') {
     budgets.relationship = 0;
     budgets.preferences = 0;
     budgets.world_state = 0;
     budgets.goals = 0;
     budgets.interests = 0;
-    budgets.memories = 0;
   }
   const identityBudgetMain = identitySectionBudget(identityCoreTokens, budgets);
   const relationshipBudget = budgets.relationship ?? 0;

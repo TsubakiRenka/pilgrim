@@ -111,6 +111,8 @@ export function estimateBudgetReserve(
         if (typeof pricing.inputPer1k !== 'number' || typeof pricing.outputPer1k !== 'number') return fallback;
         const inTokens = Math.max(1, estimateTokensFromText(JSON.stringify(data.messages ?? data)).valueOf());
         const maxOut = positiveNum(data.maxOutputTokens);
+        // 明确全 0 单价的免费路由按已知 0 成本预留；付费路由缺输出计费量时仍保守按未知预留。
+        if (maxOut === null && pricing.inputPer1k === 0 && pricing.outputPer1k === 0) return { reserveUsd: 0, pricingKnown: true };
         if (maxOut === null) return fallback;
         return {
           reserveUsd: roundUsd6((inTokens / 1000) * pricing.inputPer1k + (maxOut / 1000) * pricing.outputPer1k),
@@ -282,20 +284,51 @@ async function spentForLimit(
     params.push(filter.param);
     scopeSql = scopeSql.replace('$4', '$6');
   }
-  const { rows } = await client.query<{ spent: number }>(
-    `SELECT COALESCE(sum(CASE
-         WHEN u.cost_known=true AND u.cost IS NOT NULL THEN u.cost
-         ELSE $4::numeric
-       END),0)::float8 AS spent
+  // 已明确成本的历史直接求和；未知成本仅对非豁免付费连接保守计入：
+  // fake / local_only / 明确全 0 单价的历史未知行不得污染付费预算。
+  const known = await client.query<{ spent: number }>(
+    `SELECT COALESCE(sum(u.cost),0)::float8 AS spent
        FROM usage_records u
       WHERE u.tenant_id=$1
         AND u.created_at >= $2::timestamptz AND u.created_at < $3::timestamptz
         AND COALESCE(u.cost_currency, 'USD') = $5
         AND COALESCE(u.result_status,'succeeded') <> 'pending_reconcile'
+        AND $4::numeric >= 0
+        AND u.cost_known=true AND u.cost IS NOT NULL
         ${scopeSql}`,
     params,
   );
-  return Number(rows[0]?.spent ?? 0);
+  const unknownRows = await client.query<{
+    capability_key: string;
+    conn_id: string | null;
+    adapter: string | null;
+    config: Record<string, unknown> | null;
+    data_policy: Record<string, unknown> | null;
+  }>(
+    `SELECT u.capability_key, c.id AS conn_id, c.adapter, c.config, c.data_policy
+       FROM usage_records u
+       LEFT JOIN connections c ON c.id = u.connection_id AND c.tenant_id = u.tenant_id
+      WHERE u.tenant_id=$1
+        AND u.created_at >= $2::timestamptz AND u.created_at < $3::timestamptz
+        AND COALESCE(u.cost_currency, 'USD') = $5
+        AND COALESCE(u.result_status,'succeeded') <> 'pending_reconcile'
+        AND $4::numeric >= 0
+        AND (u.cost_known IS NOT TRUE OR u.cost IS NULL)
+        ${scopeSql}`,
+    params,
+  );
+  let unknownCharge = 0;
+  for (const row of unknownRows.rows) {
+    if (row.conn_id && row.adapter) {
+      const exempt = budgetExempt(
+        { id: row.conn_id, adapter: row.adapter, config: row.config ?? {}, data_policy: row.data_policy ?? {} },
+        row.capability_key,
+      );
+      if (exempt) continue;
+    }
+    unknownCharge += unknownReserve;
+  }
+  return Number(known.rows[0]?.spent ?? 0) + unknownCharge;
 }
 
 async function reservedForLimit(

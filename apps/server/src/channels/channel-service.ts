@@ -1,4 +1,5 @@
 import type pg from 'pg';
+import { createHash } from 'node:crypto';
 import {
   channelInputEnvelopeSchema,
   channelDeliveryResultSchema,
@@ -75,6 +76,7 @@ export interface IngestResult {
   messageId: string;
   conversationId: string;
   enqueued?: boolean;
+  thirdParty?: boolean;
 }
 
 /** 宿主 RPC ingest 入口：只接受受信任 input_channel 信封，写入 canonical 会话并排队回复。 */
@@ -94,31 +96,11 @@ export async function ingestChannelEnvelope(
   if (!inst.enabled) throw new AppError('CHANNEL_NOT_FOUND', '渠道插件实例已停用');
   const binding = await resolveChannelBinding(tenantId, pluginInstanceId, channel, inst.instance_key);
 
-  const identity = await query<{ user_id: string }>(
-    `SELECT user_id FROM channel_identity_bindings
-     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND external_user_id=$3`,
-    [tenantId, pluginInstanceId, env.externalUserId],
-  );
-  if (!identity.rows[0]) {
-    await writeAudit(getPool(), {
-      tenantId,
-      actorType: 'system',
-      actorId: `channel:${channel}`,
-      action: 'channel.ingest.rejected',
-      targetType: 'channel_identity',
-      targetId: env.externalUserId.slice(0, 120),
-      outcome: 'denied',
-      reasonCode: 'CHANNEL_USER_UNBOUND',
-      metadata: { channel, pluginInstanceId, group: env.conversationType === 'group' },
-    }).catch(() => undefined);
-    throw new AppError('CHANNEL_USER_UNBOUND', '外部渠道用户尚未绑定本地用户，消息已拒绝');
-  }
-  const userId = identity.rows[0].user_id;
-  // 群聊默认只接受已绑定用户（上面已强制要求 identity 绑定）；其它陌生人直接拒绝并记安全审计。
   const isGroup = env.conversationType === 'group';
   const visibilityScope = isGroup ? 'group' : 'private';
   const groupId = isGroup ? env.externalConversationId : null;
   const threadId = env.externalThreadId || env.externalConversationId;
+  const accountRef = env.accountKey ?? inst.instance_key;
 
   const mediaCheck = await Promise.all(
     env.media.map(async (m) => {
@@ -131,14 +113,45 @@ export async function ingestChannelEnvelope(
     }),
   );
 
+  const identity = await query<{ user_id: string }>(
+    `SELECT user_id FROM channel_identity_bindings
+     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND external_user_id=$3`,
+    [tenantId, pluginInstanceId, env.externalUserId],
+  );
+  if (!identity.rows[0]) {
+    // H2：群聊里的第三方发言人只进入独立的外部参与者/事件隔离区，
+    // 绝不借用任何绑定用户的 canonical 会话、记忆或私聊上下文。
+    if (isGroup) {
+      return ingestThirdPartyGroupEvent(tenantId, pluginInstanceId, binding.agentId, channel, accountRef, env);
+    }
+    await writeAudit(getPool(), {
+      tenantId,
+      actorType: 'system',
+      actorId: `channel:${channel}`,
+      action: 'channel.ingest.rejected',
+      targetType: 'channel_identity',
+      targetId: env.externalUserId.slice(0, 120),
+      outcome: 'denied',
+      reasonCode: 'CHANNEL_USER_UNBOUND',
+      metadata: { channel, pluginInstanceId, group: false },
+    }).catch(() => undefined);
+    throw new AppError('CHANNEL_USER_UNBOUND', '外部渠道用户尚未绑定本地用户，消息已拒绝');
+  }
+  const userId = identity.rows[0].user_id;
+
   const result = await withTransaction(async (client) => {
     await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
       `${tenantId}:channel:${pluginInstanceId}:${env.externalMessageId}`,
     ]);
     const prior = await client.query<{ id: string; conversation_id: string }>(
       `SELECT id, conversation_id FROM messages
-       WHERE tenant_id=$1 AND source_channel=$2 AND external_message_id=$3 AND source_plugin_instance_id=$4 LIMIT 1`,
-      [tenantId, channel, env.externalMessageId, pluginInstanceId],
+       WHERE tenant_id=$1 AND source_channel=$2 AND external_message_id=$3
+         AND COALESCE(source_plugin_instance_id, '00000000-0000-0000-0000-000000000000'::uuid)=$4
+         AND COALESCE(external_account_ref, '')=$5
+         AND COALESCE(external_thread_id, '')=$6
+         AND COALESCE(external_event_type, 'message')='message'
+       LIMIT 1`,
+      [tenantId, channel, env.externalMessageId, pluginInstanceId, accountRef, threadId],
     );
     if (prior.rows[0]) {
       // 重复投递：仅补写外部投递映射，不重复建消息/入队。
@@ -168,8 +181,9 @@ export async function ingestChannelEnvelope(
       `INSERT INTO messages(
          id, tenant_id, conversation_id, role, content, meta,
          visibility_scope, owner_user_id, group_id, audience_user_ids, external_thread_id,
-         source_channel, source_plugin_instance_id, external_message_id
-       ) VALUES ($1,$2,$3,'user',$4,$5::jsonb,$6,$7,$8,$9::jsonb,$10,$11,$12,$13)`,
+         source_channel, source_plugin_instance_id, external_message_id,
+         external_account_ref, external_event_type
+       ) VALUES ($1,$2,$3,'user',$4,$5::jsonb,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14,'message')`,
       [
         messageId,
         tenantId,
@@ -177,7 +191,7 @@ export async function ingestChannelEnvelope(
         text,
         JSON.stringify({
           channel,
-          accountKey: env.accountKey ?? inst.instance_key,
+          accountKey: accountRef,
           externalEventId: env.externalEventId,
           externalConversationId: env.externalConversationId,
           conversationType: env.conversationType,
@@ -194,6 +208,7 @@ export async function ingestChannelEnvelope(
         channel,
         pluginInstanceId,
         env.externalMessageId,
+        accountRef,
       ],
     );
 
@@ -202,9 +217,9 @@ export async function ingestChannelEnvelope(
       `INSERT INTO observations(
          id, tenant_id, agent_id, user_id, session_id, modality, observation_type, content,
          provenance_type, source_ref, provenance_source, provenance_processing, epistemic_status,
-         visibility_scope, group_id, privacy_scope, sensitivity, owner_user_id
+         visibility_scope, group_id, privacy_scope, sensitivity, owner_user_id, observed_at
        ) VALUES ($1,$2,$3,$4,$5,'text','channel_message',$6::jsonb,'direct_observation',$7,
-                 'user_input',$8::jsonb,'asserted',$9,$10,'agent_local','personal',$4)`,
+                 'user_input',$8::jsonb,'asserted',$9,$10,'agent_local','personal',$4,now())`,
       [
         textObservationId,
         tenantId,
@@ -232,9 +247,9 @@ export async function ingestChannelEnvelope(
         `INSERT INTO observations(
            id, tenant_id, agent_id, user_id, session_id, modality, observation_type, content,
            provenance_type, source_ref, provenance_source, provenance_processing, epistemic_status,
-           visibility_scope, group_id, privacy_scope, sensitivity, owner_user_id
+           visibility_scope, group_id, privacy_scope, sensitivity, owner_user_id, observed_at
          ) VALUES ($1,$2,$3,$4,$5,$6,'channel_media',$7::jsonb,'direct_observation',$8,
-                   'user_input',$9::jsonb,'asserted',$10,$11,'agent_local','personal',$4)`,
+                   'user_input',$9::jsonb,'asserted',$10,$11,'agent_local','personal',$4,now())`,
         [
           mediaObservationId,
           tenantId,
@@ -270,7 +285,7 @@ export async function ingestChannelEnvelope(
       aggregateType: 'message',
       aggregateId: messageId,
       aggregateVersion: 1,
-      idempotencyKey: `channel-ingest:${pluginInstanceId}:${env.externalMessageId}`,
+      idempotencyKey: `channel-ingest:${pluginInstanceId}:${accountRef}:${threadId}:${env.externalMessageId}`,
       payload: {
         channel,
         externalConversationId: env.externalConversationId,
@@ -316,6 +331,79 @@ export async function ingestChannelEnvelope(
     } satisfies IngestResult;
   });
   return result;
+}
+
+/**
+ * H2：未绑定本地用户的群聊第三方发言人。
+ * 仅记录外部参与者快照、原始消息段和隔离入站事件；不创建/复用 canonical 会话，
+ * 不读取用户关系/记忆/私聊历史，也不自动排入回复（回复需策略显式批准并走单独队列）。
+ */
+async function ingestThirdPartyGroupEvent(
+  tenantId: string,
+  pluginInstanceId: string,
+  agentId: string,
+  channel: string,
+  accountRef: string,
+  env: ReturnType<typeof channelInputEnvelopeSchema.parse>,
+): Promise<IngestResult> {
+  const rawMeta = env.rawMeta ?? {};
+  const displayName = typeof rawMeta.senderName === 'string' ? rawMeta.senderName.slice(0, 120) : null;
+  const dedupeKey = `${channel}:${accountRef}:${env.externalConversationId}:${env.externalEventId}`;
+  const dedupeHash = createHash('sha256').update(dedupeKey).digest('hex');
+  const eventId = newId();
+  const accepted = await withTransaction(async (client) => {
+    await client.query(
+      `INSERT INTO external_participants(
+         id, tenant_id, agent_id, plugin_instance_id, platform, account_ref,
+         external_user_id, display_name
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+       ON CONFLICT (tenant_id, agent_id, platform, account_ref, external_user_id)
+       DO UPDATE SET display_name=COALESCE(EXCLUDED.display_name, external_participants.display_name),
+                     plugin_instance_id=EXCLUDED.plugin_instance_id,
+                     updated_at=now()`,
+      [
+        newId(), tenantId, agentId, pluginInstanceId, channel, accountRef,
+        env.externalUserId, displayName,
+      ],
+    );
+    const inserted = await client.query<{ id: string }>(
+      `INSERT INTO social_inbound_events(
+         id, tenant_id, agent_id, plugin_instance_id, platform, account_ref, dedupe_key,
+         external_event_id, external_message_id, conversation_ref, actor_ref, audience,
+         event_type, occurred_at, segments, source_version, correlation_id
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,'group_message',$13,$14::jsonb,'v1',$15)
+       ON CONFLICT DO NOTHING RETURNING id`,
+      [
+        eventId, tenantId, agentId, pluginInstanceId, channel, accountRef, dedupeHash,
+        env.externalEventId, env.externalMessageId,
+        `group:${env.externalConversationId}`, env.externalUserId,
+        JSON.stringify({ kind: 'group', groupId: env.externalConversationId }),
+        env.receivedAt ?? new Date().toISOString(),
+        JSON.stringify([{ kind: 'text', text: env.text }]),
+        null,
+      ],
+    );
+    return inserted.rows[0]?.id ?? '';
+  });
+  await writeAudit(getPool(), {
+    tenantId,
+    actorType: 'system',
+    actorId: `channel:${channel}`,
+    action: 'channel.group_third_party_isolated',
+    targetType: 'social_inbound_event',
+    targetId: accepted || 'duplicate',
+    outcome: accepted ? 'success' : 'denied',
+    reasonCode: accepted ? null : 'DUPLICATE_SOCIAL_EVENT',
+    metadata: { channel, pluginInstanceId, groupId: env.externalConversationId, isolated: true },
+  }).catch(() => undefined);
+  return {
+    accepted: Boolean(accepted),
+    duplicate: !accepted,
+    messageId: accepted,
+    conversationId: '',
+    enqueued: false,
+    thirdParty: true,
+  };
 }
 
 /** 回复/投递策略：绑定+用户绑定+渠道启用+插件受信任才放行；返回 allow_with_constraints 或 deny。 */

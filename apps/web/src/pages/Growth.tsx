@@ -535,6 +535,9 @@ function ContactControlsCard() {
 
 function TodayCard() {
   const [open, setOpen] = useState(false);
+  const [approvingId, setApprovingId] = useState<string | null>(null);
+  const [approvalNote, setApprovalNote] = useState<string | null>(null);
+  const queryClient = useQueryClient();
   const q = useQuery({
     queryKey: ['growth-day'],
     enabled: open,
@@ -544,11 +547,63 @@ function TodayCard() {
         timeZone: string;
         today: Array<{ id: string; title: string; occurredAt: string }>;
         leftForTomorrow: Array<{ id: string; title: string; state: string; pauseReason?: string | null }>;
-        pendingDecisions: Array<{ id: string; toolName: string; state: string }>;
+        pendingDecisions: Array<{
+          id: string;
+          draftId?: string;
+          toolName: string;
+          state: string;
+          platform?: string;
+          action?: string;
+          content?: string;
+          audience?: Record<string, unknown>;
+          contentHash?: string;
+          draftVersion?: number;
+          actionState?: string | null;
+          argsHash?: string | null;
+          actionVersion?: number | null;
+          expiresAt?: string | null;
+        }>;
         diary: { content: string; facts: unknown[] } | null;
         diaryStatus: string;
       }>('/growth/day'),
   });
+  const approveDraft = async (d: {
+    id: string;
+    actionState?: string | null;
+    argsHash?: string | null;
+    actionVersion?: number | null;
+  }) => {
+    if (!d.argsHash || d.actionVersion === null || d.actionVersion === undefined) {
+      setApprovalNote('该审批对象缺少参数摘要或版本，无法确认，请刷新后重试。');
+      return;
+    }
+    setApprovingId(d.id);
+    setApprovalNote(null);
+    try {
+      if (d.actionState === 'proposed') {
+        await api.post(`/actions/${d.id}/confirm`, { argsHash: d.argsHash, expectedVersion: d.actionVersion });
+      } else if (d.actionState !== 'authorized') {
+        throw new Error(`当前审批状态 ${d.actionState ?? '未知'} 不可确认`);
+      }
+      const res = await api.post<{ result?: { status?: string; outputSummary?: { summary?: { delivered?: boolean; simulated?: boolean } } } }>(
+        `/actions/${d.id}/execute`,
+        {},
+        { 'Idempotency-Key': `social-draft-web:${d.id}` },
+      );
+      const delivered = res.result?.outputSummary?.summary?.delivered === true;
+      setApprovalNote(
+        delivered
+          ? '已执行并收到真实外发回执。'
+          : '已确认执行：当前版本仅返回模拟回执（未真实外发），草稿不会标记为已发送。',
+      );
+      await queryClient.invalidateQueries({ queryKey: ['growth-day'] });
+    } catch (err) {
+      setApprovalNote(`确认失败：${err instanceof Error ? err.message : '未知错误'}`);
+    } finally {
+      setApprovingId(null);
+    }
+  };
+
   return (
     <Card className="space-y-3" data-testid="growth-today">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -582,8 +637,31 @@ function TodayCard() {
           <div>
             <div className="font-medium text-slate-700">等你想决定（{q.data.pendingDecisions.length}）</div>
             {q.data.pendingDecisions.map((d) => (
-              <div key={d.id} className="mt-1 text-xs text-slate-600">审批对象 {d.id} · {d.toolName} · {d.state}</div>
+              <div key={d.id} className="mt-2 rounded-lg border border-amber-200 bg-amber-50/60 p-2 text-xs text-slate-700" data-testid={`draft-approval-${d.draftId ?? d.id}`}>
+                <div className="font-medium">
+                  {d.platform === 'qq' ? 'QQ空间' : d.platform === 'bilibili' ? 'B站' : '公开平台'} · {d.action ?? d.toolName} · {d.state}
+                </div>
+                {d.content && <div className="mt-1 whitespace-pre-wrap rounded bg-white/70 p-2">{d.content}</div>}
+                <div className="mt-1 text-[11px] text-slate-500">
+                  可见范围：{JSON.stringify(d.audience ?? {})} · 内容摘要：{(d.contentHash ?? '').slice(0, 12)} · 草稿版本 v{d.draftVersion ?? 1}
+                </div>
+                {d.state === 'pending_confirmation' && d.actionState === 'proposed' && (
+                  <Button
+                    className="mt-2"
+                    variant="secondary"
+                    loading={approvingId === d.id}
+                    disabled={approvingId !== null}
+                    onClick={() => void approveDraft(d)}
+                  >
+                    确认最终文案并执行
+                  </Button>
+                )}
+                {d.state === 'approved' && (
+                  <div className="mt-1 text-[11px] text-emerald-700">已确认；当前未接入真实平台写入，仅模拟回执，不会真实发布。</div>
+                )}
+              </div>
             ))}
+            {approvalNote && <div className="mt-1 text-xs text-slate-600" data-testid="draft-approval-note">{approvalNote}</div>}
           </div>
           <div>
             <div className="font-medium text-slate-700">她想和你说（日记）</div>

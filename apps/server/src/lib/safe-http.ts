@@ -155,9 +155,15 @@ function requestOnce(
         servername: net.isIP(hostnameNoBracket) ? undefined : hostnameNoBracket,
         headers: baseHeaders,
         // 绑定已验证 IP，避免校验后再次解析造成 DNS Rebinding。
-        lookup: (_h: string, _o: unknown, cb: (err: Error | null, addr: string, fam: number) => void) => {
-          cb(null, validated.chosenIp, family);
-        },
+        lookup: ((_h: string, lookupOpts: { all?: boolean }, cb: (err: Error | null, addr: string | Array<{ address: string; family: number }>, fam?: number) => void) => {
+          // Node 22 happy-eyeballs（autoSelectFamily）会以 { all: true } 调用 lookup，
+          // 此时必须回调 [{ address, family }] 数组；仍绑定已校验 IP，防 DNS Rebinding。
+          if (lookupOpts && lookupOpts.all === true) {
+            cb(null, [{ address: validated.chosenIp, family }]);
+          } else {
+            cb(null, validated.chosenIp, family);
+          }
+        }) as never,
       },
       (res) => {
         settled = true;

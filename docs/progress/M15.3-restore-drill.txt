@@ -1,0 +1,20 @@
+==> 1. 备份源库（逻辑 dump）
+==> 2. 创建隔离恢复库 companion_restore_drill
+NOTICE:  database "companion_restore_drill" does not exist, skipping
+==> 3. 恢复到隔离库
+drill.dump: OK
+恢复完成：companion_restore_drill（请运行 node scripts/run-integration.mjs 做完整性校验）
+==> 4. 关键表计数校验（源库 vs 恢复库，至少覆盖核心表）
+  tenants: source=28 restored=28
+  users: source=58 restored=58
+  agents: source=51 restored=51
+  conversations: source=39 restored=39
+  messages: source=405 restored=405
+  memory_records: source=101 restored=101
+  goals: source=169 restored=169
+  relationship_states: source=38 restored=38
+  outbox: source=1786 restored=1786
+  jobs: source=2739 restored=2739
+==> 5. 迁移台账校验
+  恢复库 public 表数量：103
+备份恢复演练通过（隔离库 companion_restore_drill；已清理）。

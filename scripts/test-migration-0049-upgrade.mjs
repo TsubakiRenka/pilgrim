@@ -66,15 +66,15 @@ async function main() {
     // 去重键唯一性
     const id = crypto.randomUUID();
     await client.query(
-      `INSERT INTO social_inbound_events(id,tenant_id,agent_id,platform,account_ref,dedupe_key,external_event_id,conversation_ref,actor_ref,occurred_at)
-       VALUES ($1,$2,$3,'qq','70001','key-1','evt-1','group:88001','79001',now())`,
+      `INSERT INTO social_inbound_events(id,tenant_id,agent_id,platform,account_ref,dedupe_key,external_event_id,event_type,conversation_ref,actor_ref,occurred_at)
+       VALUES ($1,$2,$3,'qq','70001','key-1','evt-1','message','group:88001','79001',now())`,
       [id, tenant, agent],
     );
     let dup = false;
     try {
       await client.query(
-        `INSERT INTO social_inbound_events(id,tenant_id,agent_id,platform,account_ref,dedupe_key,external_event_id,conversation_ref,actor_ref,occurred_at)
-         VALUES ($1,$2,$3,'qq','70001','key-1','evt-1','group:88001','79001',now())`,
+        `INSERT INTO social_inbound_events(id,tenant_id,agent_id,platform,account_ref,dedupe_key,external_event_id,event_type,conversation_ref,actor_ref,occurred_at)
+         VALUES ($1,$2,$3,'qq','70001','key-1','evt-1','message','group:88001','79001',now())`,
         [crypto.randomUUID(), tenant, agent],
       );
     } catch { dup = true; }
