@@ -70,6 +70,13 @@ describe('M15.3 修复回归（R01/R02/R04/R06/R09/R11/R12）', () => {
     expect(panel).not.toContain('i < sigData.length; i += 32');
   });
 
+  it('R10 语音播放不再强制表情动作写入', () => {
+    const chat = read('apps/web/src/pages/Chat.tsx');
+    expect(chat).not.toContain("toolName: 'expression.play'");
+    expect(chat).not.toContain("syncExpressionPlay");
+    expect(chat).toContain('setSpeakingMeta(speaking ? meta ?? null : null)');
+  });
+
   it('R11 旧空绑定不再猜测为 fixed，未知模式拒绝', () => {
     expect(effectiveStoredBinding({ mode: null, routeId: null }, 'third_party').mode).toBe('pending_confirmation');
     expect(effectiveStoredBinding({ mode: null, routeId: null }, 'first_party').mode).toBe('default');
@@ -78,5 +85,14 @@ describe('M15.3 修复回归（R01/R02/R04/R06/R09/R11/R12）', () => {
     expect(() =>
       normalizePluginBindingInput('third_party', { capabilityKey: 'llm.chat', mode: 'bogus' as never }),
     ).toThrow();
+    const manager = read('apps/server/src/plugins/manager.ts');
+    expect(manager).toContain('selectRequestedProcessorInstance');
+    expect(manager).toContain('sanitizeApprovedConfigForPlugin(entry.config)');
+    expect(manager).toContain("sampleRun: {");
+    const multimodal = read('apps/server/src/media/multimodal-service.ts');
+    expect(multimodal).toContain('selectRequestedProcessorInstance(tenantId, requestedInstanceId, capabilityKey)');
+    expect(multimodal).toContain('processorInstanceId?: string | null');
+    const contracts = read('packages/contracts/src/chat.ts');
+    expect(contracts).toContain('processorInstanceId: z.string().uuid().optional()');
   });
 });

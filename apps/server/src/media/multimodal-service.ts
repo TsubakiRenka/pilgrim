@@ -6,7 +6,7 @@ import { writeAudit } from '../lib/audit.js';
 import { appendObservationCreatedEvent } from '../events/observation-events.js';
 import { callCapability } from '../capabilities/gateway.js';
 import { readOwnedMedia } from './media-service.js';
-import { findEnabledInstanceByProvider, processWithInstance } from '../plugins/manager.js';
+import { findEnabledInstanceByProvider, processWithInstance, selectRequestedProcessorInstance } from '../plugins/manager.js';
 
 export interface ProcessedObservation {
   id: string;
@@ -75,19 +75,37 @@ async function callTranscribeDirect(
 }
 
 /** M15：供实时会话分片处理器复用同一能力网关/已启用插件实例路径。 */
+/** R11：按业务入口显式指定的实例选择处理器；指定实例不可用时抛出原因，绝不静默回退默认。 */
+async function resolveMediaProcessorInstance(
+  tenantId: string,
+  modality: 'image' | 'audio',
+  requestedInstanceId?: string | null,
+): Promise<{ instanceId: string; manifest: unknown } | null> {
+  const capabilityKey = modality === 'image' ? 'vision.analyze' : 'audio.transcribe';
+  if (requestedInstanceId) {
+    return selectRequestedProcessorInstance(tenantId, requestedInstanceId, capabilityKey);
+  }
+  return findEnabledInstanceByProvider(
+    tenantId,
+    (m) => m.kind === 'input_processor' && m.requires.capabilities.some((c) => c.key === capabilityKey),
+  );
+}
+
 export async function analyzeMediaBuffer(
   tenantId: string,
-  ctx: { agentId: string; userId: string; correlationId?: string | null; mediaSessionId?: string | null },
+  ctx: {
+    agentId: string;
+    userId: string;
+    correlationId?: string | null;
+    mediaSessionId?: string | null;
+    processorInstanceId?: string | null;
+  },
   modality: 'image' | 'audio',
   mediaRef: MediaRef,
   mimeType: string,
   buffer: Buffer,
 ): Promise<{ observationType: string; content: string; model: string | null }> {
-  const instance = await findEnabledInstanceByProvider(tenantId, (m) =>
-    modality === 'image'
-      ? m.kind === 'input_processor' && m.requires.capabilities.some((c) => c.key === 'vision.analyze')
-      : m.kind === 'input_processor' && m.requires.capabilities.some((c) => c.key === 'audio.transcribe'),
-  );
+  const instance = await resolveMediaProcessorInstance(tenantId, modality, ctx.processorInstanceId);
   if (instance) {
     const processed = await processWithInstance(tenantId, instance.instanceId, {
       mediaRef,
@@ -222,7 +240,11 @@ export async function processChatMedia(
   conversationId: string,
   mediaIds: string[],
   correlationId?: string | null,
-  opts?: { beforePersist?: (mediaId: string) => Promise<void>; beforeRead?: (mediaId: string) => Promise<void> },
+  opts?: {
+    beforePersist?: (mediaId: string) => Promise<void>;
+    beforeRead?: (mediaId: string) => Promise<void>;
+    processorInstanceId?: string | null;
+  },
 ): Promise<ProcessedChatMedia> {
   const result: ProcessedChatMedia = {
     attachments: [],
@@ -234,14 +256,13 @@ export async function processChatMedia(
   };
   if (!mediaIds.length) return result;
 
-  const visionInstance = await findEnabledInstanceByProvider(
-    tenantId,
-    (m) => m.kind === 'input_processor' && m.requires.capabilities.some((c) => c.key === 'vision.analyze'),
-  );
-  const audioInstance = await findEnabledInstanceByProvider(
-    tenantId,
-    (m) => m.kind === 'input_processor' && m.requires.capabilities.some((c) => c.key === 'audio.transcribe'),
-  );
+  // R11：未显式指定时才按已启用实例默认解析；显式指定在具体媒体的处理分支中严格校验。
+  const visionInstance = opts?.processorInstanceId
+    ? null
+    : await resolveMediaProcessorInstance(tenantId, 'image');
+  const audioInstance = opts?.processorInstanceId
+    ? null
+    : await resolveMediaProcessorInstance(tenantId, 'audio');
 
   for (const mediaId of mediaIds) {
     let row: Record<string, unknown>;
@@ -303,8 +324,11 @@ export async function processChatMedia(
     try {
       let out: { observationType: string; content: string; model: string | null };
       if (kind === 'image') {
-        if (visionInstance) {
-          const processed = await processWithInstance(tenantId, visionInstance.instanceId, {
+        const chosen = opts?.processorInstanceId
+          ? await resolveMediaProcessorInstance(tenantId, 'image', opts.processorInstanceId)
+          : visionInstance;
+        if (chosen) {
+          const processed = await processWithInstance(tenantId, chosen.instanceId, {
             mediaRef,
             modality: 'image',
             hints: {},
@@ -320,8 +344,11 @@ export async function processChatMedia(
           out = { observationType: 'vision_description', content: direct.text, model: direct.model };
         }
       } else {
-        if (audioInstance) {
-          const processed = await processWithInstance(tenantId, audioInstance.instanceId, {
+        const chosen = opts?.processorInstanceId
+          ? await resolveMediaProcessorInstance(tenantId, 'audio', opts.processorInstanceId)
+          : audioInstance;
+        if (chosen) {
+          const processed = await processWithInstance(tenantId, chosen.instanceId, {
             mediaRef,
             modality: 'audio',
             hints: {},
@@ -398,14 +425,12 @@ export async function transcribeOwnedMedia(
   userId: string,
   mediaId: string,
   correlationId?: string | null,
+  processorInstanceId?: string | null,
 ) {
   const { row, buffer, mimeType } = await readOwnedMedia(tenantId, userId, mediaId, agentId);
   if (String(row.kind) !== 'audio') throw new AppError('MEDIA_UNSUPPORTED', '仅音频可转写');
   const convId = row.conversation_id ? String(row.conversation_id) : null;
-  const audioInstance = await findEnabledInstanceByProvider(
-    tenantId,
-    (m) => m.kind === 'input_processor' && m.requires.capabilities.some((c) => c.key === 'audio.transcribe'),
-  );
+  const audioInstance = await resolveMediaProcessorInstance(tenantId, 'audio', processorInstanceId);
   let out: { observationType: string; content: string; model: string | null };
   if (audioInstance) {
     const p = await processWithInstance(tenantId, audioInstance.instanceId, {

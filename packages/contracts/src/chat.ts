@@ -11,6 +11,8 @@ export const sendMessageSchema = z
     clientMessageId: z.string().min(1).max(128),
     /** 先通过 POST /api/media 上传，再随消息发送（最多 4 个）。 */
     mediaIds: z.array(z.string().uuid()).max(4, '最多携带 4 个附件').optional(),
+    /** R11：媒体入口显式指定输入处理器实例；不可用时明确失败，不回退默认处理器。 */
+    processorInstanceId: z.string().uuid().optional(),
   })
   .superRefine((v, ctx) => {
     const hasMedia = Array.isArray(v.mediaIds) && v.mediaIds.length > 0;

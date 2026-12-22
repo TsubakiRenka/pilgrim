@@ -25,6 +25,7 @@ import {
   normalizePluginBindingInput,
   pricingStateOf,
   resolvePluginBindingRoute,
+  type ResolvedPluginBinding,
   type RouteResolutionCandidate,
 } from './binding-resolution.js';
 import { resolveStoragePath, storeMedia } from '../media/media-service.js';
@@ -47,6 +48,7 @@ interface RuntimeEntry {
   tenantId: string;
   allowedMediaIds: Set<string>;
   restarts: number;
+  config: Record<string, unknown>;
 }
 
 const runtimes = new Map<string, RuntimeEntry>();
@@ -95,6 +97,18 @@ function scanSensitiveRuntimeConfig(value: unknown, path = ''): string | null {
     if (hit) return hit;
   }
   return null;
+}
+
+function sanitizeApprovedConfigForPlugin(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sanitizeApprovedConfigForPlugin);
+  if (!value || typeof value !== 'object') return value;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    // 已审批配置只下发非敏感字段，密钥一律过滤而非返回占位或密文。
+    if (/(apikey|api_key|secret|token|password|credential|authorization|cookie|private[_-]?key)/i.test(k)) continue;
+    out[k] = sanitizeApprovedConfigForPlugin(v);
+  }
+  return out;
 }
 
 function parseManifest(raw: unknown): PluginManifest {
@@ -811,6 +825,7 @@ export async function startInstance(tenantId: string, instanceId: string): Promi
       tenantId,
       allowedMediaIds,
       restarts: 0,
+      config: JSON.parse(JSON.stringify(config ?? {})) as Record<string, unknown>,
     });
     failureCounts.delete(instanceId);
     const enabledCheck = await query<{ enabled: boolean }>(
@@ -1361,7 +1376,7 @@ async function handleHostRequest(
     return stored;
   }
   if (method === 'log' || method === 'healthReport' || method === 'config.get') {
-    if (method === 'config.get') return {};
+    if (method === 'config.get') return sanitizeApprovedConfigForPlugin(entry.config);
     return { ok: true };
   }
   if (method === 'ingest') {
@@ -1480,6 +1495,66 @@ export async function executeWithInstance(
     outputSummary: (raw.outputSummary && typeof raw.outputSummary === 'object' ? raw.outputSummary : {}) as Record<string, unknown>,
     errorCode: raw.errorCode ? String(raw.errorCode) : null,
   };
+}
+
+export async function resolveInstanceCapabilityBinding(
+  tenantId: string,
+  instanceId: string,
+  trustLevel: 'first_party' | 'third_party',
+  capabilityKey: string,
+): Promise<ResolvedPluginBinding> {
+  const [bindingRows, routeCandidates] = await Promise.all([
+    query<{ mode: string | null; route_id: string | null }>(
+      `SELECT mode, route_id FROM plugin_route_bindings
+       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND capability_key=$3`,
+      [tenantId, instanceId, capabilityKey],
+    ),
+    loadRouteResolutionCandidates(tenantId),
+  ]);
+  const stored = bindingRows.rows[0];
+  const effective = effectiveStoredBinding(
+    stored ? { mode: stored.mode as PluginBindingMode | null, routeId: stored.route_id } : null,
+    trustLevel,
+  );
+  return resolvePluginBindingRoute(routeCandidates, capabilityKey, effective.mode, effective.routeId);
+}
+
+/** R11：媒体业务入口显式指定处理器实例；不可用时抛出明确原因，绝不回退默认/直连。 */
+export async function selectRequestedProcessorInstance(
+  tenantId: string,
+  instanceId: string,
+  capabilityKey: string,
+): Promise<{ instanceId: string; manifest: PluginManifest }> {
+  const { rows } = await query(
+    `SELECT i.id, i.enabled, i.installation_id, p.manifest, p.trust_level, p.approved_permissions, p.deleted_at
+     FROM plugin_instances i JOIN plugin_installations p ON p.id=i.installation_id
+     WHERE i.tenant_id=$1 AND i.id=$2`,
+    [tenantId, instanceId],
+  );
+  const row = rows[0];
+  const fail = (reason: string, message: string): never => {
+    throw new AppError('PROVIDER_UNAVAILABLE', message, { details: { reason, instanceId, capabilityKey } });
+  };
+  if (!row || row.deleted_at) return fail('instance_not_found', '指定处理器实例不存在或已删除');
+  let manifest: PluginManifest;
+  try {
+    manifest = parseManifest(row.manifest);
+  } catch {
+    return fail('manifest_invalid', '指定处理器实例 manifest 无效');
+  }
+  if (manifest.kind !== 'input_processor' || !manifest.requires.capabilities.some((c) => c.key === capabilityKey)) {
+    return fail('capability_mismatch', `指定实例不处理能力 ${capabilityKey}`);
+  }
+  if (row.enabled !== true) return fail('instance_disabled', '指定处理器实例未启用');
+  const trustLevel: 'first_party' | 'third_party' = row.trust_level === 'first_party' ? 'first_party' : 'third_party';
+  if (!isApproved({ trust_level: row.trust_level, approved_permissions: row.approved_permissions } as never, manifest)) {
+    return fail('permissions_not_approved', '指定处理器实例权限尚未获批准');
+  }
+  const binding = await resolveInstanceCapabilityBinding(tenantId, instanceId, trustLevel, capabilityKey);
+  if (!binding.available) {
+    return fail(binding.reason ?? 'route_unavailable', `指定处理器实例的模型路由不可用：${binding.reason ?? 'unknown'}`);
+  }
+  return { instanceId, manifest };
 }
 
 export async function findEnabledInstanceByProvider(
@@ -1858,6 +1933,15 @@ export async function trialRunInstance(
     });
     return {
       ok: true,
+      // R11：进程健康与处理样例分开报告；当前样例仅协议健康握手，绝不冒充已处理真实业务样例。
+      processHealth: health,
+      sampleRun: {
+        status: 'handshake_only',
+        verified: false,
+        method: 'health',
+        sideEffects: 'none',
+        reason: 'input_processor 业务样例需显式媒体与已审批模型路由，当前 trial-run 仅验证进程/协议握手',
+      },
       sample: { method: 'health', sideEffects: 'none', sample: true },
       health,
       result: raw,

@@ -149,8 +149,7 @@ export default function Chat() {
   const [proposals, setProposals] = useState<ActionProposalNotice[]>([]);
   const [expressionEffect, setExpressionEffect] = useState<{ id: string; expression: string } | null>(null);
   const [speakingMeta, setSpeakingMeta] = useState<{ sessionId: string; turnId: string; epoch: number } | null>(null);
-  const expressionSyncQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const [uploading, setUploading] = useState(false);
+    const [uploading, setUploading] = useState(false);
   const [consentPrompt, setConsentPrompt] = useState<{
     scopes: ('media.image' | 'media.audio' | 'cloud.llm')[];
     retry: () => void;
@@ -473,28 +472,9 @@ export default function Chat() {
     await qc.invalidateQueries({ queryKey: ['conversation', userId, agentId] });
   };
 
-  const syncExpressionPlay = (expression: 'happy' | 'calm') => {
-    setExpressionEffect({ id: `speaking-${expression}-${Date.now()}`, expression });
-    expressionSyncQueueRef.current = expressionSyncQueueRef.current.then(async () => {
-      try {
-        const proposed = await api.post<{ request: { id: string; state: string; argsHash?: string; version?: number }; policy: { decision: string } }>(
-          '/actions/proposals',
-          { toolName: 'expression.play', arguments: { expression, intensity: expression === 'happy' ? 0.8 : 0.4, durationMs: 4000 }, rationale: '语音播放与表情/说话状态同步' },
-        );
-        if (proposed.request.state === 'denied') return;
-        let actionId = proposed.request.id;
-        if (proposed.request.state === 'proposed') {
-          const confirmed = await api.post<{ request?: { id?: string } }>(`/actions/${actionId}/confirm`, { argsHash: proposed.request.argsHash ?? '', expectedVersion: proposed.request.version ?? 1 });
-          if (confirmed?.request?.id) actionId = confirmed.request.id;
-        }
-        await api.post(`/actions/${actionId}/execute`, {}, { 'Idempotency-Key': `expression-${actionId}` });
-        await qc.invalidateQueries({ queryKey: ['expression-effects', agentId] });
-      } catch { /* 表情同步失败不阻断语音播放/停播 */ }
-    });
-  };
+  // R10：语音播放只维护说话状态/嘴形提示，不再强制写入 happy/calm 表情动作。
   const handleVoiceChange = (speaking: boolean, meta?: { sessionId: string; turnId: string; epoch: number }) => {
     setSpeakingMeta(speaking ? meta ?? null : null);
-    syncExpressionPlay(speaking ? 'happy' : 'calm');
   };
 
   // U1-B：文件/图片只暂存为本地预览，确认前不发起任何上传请求。

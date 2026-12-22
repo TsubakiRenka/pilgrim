@@ -333,6 +333,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           conversationId,
           mediaIds,
           req.correlationId ?? null,
+          { processorInstanceId: body.processorInstanceId ?? null },
         );
       }
       if (!messageContent) {
