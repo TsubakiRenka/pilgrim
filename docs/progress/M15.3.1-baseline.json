@@ -60,15 +60,30 @@
     "UI13": "browser_partial_axe_responsive_esc_passed_full_keyboard_screenreader_unverified",
     "UI14": "postgres_via_verify_passed_no_ui_upgrade_snapshot",
     "UI15": "browser_passed_local_boundaries",
-    "UI16": "local_verify_sh_passed_actions_pending_read"
+    "UI16": "local_verify_sh_passed_github_actions_unreadable"
   },
   "externalBoundaries": {
-    "thirdPartyContainerSandbox": "UNVERIFIED_BLOCKED (no working Docker/Podman daemon; not covered by local Node child process or mock host)",
+    "thirdPartyContainerSandbox": "UNVERIFIED (third-party Docker/Podman sandbox not executed; first-party image build/NAS deployment does not count as third-party container sandbox)",
     "realModelAndBilling": "UNVERIFIED (fake/local providers and deterministic simulated provider only)",
     "realTTSAndPhoneAudio": "UNVERIFIED (fake TTS fixture only)",
     "realQQAndBilibiliAccounts": "UNVERIFIED_BLOCKED (offline rules/fixtures only; no authorized external posting/comments/DMs)",
-    "githubActions": "pending push then read; must not be written as passed if unreadable",
+    "githubActions": "UNREADABLE (GitHub connector has no Actions run query tool; get_commit returns no check runs; no gh CLI; Actions page blocked); must not be written as passed",
     "realMobileSoftKeyboardAndScreenReader": "UNVERIFIED"
+  },
+  "deployment": {
+    "nasRevision": "0.1.0-bbab9f0",
+    "previousRevision": "0.1.0-199d8d7",
+    "cleanSourceCommit": "bbab9f07d0a777ba23d65aa5dd5c95d0281ab753e8960c7f3010088af47fbaef",
+    "appImage": "pilgrim-app:0.1.0-bbab9f0 @ sha256:b7f6d9e70d881d7692dd228ecac0c3c6e2a93dc128b1a6f06cde2074af04a9ca",
+    "webImage": "pilgrim-web:0.1.0-bbab9f0 @ sha256:403e350b8b794a3b2dfe0e613e20d252adb0b5cbd244ef5483ecf405d1cf72b2",
+    "backup": "/volume1/docker/pilgrim-backup-20261222-171136",
+    "healthz": "{\"ok\":true,\"version\":\"0.1.0\",\"db\":true}",
+    "migrationsCount": 49,
+    "latestMigration": "0050_m15_3_scope_compat.sql",
+    "firstPartyPluginDistPresent": true,
+    "webJsHash": "index-Cq8IoRUz.js",
+    "nasBrowserClickEnableVerified": false,
+    "note": "Verifies first-party dist files exist in built image and running NAS first-party container; does not verify third-party container sandbox nor logged-in NAS UI enable click."
   },
   "localRegression": {
     "verifyShFullEntry": "passed exit 0 on fresh PostgreSQL 16",
