@@ -5,6 +5,7 @@
   "version": "1.0.0",
   "apiVersion": "1",
   "kind": "input_processor",
+  "uiSchema": {"category":"model","recommended":true,"order":30},
   "description": "调用 vision.analyze 能力分析用户上传的图片，输出视觉推断观察（不当作事实）。",
   "entry": { "type": "process", "command": "node", "args": ["dist/index.js"] },
   "requires": { "capabilities": [{ "key": "vision.analyze", "schemaVersion": "1" }] },

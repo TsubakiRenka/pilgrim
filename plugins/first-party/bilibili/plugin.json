@@ -5,6 +5,7 @@
   "version": "1.0.0",
   "apiVersion": "1",
   "kind": "input_channel",
+  "uiSchema": {"category":"communication","recommended":true,"order":20},
   "description": "B站插件（第一方可选）：离线素材导入、授权来源选择、观看进度与证据、评论树草稿/模拟、私信模拟与逐稿审批；未获平台写入许可前不直接外发。",
   "entry": { "type": "process", "command": "node", "args": ["dist/index.js"] },
   "requires": { "capabilities": [] },

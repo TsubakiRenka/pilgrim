@@ -1,76 +1,140 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, uploadFormData } from '../api/client';
-import { Badge, Button, Empty, Spinner } from '../components/ui';
+import {
+  Badge,
+  Button,
+  Card,
+  Empty,
+  ErrorText,
+  Field,
+  InfoBanner,
+  Input,
+  Modal,
+  PageHeader,
+  SectionHeader,
+  Select,
+  Spinner,
+  Tabs,
+  Textarea,
+} from '../components/ui';
+import { Icon } from '../components/icons';
+import {
+  PluginSchemaForm,
+  initialConfigFromSchema,
+  schemaProperties,
+  validateConfigAgainstSchema,
+} from '../components/PluginSchemaForm';
+import { ChannelConnectionPanel } from '../components/ChannelConnectionPanel';
+
+interface PluginManifestShape {
+  id: string;
+  name: string;
+  kind: string;
+  version: string;
+  author?: string;
+  description?: string;
+  requires?: { capabilities?: Array<{ key: string }> };
+  permissions?: {
+    capabilities?: string[];
+    network?: boolean;
+    storage?: string;
+    maxConcurrentCalls?: number;
+    maxExecutionMs?: number;
+    [key: string]: unknown;
+  };
+  provides?: { actions?: string[]; tools?: Array<{ name: string }>; channel?: string };
+  configSchema?: unknown;
+  uiSchema?: Record<string, unknown>;
+  limits?: Record<string, unknown>;
+}
+
+interface PluginInstallation {
+  id: string;
+  pluginId: string;
+  version: string;
+  author?: string | null;
+  approved?: boolean;
+  state?: string;
+  manifest: PluginManifestShape;
+  source: string;
+  trustLevel: string;
+  approvedPermissions: Record<string, unknown>;
+  createdAt?: string;
+}
+
+interface PluginInstance {
+  id: string;
+  installationId: string;
+  instanceKey: string;
+  displayName: string;
+  enabled: boolean;
+  health: { status?: string; error?: string | null; checkedAt?: string; details?: unknown };
+  version: number;
+  running: boolean;
+  replayed?: boolean;
+  config?: Record<string, unknown>;
+  quota?: {
+    maxCallsPerDay: number | null;
+    maxBackgroundPerHour: number | null;
+    maxCostUsdPerDay: number | null;
+  };
+  usage?: {
+    callsToday: number;
+    backgroundLastHour: number;
+    failedCalls: number;
+    lastFailureAt: string | null;
+    lastErrorCode: string | null;
+    costTodayUsd: number;
+    unknownCostCallsToday: number;
+  };
+}
+
+interface PluginBindingRow {
+  id: string | null;
+  pluginInstanceId: string;
+  capabilityKey: string;
+  mode: 'deny' | 'default' | 'fixed' | 'pending_confirmation';
+  routeId: string | null;
+  available: boolean;
+  reason: string | null;
+  resolvedRoute: {
+    routeId: string;
+    routeName: string;
+    connectionKey: string;
+    connectionName: string | null;
+    model: string | null;
+    processingLocation: string;
+    pricingState: 'free' | 'priced' | 'unknown';
+    priceVersion: string | null;
+  } | null;
+}
+
+interface CatalogItem {
+  pluginId: string;
+  name: string;
+  description: string;
+  version: string;
+  kind: string;
+  author: string;
+  source: string;
+  uiSchema: Record<string, unknown>;
+  provides: Record<string, unknown>;
+  permissions: Record<string, unknown>;
+  requiredCapabilities: string[];
+  configSchema: unknown;
+  installed: boolean;
+  installationId: string | null;
+  installedVersion: string | null;
+  approved: boolean;
+}
 
 interface PluginListPayload {
-  installations: Array<{
-    id: string;
-    pluginId: string;
-    version: string;
-    author?: string | null;
-    approved?: boolean;
-    state?: string;
-    manifest: {
-      id: string;
-      name: string;
-      kind: string;
-      version: string;
-      author?: string;
-      description?: string;
-      requires?: { capabilities?: Array<{ key: string }> };
-      permissions?: { capabilities?: string[] };
-      provides?: { actions?: string[]; tools?: Array<{ name: string }> };
-    };
-    source: string;
-    trustLevel: string;
-    approvedPermissions: Record<string, unknown>;
-  }>;
-  instances: Array<{
-    id: string;
-    installationId: string;
-    instanceKey: string;
-    displayName: string;
-    enabled: boolean;
-    health: { status?: string; error?: string | null; checkedAt?: string; details?: unknown };
-    version: number;
-    running: boolean;
-    replayed?: boolean;
-    quota?: {
-      maxCallsPerDay: number | null;
-      maxBackgroundPerHour: number | null;
-      maxCostUsdPerDay: number | null;
-    };
-    usage?: {
-      callsToday: number;
-      backgroundLastHour: number;
-      failedCalls: number;
-      lastFailureAt: string | null;
-      lastErrorCode: string | null;
-      costTodayUsd: number;
-      unknownCostCallsToday: number;
-    };
-  }>;
-  bindings: Array<{
-    id: string | null;
-    pluginInstanceId: string;
-    capabilityKey: string;
-    mode: 'deny' | 'default' | 'fixed' | 'pending_confirmation';
-    routeId: string | null;
-    available: boolean;
-    reason: string | null;
-    resolvedRoute: {
-      routeId: string;
-      routeName: string;
-      connectionKey: string;
-      connectionName: string | null;
-      model: string | null;
-      processingLocation: string;
-      pricingState: 'free' | 'priced' | 'unknown';
-      priceVersion: string | null;
-    } | null;
-  }>;
+  installations: PluginInstallation[];
+  instances: PluginInstance[];
+  bindings: PluginBindingRow[];
   sandbox: { thirdPartyRunnable: boolean; mode: string; reason: string | null };
+  catalog?: CatalogItem[];
 }
 interface RouteRow {
   id: string;
@@ -129,6 +193,23 @@ interface DeletionPreviewPayload {
   note: string;
 }
 
+interface ProductView {
+  pluginId: string;
+  name: string;
+  description: string;
+  version: string;
+  kind: string;
+  author: string;
+  source: string;
+  uiSchema: Record<string, unknown>;
+  provides: { actions?: string[]; tools?: Array<{ name: string }>; channel?: string };
+  permissions: Record<string, unknown>;
+  requiredCapabilities: string[];
+  configSchema: unknown;
+  installations: PluginInstallation[];
+  instances: PluginInstance[];
+}
+
 const BINDING_REASON_LABEL: Record<string, string> = {
   denied_by_owner: '已被所有者设为禁止使用',
   pending_confirmation: '旧空绑定待所有者确认',
@@ -141,6 +222,557 @@ const PRICING_LABEL: Record<string, string> = {
   priced: '已定价',
   unknown: '价格未知',
 };
+const CATEGORY_LABEL: Record<string, string> = {
+  communication: '沟通渠道',
+  model: '模型能力',
+  experience: '体验与输出',
+  testing: '开发与测试',
+};
+const CATEGORY_TONE: Record<string, 'blue' | 'violet' | 'green' | 'amber' | 'gray'> = {
+  communication: 'blue',
+  model: 'violet',
+  experience: 'green',
+  testing: 'amber',
+};
+const KIND_LABEL: Record<string, string> = {
+  input_channel: '输入渠道',
+  tool: '工具',
+  model: '模型能力',
+  output: '输出能力',
+};
+
+function isApprovedInstallation(ins: PluginInstallation): boolean {
+  if (ins.trustLevel === 'first_party' || ins.approved) return true;
+  const approvedCaps = Array.isArray(ins.approvedPermissions?.capabilities)
+    ? (ins.approvedPermissions.capabilities as string[])
+    : [];
+  const requiredCaps = (ins.manifest.requires?.capabilities ?? []).map((c) => c.key);
+  return requiredCaps.every((c) => approvedCaps.includes(c));
+}
+
+function productStatus(p: ProductView): { label: string; tone: 'gray' | 'amber' | 'green' | 'red' } {
+  if (p.installations.length === 0) return { label: '未安装', tone: 'gray' };
+  if (!p.installations.some(isApprovedInstallation)) return { label: '待批准权限', tone: 'amber' };
+  if (p.instances.length === 0) return { label: '未配置', tone: 'gray' };
+  const enabled = p.instances.filter((i) => i.enabled);
+  if (enabled.length === 0) return { label: '已停用', tone: 'gray' };
+  if (enabled.some((i) => i.health?.status === 'error' || i.health?.status === 'degraded')) {
+    return { label: '需检查', tone: 'amber' };
+  }
+  if (enabled.some((i) => i.running)) return { label: '运行中', tone: 'green' };
+  return { label: '已启用', tone: 'green' };
+}
+
+function sourceLabel(p: ProductView): string {
+  if (p.installations.some((i) => i.source === 'upload')) return '本地 ZIP / 第三方';
+  if (p.installations.some((i) => i.trustLevel === 'first_party') || p.source === 'builtin') return '第一方内置';
+  return '外部安装';
+}
+
+function buildProducts(data: PluginListPayload): ProductView[] {
+  const map = new Map<string, ProductView>();
+  for (const item of data.catalog ?? []) {
+    map.set(item.pluginId, {
+      pluginId: item.pluginId,
+      name: item.name,
+      description: item.description ?? '',
+      version: item.version,
+      kind: item.kind,
+      author: item.author ?? 'Pilgrim 第一方',
+      source: item.source ?? 'builtin',
+      uiSchema: item.uiSchema ?? {},
+      provides: (item.provides ?? {}) as ProductView['provides'],
+      permissions: (item.permissions ?? {}) as Record<string, unknown>,
+      requiredCapabilities: item.requiredCapabilities ?? [],
+      configSchema: item.configSchema ?? null,
+      installations: [],
+      instances: [],
+    });
+  }
+  // 兼容后端未返回 catalog 或存在第三方上传安装的情况：从安装记录聚合同一 pluginId。
+  for (const ins of data.installations) {
+    if (!map.has(ins.pluginId)) {
+      const ui = ins.manifest.uiSchema ?? {};
+      map.set(ins.pluginId, {
+        pluginId: ins.pluginId,
+        name: ins.manifest.name,
+        description: ins.manifest.description ?? '',
+        version: ins.version,
+        kind: ins.manifest.kind,
+        author: ins.author ?? ins.manifest.author ?? '未提供',
+        source: ins.source,
+        uiSchema: ui,
+        provides: ins.manifest.provides ?? {},
+        permissions: (ins.manifest.permissions ?? {}) as Record<string, unknown>,
+        requiredCapabilities: (ins.manifest.requires?.capabilities ?? []).map((c) => c.key),
+        configSchema: ins.manifest.configSchema ?? null,
+        installations: [],
+        instances: [],
+      });
+    }
+    const product = map.get(ins.pluginId)!;
+    if (!product.installations.some((i) => i.id === ins.id)) product.installations.push(ins);
+    if (!product.requiredCapabilities.length) {
+      product.requiredCapabilities = (ins.manifest.requires?.capabilities ?? []).map((c) => c.key);
+    }
+    if (!product.configSchema && ins.manifest.configSchema) product.configSchema = ins.manifest.configSchema;
+    if (!product.provides?.channel && ins.manifest.provides) product.provides = ins.manifest.provides;
+  }
+  for (const product of map.values()) {
+    const installIds = new Set(product.installations.map((i) => i.id));
+    product.instances = data.instances.filter((inst) => installIds.has(inst.installationId));
+    const latest = product.installations[0];
+    if (latest) {
+      product.name = latest.manifest.name;
+      product.description = latest.manifest.description ?? product.description;
+      product.version = latest.version;
+      product.kind = latest.manifest.kind;
+      product.author = latest.author ?? latest.manifest.author ?? product.author;
+      product.uiSchema = { ...(latest.manifest.uiSchema ?? {}), ...product.uiSchema };
+      product.provides = latest.manifest.provides ?? product.provides;
+      product.permissions = (latest.manifest.permissions ?? product.permissions) as Record<string, unknown>;
+      product.configSchema = latest.manifest.configSchema ?? product.configSchema;
+      if (product.uiSchema && Object.keys(product.uiSchema).length === 0) {
+        product.uiSchema = latest.manifest.uiSchema ?? {};
+      }
+    }
+  }
+  return [...map.values()].sort((a, b) => {
+    const ao = Number(a.uiSchema.order ?? 100);
+    const bo = Number(b.uiSchema.order ?? 100);
+    if (ao !== bo) return ao - bo;
+    return a.name.localeCompare(b.name, 'zh-CN');
+  });
+}
+
+function categoryOf(p: ProductView): string {
+  return String(p.uiSchema.category ?? 'other');
+}
+
+function isTestingCategory(p: ProductView): boolean {
+  return categoryOf(p) === 'testing' || p.uiSchema.displayGroup === 'developer';
+}
+
+/** 安装向导：选择→确认权限→填写配置/默认实例键→预检→确认启用；失败保留步骤与输入可重试。 */
+function PluginInstallWizard({
+  product,
+  allInstanceKeys,
+  onClose,
+  onDone,
+}: {
+  product: ProductView;
+  allInstanceKeys: string[];
+  onClose: () => void;
+  onDone: (message: string) => Promise<void> | void;
+}) {
+  const existingInstance = product.instances[0] ?? null;
+  const initialInstallation =
+    product.installations.find((i) => i.id === existingInstance?.installationId) ??
+    product.installations.find(isApprovedInstallation) ??
+    product.installations[0] ??
+    null;
+  const [installationId, setInstallationId] = useState(initialInstallation?.id ?? '');
+  const [approvedLocal, setApprovedLocal] = useState<Record<string, boolean>>({});
+  const [step, setStep] = useState(1);
+  const [displayName, setDisplayName] = useState(existingInstance?.displayName ?? product.name);
+  const defaultKey = useMemo(() => {
+    if (existingInstance) return existingInstance.instanceKey;
+    const base = `${product.pluginId.replace(/[^a-z0-9_-]/g, '-').toLowerCase()}-main`;
+    let candidate = base;
+    let index = 2;
+    while (allInstanceKeys.includes(candidate)) {
+      candidate = `${base}-${index}`;
+      index += 1;
+    }
+    return candidate;
+  }, [existingInstance, product.pluginId, allInstanceKeys]);
+  const [instanceKey, setInstanceKey] = useState(defaultKey);
+  const selectedIns = product.installations.find((i) => i.id === installationId) ?? null;
+  const selectedSchema = selectedIns?.manifest.configSchema ?? product.configSchema;
+  const hasSchemaFields = Object.keys(schemaProperties(selectedSchema)).length > 0;
+  const [config, setConfig] = useState<Record<string, unknown>>(() =>
+    existingInstance?.config
+      ? { ...initialConfigFromSchema(selectedSchema), ...existingInstance.config }
+      : initialConfigFromSchema(selectedSchema),
+  );
+  const [configText, setConfigText] = useState(() =>
+    JSON.stringify(existingInstance?.config ?? initialConfigFromSchema(selectedSchema), null, 2),
+  );
+  const [requestId] = useState(() => `wizard-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+  const [instanceId, setInstanceId] = useState(existingInstance?.id ?? '');
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [preflight, setPreflight] = useState<PreflightPayload | null>(null);
+  const [preflightError, setPreflightError] = useState<string | null>(null);
+  const [enableError, setEnableError] = useState<string | null>(null);
+  const [freshInstance, setFreshInstance] = useState<PluginInstance | null>(existingInstance);
+  const [doneMessage, setDoneMessage] = useState<string | null>(null);
+
+  const approved = selectedIns ? isApprovedInstallation(selectedIns) || !!approvedLocal[selectedIns.id] : false;
+
+  useEffect(() => {
+    if (step !== 4 || !instanceId) return;
+    let cancelled = false;
+    setPreflight(null);
+    setPreflightError(null);
+    void (async () => {
+      setBusy('preflight');
+      try {
+        const res = await api.get<PreflightPayload>(`/plugins/instances/${instanceId}/preflight`);
+        if (!cancelled) setPreflight(res);
+      } catch (e) {
+        if (!cancelled) setPreflightError(e instanceof Error ? e.message : '启用预检失败');
+      } finally {
+        if (!cancelled) setBusy(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [step, instanceId]);
+
+  const approve = async () => {
+    if (!selectedIns) return;
+    setBusy('approve');
+    setError(null);
+    try {
+      await api.post(`/plugins/installations/${selectedIns.id}/approve`, {});
+      setApprovedLocal((cur) => ({ ...cur, [selectedIns.id]: true }));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '批准权限失败');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const buildConfig = (): Record<string, unknown> | null => {
+    if (hasSchemaFields) {
+      const errs = validateConfigAgainstSchema(selectedSchema, config);
+      if (errs.length) {
+        setError(errs.join('；'));
+        return null;
+      }
+      return config;
+    }
+    try {
+      const parsed = JSON.parse(configText || '{}') as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('配置必须为 JSON 对象');
+      return parsed;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '配置 JSON 不合法');
+      return null;
+    }
+  };
+
+  const saveOrCreateInstance = async () => {
+    if (!selectedIns) return;
+    setError(null);
+    const parsedConfig = buildConfig();
+    if (!parsedConfig) return;
+    if (!displayName.trim()) {
+      setError('请填写实例显示名称');
+      return;
+    }
+    if (!existingInstance && !/^[a-z0-9][a-z0-9_-]*$/.test(instanceKey.trim())) {
+      setError('实例唯一键需以小写字母或数字开头，只能包含小写字母、数字、下划线或连字符');
+      return;
+    }
+    setBusy('instance');
+    try {
+      if (existingInstance) {
+        await api.put(`/plugins/instances/${existingInstance.id}`, {
+          expectedVersion: existingInstance.version,
+          displayName: displayName.trim(),
+          config: parsedConfig,
+        });
+        setInstanceId(existingInstance.id);
+      } else {
+        const created = await api.post<{ id: string; replayed?: boolean }>('/plugins/instances', {
+          installationId: selectedIns.id,
+          instanceKey: instanceKey.trim(),
+          displayName: displayName.trim(),
+          config: parsedConfig,
+          clientRequestId: requestId,
+        });
+        setInstanceId(created.id);
+      }
+      setStep(4);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '保存实例失败');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const loadFresh = async (): Promise<PluginInstance | null> => {
+    if (!instanceId) return null;
+    const list = await api.get<PluginListPayload>('/plugins');
+    return list.instances.find((i) => i.id === instanceId) ?? null;
+  };
+
+  const confirmEnable = async () => {
+    setError(null);
+    setEnableError(null);
+    setBusy('enable');
+    try {
+      const current = await loadFresh();
+      if (!current) throw new Error('未能读取新建实例，请返回实例列表检查');
+      setFreshInstance(current);
+      if (current.enabled) {
+        await onDone('实例已启用。');
+        setDoneMessage('实例已启用。');
+        return;
+      }
+      const pre = await api.get<PreflightPayload>(`/plugins/instances/${current.id}/preflight`);
+      setPreflight(pre);
+      if (!pre.canEnable) {
+        const msg = `启用预检未通过：${pre.reasons.map((r) => `${r.message}（建议：${r.suggestion}）`).join('；')}`;
+        setEnableError(msg);
+        return;
+      }
+      await api.put(`/plugins/instances/${current.id}`, {
+        expectedVersion: current.version,
+        enabled: true,
+      });
+      await onDone('实例已启用。');
+      setDoneMessage('实例已启用。');
+    } catch (e) {
+      setEnableError(e instanceof Error ? e.message : '启用实例失败');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const stepLabels = ['选择版本', '确认权限', '配置与实例', '启用预检', '确认启用'];
+
+  return (
+    <Modal open size="xl" title={`安装向导 · ${product.name}`} onClose={onClose}>
+      <ol className="flex flex-wrap items-center gap-2 text-xs text-slate-600" aria-label="插件安装向导步骤">
+        {stepLabels.map((label, idx) => {
+          const n = idx + 1;
+          return (
+            <li key={label} className="flex items-center gap-1.5">
+              <span
+                className={`flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-semibold ${
+                  step === n ? 'bg-brand-600 text-white' : step > n ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {n}
+              </span>
+              <span className={step === n ? 'font-semibold text-slate-900' : undefined}>{label}</span>
+              {idx < stepLabels.length - 1 && <span aria-hidden className="text-slate-300">→</span>}
+            </li>
+          );
+        })}
+      </ol>
+      <ErrorText error={error || preflightError || enableError} />
+
+      {doneMessage ? (
+        <div className="space-y-4 py-2">
+          <InfoBanner tone="green">{doneMessage}</InfoBanner>
+          <div className="flex justify-end">
+            <Button onClick={onClose}>完成</Button>
+          </div>
+        </div>
+      ) : (
+        <>
+          {step === 1 && (
+            <div className="space-y-3">
+              <p className="text-sm leading-6 text-slate-600">
+                先选择要使用的已安装版本。若该插件已有实例，向导会复用现有实例，不会重复创建；多版本升级/回退仍在下方高级维护区操作。
+              </p>
+              <Field label="安装版本">
+                <Select
+                  value={installationId}
+                  disabled={!!existingInstance}
+                  onChange={(e) => {
+                    setInstallationId(e.target.value);
+                    const ins = product.installations.find((i) => i.id === e.target.value);
+                    const schema = ins?.manifest.configSchema ?? product.configSchema;
+                    setConfig(initialConfigFromSchema(schema));
+                    setConfigText(JSON.stringify(initialConfigFromSchema(schema), null, 2));
+                  }}
+                >
+                  <option value="">选择安装版本</option>
+                  {product.installations.map((ins) => (
+                    <option key={ins.id} value={ins.id}>
+                      v{ins.version} · {ins.source} · {isApprovedInstallation(ins) ? '权限已批准' : '待批准权限'}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+              {existingInstance && (
+                <InfoBanner tone="blue">
+                  已存在实例「{existingInstance.displayName}」（键 <span className="font-mono">{existingInstance.instanceKey}</span>
+                  ），本次向导将复用它进行配置、预检与启用，不创建重复实例。
+                </InfoBanner>
+              )}
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" onClick={onClose}>取消</Button>
+                <Button disabled={!installationId} onClick={() => setStep(2)}>下一步：确认权限</Button>
+              </div>
+            </div>
+          )}
+
+          {step === 2 && selectedIns && (
+            <div className="space-y-3">
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-sm">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-slate-900">{selectedIns.manifest.name}</span>
+                  <span className="font-mono text-xs text-slate-600">{selectedIns.pluginId}@{selectedIns.version}</span>
+                  {approved ? <Badge tone="green">权限已批准</Badge> : <Badge tone="amber">待批准权限</Badge>}
+                </div>
+                <div className="mt-2 text-xs leading-6 text-slate-600">
+                  所需能力：{product.requiredCapabilities.length ? product.requiredCapabilities.join('、') : '无'} · 网络：禁止 ·
+                  存储：{String(selectedIns.manifest.permissions?.storage ?? 'plugin')} · 最大并发：
+                  {String(selectedIns.manifest.permissions?.maxConcurrentCalls ?? '—')}
+                </div>
+                {selectedIns.manifest.description && (
+                  <p className="mt-1 text-xs leading-5 text-slate-600">{selectedIns.manifest.description}</p>
+                )}
+              </div>
+              <InfoBanner tone="amber">
+                批准权限不会自动启用实例，也不会绕过预检；拒绝或未批准时无法进入下一步。
+              </InfoBanner>
+              <div className="flex flex-wrap justify-between gap-2">
+                <Button variant="secondary" onClick={() => setStep(1)}>上一步</Button>
+                <div className="flex flex-wrap gap-2">
+                  {!approved && (
+                    <Button loading={busy === 'approve'} onClick={() => void approve()}>
+                      批准 manifest 声明的权限
+                    </Button>
+                  )}
+                  <Button disabled={!approved} onClick={() => setStep(3)}>下一步：填写配置</Button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {step === 3 && selectedIns && (
+            <div className="space-y-3">
+              <div className="grid gap-3 md:grid-cols-2">
+                <Field label="实例显示名称" required>
+                  <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
+                </Field>
+                <Field label="实例唯一键" hint={existingInstance ? '已有实例复用唯一键，不重复创建。' : '默认键幂等生成，按需可修改'}>
+                  <Input
+                    aria-label="向导实例唯一键"
+                    value={instanceKey}
+                    disabled={!!existingInstance}
+                    onChange={(e) => setInstanceKey(e.target.value)}
+                  />
+                </Field>
+              </div>
+              {hasSchemaFields ? (
+                <PluginSchemaForm schema={selectedSchema} value={config} onChange={setConfig} />
+              ) : (
+                <Field label="实例配置 JSON（禁止密钥/令牌）">
+                  <Textarea
+                    aria-label="向导实例配置 JSON"
+                    className="font-mono text-xs"
+                    value={configText}
+                    onChange={(e) => setConfigText(e.target.value)}
+                  />
+                </Field>
+              )}
+              <InfoBanner tone="gray">
+                提交后实例保持停用；下一步自动运行启用预检，预检通过后仍需你在最后一步确认启用。
+              </InfoBanner>
+              <div className="flex justify-between gap-2">
+                <Button variant="secondary" onClick={() => setStep(2)}>上一步</Button>
+                <Button loading={busy === 'instance'} onClick={() => void saveOrCreateInstance()}>
+                  {existingInstance ? '保存配置并预检' : '创建实例并预检'}
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {step === 4 && (
+            <div className="space-y-3">
+              {busy === 'preflight' && !preflight ? (
+                <Spinner text="正在运行启用预检…" />
+              ) : preflight ? (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm" data-testid="wizard-preflight">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-slate-900">启用预检：</span>
+                    <Badge tone={preflight.canEnable ? 'green' : 'amber'}>{preflight.canEnable ? '可启用' : '禁止启动'}</Badge>
+                    <span className="text-slate-600">{preflight.note}</span>
+                  </div>
+                  {preflight.reasons.length > 0 && (
+                    <ul className="mt-2 list-disc pl-5 text-xs leading-5 text-rose-700">
+                      {preflight.reasons.map((r) => (
+                        <li key={r.code}>{r.message} — 建议：{r.suggestion}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {preflight.missingCapabilities.length > 0 && (
+                    <div className="mt-1 text-xs text-rose-700">缺少审批的能力：{preflight.missingCapabilities.join('、')}</div>
+                  )}
+                  {preflight.warnings.length > 0 && (
+                    <ul className="mt-2 list-disc pl-5 text-xs text-amber-700">
+                      {preflight.warnings.map((w) => (
+                        <li key={w.code}>{w.message}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ) : (
+                <InfoBanner tone="amber">尚未取得预检结果，可重试预检。</InfoBanner>
+              )}
+              <div className="flex flex-wrap justify-between gap-2">
+                <Button variant="secondary" onClick={() => setStep(3)}>返回配置</Button>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    variant="secondary"
+                    loading={busy === 'preflight'}
+                    onClick={async () => {
+                      if (!instanceId) return;
+                      setBusy('preflight');
+                      setPreflightError(null);
+                      try {
+                        const res = await api.get<PreflightPayload>(`/plugins/instances/${instanceId}/preflight`);
+                        setPreflight(res);
+                      } catch (e) {
+                        setPreflightError(e instanceof Error ? e.message : '启用预检失败');
+                      } finally {
+                        setBusy(null);
+                      }
+                    }}
+                  >
+                    重新预检
+                  </Button>
+                  <Button disabled={!preflight?.canEnable} onClick={() => setStep(5)}>
+                    下一步：确认启用
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {step === 5 && (
+            <div className="space-y-3">
+              <InfoBanner tone="amber">
+                当前实例仍保持停用。确认启用后才会真正启动；预检失败或启动失败会保留在此步骤，可重试或返回。
+              </InfoBanner>
+              {freshInstance?.enabled && (
+                <div className="text-sm text-slate-600">实例当前状态：已启用</div>
+              )}
+              <div className="flex flex-wrap justify-between gap-2">
+                <Button variant="secondary" onClick={() => setStep(4)}>返回预检</Button>
+                <div className="flex flex-wrap gap-2">
+                  <Button variant="secondary" onClick={onClose}>暂不启用</Button>
+                  <Button loading={busy === 'enable'} onClick={() => void confirmEnable()}>
+                    确认启用
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </Modal>
+  );
+}
 
 export default function Plugins() {
   const qc = useQueryClient();
@@ -168,6 +800,12 @@ export default function Plugins() {
   >({});
   const [deletionById, setDeletionById] = useState<Record<string, DeletionPreviewPayload>>({});
   const [deleteDataOnRemove, setDeleteDataOnRemove] = useState<Record<string, boolean>>({});
+
+  const [search, setSearch] = useState('');
+  const [scopeFilter, setScopeFilter] = useState<'all' | 'installed' | 'available'>('all');
+  const [categoryFilter, setCategoryFilter] = useState('all');
+  const [detail, setDetail] = useState<{ pluginId: string; tab: string } | null>(null);
+  const [wizardProduct, setWizardProduct] = useState<ProductView | null>(null);
 
   const plugins = useQuery({
     queryKey: ['plugins'],
@@ -336,36 +974,92 @@ export default function Plugins() {
     }, '实例额度已保存（0 表示额度为零，留空表示未设置）。');
   };
 
+  const products = useMemo(() => (plugins.data ? buildProducts(plugins.data) : []), [plugins.data]);
+
   if (plugins.isLoading) return <Spinner text="加载插件…" />;
   if (plugins.isError) return <Empty text="插件加载失败，请刷新重试" />;
   const data = plugins.data!;
   const routeItems = routes.data?.items ?? [];
-  const builtinIds = ['vision-analyze', 'audio-transcribe', 'voice-output', 'web-expression', 'fake-device'];
-  const installedIds = new Set(data.installations.map((i) => i.pluginId));
-  const approvedInstallations = data.installations.filter((ins) => {
-    if (ins.trustLevel === 'first_party' || ins.approved) return true;
-    const approvedCaps = Array.isArray(ins.approvedPermissions?.capabilities)
-      ? (ins.approvedPermissions.capabilities as string[])
-      : [];
-    const requiredCaps = (ins.manifest.requires?.capabilities ?? []).map((c) => c.key);
-    return requiredCaps.every((c) => approvedCaps.includes(c));
+  const approvedInstallations = data.installations.filter(isApprovedInstallation);
+  const query = search.trim().toLowerCase();
+  const filteredProducts = products.filter((p) => {
+    const isDev = isTestingCategory(p);
+    if (categoryFilter === 'all') {
+      if (isDev && !query) return false;
+    } else if (categoryFilter !== categoryOf(p)) {
+      return false;
+    }
+    if (scopeFilter === 'installed' && p.installations.length === 0) return false;
+    if (scopeFilter === 'available' && p.installations.length > 0) return false;
+    if (query) {
+      const haystack = `${p.name} ${p.pluginId} ${p.description} ${p.author}`.toLowerCase();
+      if (!haystack.includes(query)) return false;
+    }
+    return true;
   });
+
+  const detailProduct = detail ? products.find((p) => p.pluginId === detail.pluginId) ?? null : null;
+  const detailTabsFor = (p: ProductView) => {
+    const base: Array<{ key: string; label: string }> = [{ key: 'overview', label: '常规与连接' }];
+    base.push({ key: 'behavior', label: '功能与行为' });
+    if (p.requiredCapabilities.length > 0 || data.bindings.some((b) => p.instances.some((i) => i.id === b.pluginInstanceId))) {
+      base.push({ key: 'model', label: '模型与能力' });
+    }
+    base.push({ key: 'permissions', label: '权限与隐私' });
+    if (p.installations.length > 0 || p.instances.length > 0) base.push({ key: 'advanced', label: '高级维护' });
+    return base;
+  };
+
+  const scrollToInstance = (instanceId: string) => {
+    setDetail(null);
+    setTimeout(() => document.getElementById(`instance-${instanceId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
+  };
+
+  const installBuiltin = (pluginId: string) =>
+    run(
+      `seed-${pluginId}`,
+      () => api.post('/plugins/install', { source: 'builtin', pluginId }),
+      '已安装并创建默认实例（禁用中）',
+    );
 
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="text-xl font-semibold text-slate-800">插件管理</h1>
-        <p className="mt-1 text-sm text-slate-600">
-          第一方插件在 API 进程内以受控子进程运行；第三方插件仅允许容器沙箱（无网络、只读根、drop ALL），且必须由所有者批准权限后才能启用。QQ插件 / B站插件默认未启用；真实发送与模拟预览分开标注，平台写入未验证的能力只生成草稿或模拟回执。
-        </p>
-      </div>
+      <PageHeader
+        eyebrow="设置 · 插件中心"
+        title="插件中心"
+        description="按插件产品聚合安装、权限、连接、能力路由与实例维护。第一方插件在受控子进程中运行；第三方插件仅在容器沙箱可用时允许启动。"
+        action={
+          <>
+            <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-lg bg-brand-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-brand-700">
+              <Icon name="plus" className="h-4 w-4" />
+              {busy === 'upload' ? '上传中…' : '导入本地 ZIP'}
+              <input
+                type="file"
+                accept=".zip,application/zip"
+                className="hidden"
+                aria-label="上传第三方 ZIP 插件"
+                onChange={(e) => void uploadZip(e.target.files?.[0] ?? null)}
+              />
+            </label>
+            <Button variant="secondary" onClick={() => setWizardProduct(products.find((p) => p.installations.length > 0) ?? null)} disabled={!products.some((p) => p.installations.length > 0)}>
+              安装向导
+            </Button>
+          </>
+        }
+      />
 
-      {error && <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</div>}
-      {notice && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{notice}</div>}
+      {error && <ErrorText error={error} />}
+      {notice && (
+        <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm text-emerald-800">
+          {notice}
+        </div>
+      )}
 
-      <section className="rounded-xl border border-slate-200 bg-white p-4">
+      <Card className="space-y-3">
         <div className="flex flex-wrap items-center gap-2 text-sm">
-          <span className="font-medium text-slate-700">第三方沙箱：</span>
+          <span className="flex items-center gap-1.5 font-medium text-slate-800">
+            <Icon name="shield" className="h-4 w-4 text-slate-500" /> 第三方插件沙箱：
+          </span>
           {data.sandbox.thirdPartyRunnable ? (
             <Badge tone="green">已配置（{data.sandbox.mode}）</Badge>
           ) : (
@@ -373,21 +1067,13 @@ export default function Plugins() {
           )}
           {data.sandbox.reason && <span className="text-xs text-slate-600">{data.sandbox.reason}</span>}
         </div>
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <label className="inline-flex cursor-pointer items-center rounded-lg border border-slate-300 px-3 py-1.5 text-sm hover:bg-slate-50">
-            <input
-              type="file"
-              accept=".zip,application/zip"
-              className="hidden"
-              onChange={(e) => void uploadZip(e.target.files?.[0] ?? null)}
-            />
-            {busy === 'upload' ? '上传中…' : '上传第三方 zip 插件（≤20MB）'}
-          </label>
-          <span className="text-xs text-slate-600">未配置容器沙箱时仍可安装与审阅权限，但不能启用。</span>
-        </div>
+        <p className="text-xs leading-5 text-slate-600">
+          未配置容器沙箱时仍可安装与审阅权限，但不能启用。QQ 插件 / B站 插件默认未启用；真实发送与模拟预览分开标注，平台写入未验证的能力只生成草稿或模拟回执。
+          右上角「导入本地 ZIP」用于安装前预览（≤20MB）；第一方插件目录来自后端可信 manifest，不再硬编码条目。
+        </p>
         {zipPreview && (
-          <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700" data-testid="plugin-zip-preview">
-            <div className="font-medium text-slate-800">安装前预览（尚未安装）</div>
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700" data-testid="plugin-zip-preview">
+            <div className="font-medium text-slate-900">安装前预览（尚未安装）</div>
             <div className="mt-2 grid gap-1 md:grid-cols-2">
               <div>包名：{zipPreview.packageName}（{zipPreview.manifest.id}）</div>
               <div>版本：{zipPreview.version}</div>
@@ -400,7 +1086,7 @@ export default function Plugins() {
               </div>
             </div>
             {zipPreview.warnings.length > 0 && (
-              <ul className="mt-2 list-disc pl-5 text-amber-700">
+              <ul className="mt-2 list-disc pl-5 text-amber-800">
                 {zipPreview.warnings.map((w) => <li key={w}>{w}</li>)}
               </ul>
             )}
@@ -417,72 +1103,148 @@ export default function Plugins() {
             </div>
           </div>
         )}
-      </section>
+      </Card>
 
-      <section className="rounded-xl border border-slate-200 bg-white p-4">
-        <h2 className="text-sm font-semibold text-slate-700">内置第一方插件</h2>
-        <div className="mt-3 grid gap-3 md:grid-cols-3">
-          {builtinIds.map((pid) => {
-            const inst = data.installations.find((i) => i.pluginId === pid);
-            return (
-              <div key={pid} className="rounded-lg border border-slate-200 p-3">
-                <div className="font-mono text-sm text-slate-700">{pid}</div>
-                <div className="mt-2 text-xs text-slate-600">
-                  {inst ? `已安装 v${inst.version}` : '尚未安装'}
-                </div>
-                {!inst ? (
-                  <Button
-                    className="mt-3"
-                    loading={busy === `seed-${pid}`}
-                    onClick={() =>
-                      run(`seed-${pid}`, () => api.post('/plugins/install', { source: 'builtin', pluginId: pid }), '已安装并创建默认实例（禁用中）')
-                    }
-                  >
-                    一键安装
-                  </Button>
-                ) : (
-                  <Badge tone="green">已安装</Badge>
-                )}
-              </div>
-            );
-          })}
+      {/* 插件产品目录 */}
+      <section className="space-y-3" aria-label="插件目录">
+        <SectionHeader
+          icon="grid"
+          title="插件目录"
+          description="按产品聚合卡片：名称、用途、来源、版本、状态与主操作。测试设备不混入普通推荐，可在分类「开发与测试」查看。"
+        />
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[200px] flex-1">
+            <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <Input
+              aria-label="搜索插件"
+              className="pl-9"
+              placeholder="搜索插件名称、标识或用途…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+          <Select aria-label="按分类筛选插件" className="w-auto min-w-[140px]" value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)}>
+            <option value="all">全部分类</option>
+            <option value="communication">沟通渠道</option>
+            <option value="model">模型能力</option>
+            <option value="experience">体验与输出</option>
+            <option value="testing">开发与测试</option>
+          </Select>
+          <Tabs
+            ariaLabel="插件安装范围筛选"
+            value={scopeFilter}
+            onChange={(v) => setScopeFilter(v as typeof scopeFilter)}
+            tabs={[
+              { key: 'all', label: '全部' },
+              { key: 'installed', label: '已安装' },
+              { key: 'available', label: '可安装' },
+            ]}
+          />
         </div>
+
+        {filteredProducts.length === 0 ? (
+          <Card>
+            <Empty text="没有匹配的插件；可切换分类或清空搜索。" />
+          </Card>
+        ) : (
+          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {filteredProducts.map((p) => {
+              const status = productStatus(p);
+              const cat = categoryOf(p);
+              const enabledInstances = p.instances.filter((i) => i.enabled);
+              const primaryAction = () => {
+                if (p.installations.length === 0) {
+                  return (
+                    <Button loading={busy === `seed-${p.pluginId}`} onClick={() => void installBuiltin(p.pluginId)}>
+                      安装
+                    </Button>
+                  );
+                }
+                if (enabledInstances.length > 0) {
+                  return (
+                    <Button onClick={() => setDetail({ pluginId: p.pluginId, tab: 'overview' })}>
+                      查看状态
+                    </Button>
+                  );
+                }
+                return (
+                  <Button onClick={() => setWizardProduct(p)}>
+                    {status.label === '待批准权限' ? '审阅并批准' : '配置并启用'}
+                  </Button>
+                );
+              };
+              return (
+                <div key={p.pluginId} className="flex flex-col rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <h3 className="text-sm font-semibold text-slate-900">{p.name}</h3>
+                        <Badge tone={CATEGORY_TONE[cat] ?? 'gray'}>{CATEGORY_LABEL[cat] ?? '其他'}</Badge>
+                        {isTestingCategory(p) && <Badge tone="amber">测试/模拟</Badge>}
+                      </div>
+                      <div className="mt-1 font-mono text-[11px] text-slate-500">{p.pluginId} · v{p.version}</div>
+                    </div>
+                    <Badge tone={status.tone}>{status.label}</Badge>
+                  </div>
+                  <p className="mt-2 line-clamp-3 min-h-[3.75rem] text-xs leading-5 text-slate-600">{p.description || '暂无描述'}</p>
+                  <div className="mt-2 text-[11px] text-slate-500">
+                    来源：{sourceLabel(p)} · 作者：{p.author} · 实例 {p.instances.length} 个
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    {primaryAction()}
+                    <Button variant="secondary" onClick={() => setDetail({ pluginId: p.pluginId, tab: 'overview' })}>
+                      详情
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </section>
 
+      {/* 安装与权限审批 */}
       <section className="space-y-3">
-        <h2 className="text-sm font-semibold text-slate-700">插件安装与审批</h2>
+        <SectionHeader
+          icon="shield"
+          title="安装与权限审批"
+          description="第三方插件必须先批准 manifest 声明的权限；审批不会自动创建或启用实例。"
+        />
         {data.installations.length === 0 ? (
-          <Empty text="还没有安装任何插件" />
+          <Card>
+            <Empty text="还没有安装任何插件" />
+          </Card>
         ) : (
           data.installations.map((ins) => {
             const approvedCaps = Array.isArray(ins.approvedPermissions?.capabilities)
               ? (ins.approvedPermissions.capabilities as string[])
               : [];
             const requiredCaps = (ins.manifest.requires?.capabilities ?? []).map((c) => c.key);
-            const isApproved = ins.trustLevel === 'first_party' || requiredCaps.every((c) => approvedCaps.includes(c));
+            const isApproved = isApprovedInstallation(ins);
             return (
               <div
                 key={ins.id}
                 id={`installation-${ins.id}`}
                 data-installation-id={ins.id}
-                className={`rounded-xl border bg-white p-4 ${highlightInstallationId === ins.id ? 'border-violet-400 ring-2 ring-violet-200' : 'border-slate-200'}`}
+                className={`rounded-xl border bg-white p-4 ${highlightInstallationId === ins.id ? 'border-brand-400 ring-2 ring-brand-100' : 'border-slate-200'}`}
               >
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium text-slate-800">{ins.manifest.name}</span>
+                  <span className="font-medium text-slate-900">{ins.manifest.name}</span>
                   <span className="font-mono text-xs text-slate-600">{ins.pluginId}@{ins.version}</span>
                   <Badge tone={ins.trustLevel === 'first_party' ? 'blue' : 'amber'}>
                     {ins.trustLevel === 'first_party' ? '第一方' : '第三方'}
                   </Badge>
-                  <Badge tone={ins.source === 'builtin' ? 'slate' : 'violet'}>{ins.source}</Badge>
+                  <Badge tone={ins.source === 'builtin' ? 'gray' : 'violet'}>{ins.source}</Badge>
                   {isApproved ? <Badge tone="green">权限已批准</Badge> : <Badge tone="amber">待批准权限</Badge>}
                 </div>
                 <div className="mt-2 text-xs text-slate-600">
-                  类型：{ins.manifest.kind} · 作者：{ins.author ?? ins.manifest.author ?? '未提供'} · 所需能力：{requiredCaps.length ? requiredCaps.join('、') : '无'}
+                  类型：{ins.manifest.kind} · 作者：{ins.author ?? ins.manifest.author ?? '未提供'} · 所需能力：
+                  {requiredCaps.length ? requiredCaps.join('、') : '无'}
                   {ins.manifest.provides?.actions?.length ? ` · 提供动作：${ins.manifest.provides.actions.join('、')}` : ''}
                 </div>
                 <div className="mt-2 text-xs text-slate-600">
                   权限范围：{Array.isArray(ins.manifest.permissions?.capabilities) && ins.manifest.permissions!.capabilities.length ? ins.manifest.permissions!.capabilities.join('、') : '无模型能力权限'} ·
-                  网络：禁止 · 存储：插件私有目录 · 费用影响：由实例绑定路由与额度决定（未配置价格按未知处理，不计为免费）
+                  网络：{ins.manifest.permissions?.network ? '声明允许（仍受沙箱限制）' : '禁止'} · 存储：插件私有目录 · 费用影响：由实例绑定路由与额度决定（未配置价格按未知处理，不计为免费）
                 </div>
                 {ins.manifest.description && <div className="mt-1 text-xs text-slate-500">{ins.manifest.description}</div>}
                 <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -516,8 +1278,13 @@ export default function Plugins() {
         )}
       </section>
 
-      <section className="rounded-xl border border-slate-200 bg-white p-4" data-testid="plugin-create-instance">
-        <h2 className="text-sm font-semibold text-slate-700">创建插件实例</h2>
+      {/* 高级手动创建（保留兼容与 A3 E2E） */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-4" data-testid="plugin-create-instance">
+        <SectionHeader
+          icon="plus"
+          title="高级：手动创建实例"
+          description="通常请使用插件卡片上的安装向导；此处保留手动填写入口与幂等请求键。"
+        />
         <p className="mt-1 text-xs text-slate-600">实例是某个已安装版本的一份独立运行配置。创建后默认停用，首次启用前必须通过预检；重复提交同一请求只创建一个实例。</p>
         {approvedInstallations.length === 0 ? (
           <div className="mt-3 text-xs text-amber-700">请先安装并批准至少一个插件版本，再创建实例。</div>
@@ -582,10 +1349,17 @@ export default function Plugins() {
         )}
       </section>
 
+      {/* 插件实例与维护 */}
       <section className="space-y-3">
-        <h2 className="text-sm font-semibold text-slate-700">插件实例</h2>
+        <SectionHeader
+          icon="sliders"
+          title="实例与维护"
+          description="功能行为、能力路由三态绑定、额度用量与版本维护统一在此操作；每张卡片保留完整预检与删除依赖检查。"
+        />
         {data.instances.length === 0 ? (
-          <Empty text="还没有插件实例，请先安装内置插件" />
+          <Card>
+            <Empty text="还没有插件实例，请先安装或通过安装向导创建" />
+          </Card>
         ) : (
           data.instances.map((inst) => {
             const ins = data.installations.find((i) => i.id === inst.installationId);
@@ -611,17 +1385,17 @@ export default function Plugins() {
             return (
               <div key={inst.id} id={`instance-${inst.id}`} data-instance-key={inst.instanceKey} className="rounded-xl border border-slate-200 bg-white p-4">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium text-slate-800">{inst.displayName}</span>
+                  <span className="font-medium text-slate-900">{inst.displayName}</span>
                   <span className="font-mono text-xs text-slate-600">{inst.instanceKey} · v{inst.version}</span>
-                  <Badge tone={inst.enabled ? 'green' : 'slate'}>{inst.enabled ? '已启用' : '已停用'}</Badge>
-                  <Badge tone={health === 'ok' ? 'green' : health === 'error' ? 'red' : health === 'degraded' ? 'amber' : 'slate'}>
+                  <Badge tone={inst.enabled ? 'green' : 'gray'}>{inst.enabled ? '已启用' : '已停用'}</Badge>
+                  <Badge tone={health === 'ok' ? 'green' : health === 'error' ? 'red' : health === 'degraded' ? 'amber' : 'gray'}>
                     健康：{health}
                   </Badge>
                   {inst.running && <Badge tone="blue">进程运行中</Badge>}
                 </div>
-                {inst.health?.error && <div className="mt-2 text-xs text-rose-600">{inst.health.error}</div>}
+                {inst.health?.error && <div className="mt-2 text-xs text-rose-700">{inst.health.error}</div>}
                 <div className="mt-1 text-xs text-slate-600">
-                  当前版本：{ins ? `${ins.pluginId}@${ins.version}` : inst.installationId} · 作者：{ins?.author ?? ins?.manifest.author ?? '未提供'}
+                  当前安装：{ins ? `${ins.manifest.name} · ${ins.pluginId}@${ins.version}` : inst.installationId} · 作者：{ins?.author ?? ins?.manifest.author ?? '未提供'}
                 </div>
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <Button
@@ -749,7 +1523,7 @@ export default function Plugins() {
                 )}
 
                 <div className="mt-3 rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
-                  <div className="font-medium">实例额度与用量</div>
+                  <div className="font-medium">实例额度与用量（高级维护）</div>
                   <div className="mt-1">
                     今日调用：{inst.usage?.callsToday ?? 0} · 近一小时后台调用：{inst.usage?.backgroundLastHour ?? 0} · 今日费用：{inst.usage?.costTodayUsd ?? 0} USD
                     {(inst.usage?.unknownCostCallsToday ?? 0) > 0 ? `（未知费用调用 ${inst.usage!.unknownCostCallsToday} 次，不计为免费）` : ''}
@@ -988,6 +1762,253 @@ export default function Plugins() {
           })
         )}
       </section>
+
+      {detail && detailProduct && (() => {
+        const p = detailProduct;
+        const tabs = detailTabsFor(p);
+        const activeTab = tabs.some((t) => t.key === detail.tab) ? detail.tab : 'overview';
+        const latestIns = p.installations[0] ?? null;
+        const perms = (latestIns?.manifest.permissions ?? p.permissions ?? {}) as Record<string, unknown>;
+        const category = categoryOf(p);
+        return (
+          <Modal
+            open
+            size="xl"
+            title={`${p.name} · 插件详情`}
+            onClose={() => setDetail(null)}
+          >
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+              <span className="font-mono">{p.pluginId} · v{p.version}</span>
+              <Badge tone={CATEGORY_TONE[category] ?? 'gray'}>{CATEGORY_LABEL[category] ?? '其他'}</Badge>
+              <Badge tone={productStatus(p).tone}>{productStatus(p).label}</Badge>
+              {p.uiSchema.recommended === false && <Badge tone="amber">非默认推荐</Badge>}
+              {isTestingCategory(p) && <Badge tone="amber">测试/模拟，不代表真实设备</Badge>}
+            </div>
+            <Tabs
+              ariaLabel="插件详情分组"
+              tabs={tabs}
+              value={activeTab}
+              onChange={(key) => setDetail({ pluginId: p.pluginId, tab: key })}
+            />
+            {activeTab === 'overview' && (
+              <div className="space-y-4">
+                <p className="text-sm leading-6 text-slate-600">{p.description || '暂无描述'}</p>
+                <div className="grid gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs text-slate-600 md:grid-cols-2">
+                  <div>类型：{KIND_LABEL[p.kind] ?? p.kind}（{p.kind}）</div>
+                  <div>来源：{sourceLabel(p)}</div>
+                  <div>作者：{p.author}</div>
+                  <div>安装版本：{p.installations.length ? p.installations.map((i) => `v${i.version}`).join(' / ') : '未安装'}</div>
+                  {p.provides.channel && <div>提供渠道：{p.provides.channel}</div>}
+                  {p.provides.actions?.length ? <div>提供动作：{p.provides.actions.join('、')}</div> : null}
+                </div>
+                {p.provides.channel && (
+                  <div className="space-y-2">
+                    <SectionHeader icon="link" title="连接与身份绑定" description="与旧 /channels 兼容页共用同一个唯一写入组件。" />
+                    <ChannelConnectionPanel pluginId={p.pluginId} />
+                  </div>
+                )}
+                {p.instances.length > 0 && (
+                  <div className="space-y-2">
+                    <SectionHeader icon="sliders" title="实例配置" description="配置修改统一通过安装向导完成，避免重复写入路径。" />
+                    {p.instances.map((inst) => (
+                      <div key={inst.id} className="rounded-lg border border-slate-200 p-3 text-xs text-slate-600">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-medium text-slate-900">{inst.displayName}</span>
+                          <span className="font-mono">{inst.instanceKey}</span>
+                          <Badge tone={inst.enabled ? 'green' : 'gray'}>{inst.enabled ? '已启用' : '已停用'}</Badge>
+                        </div>
+                        <pre className="mt-2 max-h-28 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-50 p-2 font-mono text-[11px]">
+                          {JSON.stringify(inst.config ?? {}, null, 2)}
+                        </pre>
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          <Button variant="secondary" onClick={() => { setDetail(null); setWizardProduct(p); }}>
+                            打开安装向导配置
+                          </Button>
+                          <Button variant="secondary" onClick={() => scrollToInstance(inst.id)}>前往实例维护</Button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {p.installations.length === 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button loading={busy === `seed-${p.pluginId}`} onClick={() => void installBuiltin(p.pluginId)}>安装</Button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'behavior' && (
+              <div className="space-y-3 text-sm leading-6 text-slate-600">
+                <p>类型：{KIND_LABEL[p.kind] ?? p.kind}（{p.kind}）。{p.description}</p>
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs">
+                  <div className="font-semibold text-slate-800">提供能力</div>
+                  <ul className="mt-1 list-disc pl-5">
+                    {p.kind === 'input_channel' && <li>输入渠道（{String(p.provides.channel ?? '未声明')}）</li>}
+                    {p.provides.actions?.length ? <li>动作：{p.provides.actions.join('、')}</li> : null}
+                    {p.provides.tools?.length ? <li>工具：{p.provides.tools.map((t) => t.name).join('、')}</li> : null}
+                    {!p.provides.actions?.length && !p.provides.tools?.length && p.kind !== 'input_channel' && <li>无声明动作/工具</li>}
+                  </ul>
+                  <div className="mt-2 font-semibold text-slate-800">配置字段</div>
+                  {Object.keys(schemaProperties(p.configSchema)).length ? (
+                    <ul className="mt-1 grid gap-1 md:grid-cols-2">
+                      {Object.entries(schemaProperties(p.configSchema)).map(([key, prop]) => (
+                        <li key={key} className="rounded bg-white px-2 py-1">
+                          <span className="font-medium text-slate-700">{prop.title || key}</span>
+                          <span className="ml-1 font-mono text-[11px] text-slate-500">{key} · {prop.type ?? 'any'}</span>
+                          {prop.enum && <span className="ml-1">枚举：{prop.enum.map(String).join(' / ')}</span>}
+                          {(prop.minimum !== undefined || prop.maximum !== undefined) && (
+                            <span className="ml-1">范围：{String(prop.minimum ?? '—')} ~ {String(prop.maximum ?? '—')}</span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="mt-1 text-slate-600">该插件未声明配置 schema，使用 JSON 高级配置。</div>
+                  )}
+                </div>
+                {isTestingCategory(p) && (
+                  <InfoBanner tone="amber">此为开发/测试或模拟插件，不代表真实设备、真实模型或真实平台能力已验证。</InfoBanner>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'model' && (
+              <div className="space-y-3">
+                {p.requiredCapabilities.length === 0 && p.instances.length === 0 ? (
+                  <InfoBanner tone="gray">该插件未声明模型能力需求。</InfoBanner>
+                ) : (
+                  <>
+                    <p className="text-sm leading-6 text-slate-600">
+                      插件默认继承系统默认路由，也可在实例维护中覆盖为禁止、默认或指定路由；禁止使用不会回退默认。
+                    </p>
+                    {p.requiredCapabilities.map((cap) => (
+                      <div key={cap} className="rounded-xl border border-slate-200 p-3 text-xs">
+                        <div className="font-mono font-medium text-slate-800">{cap}</div>
+                        {p.instances.length === 0 ? (
+                          <div className="mt-1 text-slate-600">尚无实例，创建实例后可配置绑定。</div>
+                        ) : (
+                          p.instances.map((inst) => {
+                            const b = data.bindings.find((x) => x.pluginInstanceId === inst.id && x.capabilityKey === cap);
+                            const status = !b || b.mode === 'pending_confirmation'
+                              ? '待确认（未选择模式）'
+                              : b.mode === 'deny'
+                                ? '禁止使用（不回退默认）'
+                                : b.mode === 'default'
+                                  ? '使用系统默认'
+                                  : '指定路由';
+                            return (
+                              <div key={inst.id} className="mt-2 rounded-lg bg-slate-50 p-2">
+                                <div className="font-medium text-slate-800">{inst.displayName} · {status}</div>
+                                {b?.available && b.resolvedRoute ? (
+                                  <div className="mt-0.5 text-emerald-700">
+                                    当前解析：{b.resolvedRoute.routeName} · {b.resolvedRoute.connectionKey} · 模型 {b.resolvedRoute.model ?? '未指定'} · 处理地点{' '}
+                                    {b.resolvedRoute.processingLocation} · 价格 {PRICING_LABEL[b.resolvedRoute.pricingState] ?? b.resolvedRoute.pricingState}
+                                  </div>
+                                ) : b?.reason ? (
+                                  <div className="mt-0.5 text-amber-700">当前不可用：{BINDING_REASON_LABEL[b.reason] ?? b.reason}</div>
+                                ) : null}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    ))}
+                    {p.instances.length > 0 && (
+                      <div className="flex flex-wrap gap-2">
+                        {p.instances.map((inst) => (
+                          <Button key={inst.id} variant="secondary" onClick={() => scrollToInstance(inst.id)}>
+                            前往 {inst.displayName} 维护
+                          </Button>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'permissions' && (
+              <div className="space-y-3 text-sm leading-6 text-slate-600">
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs">
+                  <div>所需模型能力：{p.requiredCapabilities.length ? p.requiredCapabilities.join('、') : '无'}</div>
+                  <div>模型能力权限：{Array.isArray(perms.capabilities) && perms.capabilities.length ? (perms.capabilities as string[]).join('、') : '无'}</div>
+                  <div>网络：{perms.network ? '声明允许（仍受沙箱限制）' : '禁止'} · 存储：{String(perms.storage ?? 'plugin')}</div>
+                  <div>最大并发：{String(perms.maxConcurrentCalls ?? '—')} · 最大执行时间：{String(perms.maxExecutionMs ?? '—')} ms</div>
+                  <div>费用：由实例绑定路由、价格与额度决定；未知价格不计为免费。</div>
+                </div>
+                <div className="space-y-2">
+                  {p.installations.map((ins) => (
+                    <div key={ins.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 text-xs">
+                      <span>
+                        v{ins.version} · {ins.source} · {isApprovedInstallation(ins) ? '权限已批准' : '待批准权限'}
+                      </span>
+                      <Button
+                        variant="secondary"
+                        onClick={() => {
+                          setDetail(null);
+                          setHighlightInstallationId(ins.id);
+                          setTimeout(() => document.getElementById(`installation-${ins.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
+                        }}
+                      >
+                        前往安装记录
+                      </Button>
+                    </div>
+                  ))}
+                  {p.installations.length === 0 && <div className="text-xs text-slate-600">尚未安装此插件。</div>}
+                </div>
+                <InfoBanner tone="amber">
+                  第三方插件仅在真实容器沙箱可用时允许启动；未配置沙箱时仍可审阅权限与安装，但不能启用。拒绝/撤销授权不会回退到其他模型。
+                </InfoBanner>
+              </div>
+            )}
+
+            {activeTab === 'advanced' && (
+              <div className="space-y-3">
+                <InfoBanner tone="gray">
+                  多版本升级/回退、额度用量、删除依赖检查在下方「实例与维护」卡片中统一操作；此向导不重复创建实例。平台真实容器与真实模型能力仍需单独验证。
+                </InfoBanner>
+                <div className="space-y-2">
+                  {p.installations.map((ins) => (
+                    <div key={ins.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 text-xs">
+                      <span className="font-mono">{ins.pluginId}@{ins.version} · {ins.source} · {ins.trustLevel}</span>
+                      <Button
+                        variant="secondary"
+                        onClick={() => {
+                          setDetail(null);
+                          setHighlightInstallationId(ins.id);
+                          setTimeout(() => document.getElementById(`installation-${ins.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
+                        }}
+                      >
+                        定位安装记录
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+                {p.instances.map((inst) => (
+                  <div key={inst.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 text-xs">
+                    <span>{inst.displayName}（{inst.instanceKey}） · v{inst.version} · {inst.enabled ? '已启用' : '已停用'}</span>
+                    <Button variant="secondary" onClick={() => scrollToInstance(inst.id)}>前往实例维护</Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Modal>
+        );
+      })()}
+
+      {wizardProduct && (
+        <PluginInstallWizard
+          product={wizardProduct}
+          allInstanceKeys={data.instances.map((i) => i.instanceKey)}
+          onClose={() => setWizardProduct(null)}
+          onDone={async (message) => {
+            setWizardProduct(null);
+            setNotice(message);
+            await refresh();
+          }}
+        />
+      )}
     </div>
   );
 }

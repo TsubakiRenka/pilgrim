@@ -51,6 +51,16 @@ interface RuntimeEntry {
   config: Record<string, unknown>;
 }
 
+type PluginInstallationListRow = {
+  id: string;
+  trustLevel?: string;
+  manifest: {
+    requires?: { capabilities?: Array<{ key?: string }> };
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+};
+
 const runtimes = new Map<string, RuntimeEntry>();
 const failureCounts = new Map<string, number>();
 const instanceEpoch = new Map<string, number>();
@@ -248,15 +258,6 @@ export async function listPlugins(tenantId: string) {
   const costByInstance = new Map(
     (camelRows(costUsage.rows) as Array<Record<string, unknown>>).map((r) => [String(r.pluginInstanceId), r]),
   );
-  type PluginInstallationListRow = {
-    id: string;
-    trustLevel?: string;
-    manifest: {
-      requires?: { capabilities?: Array<{ key?: string }> };
-      [key: string]: unknown;
-    };
-    [key: string]: unknown;
-  };
   const installationRows: PluginInstallationListRow[] = (
     camelRows(installs.rows) as Array<Record<string, unknown>>
   ).map((r) => ({
@@ -346,7 +347,56 @@ export async function listPlugins(tenantId: string) {
     }),
     bindings: bindingViews,
     sandbox: getSandboxStatus(),
+    catalog: await loadPluginCatalog(installationRows),
   };
+}
+
+/**
+ * M15.3.1：插件目录由可信后端读取内置 manifest 生成，前端不再硬编码条目。
+ * 只返回展示所需元数据（不含入口命令/校验脚本等敏感实现细节）。
+ */
+async function loadPluginCatalog(
+  installationRows: PluginInstallationListRow[],
+): Promise<Array<Record<string, unknown>>> {
+  const fpRoot = join(pluginsRoot(), 'first-party');
+  if (!existsSync(fpRoot)) return [];
+  const dirs = (await readdir(fpRoot, { withFileTypes: true }))
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+  const catalog: Array<Record<string, unknown>> = [];
+  for (const dir of dirs) {
+    try {
+      const { manifest } = await loadFirstPartyManifest(dir);
+      const installed = installationRows.filter((r) => String(r.pluginId) === manifest.id);
+      const latest = installed[0] ?? null;
+      const ui = (manifest as unknown as { uiSchema?: Record<string, unknown> }).uiSchema ?? {};
+      const provides = (manifest as unknown as { provides?: Record<string, unknown> }).provides ?? {};
+      const permissions = (manifest as unknown as { permissions?: Record<string, unknown> }).permissions ?? {};
+      const requires = (manifest as unknown as { requires?: { capabilities?: Array<{ key?: string }> } }).requires ?? {};
+      catalog.push({
+        pluginId: manifest.id,
+        name: manifest.name,
+        description: manifest.description ?? '',
+        version: manifest.version,
+        kind: (manifest as unknown as { kind?: string }).kind ?? 'tool',
+        author: (manifest as unknown as { author?: string }).author ?? 'Pilgrim 第一方',
+        source: 'builtin',
+        uiSchema: ui,
+        provides,
+        permissions,
+        requiredCapabilities: (requires.capabilities ?? []).map((c) => String(c?.key ?? '')).filter(Boolean),
+        configSchema: (manifest as unknown as { configSchema?: unknown }).configSchema ?? null,
+        installed: installed.length > 0,
+        installationId: latest?.id ?? null,
+        installedVersion: latest?.version ?? null,
+        approved: Boolean(latest?.approved),
+      });
+    } catch {
+      // 单个内置 manifest 损坏不阻断插件列表；由预检/安装错误另行暴露。
+    }
+  }
+  return catalog;
 }
 
 async function loadRouteResolutionCandidates(

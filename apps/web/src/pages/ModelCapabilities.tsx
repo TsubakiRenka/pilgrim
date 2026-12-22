@@ -354,16 +354,18 @@ export function ModelCapabilitiesPanel() {
   const connById = useMemo(() => new Map(connItems.map((c) => [c.id, c])), [connItems]);
 
   return (
-    <div className="space-y-5">
-      <ErrorText error={notice} />
-      {typeof notice === 'string' && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
-          {notice}
-        </div>
-      )}
+    <div className="flex flex-col gap-5">
+      <div className="order-0 space-y-3">
+        <ErrorText error={notice} />
+        {typeof notice === 'string' && (
+          <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
+            {notice}
+          </div>
+        )}
+      </div>
 
       {/* 能力状态 */}
-      <Card className="space-y-4">
+      <Card id="model-capabilities" className="order-3 space-y-4">
         <div>
           <div className="text-base font-semibold text-slate-800">能力中心</div>
           <p className="mt-1 text-xs text-slate-600">
@@ -393,6 +395,11 @@ export function ModelCapabilitiesPanel() {
                         默认路由：{cap.defaultRoute.routeName} →{' '}
                         {cap.defaultRoute.connectionDisplayName}（{cap.defaultRoute.connectionKey}
                         {cap.defaultRoute.model ? ` / ${cap.defaultRoute.model}` : ''}）
+                        <span className="ml-1.5">
+                          <Badge tone={cap.defaultRoute.adapter === 'fake' ? 'amber' : 'blue'}>
+                            {cap.defaultRoute.adapter === 'fake' ? 'fake/本地测试' : `适配器 ${cap.defaultRoute.adapter}`}
+                          </Badge>
+                        </span>
                       </>
                     ) : (
                       '尚未配置默认路由'
@@ -440,11 +447,11 @@ export function ModelCapabilitiesPanel() {
       </Card>
 
       {/* 连接管理 */}
-      <Card className="space-y-4">
+      <Card id="model-connections" className="order-1 space-y-4">
         <div>
-          <div className="text-base font-semibold text-slate-800">连接管理</div>
+          <div className="text-base font-semibold text-slate-800">服务连接</div>
           <p className="mt-1 text-xs text-slate-600">
-            连接保存外部服务地址、认证方式、密钥密文与数据策略。密钥仅显示掩码，不会回传明文。
+            先配置服务地址、适配器、数据策略与密钥（AES-256-GCM 加密，仅显示掩码，只写不回显）。fake/local 连接仅用于离线测试，不代表真实模型效果已验证。
           </p>
         </div>
 
@@ -644,11 +651,14 @@ export function ModelCapabilitiesPanel() {
                       <span className="font-mono text-xs text-slate-600">{c.connectionKey}</span>
                       <Badge>{c.kind}</Badge>
                       <Badge>{c.adapter}</Badge>
+                      <Badge tone={c.adapter === 'fake' ? 'amber' : 'blue'}>
+                        {c.adapter === 'fake' ? 'fake 测试提供方' : c.dataPolicy.processingLocation === 'local_only' ? '本地处理' : '云端处理'}
+                      </Badge>
                       <Badge tone={c.enabled ? 'green' : 'gray'}>{c.enabled ? '启用' : '停用'}</Badge>
                       {c.hasSecret ? <Badge tone="green">密钥 {c.secretHint ?? '已保存'}</Badge> : <Badge>无密钥</Badge>}
                     </div>
                     <div className="text-xs text-slate-600">
-                      {c.baseUrl ?? '本地离线'} · 策略 {c.dataPolicy.processingLocation}
+                      {c.baseUrl ?? '本地离线/无外部地址'} · 数据策略 {c.dataPolicy.processingLocation}
                       {c.dataPolicy.allowPrivateNetwork ? ' · 允许私有网络' : ''} · 能力{' '}
                       {c.declaredCapabilities.length ? c.declaredCapabilities.join('、') : '无'}
                     </div>
@@ -688,11 +698,11 @@ export function ModelCapabilitiesPanel() {
       </Card>
 
       {/* 路由管理 */}
-      <Card className="space-y-4">
+      <Card id="model-routes" className="order-2 space-y-4">
         <div>
-          <div className="text-base font-semibold text-slate-800">能力路由</div>
+          <div className="text-base font-semibold text-slate-800">模型与默认路由</div>
           <p className="mt-1 text-xs text-slate-600">
-            路由把能力绑定到主连接与回退链。只有 llm.chat 支持按任务类型细分路由（如 conversation / reflection / planning）。
+            路由把能力绑定到主连接与回退链，并可设置该能力的默认路由。只有 llm.chat 支持按任务类型细分路由（如 conversation / reflection / planning）；无合规默认路由时停止，不会任取第一条启用路由。
           </p>
         </div>
 
@@ -847,7 +857,8 @@ export function ModelCapabilitiesPanel() {
                     </div>
                     <div className="text-xs text-slate-600">
                       主连接：{primary ? `${primary.displayName}（${primary.connectionKey}）` : r.primaryConnectionKey ?? r.primaryConnectionId}
-                      {r.primaryModel ? ` / ${r.primaryModel}` : ''} · 回退 {r.fallbackChain.length} 个
+                      {r.primaryModel ? ` / ${r.primaryModel}` : ''}
+                      {primary?.adapter === 'fake' && <Badge tone="amber">测试提供方</Badge>} · 回退 {r.fallbackChain.length} 个
                       {r.fallbackChain.length > 0 &&
                         `（${r.fallbackChain
                           .map((f) => connById.get(f.connectionId)?.connectionKey ?? f.connectionKey ?? f.connectionId)
@@ -900,7 +911,9 @@ export function ModelCapabilitiesPanel() {
           </div>
         )}
       </Card>
-      <OperationCapabilitiesPanel />
+      <div id="model-operations" className="order-4">
+        <OperationCapabilitiesPanel />
+      </div>
     </div>
   );
 }

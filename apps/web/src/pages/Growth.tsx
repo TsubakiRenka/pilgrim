@@ -4,7 +4,6 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { Badge, Button, Card, Empty, PageHeader, Spinner, formatDate } from '../components/ui';
-import { ProactiveSettingsCard } from './System';
 import { MediaManager } from '../components/MediaManager';
 
 const LINK_LABEL: Record<string, string> = {
@@ -34,11 +33,12 @@ const ATTENTION_LABEL: Record<string, string> = {
 };
 
 const LINKS = [
-  { to: '/memories', title: '共同回忆', desc: '按日期、关键词、类型与状态筛选长期记忆，反查原对话与照片。' },
-  { to: '/goals', title: '目标', desc: '目标成功条件、进度、预算与关联兴趣；可发起只读探索。' },
-  { to: '/interests', title: '兴趣', desc: '兴趣画像、证据来源与状态转换。' },
-  { to: '/proposals', title: '等待确认', desc: '反思、新认识、兴趣与反馈带来的变更，都需要你确认后才生效。' },
-  { to: '/relationship', title: '关系与偏好', desc: '关系约定与生效范围；暂停/结束后停止非必要主动联系。' },
+  { to: '/memories', title: '回忆时间线', desc: '按日期、关键词、类型与状态筛选长期记忆，反查原对话与照片。' },
+  { to: '/goals', title: '目标与计划', desc: '目标来源、规划时机、成功条件、进度与资源预算。' },
+  { to: '/interests', title: '兴趣档案', desc: '兴趣画像、证据来源与状态转换。' },
+  { to: '/proposals', title: '待确认中心', desc: '成长提案、操作请求与社交草稿，都需要你确认后才生效。' },
+  { to: '/relationship', title: '关系与约定', desc: '关系约定与生效范围；暂停/结束后停止非必要主动联系。' },
+  { to: '/knowledge', title: '知识与探索', desc: '资料来源、知识条目、探索主题、证据反例与失效保留期。' },
 ];
 
 function WorldSummary() {
@@ -69,10 +69,6 @@ function WorldSummary() {
     queryKey: ['world-summary-proposals'],
     queryFn: () => api.get<{ items: Record<string, any>[] }>('/proposals?state=proposed'),
   });
-  const memories = useQuery({
-    queryKey: ['world-summary-memories'],
-    queryFn: () => api.get<{ items: Record<string, any>[] }>('/memories?status=candidate&limit=5'),
-  });
   const activeGoals = (goals.data?.items ?? []).filter((g) => ['active', 'paused', 'blocked'].includes(String(g.state)));
   const pendingProposals = proposals.data?.items ?? [];
   const cards: { key: string; title: string; to: string; empty: string; rows: { id: string; text: string; meta: string }[] }[] = [
@@ -98,11 +94,15 @@ function WorldSummary() {
       rows: activeGoals.slice(0, 3).map((g) => ({ id: String(g.id), text: String(g.title ?? '目标'), meta: `状态 ${String(g.state ?? '')} · 预算 ${g.resourceBudget ? JSON.stringify(g.resourceBudget).slice(0, 40) : '默认'}` })),
     },
     {
-      key: 'knowledge',
-      title: '新知识',
-      to: '/knowledge',
-      empty: '暂无新知识条目',
-      rows: (memories.data?.items ?? []).slice(0, 3).map((m) => ({ id: String(m.id), text: String(m.content ?? ''), meta: `待确认记忆 · ${formatDate(m.updatedAt)}` })),
+      key: 'interests',
+      title: '近期兴趣',
+      to: '/interests',
+      empty: '暂无兴趣记录',
+      rows: (interests.data?.items ?? []).slice(0, 3).map((it) => ({
+        id: String(it.id),
+        text: String(it.displayName ?? it.topicKey ?? '未命名兴趣'),
+        meta: `状态 ${LINK_LABEL[String(it.state ?? 'discovered')] ?? String(it.state ?? 'discovered')} · 探索 ${Number(it.explorationCount ?? 0)} 次`,
+      })),
     },
     {
       key: 'change',
@@ -119,7 +119,6 @@ function WorldSummary() {
       rows: pendingProposals.slice(0, 3).map((p) => ({ id: String(p.id), text: String(p.summary ?? p.title ?? p.kind ?? '待确认变更'), meta: `状态 ${String(p.state ?? 'pending')}` })),
     },
   ];
-  void interests;
   return (
     <div data-testid="world-summary" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
       {cards.map((c) => (
@@ -469,7 +468,7 @@ interface ContactControl {
   resumedAt: string | null;
 }
 
-function ContactControlsCard() {
+export function ContactControlsCard() {
   const qc = useQueryClient();
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -695,8 +694,9 @@ export default function Growth() {
   return (
     <div className="space-y-5">
       <PageHeader
-        title="她的世界"
-        description="这里只展示真实来源的 4–6 类摘要（近期经历、当前关注、未完成目标、新知识、变化、待确认），每条都可追溯；没有数据时明确显示空状态，不虚构内容。"
+        eyebrow="她的世界"
+        title="她的今天"
+        description="只展示真实来源的摘要（近期经历、当前关注、未完成目标、近期兴趣、变化、待确认），每条都可追溯；没有数据时明确显示空状态，不虚构内容。"
       />
       <WorldSummary />
       {isOwner && <TodayCard />}
@@ -704,9 +704,9 @@ export default function Growth() {
         <div className="flex flex-wrap gap-2">
           {(
             [
-              ['overview', '成长概览'],
-              ['timeline', '成长时间线'],
-              ['preferences', '偏好与修正'],
+              ['overview', '今天概览'],
+              ['timeline', '日记与成长'],
+              ['preferences', '约定与偏好'],
               ['media', '媒体与设备'],
             ] as const
           ).map(([id, label]) => (
@@ -743,8 +743,11 @@ export default function Growth() {
             ))}
           </div>
 
-          {isOwner && <ProactiveSettingsCard />}
-          {isOwner && <ContactControlsCard />}
+          {isOwner && (
+            <div className="text-xs text-slate-600">
+              主动消息与联系频率设置已归入「伙伴与人格 → 行为与主动消息」；暂停联系可在「关系与约定」中调整。
+            </div>
+          )}
 
           <Card className="space-y-3">
             <div>

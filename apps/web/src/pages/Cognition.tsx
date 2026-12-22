@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client';
 import {
@@ -17,6 +18,8 @@ import {
   Modal,
   formatDate,
 } from '../components/ui';
+import { useAuth } from '../auth/auth';
+import { ContactControlsCard } from './Growth';
 
 function browserTimeZone(): string {
   try {
@@ -88,11 +91,12 @@ export function Companion() {
   return (
     <div>
       <PageHeader
-        title="个人资料"
-        description="身份核心由所有者设定并版本化，模型提案不能直接修改核心不变量。人设卡查看、编辑与版本差异回滚在伙伴管理中完成。"
+        eyebrow="她的世界"
+        title="人物资料"
+        description="只读查看身份核心与人设信息；身份核心由所有者设定并版本化，模型提案不能直接修改核心不变量。资料编辑与版本差异回滚在伙伴与人格设置中完成。"
       />
-      <div className="mb-3 text-xs">
-        <a href="/partners" className="text-sky-700 underline">前往伙伴管理查看人设卡与版本差异</a>
+      <div className="mb-3 text-sm">
+        <Link to="/partners" className="font-medium text-brand-700 underline">前往伙伴与人格查看/编辑资料与版本差异</Link>
       </div>
       {identity.isLoading ? (
         <Spinner />
@@ -219,7 +223,11 @@ export function Memories() {
 
   return (
     <div>
-      <PageHeader title="共同回忆" description="长期记忆按日期、关键词、类型与状态筛选；失效/删除后的素材不会展示旧摘要或可访问链接。" />
+      <PageHeader
+        eyebrow="共同回忆"
+        title="回忆时间线"
+        description="按日期、关键词、类型与状态筛选长期记忆；可反查原对话，删除后异步清除记忆、向量与可访问引用。"
+      />
       <Card className="mb-4 space-y-3">
         <ErrorText error={error} />
         <Textarea
@@ -288,6 +296,11 @@ export function Memories() {
             <Card key={m.id}>
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
+                  <div className="mb-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                    <time dateTime={String(m.createdAt ?? m.updatedAt ?? '')}>{formatDate(m.createdAt ?? m.updatedAt)}</time>
+                    {m.visibilityScope && <span>可见域：{String(m.visibilityScope)}</span>}
+                    {m.provenance?.source && <span>来源：{String(m.provenance.source)}</span>}
+                  </div>
                   <p className="whitespace-pre-wrap text-sm text-slate-800">{m.content}</p>
                   <div className="mt-2 flex flex-wrap items-center gap-2">
                     <Badge>{MEMORY_TYPES.find(([v]) => v === m.memoryType)?.[1] ?? m.memoryType}</Badge>
@@ -508,7 +521,11 @@ export function Goals() {
 
   return (
     <div>
-      <PageHeader title="目标" description="目标状态迁移受状态机约束，需携带当前版本号防止并发覆盖。可区分只记录、现在规划一次与指定时间规划一次。" />
+      <PageHeader
+        eyebrow="她的世界"
+        title="目标与计划"
+        description="目标状态迁移受状态机约束并携带版本号防止并发覆盖。规划时机明确区分只记录、现在规划一次与指定时间规划一次；不会在任意空闲时间自行规划。"
+      />
       <Card className="mb-4 space-y-3">
         <ErrorText error={error ?? (formError ? new Error(formError) : null)} />
         <Field label="目标标题">
@@ -596,13 +613,14 @@ export function Goals() {
       ) : list.data?.items?.length ? (
         <div className="space-y-3">
           {list.data.items.map((g) => (
-            <Card key={g.id}>
+            <div key={g.id} className="rounded-xl border border-slate-200 bg-white p-4">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="font-medium text-slate-800">{g.title}</span>
                     <StatusBadge status={g.state ?? g.status} />
                     <Badge>优先级 {g.priority ?? '—'}</Badge>
+                    {g.source && <Badge tone="blue">来源 {String(g.source)}</Badge>}
                     {g.budgetExceeded && <Badge tone="red">预算超限</Badge>}
                   </div>
                   {g.description && (
@@ -703,7 +721,7 @@ export function Goals() {
                   </Button>
                 </div>
               </div>
-            </Card>
+            </div>
           ))}
         </div>
       ) : (
@@ -729,14 +747,15 @@ export function Interests() {
 
   const create = async () => {
     setCreateError(null);
-    if (!topicKey.trim() || !displayName.trim()) {
-      setCreateError(new Error('请填写主题标识与显示名称'));
+    if (!displayName.trim()) {
+      setCreateError(new Error('请填写兴趣名称'));
       return;
     }
+    const internalKey = topicKey.trim() || `interest-${Date.now().toString(36)}`;
     await run(
       () =>
         api.post('/interests', {
-          topicKey: topicKey.trim(),
+          topicKey: internalKey,
           displayName: displayName.trim(),
           evidenceRefs: [],
         }),
@@ -761,18 +780,23 @@ export function Interests() {
 
   return (
     <div>
-      <PageHeader title="兴趣" description="记录伙伴观察到的兴趣及其发展阶段。" />
+      <PageHeader
+        eyebrow="她的世界"
+        title="兴趣档案"
+        description="记录伙伴观察到的兴趣及其发展阶段；普通用户只需填写名称，内部主题键会自动生成并可展开修改。"
+      />
       <Card className="mb-4 space-y-3">
         <ErrorText error={createError ?? error} />
-        <div className="grid gap-3 md:grid-cols-2">
-          <Field label="主题标识" hint="唯一键，如 film-photography">
-            <Input value={topicKey} onChange={(e) => setTopicKey(e.target.value)} />
+        <Field label="兴趣名称">
+          <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="例如：胶片摄影" />
+        </Field>
+        <details className="rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-600">
+          <summary className="cursor-pointer select-none py-1 font-medium text-slate-700">高级：内部主题键（留空自动生成）</summary>
+          <Field label="主题标识" hint="仅用于稳定关联；例如 film-photography">
+            <Input value={topicKey} onChange={(e) => setTopicKey(e.target.value)} placeholder="留空将自动生成" />
           </Field>
-          <Field label="显示名称">
-            <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
-          </Field>
-        </div>
-        <Button onClick={create} loading={busy} disabled={!topicKey.trim() || !displayName.trim()}>
+        </details>
+        <Button onClick={create} loading={busy} disabled={!displayName.trim()}>
           添加兴趣
         </Button>
       </Card>
@@ -792,7 +816,9 @@ export function Interests() {
                   </div>
                   <div className="mt-1 text-xs text-slate-600">
                     下次复审：{formatDate(it.nextReviewAt)} · 上次探索：{formatDate(it.lastExploredAt)} · 已探索 {it.explorationCount ?? 0} 次
+                    {Array.isArray(it.evidenceRefs) ? ` · 证据 ${it.evidenceRefs.length} 条` : ''}
                   </div>
+                  {it.source && <div className="mt-1 text-xs text-slate-500">来源：{String(it.source)}</div>}
                 </div>
                 <div className="flex items-center gap-2">
                   <Select
@@ -831,7 +857,34 @@ export function Interests() {
 
 const REL_STATES = ['active', 'repair_pending', 'paused_by_user', 'ended_by_user', 'archived'];
 
+const REL_STATE_TEXT: Record<string, { label: string; impact: string }> = {
+  active: {
+    label: '关系正常',
+    impact: '日常对话与会话内回应正常；非必要主动联系按伙伴行为设置与安静时段执行。',
+  },
+  repair_pending: {
+    label: '修复待确认',
+    impact: '主动联系会降低频率，等待双方确认后再恢复到正常状态。',
+  },
+  paused_by_user: {
+    label: '你已暂停关系',
+    impact: '停止非必要主动联系与主动规划；你仍可主动发起对话，恢复前不会自动继续。',
+  },
+  ended_by_user: {
+    label: '你已结束关系',
+    impact: '停止主动联系、主动规划与关系相关提案；历史与共同回忆保留，仅可由你明确恢复。',
+  },
+  archived: {
+    label: '关系已归档',
+    impact: '保留历史与审计记录，不再发起主动联系；如需继续需要重新恢复关系。',
+  },
+};
+
+const HIGH_IMPACT_REL_STATES = new Set(['paused_by_user', 'ended_by_user', 'archived']);
+
 export function Relationship() {
+  const { me } = useAuth();
+  const isOwner = me?.user.role === 'owner';
   const { error, busy, run } = useAction();
   const qc = useQueryClient();
   const rel = useQuery({
@@ -839,8 +892,9 @@ export function Relationship() {
     queryFn: () => api.get<Record<string, any>>('/relationship'),
   });
   const [toState, setToState] = useState('active');
+  const [confirmOpen, setConfirmOpen] = useState(false);
 
-  const move = () =>
+  const doMove = () =>
     run(
       () =>
         api.post('/relationship/transitions', {
@@ -848,28 +902,49 @@ export function Relationship() {
           expectedVersion: rel.data?.version ?? 0,
         }),
       ['relationship'],
-    ).then(() => qc.invalidateQueries({ queryKey: ['relationship'] }));
+    ).then(() => {
+      setConfirmOpen(false);
+      return qc.invalidateQueries({ queryKey: ['relationship'] });
+    });
+
+  const move = () => {
+    if (HIGH_IMPACT_REL_STATES.has(toState)) {
+      setConfirmOpen(true);
+      return;
+    }
+    void doMove();
+  };
 
   const r = rel.data;
   const curState = r?.state ?? r?.status ?? 'active';
+  const curText = REL_STATE_TEXT[curState] ?? { label: curState, impact: '' };
+  const nextText = REL_STATE_TEXT[toState];
   return (
-    <div>
-      <PageHeader title="关系状态" description="关系可由用户暂停或结束；状态迁移受严格状态机约束。" />
+    <div className="space-y-5">
+      <PageHeader
+        eyebrow="共同回忆"
+        title="关系与约定"
+        description="用自然语言说明当前关系状态与影响；暂停、结束与归档需要明确确认。状态迁移受严格状态机约束。"
+      />
       {rel.isLoading ? (
         <Spinner />
       ) : (
-        <Card className="max-w-lg space-y-4">
+        <Card className="max-w-2xl space-y-4">
           <ErrorText error={error} />
-          <div className="flex items-center gap-3">
-            <span className="text-sm text-slate-600">当前状态</span>
-            <StatusBadge status={curState} />
-            <VersionLine version={r?.version} updatedAt={r?.updatedAt} />
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="text-sm font-medium text-slate-700">当前状态</span>
+              <StatusBadge status={curState} />
+              <span className="text-sm font-semibold text-slate-900">{curText.label}</span>
+              <VersionLine version={r?.version} updatedAt={r?.updatedAt} />
+            </div>
+            <p className="mt-2 text-sm leading-6 text-slate-600">{curText.impact}</p>
           </div>
-          <Field label="迁移到">
+          <Field label="调整关系状态" hint={nextText ? `影响：${nextText.impact}` : undefined}>
             <Select value={toState} onChange={(e) => setToState(e.target.value)}>
               {REL_STATES.map((s) => (
                 <option key={s} value={s}>
-                  {s}
+                  {REL_STATE_TEXT[s]?.label ?? s}（{s}）
                 </option>
               ))}
             </Select>
@@ -879,6 +954,30 @@ export function Relationship() {
           </Button>
         </Card>
       )}
+
+      {isOwner && <ContactControlsCard />}
+
+      <Modal
+        open={confirmOpen}
+        title="确认变更关系状态？"
+        onClose={() => setConfirmOpen(false)}
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setConfirmOpen(false)}>
+              取消
+            </Button>
+            <Button variant="danger" loading={busy} onClick={() => void doMove()}>
+              确认变更
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm leading-6 text-slate-700">
+          即将把关系调整为「{nextText?.label ?? toState}」。
+        </p>
+        <p className="text-sm leading-6 text-slate-600">{nextText?.impact}</p>
+        <p className="text-xs text-slate-500">你可以之后由自己明确变更回其他状态；历史记录会保留在审计中。</p>
+      </Modal>
     </div>
   );
 }

@@ -6,16 +6,15 @@ import { useAuth } from '../auth/auth';
 import { api } from '../api/client';
 import { activatePartnerAndRefresh } from '../partners/partner-actions';
 import { cn } from './ui';
-import { ZONES, activeItemForPath, zoneForPath, type ZoneKey } from '../navigation';
+import { Icon } from './icons';
+import {
+  ZONES,
+  activeItemForPath,
+  visibleNavItems,
+  zoneForPath,
+} from '../navigation';
 import { proactiveSeenKey, readProactiveSeen, writeProactiveSeen } from '../lib/proactive-seen';
-
-function pendingCountFrom(data: unknown): number {
-  const items = Array.isArray((data as { items?: unknown[] })?.items) ? (data as { items: unknown[] }).items : [];
-  return items.filter((raw) => {
-    const s = String((raw as { state?: string; status?: string })?.state ?? (raw as { status?: string })?.status ?? '');
-    return ['pending', 'proposed', 'awaiting_approval', 'pending_approval', 'pending_confirmation'].includes(s);
-  }).length;
-}
+import { usePendingCenter } from '../hooks/usePendingCenter';
 
 export default function Layout({ children }: { children: React.ReactNode }) {
   const { me, refresh, logout } = useAuth();
@@ -28,6 +27,9 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   const zone = zoneForPath(location.pathname);
   const activeItem = activeItemForPath(location.pathname, zone);
   const currentZone = ZONES.find((z) => z.key === zone) ?? ZONES[0]!;
+  const isOwner = me?.user?.role === 'owner';
+  const secondaryItems = visibleNavItems(zone, isOwner);
+  const showMobileSecondary = secondaryItems.length > 1;
 
   const agents = useQuery({
     queryKey: ['agents'],
@@ -97,22 +99,57 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   // 兼容旧 key 命名（供调试/测试确认按伙伴隔离）。
   void proactiveSeenKey;
 
-  const todos = useQuery({
-    queryKey: ['layout-todos'],
-    enabled: !!me,
-    retry: false,
-    refetchInterval: 60_000,
-    queryFn: async () => {
-      const [p, a] = await Promise.allSettled([
-        api.get<{ items: unknown[] }>('/proposals?state=proposed'),
-        api.get<{ items: unknown[] }>('/actions?state=proposed'),
-      ]);
-      const pn = p.status === 'fulfilled' ? pendingCountFrom(p.value) : 0;
-      const an = a.status === 'fulfilled' ? pendingCountFrom(a.value) : 0;
-      return pn + an;
-    },
-  });
-  const todoCount = todos.data ?? 0;
+  const pending = usePendingCenter({ refetchInterval: 60_000 });
+  const pendingData = pending.data;
+  const pendingFailed = pending.isError || !!pendingData?.partial;
+  const todoCount = pendingData?.total ?? 0;
+  const bellLabel = pending.isLoading
+    ? '待确认'
+    : pending.isError
+      ? '待确认事项读取失败'
+      : pendingData?.partial
+        ? `待确认，${todoCount} 项，部分来源读取失败`
+        : todoCount > 0
+          ? `待确认，${todoCount} 项等待确认`
+          : '待确认，无待处理项';
+
+  const renderBell = (mobile: boolean) => (
+    <Link
+      to="/proposals"
+      data-testid="todo-bell"
+      aria-label={bellLabel}
+      title={bellLabel}
+      className={cn(
+        'relative flex items-center justify-center rounded-xl text-slate-600 transition-colors hover:bg-slate-100',
+        mobile ? 'h-11 w-11' : 'mt-1 min-h-[44px] gap-2 px-3 py-2 text-sm',
+      )}
+    >
+      <Icon name="bell" className="h-5 w-5" />
+      {!mobile && <span>待确认</span>}
+      {todoCount > 0 && (
+        <span
+          className={cn(
+            'flex items-center justify-center rounded-full bg-rose-600 font-semibold text-white',
+            mobile
+              ? 'absolute right-1.5 top-1.5 h-4 min-w-4 px-1 text-[10px]'
+              : 'ml-auto min-w-5 px-1.5 py-0.5 text-[11px]',
+          )}
+        >
+          {todoCount > 99 ? '99+' : todoCount}
+        </span>
+      )}
+      {todoCount === 0 && pendingFailed && !mobile && (
+        <span className="ml-auto rounded-full bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-900">
+          读取失败
+        </span>
+      )}
+      {todoCount === 0 && pendingFailed && mobile && (
+        <span className="absolute right-1.5 top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-white">
+          !
+        </span>
+      )}
+    </Link>
+  );
 
   const renderAccountMenu = (mobile: boolean) => (
     <div
@@ -139,7 +176,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                 onClick={() => void pickAgent(a)}
                 className={cn(
                   'flex min-h-[44px] w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-sm hover:bg-slate-50 disabled:opacity-60',
-                  a.id === currentId ? 'bg-sky-50 font-medium text-sky-800' : 'text-slate-700',
+                  a.id === currentId ? 'bg-brand-50 font-medium text-brand-700' : 'text-slate-700',
                 )}
               >
                 {a.avatarUrl ? (
@@ -153,7 +190,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                 {switchingId === a.id ? (
                   <span className="text-xs text-slate-500">切换中…</span>
                 ) : a.id === currentId ? (
-                  <span className="text-xs text-sky-700">当前</span>
+                  <span className="text-xs text-brand-700">当前</span>
                 ) : null}
               </button>
             ))}
@@ -166,14 +203,15 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           {switchError}
         </div>
       )}
-      {me?.user.role === 'owner' && (
+      {isOwner && (
         <Link
           role="menuitem"
           to="/partners"
+          aria-label="管理 / 新建伙伴"
           onClick={() => setMenuOpen(false)}
           className="flex min-h-[44px] shrink-0 items-center gap-2 rounded-xl px-2.5 py-2 text-sm text-slate-700 hover:bg-slate-50"
         >
-          <span aria-hidden>⚙</span> 管理 / 新建伙伴
+          <Icon name="user" className="h-4 w-4" /> 伙伴与人格
         </Link>
       )}
       <Link
@@ -182,15 +220,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         onClick={() => setMenuOpen(false)}
         className="flex min-h-[44px] shrink-0 items-center gap-2 rounded-xl px-2.5 py-2 text-sm text-slate-700 hover:bg-slate-50"
       >
-        <span aria-hidden>◈</span> 个人资料与简介
-      </Link>
-      <Link
-        role="menuitem"
-        to="/memories"
-        onClick={() => setMenuOpen(false)}
-        className="flex min-h-[44px] shrink-0 items-center gap-2 rounded-xl px-2.5 py-2 text-sm text-slate-700 hover:bg-slate-50"
-      >
-        <span aria-hidden>❖</span> 共同回忆
+        <Icon name="book" className="h-4 w-4" /> 查看人物资料
       </Link>
       <Link
         role="menuitem"
@@ -198,7 +228,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         onClick={() => setMenuOpen(false)}
         className="flex min-h-[44px] shrink-0 items-center gap-2 rounded-xl px-2.5 py-2 text-sm text-slate-700 hover:bg-slate-50"
       >
-        <span aria-hidden>⚙</span> 设置与账户
+        <Icon name="settings" className="h-4 w-4" /> 账户与设置
       </Link>
       <div className="my-1 shrink-0 border-t border-slate-100" />
       <button
@@ -212,14 +242,16 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         }}
         className="flex min-h-[44px] w-full shrink-0 items-center gap-2 rounded-xl px-2.5 py-2 text-left text-sm text-rose-700 hover:bg-rose-50"
       >
-        <span aria-hidden>↪</span> 退出登录
+        <Icon name="logout" className="h-4 w-4" /> 退出登录
       </button>
     </div>
   );
 
+  const activeFor = (to: string) => activeItem === to || (!activeItem && currentZone.home === to);
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-[#f3f5f9] text-slate-800 md:flex-row">
-      {/* 移动端顶部栏：头像=伙伴切换，铃铛=待办；退出仅在头像菜单/设置账户，不再悬浮遮挡输入区。 */}
+      {/* 移动端顶部栏：头像=伙伴切换，铃铛=待确认中心；退出仅在头像菜单/设置账户，不悬浮遮挡输入区。 */}
       <header className="relative z-40 flex h-14 shrink-0 items-center justify-between border-b border-slate-200/80 bg-white/95 px-3 backdrop-blur md:hidden">
         <button
           type="button"
@@ -230,33 +262,21 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           className="flex min-h-[44px] min-w-0 items-center gap-2 rounded-xl px-1.5 text-left"
         >
           {me?.agent?.avatarUrl ? (
-            <img src={me.agent.avatarUrl} alt="" className="h-9 w-9 shrink-0 rounded-full object-cover ring-2 ring-white shadow-sm" />
+            <img src={me.agent.avatarUrl} alt="" className="h-9 w-9 shrink-0 rounded-full object-cover shadow-sm ring-2 ring-white" />
           ) : (
-            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-sky-100 text-sm font-semibold text-sky-800">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-brand-50 text-sm font-semibold text-brand-700">
               {(me?.agent?.name ?? 'P').slice(0, 1)}
             </span>
           )}
           <span className="min-w-0">
-            <span className="block truncate text-sm font-semibold text-slate-800">{me?.agent?.name ?? '尚未创建伙伴'}</span>
+            <span className="block truncate text-sm font-semibold text-slate-900">{me?.agent?.name ?? '尚未创建伙伴'}</span>
             <span className="block truncate text-[11px] text-slate-500">
               {me?.agent?.tagline || 'pilgrim'}
             </span>
           </span>
         </button>
-        <Link
-          to="/proposals"
-          aria-label={todoCount > 0 ? `待办，${todoCount} 项等待确认` : '待办'}
-          data-testid="todo-bell"
-          className="relative flex h-11 w-11 items-center justify-center rounded-full text-lg text-slate-600 hover:bg-slate-100"
-        >
-          <span aria-hidden>🔔</span>
-          {todoCount > 0 && (
-            <span className="absolute right-1.5 top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-semibold text-white">
-              {todoCount > 9 ? '9+' : todoCount}
-            </span>
-          )}
-        </Link>
-        </header>
+        {renderBell(true)}
+      </header>
       {/* 移动端菜单与遮罩必须作为 header 的兄弟节点：header 带 backdrop-blur，会成为 fixed 子元素的包含块，
           导致遮罩只覆盖 header、点击页面其余区域关不掉菜单。 */}
       {menuOpen && (
@@ -271,58 +291,56 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         </div>
       )}
 
-      <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200/80 bg-white/85 backdrop-blur md:flex">
-        <div className="relative px-3 pt-4">
-          <button
-            type="button"
-            data-testid="partner-switcher"
-            aria-haspopup="menu"
-            aria-expanded={menuOpen}
-            onClick={() => setMenuOpen((v) => !v)}
-            className="flex min-h-[52px] w-full items-center gap-2.5 rounded-2xl px-2 py-2 text-left hover:bg-slate-50"
-          >
-            {me?.agent?.avatarUrl ? (
-              <img src={me.agent.avatarUrl} alt="" className="h-10 w-10 shrink-0 rounded-full object-cover shadow-sm" />
-            ) : (
-              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-sky-100 text-sm font-semibold text-sky-800">
-                {(me?.agent?.name ?? 'P').slice(0, 1)}
-              </span>
-            )}
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-sm font-semibold text-slate-800">{me?.agent?.name ?? '尚未创建伙伴'}</div>
-              <div className="truncate text-xs text-slate-500">
-                {me?.agent?.tagline || 'pilgrim · 本地优先陪伴'}
-              </div>
-            </div>
-            <span className="text-xs text-slate-600">{switchingId ? '…' : menuOpen ? '▴' : '▾'}</span>
-          </button>
-          {menuOpen && (
-            <>
-              <button
-                type="button"
-                aria-label="关闭菜单"
-                className="fixed inset-0 z-40 cursor-default"
-                onClick={() => setMenuOpen(false)}
-              />
-              <div className="absolute left-3 top-[calc(100%+6px)] z-50 w-72 max-w-[calc(100vw-1.5rem)]">
-                {renderAccountMenu(false)}
-              </div>
-            </>
-          )}
-          <Link
-            to="/proposals"
-            data-testid="todo-bell"
-            aria-label={todoCount > 0 ? `待办，${todoCount} 项等待确认` : '待办'}
-            className="mt-1 flex min-h-[40px] items-center gap-2 rounded-xl px-3 py-2 text-sm text-slate-600 hover:bg-slate-50"
-          >
-            <span aria-hidden>🔔</span>
-            <span>待办</span>
-            {todoCount > 0 && (
-              <span className="ml-auto rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-700">
-                {todoCount}
-              </span>
-            )}
+      <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200/80 bg-white/90 backdrop-blur md:flex">
+        <div className="px-3 pt-4">
+          <Link to="/chat" className="mb-3 flex items-center gap-2 rounded-lg px-2 py-0.5">
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-brand-600 text-xs font-bold text-white">
+              P
+            </span>
+            <span className="min-w-0">
+              <span className="block text-sm font-semibold leading-tight text-slate-900">pilgrim</span>
+              <span className="block text-[11px] leading-tight text-slate-500">朝圣者</span>
+            </span>
           </Link>
+          <div className="relative">
+            <button
+              type="button"
+              data-testid="partner-switcher"
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              onClick={() => setMenuOpen((v) => !v)}
+              className="flex min-h-[52px] w-full items-center gap-2.5 rounded-2xl px-2 py-2 text-left hover:bg-slate-50"
+            >
+              {me?.agent?.avatarUrl ? (
+                <img src={me.agent.avatarUrl} alt="" className="h-10 w-10 shrink-0 rounded-full object-cover shadow-sm" />
+              ) : (
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-brand-50 text-sm font-semibold text-brand-700">
+                  {(me?.agent?.name ?? 'P').slice(0, 1)}
+                </span>
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm font-semibold text-slate-900">{me?.agent?.name ?? '尚未创建伙伴'}</div>
+                <div className="truncate text-xs text-slate-500">
+                  {me?.agent?.tagline || 'pilgrim · 本地优先陪伴'}
+                </div>
+              </div>
+              <Icon name="chevron-down" className={cn('h-4 w-4 text-slate-500 transition-transform', menuOpen && 'rotate-180')} />
+            </button>
+            {menuOpen && (
+              <>
+                <button
+                  type="button"
+                  aria-label="关闭菜单"
+                  className="fixed inset-0 z-40 cursor-default"
+                  onClick={() => setMenuOpen(false)}
+                />
+                <div className="absolute left-3 top-[calc(100%+6px)] z-50 w-72 max-w-[calc(100vw-1.5rem)]">
+                  {renderAccountMenu(false)}
+                </div>
+              </>
+            )}
+          </div>
+          {renderBell(false)}
         </div>
 
         <nav aria-label="四区主导航" className="mt-3 grid grid-cols-2 gap-1.5 px-3">
@@ -335,11 +353,11 @@ export default function Layout({ children }: { children: React.ReactNode }) {
               className={cn(
                 'flex min-h-[44px] items-center gap-2 rounded-xl px-3 py-2 text-sm transition-colors',
                 zone === z.key
-                  ? 'bg-sky-100/80 font-semibold text-sky-900'
+                  ? 'bg-brand-50 font-semibold text-brand-700'
                   : 'text-slate-600 hover:bg-slate-100/80',
               )}
             >
-              <span aria-hidden className="text-base opacity-70">{z.icon}</span>
+              <Icon name={z.icon} className="h-4 w-4 shrink-0" />
               <span className="truncate">{z.label}</span>
               {z.key === 'companion' && showProactiveDot && (
                 <span className="ml-auto h-2 w-2 rounded-full bg-rose-500" title="有新的主动消息" />
@@ -349,46 +367,83 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         </nav>
 
         <nav aria-label={`${currentZone.label}二级导航`} className="mt-4 flex-1 overflow-y-auto border-t border-slate-100 px-3 py-3">
-          <div className="px-2 pb-1.5 text-[11px] font-medium uppercase tracking-wider text-slate-600">
+          <div className="px-2 pb-1.5 text-[11px] font-medium uppercase tracking-wider text-slate-500">
             {currentZone.label}
           </div>
           <div className="space-y-0.5">
-            {currentZone.items
-              .filter((i) => !i.to.includes(':') && (!i.ownerOnly || me?.user.role === 'owner'))
-              .map((item) => {
-                const isActive = activeItem === item.to || (!activeItem && currentZone.home === item.to);
-                return (
-                  <NavLink
-                    key={item.to}
-                    to={item.to}
-                    aria-current={isActive ? 'page' : undefined}
-                    className={cn(
-                      'flex min-h-[40px] items-center gap-2 rounded-xl px-3 py-2 text-sm transition-colors',
-                      isActive ? 'bg-slate-100 font-medium text-slate-900' : 'text-slate-600 hover:bg-slate-50',
-                    )}
-                  >
-                    <span className="truncate">{item.label}</span>
-                  </NavLink>
-                );
-              })}
+            {secondaryItems.map((item) => {
+              const isActive = activeFor(item.to);
+              return (
+                <NavLink
+                  key={item.to}
+                  to={item.to}
+                  aria-current={isActive ? 'page' : undefined}
+                  title={item.desc}
+                  className={cn(
+                    'flex min-h-[44px] items-center rounded-xl px-3 py-2 text-sm transition-colors',
+                    isActive ? 'bg-slate-100 font-medium text-slate-900' : 'text-slate-600 hover:bg-slate-50',
+                  )}
+                >
+                  <span className="truncate">{item.label}</span>
+                </NavLink>
+              );
+            })}
           </div>
         </nav>
 
         <div className="border-t border-slate-100 px-3 py-3">
-          <Link to="/system" className="flex min-h-[40px] items-center gap-2 rounded-xl px-2 py-1.5 hover:bg-slate-50">
+          <Link to="/system" className="flex min-h-[44px] items-center gap-2 rounded-xl px-2 py-1.5 hover:bg-slate-50">
             <span className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 text-xs font-semibold text-slate-600">
               {(me?.user.username ?? 'U').slice(0, 1).toUpperCase()}
             </span>
             <span className="min-w-0 flex-1">
               <span className="block truncate text-sm text-slate-700">{me?.user.username}</span>
-              <span className="block text-[11px] text-slate-500">{me?.user.role === 'owner' ? '所有者' : '成员'}</span>
+              <span className="block text-[11px] text-slate-500">{isOwner ? '所有者' : '成员'}</span>
             </span>
+            <Icon name="chevron-right" className="h-4 w-4 text-slate-400" />
           </Link>
         </div>
       </aside>
 
       <main className="min-w-0 flex-1 overflow-y-auto px-0 pb-[calc(72px+env(safe-area-inset-bottom))] pt-2 md:p-6 md:pb-6">
-        <div className="mx-auto h-full w-full max-w-6xl px-3 md:px-0">{children}</div>
+        <div className="mx-auto h-full w-full max-w-6xl px-3 md:px-0">
+          {showMobileSecondary && (
+            <div className="mb-3 md:hidden">
+              {location.pathname !== currentZone.home && (
+                <div className="mb-2">
+                  <Link
+                    to={currentZone.home}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-1 py-1 text-xs font-medium text-brand-700"
+                  >
+                    <Icon name="arrow-left" className="h-4 w-4" />
+                    返回{currentZone.label}首页
+                  </Link>
+                </div>
+              )}
+              <nav aria-label="移动端二级导航" className="pilgrim-scroll-x flex max-w-full gap-1.5 pb-0.5">
+                {secondaryItems.map((item) => {
+                  const isActive = activeFor(item.to);
+                  return (
+                    <NavLink
+                      key={item.to}
+                      to={item.to}
+                      aria-current={isActive ? 'page' : undefined}
+                      className={cn(
+                        'flex min-h-[44px] shrink-0 items-center whitespace-nowrap rounded-full border px-3.5 py-1.5 text-sm transition-colors',
+                        isActive
+                          ? 'border-brand-200 bg-brand-50 font-semibold text-brand-700'
+                          : 'border-slate-200 bg-white text-slate-600',
+                      )}
+                    >
+                      {item.label}
+                    </NavLink>
+                  );
+                })}
+              </nav>
+            </div>
+          )}
+          {children}
+        </div>
       </main>
 
       {/* 移动端四区底栏：固定高度 + 安全区，退出入口不在底栏/不悬浮于输入区。 */}
@@ -404,10 +459,10 @@ export default function Layout({ children }: { children: React.ReactNode }) {
             aria-current={zone === z.key ? 'page' : undefined}
             className={cn(
               'relative flex min-h-[56px] flex-col items-center justify-center gap-0.5 px-1 py-1.5 text-[11px]',
-              zone === z.key ? 'font-semibold text-sky-800' : 'text-slate-500',
+              zone === z.key ? 'font-semibold text-brand-700' : 'text-slate-500',
             )}
           >
-            <span aria-hidden className="text-base leading-none">{z.icon}</span>
+            <Icon name={z.icon} className="h-5 w-5" />
             <span>{z.label}</span>
             {z.key === 'companion' && showProactiveDot && (
               <span className="absolute right-[28%] top-2 h-1.5 w-1.5 rounded-full bg-rose-500" />

@@ -13,7 +13,8 @@ import {
 } from './pages/Cognition';
 import Proposals from './pages/Proposals';
 import { Consents, Actions } from './pages/Governance';
-import { Privacy, Audit, Ops, Settings } from './pages/System';
+import { Privacy, Audit, Ops } from './pages/System';
+import Settings from './pages/Settings';
 import Plugins from './pages/Plugins';
 import KnowledgeBase from './pages/KnowledgeBase';
 import Channels from './pages/Channels';

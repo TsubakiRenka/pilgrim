@@ -13,6 +13,7 @@ import { api, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { activatePartnerAndRefresh } from '../partners/partner-actions';
 import { CharacterAppearancePanel } from '../components/CharacterAppearancePanel';
+import { ProactiveSettingsCard } from './System';
 import {
   Badge,
   Button,
@@ -97,6 +98,7 @@ function CreateAgentForm({
   const [initialMemories, setInitialMemories] = useState('');
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
+  const [step, setStep] = useState(1);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -141,94 +143,135 @@ function CreateAgentForm({
   return (
     <form onSubmit={submit} className="space-y-4">
       <ErrorText error={error} />
-      <div className={`grid gap-3 ${compact ? '' : 'md:grid-cols-2'}`}>
-        <Field label="伙伴名称 *" hint="1–40 个字符，同一租户下活跃伙伴不可重名">
-          <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：小伴" required />
-        </Field>
-        <Field label="头像 URL（可选）">
-          <Input
-            value={avatarUrl}
-            onChange={(e) => setAvatarUrl(e.target.value)}
-            placeholder="https://… 或留空使用默认图标"
-          />
-        </Field>
-        <Field label="一句话签名（可选）">
-          <Input value={tagline} onChange={(e) => setTagline(e.target.value)} placeholder="例如：慢热但很认真听你说话" />
-        </Field>
-        <Field label="角色背景">
-          <Textarea
-            value={background}
-            onChange={(e) => setBackground(e.target.value)}
-            placeholder="TA 的成长经历、身份设定或世界观背景"
-          />
-        </Field>
+      <ol className="flex items-center gap-2 text-xs text-slate-600" aria-label="创建伙伴步骤">
+        {['基本信息', '人格与语气', '边界与初始记忆'].map((label, index) => {
+          const n = index + 1;
+          return (
+            <li key={label} className="flex min-w-0 items-center gap-2">
+              <span
+                className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold ${
+                  step === n ? 'bg-brand-600 text-white' : step > n ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {n}
+              </span>
+              <span className={step === n ? 'font-medium text-slate-900' : 'truncate'}>{label}</span>
+              {index < 2 && <span aria-hidden className="text-slate-300">/</span>}
+            </li>
+          );
+        })}
+      </ol>
+
+      {step === 1 && (
+        <div className={`grid gap-3 ${compact ? '' : 'md:grid-cols-2'}`}>
+          <Field label="伙伴名称 *" hint="1–40 个字符，同一租户下活跃伙伴不可重名" required>
+            <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：小伴" required />
+          </Field>
+          <Field label="头像 URL（可选）">
+            <Input
+              value={avatarUrl}
+              onChange={(e) => setAvatarUrl(e.target.value)}
+              placeholder="https://… 或留空使用默认图标"
+            />
+          </Field>
+          <Field label="一句话签名（可选）">
+            <Input value={tagline} onChange={(e) => setTagline(e.target.value)} placeholder="例如：慢热但很认真听你说话" />
+          </Field>
+          <Field label="角色背景">
+            <Textarea
+              value={background}
+              onChange={(e) => setBackground(e.target.value)}
+              placeholder="TA 的成长经历、身份设定或世界观背景"
+            />
+          </Field>
+        </div>
+      )}
+
+      {step === 2 && (
+        <>
+          <div className={`grid gap-3 ${compact ? '' : 'md:grid-cols-3'}`}>
+            <Field label="核心价值观（每行/逗号分隔）">
+              <Textarea value={coreValues} onChange={(e) => setCoreValues(e.target.value)} placeholder="真诚&#10;尊重边界" />
+            </Field>
+            <Field label="性格特征（每行/逗号分隔）">
+              <Textarea
+                value={personalityTraits}
+                onChange={(e) => setPersonalityTraits(e.target.value)}
+                placeholder="温和&#10;好奇&#10;有一点幽默"
+              />
+            </Field>
+            <Field label="自我概念（每行/逗号分隔）">
+              <Textarea
+                value={selfConcept}
+                onChange={(e) => setSelfConcept(e.target.value)}
+                placeholder="我是谁、我如何看待自己"
+              />
+            </Field>
+          </div>
+          <div className={`grid gap-3 ${compact ? '' : 'md:grid-cols-3'}`}>
+            <Field label="语气（tone）">
+              <Input value={tone} onChange={(e) => setTone(e.target.value)} placeholder="温柔、克制" />
+            </Field>
+            <Field label="语速/节奏（pace）">
+              <Input value={pace} onChange={(e) => setPace(e.target.value)} placeholder="舒缓，不催促" />
+            </Field>
+            <Field label="幽默感（humor）">
+              <Input value={humor} onChange={(e) => setHumor(e.target.value)} placeholder="偶尔冷幽默" />
+            </Field>
+            <Field label="主动性（initiative）">
+              <Input value={initiative} onChange={(e) => setInitiative(e.target.value)} placeholder="会主动关心但不打扰" />
+            </Field>
+            <Field label="句子长度（sentenceLength）">
+              <Input value={sentenceLength} onChange={(e) => setSentenceLength(e.target.value)} placeholder="短句为主" />
+            </Field>
+            <Field label="其他说话习惯（notes）">
+              <Input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="少用感叹号" />
+            </Field>
+          </div>
+        </>
+      )}
+
+      {step === 3 && (
+        <>
+          <div className={`grid gap-3 ${compact ? '' : 'md:grid-cols-2'}`}>
+            <Field label="边界与雷区（每行一条）" hint="写入人设卡与上下文，模型不会越过这些边界">
+              <Textarea
+                value={boundaries}
+                onChange={(e) => setBoundaries(e.target.value)}
+                placeholder="不替我做重大决定&#10;不主动打探隐私"
+              />
+            </Field>
+            <Field label="Web 场景语气（可选）">
+              <Textarea value={sceneWeb} onChange={(e) => setSceneWeb(e.target.value)} placeholder="网页聊天时轻松自然" />
+            </Field>
+          </div>
+          <Field label="初始记忆（可选，每行一条）" hint="最多 10 条，写入「关于你」分区并置顶">
+            <Textarea
+              value={initialMemories}
+              onChange={(e) => setInitialMemories(e.target.value)}
+              placeholder="我的名字是…&#10;我喜欢安静的环境"
+            />
+          </Field>
+        </>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        {step > 1 && (
+          <Button type="button" variant="secondary" onClick={() => setStep((s) => Math.max(1, s - 1))}>
+            上一步
+          </Button>
+        )}
+        {step < 3 ? (
+          <Button type="button" onClick={() => setStep((s) => Math.min(3, s + 1))} disabled={step === 1 && !name.trim()}>
+            下一步
+          </Button>
+        ) : (
+          <Button type="submit" loading={busy}>
+            创建伙伴
+          </Button>
+        )}
+        <span className="text-xs text-slate-500">第 {step} / 3 步；填写内容在切换步骤时保留。</span>
       </div>
-
-      <div className={`grid gap-3 ${compact ? '' : 'md:grid-cols-3'}`}>
-        <Field label="核心价值观（每行/逗号分隔）">
-          <Textarea value={coreValues} onChange={(e) => setCoreValues(e.target.value)} placeholder="真诚&#10;尊重边界" />
-        </Field>
-        <Field label="性格特征（每行/逗号分隔）">
-          <Textarea
-            value={personalityTraits}
-            onChange={(e) => setPersonalityTraits(e.target.value)}
-            placeholder="温和&#10;好奇&#10;有一点幽默"
-          />
-        </Field>
-        <Field label="自我概念（每行/逗号分隔）">
-          <Textarea
-            value={selfConcept}
-            onChange={(e) => setSelfConcept(e.target.value)}
-            placeholder="我是谁、我如何看待自己"
-          />
-        </Field>
-      </div>
-
-      <div className={`grid gap-3 ${compact ? '' : 'md:grid-cols-3'}`}>
-        <Field label="语气（tone）">
-          <Input value={tone} onChange={(e) => setTone(e.target.value)} placeholder="温柔、克制" />
-        </Field>
-        <Field label="语速/节奏（pace）">
-          <Input value={pace} onChange={(e) => setPace(e.target.value)} placeholder="舒缓，不催促" />
-        </Field>
-        <Field label="幽默感（humor）">
-          <Input value={humor} onChange={(e) => setHumor(e.target.value)} placeholder="偶尔冷幽默" />
-        </Field>
-        <Field label="主动性（initiative）">
-          <Input value={initiative} onChange={(e) => setInitiative(e.target.value)} placeholder="会主动关心但不打扰" />
-        </Field>
-        <Field label="句子长度（sentenceLength）">
-          <Input value={sentenceLength} onChange={(e) => setSentenceLength(e.target.value)} placeholder="短句为主" />
-        </Field>
-        <Field label="其他说话习惯（notes）">
-          <Input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="少用感叹号" />
-        </Field>
-      </div>
-
-      <div className={`grid gap-3 ${compact ? '' : 'md:grid-cols-2'}`}>
-        <Field label="边界与雷区（每行一条）" hint="写入人设卡与上下文，模型不会越过这些边界">
-          <Textarea
-            value={boundaries}
-            onChange={(e) => setBoundaries(e.target.value)}
-            placeholder="不替我做重大决定&#10;不主动打探隐私"
-          />
-        </Field>
-        <Field label="Web 场景语气（可选）">
-          <Textarea value={sceneWeb} onChange={(e) => setSceneWeb(e.target.value)} placeholder="网页聊天时轻松自然" />
-        </Field>
-      </div>
-
-      <Field label="初始记忆（可选，每行一条）" hint="最多 10 条，写入「关于你」分区并置顶">
-        <Textarea
-          value={initialMemories}
-          onChange={(e) => setInitialMemories(e.target.value)}
-          placeholder="我的名字是…&#10;我喜欢安静的环境"
-        />
-      </Field>
-
-      <Button type="submit" loading={busy}>
-        创建伙伴
-      </Button>
     </form>
   );
 }
@@ -875,7 +918,7 @@ export default function Partners() {
   const [params] = useSearchParams();
   const onboarding = params.get('onboarding') === '1';
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [tab, setTab] = useState<'persona' | 'memory' | 'appearance' | 'settings'>('persona');
+  const [tab, setTab] = useState<'persona' | 'memory' | 'appearance' | 'behavior' | 'settings'>('persona');
   const [createOpen, setCreateOpen] = useState(false);
   const [switchError, setSwitchError] = useState<unknown>(null);
   const [chatBusy, setChatBusy] = useState(false);
@@ -1098,6 +1141,7 @@ export default function Partners() {
                     ['persona', '人设卡'],
                     ['memory', `记忆卡（${detailData.counts.memories}）`],
                     ['appearance', '形象与声音'],
+                    ['behavior', '行为与主动消息'],
                     ['settings', '归档与删除'],
                   ] as const
                 ).map(([key, label]) => (
@@ -1131,6 +1175,7 @@ export default function Partners() {
               {tab === 'appearance' && (
                 <CharacterAppearancePanel agentId={detailData.id} avatarUrl={detailData.avatarUrl} name={detailData.name} />
               )}
+              {tab === 'behavior' && <ProactiveSettingsCard />}
               {tab === 'settings' && <DangerTab detail={detailData} />}
             </Card>
           )}

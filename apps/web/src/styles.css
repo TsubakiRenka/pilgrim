@@ -4,10 +4,19 @@
 
 :root {
   color-scheme: light;
+  /* M15.3.1 视觉基线 token：品牌 pilgrim / 朝圣者 */
   --pilgrim-bg: #f3f5f9;
   --pilgrim-surface: #ffffff;
-  --pilgrim-text: #1e293b;
-  --pilgrim-accent: #3f6f8f;
+  --pilgrim-surface-muted: #f8fafc;
+  --pilgrim-text: #172033;
+  --pilgrim-muted: #526174;
+  --pilgrim-accent: #2563eb;
+  --pilgrim-accent-strong: #1d4ed8;
+  --pilgrim-danger: #b91c1c;
+  --pilgrim-border: #e2e8f0;
+  --pilgrim-radius-sm: 8px;
+  --pilgrim-radius-md: 12px;
+  --pilgrim-radius-lg: 16px;
 }
 
 html,
@@ -20,6 +29,8 @@ body {
   margin: 0;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
     'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  font-size: 15px;
+  line-height: 1.55;
   background: var(--pilgrim-bg);
   color: var(--pilgrim-text);
   -webkit-font-smoothing: antialiased;
@@ -28,6 +39,11 @@ body {
 
 * {
   box-sizing: border-box;
+}
+
+::selection {
+  background: #dbeafe;
+  color: #172033;
 }
 
 /* 键盘可达：统一可见焦点环，不依赖 hover。 */
@@ -69,6 +85,16 @@ th a[href] {
   display: inline !important;
   min-height: 0 !important;
   min-width: 0 !important;
+}
+
+/* 横向滚动导航条隐藏滚动条但保留滑动能力，并保证页面本身不横向溢出。 */
+.pilgrim-scroll-x {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+.pilgrim-scroll-x::-webkit-scrollbar {
+  display: none;
 }
 
 /* 默认样式与减少动效：尊重系统偏好，关闭非必要动画/过渡。 */

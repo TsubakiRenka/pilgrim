@@ -5,6 +5,7 @@
   "version": "1.1.0",
   "apiVersion": "1",
   "kind": "input_channel",
+  "uiSchema": {"category":"communication","recommended":true,"order":10},
   "description": "QQ插件（第一方可选）：通过 OneBot v11 接收私聊/群聊并经宿主 ingest 进入统一处理；QQ空间动作仅保留草稿/模拟，平台写入未核实。",
   "entry": { "type": "process", "command": "node", "args": ["dist/index.js"] },
   "requires": { "capabilities": [] },

@@ -5,6 +5,7 @@
   "version": "1.0.0",
   "apiVersion": "1",
   "kind": "input_processor",
+  "uiSchema": {"category":"model","recommended":true,"order":40},
   "description": "调用 audio.transcribe 能力把用户上传的音频转写为文本观察（模型推断）。",
   "entry": { "type": "process", "command": "node", "args": ["dist/index.js"] },
   "requires": { "capabilities": [{ "key": "audio.transcribe", "schemaVersion": "1" }] },

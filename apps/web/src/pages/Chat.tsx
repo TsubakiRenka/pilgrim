@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, postSse, uploadFormData, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { Badge, Spinner, Empty } from '../components/ui';
+import { Icon } from '../components/icons';
 import { MediaCapturePanel, type CapturedMedia } from '../components/MediaCapturePanel';
 import { MediaSessionPanel } from '../components/MediaSessionPanel';
 import { CharacterStage } from '../components/CharacterAppearancePanel';
@@ -993,13 +994,14 @@ export default function Chat() {
           <button
             type="button"
             data-testid="toggle-character-stage"
-            aria-label="显示或隐藏立绘"
+            aria-label={showStage ? '形象模式：切换回标准模式（不新建会话、不丢草稿）' : '标准模式：切换为形象模式（不新建会话、不丢草稿）'}
+            title="标准模式仅文字；形象模式叠加立绘。切换不新建会话、不丢失输入草稿。"
             aria-expanded={showStage}
             onClick={() => setShowStage((v) => !v)}
-            className={`flex min-h-[44px] items-center gap-1 rounded-xl border px-2.5 text-slate-600 hover:bg-slate-50 ${showStage ? 'border-indigo-200 bg-indigo-50 text-indigo-800' : 'border-slate-200 bg-white'}`}
+            className={`flex min-h-[44px] items-center gap-1 rounded-xl border px-2.5 text-slate-600 hover:bg-slate-50 ${showStage ? 'border-brand-200 bg-brand-50 text-brand-800' : 'border-slate-200 bg-white'}`}
           >
-            <span aria-hidden>◈</span>
-            <span className="hidden sm:inline">立绘</span>
+            <Icon name={showStage ? 'image' : 'chat'} className="h-4 w-4" />
+            <span className="hidden sm:inline">{showStage ? '形象模式' : '标准模式'}</span>
           </button>
           <button
             type="button"

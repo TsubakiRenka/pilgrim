@@ -313,7 +313,8 @@ describe('Phase 6 Ops hardening / product shell / vision extras', () => {
     expect(app).toContain('path="/system"');
     expect(app).toContain('path="/capabilities"');
     expect(app).toContain('path="/settings"');
-    expect(webSrc('pages/Growth.tsx')).toContain('ProactiveSettingsCard');
+    expect(webSrc('pages/Partners.tsx')).toContain('ProactiveSettingsCard');
+    expect(webSrc('pages/Growth.tsx')).not.toContain('ProactiveSettingsCard');
     expect(webSrc('pages/Growth.tsx')).toContain('/autonomy/world-entries');
     expect(webSrc('pages/Growth.tsx')).toContain('/autonomy/attention');
     expect(webSrc('pages/SystemHub.tsx')).toContain('设置');

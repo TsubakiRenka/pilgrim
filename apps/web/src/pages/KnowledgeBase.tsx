@@ -81,24 +81,25 @@ function errMsg(err: unknown): string {
 }
 
 export default function KnowledgeBase() {
-  const [tab, setTab] = useState<Tab>('sources');
+  const [tab, setTab] = useState<Tab>('knowledge');
   const { me } = useAuth();
   const readOnly = me?.user.role !== 'owner';
   return (
     <div className="space-y-5">
       <PageHeader
-        title="知识与来源"
-        description="只读采集外部来源 → 生成知识候选与证据 → 确定性验证 → 检索引用。supported 仅表示有支持证据，不等于已验证事实；MVP 不提供 validated 操作。"
+        eyebrow="她的世界"
+        title="知识与探索"
+        description="资料来源 → 知识条目与证据 → 探索主题与验证 → 反例、失效与保留期。supported 仅表示有支持证据，不等于已验证事实；成员账号只读。"
       />
-      <div className="flex gap-2 border-b pb-2">
-        <Button variant={tab === 'sources' ? 'primary' : 'secondary'} onClick={() => setTab('sources')}>
-          来源管理
-        </Button>
+      <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2">
         <Button variant={tab === 'knowledge' ? 'primary' : 'secondary'} onClick={() => setTab('knowledge')}>
-          知识列表
+          知识条目
         </Button>
         <Button variant={tab === 'research' ? 'primary' : 'secondary'} onClick={() => setTab('research')}>
-          研究问题
+          探索主题
+        </Button>
+        <Button variant={tab === 'sources' ? 'primary' : 'secondary'} onClick={() => setTab('sources')}>
+          资料来源
         </Button>
       </div>
       {readOnly && (

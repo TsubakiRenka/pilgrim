@@ -5,6 +5,7 @@
   "version": "1.0.0",
   "apiVersion": "1",
   "kind": "output_executor",
+  "uiSchema": {"category":"experience","recommended":true,"order":60},
   "description": "expression.play 的参考输出执行器：把伙伴表情/状态返回给 Web UI 渲染（不控制真实设备、无网络权限）。",
   "entry": { "type": "process", "command": "node", "args": ["dist/index.js"] },
   "requires": { "capabilities": [] },

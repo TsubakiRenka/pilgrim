@@ -249,9 +249,9 @@ export function Consents() {
   );
 }
 
-type ActionOp = 'confirm' | 'authorize' | 'execute' | 'cancel';
+export type ActionOp = 'confirm' | 'authorize' | 'execute' | 'cancel';
 
-function ResultBlock({ result }: { result: ActionResultDTO }) {
+export function ResultBlock({ result }: { result: ActionResultDTO }) {
   return (
     <div className="mt-2 rounded-lg border border-slate-100 bg-slate-50 p-3 text-xs">
       <div className="mb-1 flex flex-wrap items-center gap-2">
@@ -272,7 +272,7 @@ function ResultBlock({ result }: { result: ActionResultDTO }) {
   );
 }
 
-function ActionCard({
+export function ActionCard({
   action: a,
   busyId,
   onAct,

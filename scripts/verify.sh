@@ -44,6 +44,7 @@ node --check plugins/first-party/voice-output/dist/index.js
 
 echo "==> M15.2 C 插件 SDK v1 模板/示例：验证器、独立打包与模拟宿主（非真实容器）"
 node --check scripts/validate-plugin-zip.mjs
+node --check scripts/m15.3.1-ui-verify.mjs
 node --check scripts/pack-plugin.mjs
 node --check scripts/plugin-mock-host.mjs
 for plugin_dir in plugins/templates/input-processor plugins/templates/output-executor plugins/templates/tool plugins/templates/input-channel plugins/examples/photo-note-demo; do
@@ -99,7 +100,9 @@ fi
 if [[ "${RUN_BROWSER_E2E:-0}" == "1" ]]; then
   echo "==> npm run test:e2e（Playwright + Chromium：PWA/导航/聊天/375px/axe）"
   npm run test:e2e
+  echo "==> M15.3.1 UI 浏览器验证（真实点击 + 桌面/移动截图 + 五视口无横向溢出；非真实模型/容器）"
+  node scripts/m15.3.1-ui-verify.mjs
 else
-  echo "==> 未设置 RUN_BROWSER_E2E=1，跳过浏览器 E2E（未验证；CI 集成任务会执行）"
+  echo "==> 未设置 RUN_BROWSER_E2E=1，跳过浏览器 E2E 与 M15.3.1 UI 验证（未验证；CI 集成任务会执行）"
 fi
 echo "==> verify.sh 完成（未执行的项以“未验证”记录，不代表集成通过）"

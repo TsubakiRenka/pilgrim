@@ -5,6 +5,7 @@
   "version": "1.0.0",
   "apiVersion": "1",
   "kind": "tool",
+  "uiSchema": {"category":"testing","displayGroup":"developer","recommended":false,"order":90},
   "description": "device.status/device.control 的离线模拟器契约参考；不连接任何真实门锁/电源/车辆，device.control 仍由策略层默认拒绝。",
   "entry": { "type": "process", "command": "node", "args": ["dist/index.js"] },
   "requires": { "capabilities": [] },

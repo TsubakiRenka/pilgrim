@@ -5,6 +5,7 @@
   "version": "1.0.0",
   "apiVersion": "1",
   "kind": "output_executor",
+  "uiSchema": {"category":"model","recommended":true,"order":50},
   "description": "把回复文本经 audio.synthesize 合成为音频并保存为媒体对象供前端播放。",
   "entry": { "type": "process", "command": "node", "args": ["dist/index.js"] },
   "requires": { "capabilities": [{ "key": "audio.synthesize", "schemaVersion": "1" }] },

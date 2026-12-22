@@ -660,6 +660,7 @@ export function Ops() {
       </div>
 
       <CostCenterCard />
+      <BudgetDefaultsCard />
 
       <Card className="overflow-x-auto p-0">
         <div className="px-5 pt-5 text-base font-semibold text-slate-800">任务队列</div>
@@ -738,7 +739,7 @@ export function Ops() {
             </tbody>
           </table>
         ) : (
-          <Empty text="没有死信 🎉" />
+          <Empty text="没有死信" />
         )}
       </Card>
     </div>
@@ -862,7 +863,7 @@ export function ProactiveSettingsCard() {
   );
 }
 
-function BudgetDefaultsCard() {
+export function BudgetDefaultsCard() {
   const qc = useQueryClient();
   const q = useQuery({
     queryKey: ['settings-budget-defaults'],
@@ -877,6 +878,13 @@ function BudgetDefaultsCard() {
     if (q.data) setForm(q.data);
   }, [q.data]);
 
+  if (q.isError) {
+    return (
+      <Card>
+        <ErrorText error={q.error} />
+      </Card>
+    );
+  }
   if (q.isLoading || !form) {
     return (
       <Card>
