@@ -1,10 +1,10 @@
 {
-  "generatedAt": "2026-12-22T08:37:55.970Z",
+  "generatedAt": "2026-12-22T14:44:04.974Z",
   "head": null,
   "database": "isolated PostgreSQL 16 + pgvector (VM)",
   "scopeNote": "真实 Chromium/Playwright 点击与截图；模型/视觉/TTS/平台账号使用 fake/local 测试夹具，不代表真实模型效果或真实平台外发。真实容器沙箱与第三方插件容器内运行未验证。",
-  "total": 19,
-  "passed": 19,
+  "total": 23,
+  "passed": 23,
   "failed": 0,
   "failures": [],
   "pageErrors": [],
@@ -27,7 +27,12 @@
       "detail": ""
     },
     {
-      "name": "UI07 模型中心按 服务连接→模型与默认路由→能力/预算 展示",
+      "name": "UI07 模型中心精简为 模型服务商→模型用途，保留高级路由/诊断入口与费用链接",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI07 高级路由展开后仍可管理任务覆盖/回退/默认路由（未因精简而丢失能力）",
       "ok": true,
       "detail": ""
     },
@@ -42,7 +47,7 @@
       "detail": ""
     },
     {
-      "name": "UI06 QQ 插件详情统一分组，常规与连接嵌入唯一渠道连接组件",
+      "name": "UI06 已安装 QQ 插件详情显示高级维护分组，常规与连接嵌入 OneBot 连接/伙伴绑定组件",
       "ok": true,
       "detail": ""
     },
@@ -52,12 +57,27 @@
       "detail": ""
     },
     {
+      "name": "UI06 安装后详情出现高级维护分组，常规与连接嵌入唯一 OneBot 连接/伙伴绑定/诊断组件",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI06 高级维护分组仍展示多版本升级/回退与实例维护入口",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI04 已有默认实例进入向导时提示复用，不重复创建",
+      "ok": true,
+      "detail": ""
+    },
+    {
       "name": "UI04 安装向导：权限→配置→默认实例键→预检步骤可达且预检结果显示",
       "ok": true,
       "detail": ""
     },
     {
-      "name": "UI04 安装向导创建实例后不重复（仅新增至多 1 个实例）",
+      "name": "UI04 安装向导复用已有实例后不重复（仅新增至多 1 个实例）",
       "ok": true,
       "detail": ""
     },
