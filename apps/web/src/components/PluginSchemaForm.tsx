@@ -52,6 +52,52 @@ export function isSensitiveProperty(prop: PluginConfigProperty): boolean {
   return Boolean(prop['x-sensitive'] || prop.writeOnly || prop.format === 'password');
 }
 
+const UNSUPPORTED_SCHEMA_KEYWORDS = [
+  'oneOf', 'anyOf', 'allOf', '$ref', 'not', 'if', 'then', 'else',
+  'patternProperties', 'dependentSchemas', '$defs', 'definitions',
+] as const;
+
+/**
+ * 显式识别当前通用表单不支持的复杂 JSON Schema 结构。
+ * 目的：遇到组合 schema、引用、元组/对象数组等复杂结构时停止编辑并明确报错，而不是用近似控件静默丢弃或改写配置。
+ */
+export function unsupportedSchemaReasons(schema: unknown): string[] {
+  const reasons = new Set<string>();
+  const visit = (node: unknown, label: string) => {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return;
+    const s = node as Record<string, unknown>;
+    for (const keyword of UNSUPPORTED_SCHEMA_KEYWORDS) {
+      if (s[keyword] !== undefined) reasons.add(`${label}使用了暂不支持的 schema 关键字 ${keyword}`);
+    }
+    if (Array.isArray(s.type)) reasons.add(`${label}使用了暂不支持的多类型联合`);
+    if (s.additionalProperties && typeof s.additionalProperties === 'object') {
+      reasons.add(`${label}使用了暂不支持的 additionalProperties 子 schema`);
+    }
+    if (s.type === 'array' || s.items !== undefined) {
+      if (Array.isArray(s.items)) {
+        reasons.add(`${label}使用了暂不支持的元组数组 schema`);
+      } else if (s.items && typeof s.items === 'object') {
+        const items = s.items as Record<string, unknown>;
+        const itemType = typeof items.type === 'string' ? items.type : '';
+        const composition = ['oneOf', 'anyOf', 'allOf', '$ref'].some((k) => items[k] !== undefined);
+        if (composition || items.properties || items.items || itemType === 'object' || itemType === 'array') {
+          reasons.add(`${label}的数组元素为暂不支持的复杂类型`);
+        } else if (!['string', 'number', 'integer', 'boolean'].includes(itemType) && !Array.isArray(items.enum)) {
+          reasons.add(`${label}的数组元素类型暂不支持`);
+        }
+      }
+    }
+    if (s.properties && typeof s.properties === 'object' && !Array.isArray(s.properties)) {
+      for (const [key, child] of Object.entries(s.properties as Record<string, unknown>)) {
+        const childObj = child && typeof child === 'object' && !Array.isArray(child) ? (child as PluginConfigProperty) : {};
+        visit(child, `配置项「${childObj.title || key}」`);
+      }
+    }
+  };
+  visit(schema, '根 schema ');
+  return [...reasons];
+}
+
 export function initialConfigFromSchema(schema: unknown): Record<string, unknown> {
   const props = schemaProperties(schema);
   const out: Record<string, unknown> = {};
@@ -68,7 +114,7 @@ export function validateConfigAgainstSchema(
 ): string[] {
   const raw = schema && typeof schema === 'object' ? (schema as PluginConfigSchema) : {};
   const props = schemaProperties(raw);
-  const errors: string[] = [];
+  const errors: string[] = unsupportedSchemaReasons(schema);
   for (const key of raw.required ?? []) {
     if (isSensitiveProperty(props[key] ?? {})) continue;
     const v = value[key];
@@ -85,7 +131,30 @@ export function validateConfigAgainstSchema(
       errors.push(`${label} 不在允许的选项中`);
     }
     if ((prop.type === 'object' || prop.properties) && (typeof v !== 'object' || Array.isArray(v))) errors.push(`${label} 必须是有效的 JSON 对象`);
-    if (prop.type === 'array' && !Array.isArray(v)) errors.push(`${label} 必须是列表`);
+    if (prop.type === 'array') {
+      if (!Array.isArray(v)) errors.push(`${label} 必须是列表`);
+      else if (prop.items) {
+        const item = prop.items;
+        v.forEach((entry, index) => {
+          if (Array.isArray(item.enum) && !item.enum.some((opt) => String(opt) === String(entry))) {
+            errors.push(`${label} 第 ${index + 1} 项不在允许的选项中`);
+          }
+          if (item.type === 'number' || item.type === 'integer') {
+            const n = Number(entry);
+            if (!Number.isFinite(n)) errors.push(`${label} 第 ${index + 1} 项必须是数字`);
+            else {
+              if (item.type === 'integer' && !Number.isInteger(n)) errors.push(`${label} 第 ${index + 1} 项必须是整数`);
+              if (typeof item.minimum === 'number' && n < item.minimum) errors.push(`${label} 第 ${index + 1} 项不能小于 ${item.minimum}`);
+              if (typeof item.maximum === 'number' && n > item.maximum) errors.push(`${label} 第 ${index + 1} 项不能大于 ${item.maximum}`);
+            }
+          } else if (item.type === 'boolean' && typeof entry !== 'boolean') {
+            errors.push(`${label} 第 ${index + 1} 项必须是布尔值`);
+          } else if (item.type === 'string' && typeof entry !== 'string') {
+            errors.push(`${label} 第 ${index + 1} 项必须是文本`);
+          }
+        });
+      }
+    }
     if (prop.type === 'number' || prop.type === 'integer') {
       const n = Number(v);
       if (!Number.isFinite(n)) errors.push(`${label} 必须是数字`);
@@ -112,7 +181,7 @@ function ArrayStringField({
   prop: PluginConfigProperty;
   value: unknown;
   disabled?: boolean;
-  onChange: (next: string[] | undefined) => void;
+  onChange: (next: unknown[] | undefined) => void;
 }) {
   const text = Array.isArray(value) ? value.map((x) => String(x)).join(', ') : '';
   const [draft, setDraft] = useState(text);
@@ -125,10 +194,19 @@ function ArrayStringField({
       placeholder="多个值用逗号分隔"
       onChange={(e) => {
         setDraft(e.target.value);
+        const itemType = prop.items?.type;
         const parts = e.target.value
           .split(/[,，\n]/)
           .map((s) => s.trim())
-          .filter(Boolean);
+          .filter(Boolean)
+          .map((s) => {
+            if (itemType === 'number' || itemType === 'integer') {
+              const n = Number(s);
+              return Number.isFinite(n) ? n : s;
+            }
+            if (itemType === 'boolean') return s === 'true' ? true : s === 'false' ? false : s;
+            return s;
+          });
         onChange(parts.length ? parts : undefined);
       }}
     />
@@ -168,6 +246,18 @@ export function PluginSchemaForm({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [schema]);
 
+  const unsupported = unsupportedSchemaReasons(schema);
+  if (unsupported.length > 0) {
+    return (
+      <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs leading-5 text-rose-800">
+        <div className="font-semibold">此插件配置 schema 使用了暂不支持的复杂结构，已停止编辑以避免丢失数据：</div>
+        <ul className="mt-1 list-disc pl-5">
+          {unsupported.map((reason) => <li key={reason}>{reason}</li>)}
+        </ul>
+        <div className="mt-1">请修正 manifest 或联系插件作者；当前实例配置未被修改。</div>
+      </div>
+    );
+  }
   if (entries.length === 0) return null;
 
   const setKey = (key: string, next: unknown) => {

@@ -1655,22 +1655,39 @@ async function run() {
       Math.abs(afterOlder.scrollTop - beforeOlder.scrollTop - (afterOlder.scrollHeight - beforeOlder.scrollHeight)) < 90;
 
     const t03Send = `T03 滚动发送 ${Date.now()}`;
+    // 发送完成后会先刷新最新窗口（limit=100），再由桥接 effect 拉取缺口（limit=200&cursor）。
+    // 等待这两类真实响应，避免在旧 DOM 仍含 136/137 时过早通过，或因固定 500ms 在慢环境下误报。
+    const t03Matches = (r) => {
+      if (r.request().method() !== 'GET' || r.status() !== 200) return false;
+      const u = r.url();
+      return u.includes(`/conversations/${t03Id}/messages`) && u.includes('direction=latest');
+    };
+    const t03LatestRefresh = page.waitForResponse(
+      (r) => t03Matches(r) && r.url().includes('limit=100') && !r.url().includes('cursor='),
+      { timeout: 25_000 },
+    );
+    const t03Bridge = page.waitForResponse(
+      (r) => t03Matches(r) && r.url().includes('limit=200') && r.url().includes('cursor='),
+      { timeout: 25_000 },
+    );
     await t03Composer.fill(t03Send);
     await t03Composer.press('Enter');
     await page.getByText(t03Send, { exact: false }).first().waitFor({ timeout: 15_000 });
+    await Promise.all([t03LatestRefresh, t03Bridge]);
     await page.waitForFunction(
       () => {
-        const texts = [...document.querySelectorAll('[data-message-id]')]
+        const bubbles = [...document.querySelectorAll('[data-message-id]')];
+        const texts = bubbles
           .map((el) => (el.textContent || '').match(/T03 消息 (\d+)/)?.[1])
           .filter(Boolean)
           .map(Number);
         const present = new Set(texts);
-        return present.has(136) && present.has(137) && present.has(235);
+        return bubbles.length >= 202 && texts.length >= 200 && present.has(136) && present.has(137) && present.has(235);
       },
       null,
       { timeout: 25_000 },
     );
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(300);
     const afterSend = await readScroll();
     const missingBridge = [];
     const presentAfterSend = new Set(afterSend.texts);
@@ -1893,6 +1910,7 @@ async function run() {
         try { await fn(); return null; } catch (e) { return e; }
       };
       await page.goto(`${webBase}/plugins`, { waitUntil: 'domcontentloaded' });
+      await page.locator('summary').filter({ hasText: '高级维护 · 安装版本、实例与额度' }).first().click();
       await page.getByText('A4 E2E 待确认实例', { exact: false }).first().waitFor({ timeout: 15_000 });
       const card = page.locator('div.rounded-xl').filter({ hasText: 'A4 E2E 待确认实例' }).last();
       await card.waitFor({ timeout: 10_000 });

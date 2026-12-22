@@ -539,7 +539,7 @@ export function MessageBubble({
                 </details>
               </div>
             </details>
-            {createdAt && <time className="text-[11px]" dateTime={createdAt}>{new Date(createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>}
+            {createdAt && <time className="text-[11px] text-slate-600" dateTime={createdAt}>{new Date(createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>}
             {feedbackDone && (
               <span className="text-emerald-700">
                 {feedbackDone.endsWith(':proposal')

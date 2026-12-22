@@ -374,10 +374,13 @@ describe('M7.5 Phase 5 Operations / Channels / Autonomy', () => {
     expect(panel).toContain('/channels/bindings');
     expect(panel).toContain('/channels/identities');
     expect(panel).toContain('/channels/test-send');
-    expect(panel).toContain('平台凭据连接');
+    expect(panel).toContain('OneBot 连接');
+    expect(panel).toContain('保存并绑定连接');
+    expect(panel).toContain('绑定伙伴与账号');
     expect(panel).toContain('type="password"');
     expect(panel).toContain('external_conversation_id');
-    expect(panel).toContain('不自动重试');
+    expect(panel).toContain('服务地址已改变，请重新填写访问令牌或明确清除旧令牌');
+    expect(panel).toContain('结果未知，请人工核实');
     const app = webSrc('App.tsx');
     expect(app).toContain("path=\"/channels\"");
     const layout = webSrc('components/Layout.tsx');

@@ -873,7 +873,7 @@ export default function Plugins() {
     setBindingDraft((cur) => ({ ...next, ...cur }));
   }, [plugins.data]);
 
-  const refresh = () => qc.invalidateQueries({ queryKey: ['plugins'] });
+  const refresh = () => Promise.all([qc.invalidateQueries({ queryKey: ['plugins'] }), qc.invalidateQueries({ queryKey: ['channel-overview'] })]);
 
   const run = async (key: string, fn: () => Promise<unknown>, okMessage?: string) => {
     setBusy(key);
@@ -918,7 +918,12 @@ export default function Plugins() {
       'upload',
       async () => {
         const res = await uploadFormData<{ installation?: { id?: string } }>('/plugins/install', form);
-        if (res?.installation?.id) setHighlightInstallationId(res.installation.id);
+        const installationId = res?.installation?.id;
+        if (installationId) {
+          setHighlightInstallationId(installationId);
+          setMaintenanceOpen(true);
+          setTimeout(() => document.getElementById(`installation-${installationId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 80);
+        }
         setZipPreview(null);
         setPendingZip(null);
       },
@@ -927,8 +932,9 @@ export default function Plugins() {
   };
 
   const locateDuplicate = (installationId: string) => {
+    setMaintenanceOpen(true);
     setHighlightInstallationId(installationId);
-    document.getElementById(`installation-${installationId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setTimeout(() => document.getElementById(`installation-${installationId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 60);
   };
 
   const submitCreateInstance = async () => {
