@@ -26,6 +26,8 @@ export interface SafeFetchInit {
   allowPrivateNetwork?: boolean;
   allowHttp?: boolean;
   allowAuthorization?: boolean;
+  /** 仅受信第一方平台适配器：配合非空 allowedHosts 发送平台 Cookie；默认禁止。禁止随跨域重定向转发。 */
+  allowPlatformCookie?: boolean;
   /** 可选：每一跳重定向后都要求目标主机仍在此白名单内（操作能力必须传入 allowedHosts）。 */
   allowedHosts?: string[];
 }
@@ -57,12 +59,16 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
 const FORBIDDEN_REQUEST_HEADERS = new Set(['cookie', 'proxy-authorization', 'proxy-authorization', 'connection', 'host', 'content-length']);
 
-function sanitizeHeaders(input: Record<string, string> | undefined, allowAuthorization: boolean): Record<string, string> {
+function sanitizeHeaders(input: Record<string, string> | undefined, allowAuthorization: boolean, allowCookie = false): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [rawKey, value] of Object.entries(input ?? {})) {
     const key = rawKey.toLowerCase();
     if (FORBIDDEN_REQUEST_HEADERS.has(key)) {
       if (key === 'host' || key === 'content-length') continue; // 由 http.request 重新生成
+      if (key === 'cookie' && allowCookie) {
+        out[rawKey] = value;
+        continue;
+      }
       throw new AppError('POLICY_DENIED', `不允许的出站请求头：${key}`, { details: { reasonCode: 'FORBIDDEN_HEADER' } });
     }
     if (key === 'authorization' && !allowAuthorization) {
@@ -140,7 +146,7 @@ function requestOnce(
     const baseHeaders: Record<string, string> = {
       'User-Agent': 'CompanionAI-SafeHTTP/1.0',
       Accept: '*/*',
-      ...sanitizeHeaders(init.headers, init.allowAuthorization === true),
+      ...sanitizeHeaders(init.headers, init.allowAuthorization === true, init.allowPlatformCookie === true),
     };
     if (body !== undefined) {
       baseHeaders['Content-Length'] = String(typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength);
@@ -199,6 +205,8 @@ export async function safeFetch(rawUrl: string, init: SafeFetchInit = {}): Promi
   const timeoutMs = init.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   // 先做请求头静态校验，避免网络/DNS 失败掩盖本应 POLICY_DENIED 的非法头。
   sanitizeHeaders(init.headers, init.allowAuthorization === true);
+  const allowCookieConfigured = init.allowPlatformCookie === true && Array.isArray(init.allowedHosts) && init.allowedHosts.length > 0;
+  if (allowCookieConfigured) sanitizeHeaders(init.headers, false, true);
   const maxBytes = init.maxBytes ?? DEFAULT_MAX_BYTES;
   const maxRedirects = init.maxRedirects ?? 3;
   const controller = new AbortController();
@@ -219,6 +227,7 @@ export async function safeFetch(rawUrl: string, init: SafeFetchInit = {}): Promi
   let method = (init.method ?? 'GET').toUpperCase();
   let body = init.body;
   let allowAuth = init.allowAuthorization === true;
+  let allowCookie = allowCookieConfigured;
   const allowedHostSet = init.allowedHosts?.length
     ? new Set(init.allowedHosts.map((h) => h.trim().toLowerCase()))
     : null;
@@ -238,9 +247,14 @@ export async function safeFetch(rawUrl: string, init: SafeFetchInit = {}): Promi
           if (key.toLowerCase() === 'authorization') delete hopHeaders[key];
         }
       }
+      if (!allowCookie) {
+        for (const key of Object.keys(hopHeaders)) {
+          if (key.toLowerCase() === 'cookie') delete hopHeaders[key];
+        }
+      }
       const res = await requestOnce(
         validated,
-        { ...init, method, body, headers: hopHeaders, allowAuthorization: allowAuth },
+        { ...init, method, body, headers: hopHeaders, allowAuthorization: allowAuth, allowPlatformCookie: allowCookie },
         controller.signal,
         remaining,
       );
@@ -253,7 +267,10 @@ export async function safeFetch(rawUrl: string, init: SafeFetchInit = {}): Promi
         if (hop === maxRedirects) throw AppError.validation('重定向次数过多');
         const nextUrl = new URL(loc, validated.url);
         // 跨域（协议/主机/端口任一变化）绝不转发 Authorization 凭据；配置了 allowedHosts 时逐跳重验。
-        if (nextUrl.origin !== validated.url.origin) allowAuth = false;
+        if (nextUrl.origin !== validated.url.origin) {
+          allowAuth = false;
+          allowCookie = false;
+        }
         if (allowedHostSet && !allowedHostSet.has(nextUrl.hostname.toLowerCase())) {
           throw new AppError('POLICY_DENIED', `重定向目标主机 ${nextUrl.hostname} 不在允许的主机白名单中`, {
             details: { reasonCode: 'REDIRECT_HOST_NOT_ALLOWED' },

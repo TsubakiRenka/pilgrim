@@ -8,6 +8,7 @@ import { runExport, cleanupExpiredExports } from '../privacy/export-service.js';
 import { applyActionFeedback } from '../domain/feedback-service.js';
 import { applyMessageFeedback } from '../domain/message-feedback-service.js';
 import { handleChannelReplyJob, handleChannelDeliverJob } from '../channels/channel-service.js';
+import { handleSocialReplyJob } from '../domain/qq-group-service.js';
 import { evaluateObservationAttention } from '../perception/attention-service.js';
 import { runScheduledReadonlyExploration } from '../autonomy/exploration-service.js';
 import {
@@ -556,6 +557,16 @@ registerJobHandler('channel.deliver', async (job) => {
     await handleChannelDeliverJob(payload);
   } catch (err) {
     // 未知外部结果/永久失败绝不自动重试；仅 retryable=true 的临时错误交给 worker 退避重试。
+    if (err instanceof AppError && !err.retryable) throw new NonRetryableError(err.message);
+    throw err;
+  }
+});
+
+registerJobHandler('social.reply', async (job) => {
+  const payload = { ...(job.payload as Record<string, unknown>), tenantId: job.tenant_id };
+  try {
+    await handleSocialReplyJob(payload);
+  } catch (err) {
     if (err instanceof AppError && !err.retryable) throw new NonRetryableError(err.message);
     throw err;
   }

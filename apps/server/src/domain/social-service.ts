@@ -225,14 +225,10 @@ export function dedupeKeyForSocialEvent(input: {
   externalEventId: string;
   externalMessageId?: string;
 }): string {
-  const basis = [
-    input.platform,
-    input.accountRef,
-    input.conversationRef,
-    input.actorRef,
-    input.externalEventId,
-    input.externalMessageId ?? '',
-  ].join('|');
+  // 平台账号 + 场合 + 原生消息 ID 为稳定去重作用域；缺少消息 ID 时才退回事件 ID。
+  const basis = input.externalMessageId
+    ? [input.platform, input.accountRef, input.conversationRef, input.externalMessageId].join('|')
+    : [input.platform, input.accountRef, input.conversationRef, input.actorRef, input.externalEventId].join('|');
   return createHash('sha256').update(basis).digest('hex');
 }
 

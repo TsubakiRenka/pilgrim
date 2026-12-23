@@ -18,6 +18,7 @@ import { buildUnifiedConversationContext } from '../context/cognitive-context.js
 import { recordMemoryRecall } from '../domain/memory-decay-service.js';
 import { completeChat } from '../capabilities/gateway.js';
 import { deliverViaPluginInstance } from '../plugins/manager.js';
+import { ingestQqGroupEnvelope, preflightQqGroupSend } from '../domain/qq-group-service.js';
 
 interface PluginInstanceLite {
   id: string;
@@ -77,6 +78,7 @@ export interface IngestResult {
   conversationId: string;
   enqueued?: boolean;
   thirdParty?: boolean;
+  addressKind?: string;
 }
 
 /** 宿主 RPC ingest 入口：只接受受信任 input_channel 信封，写入 canonical 会话并排队回复。 */
@@ -101,6 +103,44 @@ export async function ingestChannelEnvelope(
   const groupId = isGroup ? env.externalConversationId : null;
   const threadId = env.externalThreadId || env.externalConversationId;
   const accountRef = env.accountKey ?? inst.instance_key;
+
+  // Q2：QQ 群消息统一进入社交隔离流水线（先授权/去重/指向分类），不得直接 canonical 落库或排队旧 channel.reply。
+  // 主人绑定群也只是已验证发言人，不代表群消息可以进入主人私域主对话。
+  if (channel === 'qq' && isGroup) {
+    const identityRow = await query<{ user_id: string }>(
+      `SELECT user_id FROM channel_identity_bindings
+       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND external_user_id=$3`,
+      [tenantId, pluginInstanceId, env.externalUserId],
+    );
+    const groupRes = await ingestQqGroupEnvelope(
+      tenantId,
+      pluginInstanceId,
+      binding.agentId,
+      {
+        channel: 'qq',
+        accountKey: accountRef,
+        externalEventId: env.externalEventId,
+        externalMessageId: env.externalMessageId,
+        externalConversationId: env.externalConversationId,
+        conversationType: 'group',
+        externalUserId: env.externalUserId,
+        externalThreadId: threadId,
+        text: env.text,
+        rawMeta: env.rawMeta,
+        receivedAt: env.receivedAt,
+      },
+      { boundUserId: identityRow.rows[0]?.user_id ?? null, instanceKey: inst.instance_key },
+    );
+    return {
+      accepted: groupRes.accepted,
+      duplicate: groupRes.duplicate,
+      messageId: groupRes.eventId,
+      conversationId: '',
+      enqueued: groupRes.enqueued,
+      thirdParty: groupRes.thirdParty,
+      addressKind: groupRes.addressKind,
+    } satisfies IngestResult;
+  }
 
   const mediaCheck = await Promise.all(
     env.media.map(async (m) => {
@@ -433,6 +473,13 @@ export async function evaluateChannelDeliveryPolicy(
     [tenantId, input.pluginInstanceId, input.agentId],
   );
   if (!binding.rows[0]) reasons.push('渠道未绑定当前伙伴或绑定已停用');
+  // QQ12：发送前复审群授权/模式；群未授权/关闭/旁听不得外发。
+  const manifestForChannel = (row?.manifest ?? {}) as Record<string, unknown>;
+  const isQqChannel = String((manifestForChannel.provides as Record<string, unknown> | undefined)?.channel ?? '') === 'qq';
+  if (isQqChannel && input.externalConversationId.startsWith('group:')) {
+    const pre = await preflightQqGroupSend(tenantId, input.pluginInstanceId, input.externalConversationId);
+    if (!pre.allowed) reasons.push(`群发送预检未通过：${pre.reason ?? 'denied'}`);
+  }
   const identity = await query(
     `SELECT id FROM channel_identity_bindings
      WHERE tenant_id=$1 AND plugin_instance_id=$2 AND user_id=$3`,
@@ -635,6 +682,24 @@ export async function handleChannelDeliverJob(payload: Record<string, unknown>):
   );
   if (!msg.rows[0]) throw new AppError('NOT_FOUND', '待投递消息不存在');
   const idempotencyKey = `channel-deliver:${messageId}`;
+  // QQ12：入队后发送前再次检查群授权/停用/账号代际，避免已撤销群仍发出。
+  const msgMetaRes = await query<{ agent_id: string; user_id: string }>(
+    `SELECT a.id AS agent_id, COALESCE(c.user_id, $3::uuid) AS user_id
+     FROM messages m
+     JOIN conversations c ON c.id=m.conversation_id AND c.tenant_id=m.tenant_id
+     JOIN agents a ON a.id=c.agent_id AND a.tenant_id=c.tenant_id
+     WHERE m.id=$1 AND m.tenant_id=$2
+     LIMIT 1`,
+    [messageId, tenantId, isUuid(payload.userId) ? payload.userId : null],
+  ).catch(() => ({ rows: [] as Array<{ agent_id: string; user_id: string }> }));
+  if (conversationType === 'group' && payload.channel === 'qq' && msgMetaRes.rows[0]) {
+    const preflight = await preflightQqGroupSend(tenantId, pluginInstanceId, externalConversationId, {
+      connectionId: typeof payload.connectionId === 'string' ? payload.connectionId : null,
+    });
+    if (!preflight.allowed) {
+      throw new AppError('POLICY_DENIED', `群发送预检未通过：${preflight.reason ?? 'denied'}`);
+    }
+  }
 
   const receipt = await withTransaction(async (client) => {
     const receiptId = newId();

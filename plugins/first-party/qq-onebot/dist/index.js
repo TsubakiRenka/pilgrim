@@ -13,6 +13,10 @@ let config = { accountKey: 'main', listenHost: '127.0.0.1', listenPort: 8090, ws
 let info = {};
 let platform = { baseUrl: null, wsUrl: null, accessToken: null };
 let server = null;
+let activeSocket = null;
+let activeGeneration = 0;
+let observedSelfId = '';
+let connectionCount = 0;
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
@@ -115,17 +119,58 @@ async function downloadMedia(url, kind) {
   return { mediaId, mimeType: mime, kind, filename: kind };
 }
 
+async function fetchMedia(params) {
+  const kind = params?.kind === 'audio' ? 'audio' : params?.kind === 'image' ? 'image' : null;
+  const handle = String(params?.handle ?? '');
+  if (!kind || !handle) return { ok: false, errorCode: 'INVALID_MEDIA_HANDLE' };
+  let url = /^https?:\/\//i.test(handle) ? handle : null;
+  if (!url) {
+    const baseUrl = typeof platform.baseUrl === 'string' && platform.baseUrl ? platform.baseUrl.replace(/\/+$/, '') : null;
+    if (!baseUrl) return { ok: false, errorCode: 'PLATFORM_NOT_CONFIGURED' };
+    const endpoint = kind === 'audio' ? '/get_record' : '/get_image';
+    const headers = { 'Content-Type': 'application/json' };
+    if (platform.accessToken) headers.Authorization = `Bearer ${platform.accessToken}`;
+    try {
+      const res = await fetch(`${baseUrl}${endpoint}`, {
+        method: 'POST', headers, body: JSON.stringify({ file: handle, file_id: handle }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.status !== 'ok' || data.retcode !== 0) return { ok: false, errorCode: 'ONEBOT_MEDIA_LOOKUP_FAILED' };
+      const info = data.data && typeof data.data === 'object' ? data.data : {};
+      url = typeof info.url === 'string' ? info.url : typeof info.file === 'string' && /^https?:\/\//i.test(info.file) ? info.file : null;
+    } catch {
+      return { ok: false, errorCode: 'ONEBOT_MEDIA_LOOKUP_FAILED' };
+    }
+  }
+  if (!url) return { ok: false, errorCode: 'MEDIA_URL_UNAVAILABLE' };
+  try {
+    const media = await downloadMedia(url, kind);
+    return { ok: true, ...media };
+  } catch (err) {
+    const code = err instanceof Error ? err.message : 'MEDIA_DOWNLOAD_FAILED';
+    return { ok: false, errorCode: code.slice(0, 80) };
+  }
+}
+
 async function handleOneBotEvent(event) {
   if (!event || typeof event !== 'object') return;
   if (event.post_type !== 'message') return;
   if (event.message_type !== 'private' && event.message_type !== 'group') return;
-  const selfId = String(config.selfId || '');
+  const configuredSelfId = String(config.selfId || '');
+  const eventSelfId = String(event.self_id ?? '');
+  // 换号/多账号隔离：配置了 selfId 时拒绝其他账号事件，不把旧账号历史混入当前账号作用域。
+  if (configuredSelfId && eventSelfId && eventSelfId !== configuredSelfId) {
+    safeLog('warn', 'channel.onebot_account_mismatch', { code: 'SELF_ID_MISMATCH' });
+    return;
+  }
+  const accountSelfId = configuredSelfId || eventSelfId;
+  if (accountSelfId) observedSelfId = accountSelfId;
   const senderId = String(event.sender?.user_id ?? event.user_id ?? '');
-  if (selfId && senderId === selfId) return;
-  if (event.self_id && senderId === String(event.self_id)) return;
+  if (accountSelfId && senderId === accountSelfId) return;
   const conv = normalizeConversation(event);
   const parsed = parseOneBotMessage(event);
-  // Q2：先筛选后取媒体。插件不再在宿主判断前下载附件；把结构化句柄/元数据交给宿主，
+  // Q2：先筛选后取媒体。插件不在宿主判断前下载附件；把结构化句柄/元数据交给宿主，
   // 未入选群消息的附件下载、转写与视觉调用均为 0。
   const media = [];
   const structured = Array.isArray(parsed.segments) ? parsed.segments : [];
@@ -133,9 +178,10 @@ async function handleOneBotEvent(event) {
   if (!parsed.text && media.length === 0 && !hasMediaHandle) return;
   const externalMessageId = String(event.message_id ?? event.message_seq ?? '');
   if (!externalMessageId) return;
+  const senderName = String(event.sender?.card || event.sender?.nickname || '').slice(0, 120);
   const envelope = {
     channel: 'qq',
-    accountKey: String(config.accountKey || event.self_id || 'main'),
+    accountKey: String(config.accountKey || accountSelfId || 'main'),
     externalEventId: `onebot:${externalMessageId}`,
     externalMessageId,
     externalConversationId: conv.id,
@@ -150,9 +196,11 @@ async function handleOneBotEvent(event) {
       groupId: conv.groupId,
       subType: event.sub_type ?? null,
       segments: structured,
-      accountRef: String(event.self_id ?? config.selfId ?? ''),
+      accountRef: accountSelfId || 'main',
+      selfId: accountSelfId,
       platform: 'qq',
       actorRef: senderId,
+      senderName,
       sourceVersion: 'onebot-v11',
     },
   };
@@ -213,7 +261,35 @@ function startReverseWsServer() {
       );
       let pending = Buffer.alloc(0);
       let chain = Promise.resolve();
+      let lastSeen = Date.now();
+      const generation = ++activeGeneration;
+      // 连接代际隔离：新 OneBot 连接建立后旧连接不再接收事件，避免重连后的旧帧污染当前账号。
+      if (activeSocket && activeSocket !== socket) {
+        try { activeSocket.destroy(); } catch { /* ignore */ }
+      }
+      activeSocket = socket;
+      connectionCount += 1;
+      const heartbeat = setInterval(() => {
+        if (socket.destroyed || activeSocket !== socket || generation !== activeGeneration) {
+          clearInterval(heartbeat);
+          return;
+        }
+        if (Date.now() - lastSeen > 90_000) {
+          try { socket.destroy(); } catch { /* ignore */ }
+          clearInterval(heartbeat);
+          return;
+        }
+        try { socket.write(Buffer.from([0x89, 0x00])); } catch { /* ignore */ }
+      }, 30_000);
+      heartbeat.unref?.();
+      socket.on('close', () => {
+        clearInterval(heartbeat);
+        connectionCount = Math.max(0, connectionCount - 1);
+        if (activeSocket === socket) activeSocket = null;
+      });
       socket.on('data', (chunk) => {
+        if (generation !== activeGeneration) return;
+        lastSeen = Date.now();
         pending = Buffer.concat([pending, chunk]);
         try {
           const decoded = decodeClientFrames(pending);
@@ -271,13 +347,30 @@ async function deliverOneBot(params) {
   const idPart = externalId.includes(':') ? externalId.slice(externalId.indexOf(':') + 1) : externalId;
   const numericId = /^\d+$/.test(idPart) ? Number(idPart) : idPart;
   const text = String(params?.text ?? '');
-  if (!text && !params?.media) return { ok: false, errorCode: 'EMPTY_MESSAGE', retryable: false };
+  if (params?.accountRef && config.selfId && String(params.accountRef) !== String(config.selfId)) {
+    return { ok: false, errorCode: 'account_mismatch', retryable: false };
+  }
+  const message = [];
+  const replyId = String(params?.replyToExternalMessageId ?? '').trim();
+  if (replyId && /^[A-Za-z0-9_-]{1,120}$/.test(replyId)) message.push({ type: 'reply', data: { id: replyId } });
+  if (Array.isArray(params?.segments)) {
+    for (const seg of params.segments.slice(0, 8)) {
+      if (!seg || typeof seg !== 'object') continue;
+      const type = String(seg.type ?? '');
+      if (type === 'text' && typeof seg.text === 'string' && seg.text.trim()) message.push({ type: 'text', data: { text: seg.text.slice(0, 4000) } });
+      else if (type === 'at' && /^\d{5,15}$/.test(String(seg.target ?? ''))) message.push({ type: 'at', data: { qq: String(seg.target) } });
+      else if (type === 'record' && typeof seg.handle === 'string' && seg.handle) message.push({ type: 'record', data: { file: seg.handle.slice(0, 500) } });
+      else if (type === 'image' && typeof seg.handle === 'string' && seg.handle) message.push({ type: 'image', data: { file: seg.handle.slice(0, 500) } });
+    }
+  }
+  if (!message.length && text) message.push({ type: 'text', data: { text } });
+  if (!message.length) return { ok: false, errorCode: 'EMPTY_MESSAGE', retryable: false };
   if (!idPart) return { ok: false, errorCode: 'INVALID_CONVERSATION_ID', retryable: false };
   const endpoint = conversationType === 'group' ? '/send_group_msg' : '/send_private_msg';
   const body =
     conversationType === 'group'
-      ? { group_id: numericId, message: [{ type: 'text', data: { text } }] }
-      : { user_id: numericId, message: [{ type: 'text', data: { text } }] };
+      ? { group_id: numericId, message }
+      : { user_id: numericId, message };
   const headers = { 'Content-Type': 'application/json' };
   if (platform.accessToken) headers.Authorization = `Bearer ${platform.accessToken}`;
   try {
@@ -307,7 +400,13 @@ async function deliverOneBot(params) {
     const retcode = data?.retcode;
     const status = data?.status;
     if (retcode !== undefined && retcode !== 0) {
-      return { ok: false, errorCode: `ONEBOT_RETCODE_${String(retcode)}`, retryable: false };
+      const hint = `${String(data?.message ?? data?.wording ?? '')}`;
+      const errorCode = /禁言|muted/i.test(hint)
+        ? 'target_muted'
+        : /拉黑|blocked|拒绝|forbidden/i.test(hint)
+          ? 'blocked_or_forbidden'
+          : `ONEBOT_RETCODE_${String(retcode)}`;
+      return { ok: false, errorCode, retryable: false };
     }
     if (status !== undefined && status !== 'ok') {
       return { ok: false, errorCode: `ONEBOT_${String(status).slice(0, 40)}`, retryable: false };
@@ -353,7 +452,13 @@ const plugin = definePlugin({
       status: server ? 'ok' : 'degraded',
       pluginId: info.pluginId ?? 'qq-onebot',
       listening: !!server,
+      connections: connectionCount,
+      connectionState: connectionCount > 0 ? 'onebot_connected' : server ? 'listening_waiting' : 'not_listening',
       platformConfigured: !!platform.baseUrl,
+      configuredSelfId: String(config.selfId || ''),
+      observedSelfId,
+      accountState: 'unverified_until_self_id_observed',
+      capabilities: { text: true, image: true, record: true, reply: true, at: true, group: true, qzone: false },
     };
   },
   configure(params) {
@@ -370,6 +475,9 @@ const plugin = definePlugin({
   },
   async deliver(params) {
     return deliverOneBot(params);
+  },
+  async fetchMedia(params) {
+    return fetchMedia(params);
   },
   shutdown() {
     stopServer();

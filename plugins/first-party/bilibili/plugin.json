@@ -5,10 +5,22 @@
   "version": "1.0.0",
   "apiVersion": "1",
   "kind": "input_channel",
-  "uiSchema": {"category":"communication","recommended":true,"order":20},
-  "description": "B站插件（第一方可选）：离线素材导入、授权来源选择、观看进度与证据、评论树草稿/模拟、私信模拟与逐稿审批；未获平台写入许可前不直接外发。",
-  "entry": { "type": "process", "command": "node", "args": ["dist/index.js"] },
-  "requires": { "capabilities": [] },
+  "uiSchema": {
+    "category": "communication",
+    "recommended": true,
+    "order": 20
+  },
+  "description": "B站插件（第一方可选）：宿主受控适配器提供账号扫码/凭据隔离、候选发现与规则粗排、字幕/媒体证据、分段观看恢复、评论读取与逐稿审批写入、通知游标；真实平台读写默认关闭且未完成平台账号验收，不模拟成功。",
+  "entry": {
+    "type": "process",
+    "command": "node",
+    "args": [
+      "dist/index.js"
+    ]
+  },
+  "requires": {
+    "capabilities": []
+  },
   "permissions": {
     "capabilities": [],
     "network": false,
@@ -16,13 +28,129 @@
     "maxConcurrentCalls": 2,
     "maxExecutionMs": 60000
   },
-  "provides": { "channel": "bilibili" },
+  "provides": {
+    "channel": "bilibili"
+  },
   "configSchema": {
     "type": "object",
     "properties": {
-      "accountKey": { "type": "string", "default": "main", "title": "账号标识" },
-      "importOnly": { "type": "boolean", "default": true, "title": "仅离线素材导入与模拟（真实写入需平台许可）" }
+      "accountKey": {
+        "type": "string",
+        "default": "main",
+        "title": "账号标识",
+        "x-group": "账号连接",
+        "x-advanced": true
+      },
+      "activityMode": {
+        "type": "string",
+        "enum": [
+          "manual",
+          "autonomous",
+          "paused"
+        ],
+        "default": "manual",
+        "title": "活动模式",
+        "description": "手动/自主/暂停；自主不设强制每日任务。",
+        "x-group": "自主观看"
+      },
+      "interestTerms": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": [],
+        "title": "兴趣词（复用核心兴趣，仅规则粗排）",
+        "x-group": "自主观看"
+      },
+      "allowSubtitles": {
+        "type": "boolean",
+        "default": true,
+        "title": "允许读取字幕",
+        "x-group": "内容理解"
+      },
+      "allowVision": {
+        "type": "boolean",
+        "default": false,
+        "title": "允许视觉抽帧分析",
+        "x-group": "内容理解"
+      },
+      "allowAudio": {
+        "type": "boolean",
+        "default": false,
+        "title": "允许音频转写",
+        "x-group": "内容理解"
+      },
+      "allowDanmaku": {
+        "type": "boolean",
+        "default": false,
+        "title": "允许弹幕热区线索",
+        "x-group": "内容理解"
+      },
+      "allowComment": {
+        "type": "boolean",
+        "default": false,
+        "title": "允许评论/回复（需逐稿审批，默认关）",
+        "x-group": "社交权限"
+      },
+      "allowDm": {
+        "type": "boolean",
+        "default": false,
+        "title": "允许私信（仅主通道，默认关，真实发送未验证）",
+        "x-group": "社交权限"
+      },
+      "allowLike": {
+        "type": "boolean",
+        "default": false,
+        "title": "允许点赞（默认关）",
+        "x-group": "社交权限"
+      },
+      "allowFavorite": {
+        "type": "boolean",
+        "default": false,
+        "title": "允许收藏（默认关）",
+        "x-group": "社交权限"
+      },
+      "allowFollow": {
+        "type": "boolean",
+        "default": false,
+        "title": "允许关注（默认关）",
+        "x-group": "社交权限"
+      },
+      "allowDynamic": {
+        "type": "boolean",
+        "default": false,
+        "title": "允许动态发布（需审批，默认关）",
+        "x-group": "社交权限"
+      },
+      "allowHistorySync": {
+        "type": "boolean",
+        "default": false,
+        "title": "同步官方观看历史（默认关，未验证）",
+        "x-group": "社交权限"
+      },
+      "allowQqShare": {
+        "type": "boolean",
+        "default": false,
+        "title": "允许分享到已授权 QQ 群（需审批，默认关）",
+        "x-group": "社交权限"
+      },
+      "maxMediaBytes": {
+        "type": "number",
+        "default": 67108864,
+        "title": "媒体下载上限（字节，最大 64MiB）",
+        "x-group": "高级设置",
+        "x-advanced": true
+      },
+      "importOnly": {
+        "type": "boolean",
+        "default": false,
+        "title": "旧版离线导入标记（兼容保留，不控制权限）",
+        "x-group": "高级设置",
+        "x-advanced": true
+      }
     }
   },
-  "limits": { "timeoutMs": 30000 }
+  "limits": {
+    "timeoutMs": 30000
+  }
 }

@@ -74,3 +74,27 @@ export function canClaimWatched(progress) {
   const covered = coverageMs(progress.playedRanges);
   return covered >= duration ? { watched: true, reason: null } : { watched: false, reason: 'not_fully_covered' };
 }
+
+/** 分段理解默认 30s、单段上限 60s；用真实区间计算采样窗口。 */
+export function planSegmentWindows(durationMs, segmentMs = 30000) {
+  const total = Math.max(0, Math.floor(Number(durationMs) || 0));
+  const size = Math.min(60000, Math.max(1000, Math.floor(Number(segmentMs) || 30000)));
+  const windows = [];
+  for (let start = 0; start < total; start += size) {
+    windows.push({ index: windows.length, startMs: start, endMs: Math.min(total, start + size) });
+  }
+  return windows;
+}
+
+/** 均匀采样 + 上限控制的抽帧时间点；字幕转折/场景热区可再补充（不伪造已抽帧）。 */
+export function planFrameSamples(startMs, endMs, opts = {}) {
+  const start = Math.max(0, Math.floor(Number(startMs) || 0));
+  const end = Math.max(start, Math.floor(Number(endMs) || 0));
+  const maxFrames = Math.min(12, Math.max(1, Math.floor(Number(opts.maxFrames) || 6)));
+  if (end === start) return [start];
+  const interval = Math.max(1000, Math.floor(Number(opts.intervalMs) || 5000));
+  const times = [];
+  for (let t = start; t < end && times.length < maxFrames; t += interval) times.push(t);
+  if (times.length < maxFrames && times[times.length - 1] !== end) times.push(end);
+  return [...new Set(times)].slice(0, maxFrames);
+}

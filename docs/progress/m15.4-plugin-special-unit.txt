@@ -1,0 +1,10 @@
+
+ RUN  v2.1.9 /home/user/pilgrim-m1532
+
+ ✓ apps/server/test/unit/m15-4-plugin-special.test.ts (9 tests) 35ms
+
+ Test Files  1 passed (1)
+      Tests  9 passed (9)
+   Start at  10:58:10
+   Duration  3.38s (transform 1.32s, setup 0ms, collect 2.09s, tests 35ms, environment 0ms, prepare 654ms)
+

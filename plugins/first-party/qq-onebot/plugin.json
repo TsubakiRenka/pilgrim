@@ -5,10 +5,22 @@
   "version": "1.1.0",
   "apiVersion": "1",
   "kind": "input_channel",
-  "uiSchema": {"category":"communication","recommended":true,"order":10},
-  "description": "QQ插件（第一方可选）：通过 OneBot v11 接收私聊/群聊并经宿主 ingest 进入统一处理；QQ空间动作仅保留草稿/模拟，平台写入未核实。",
-  "entry": { "type": "process", "command": "node", "args": ["dist/index.js"] },
-  "requires": { "capabilities": [] },
+  "uiSchema": {
+    "category": "communication",
+    "recommended": true,
+    "order": 10
+  },
+  "description": "QQ插件（第一方可选）：通过 OneBot v11 反向 WebSocket 接收私聊/群聊，保留结构化消息段并由宿主统一完成群授权、去重、指向分类与社交隔离；QQ空间动作仅保留草稿/模拟，平台写入未核实。",
+  "entry": {
+    "type": "process",
+    "command": "node",
+    "args": [
+      "dist/index.js"
+    ]
+  },
+  "requires": {
+    "capabilities": []
+  },
   "permissions": {
     "capabilities": [],
     "network": false,
@@ -16,16 +28,64 @@
     "maxConcurrentCalls": 4,
     "maxExecutionMs": 60000
   },
-  "provides": { "channel": "qq" },
+  "provides": {
+    "channel": "qq"
+  },
   "configSchema": {
     "type": "object",
     "properties": {
-      "accountKey": { "type": "string", "default": "main", "title": "账号标识（channel_key 为 qq:<accountKey>）" },
-      "listenHost": { "type": "string", "default": "127.0.0.1", "title": "OneBot 反向 WebSocket 监听地址（默认仅本机；需外部连接时显式改为 0.0.0.0 并配置访问令牌）" },
-      "listenPort": { "type": "number", "default": 8090, "title": "OneBot 反向 WebSocket 监听端口" },
-      "wsPath": { "type": "string", "default": "/onebot/v11/ws", "title": "反向 WebSocket 路径" },
-      "selfId": { "type": "string", "default": "", "title": "机器人 QQ 号（可选，用于忽略自身消息）" }
+      "accountKey": {
+        "type": "string",
+        "default": "main",
+        "title": "账号标识（channel_key 为 qq:<accountKey>）"
+      },
+      "listenHost": {
+        "type": "string",
+        "default": "127.0.0.1",
+        "title": "OneBot 反向 WebSocket 监听地址（默认仅本机；需外部连接时显式改为 0.0.0.0 并配置访问令牌）"
+      },
+      "listenPort": {
+        "type": "number",
+        "default": 8090,
+        "title": "OneBot 反向 WebSocket 监听端口"
+      },
+      "wsPath": {
+        "type": "string",
+        "default": "/onebot/v11/ws",
+        "title": "反向 WebSocket 路径"
+      },
+      "selfId": {
+        "type": "string",
+        "default": "",
+        "title": "机器人 QQ 号（可选，用于忽略自身消息）"
+      },
+      "interestTerms": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": [],
+        "title": "群聊兴趣词",
+        "description": "仅用于规则先筛（不会绕过群授权与群模式）；空列表表示不按兴趣插话。",
+        "x-group": "群聊"
+      },
+      "allowQqShare": {
+        "type": "boolean",
+        "default": false,
+        "title": "允许接收 B站分享请求（真实外发需逐项验证）",
+        "x-group": "社交与语音",
+        "x-advanced": true
+      },
+      "allowVoice": {
+        "type": "boolean",
+        "default": false,
+        "title": "群语音跟随（默认关；合成与真实播放未验证前不可启用）",
+        "x-group": "社交与语音",
+        "x-advanced": true
+      }
     }
   },
-  "limits": { "timeoutMs": 30000 }
+  "limits": {
+    "timeoutMs": 30000
+  }
 }

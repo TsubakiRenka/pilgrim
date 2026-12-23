@@ -1,0 +1,114 @@
+{
+  "ok": true,
+  "results": {
+    "unauthorizedGroupNoSideEffects": true,
+    "statusBeforeAuth": {
+      "instanceId": "2cca1778-e031-45bb-b28c-8f15388b3713",
+      "pluginId": "qq-onebot",
+      "enabled": true,
+      "health": {},
+      "connectionBound": false,
+      "process": "not_running",
+      "account": {
+        "configuredSelfId": "99999",
+        "state": "source_connected_only_after_receipt"
+      },
+      "capability": {
+        "realSend": "requires_onebot_http_and_verified_receipt",
+        "realReceive": "requires_onebot_reverse_ws",
+        "qzone": "unsupported_or_draft_only",
+        "voiceSend": "draft_only_until_real_tts_verified"
+      },
+      "groups": [],
+      "blocks": [],
+      "groupStates": [],
+      "recentReceipts": []
+    },
+    "blockedAndVersionConflict": true,
+    "selfEchoDropped": true,
+    "directedVsTyped": true,
+    "noLegacyChannelReplyForGroup": true,
+    "replyValidationAndModes": true,
+    "privatePathPreservedAndSendPreflight": true,
+    "bilibiliDefaultsFeedback": true,
+    "bilibiliEvidenceAndResume": true,
+    "bilibiliWriteBlockedWithoutLogin": true,
+    "bilibiliUnsupportedExplicit": true,
+    "qqStatus": {
+      "instanceId": "2cca1778-e031-45bb-b28c-8f15388b3713",
+      "pluginId": "qq-onebot",
+      "enabled": true,
+      "health": {},
+      "connectionBound": false,
+      "process": "not_running",
+      "account": {
+        "configuredSelfId": "99999",
+        "state": "source_connected_only_after_receipt"
+      },
+      "capability": {
+        "realSend": "requires_onebot_http_and_verified_receipt",
+        "realReceive": "requires_onebot_reverse_ws",
+        "qzone": "unsupported_or_draft_only",
+        "voiceSend": "draft_only_until_real_tts_verified"
+      },
+      "groups": [
+        {
+          "id": "01a2a0d5-5dc2-7ddd-b827-e0da638dd989",
+          "groupId": "88001",
+          "displayName": "摄影群",
+          "enabled": true,
+          "mode": "listen",
+          "allowNaturalContinuation": false,
+          "allowProactiveTopic": false,
+          "allowVoice": false,
+          "version": 2,
+          "updatedAt": "2026-12-23T02:57:47.756Z"
+        },
+        {
+          "id": "01a2a0d5-5e66-7ddd-b828-c21719480200",
+          "groupId": "88002",
+          "displayName": null,
+          "enabled": true,
+          "mode": "listen",
+          "allowNaturalContinuation": false,
+          "allowProactiveTopic": false,
+          "allowVoice": false,
+          "version": 2,
+          "updatedAt": "2026-12-23T02:57:47.640Z"
+        }
+      ],
+      "blocks": [],
+      "groupStates": [
+        {
+          "group_id": "88002",
+          "account_ref": "99999",
+          "state": "observing",
+          "topic_ref": "term:摄影",
+          "last_effective_at": null,
+          "last_observed_at": "2026-12-23T02:57:47.652Z",
+          "updated_at": "2026-12-23T02:57:47.647Z"
+        },
+        {
+          "group_id": "88001",
+          "account_ref": "99999",
+          "state": "observing",
+          "topic_ref": null,
+          "last_effective_at": null,
+          "last_observed_at": "2026-12-23T02:57:47.618Z",
+          "updated_at": "2026-12-23T02:57:47.615Z"
+        }
+      ],
+      "recentReceipts": [
+        {
+          "id": "4900e8d0-db4f-4943-be80-63d26310f5f8",
+          "external_conversation_id": "group:88001",
+          "external_message_id": "self-msg-1",
+          "status": "sent",
+          "error_code": null,
+          "updated_at": "2026-12-23T02:57:47.584Z"
+        }
+      ]
+    },
+    "platformRealE2E": "NOT_RUN: 无真实 QQ OneBot 网关 / B站授权账号；不得以本脚本替代真实平台 E2E"
+  }
+}

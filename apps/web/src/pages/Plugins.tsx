@@ -27,6 +27,7 @@ import {
   validateConfigAgainstSchema,
 } from '../components/PluginSchemaForm';
 import { ChannelConnectionPanel } from '../components/ChannelConnectionPanel';
+import { BilibiliPanel, QqGroupPanel } from '../components/PluginSpecialPanels';
 
 interface PluginManifestShape {
   id: string;
@@ -1867,6 +1868,8 @@ export default function Plugins() {
                     <ChannelConnectionPanel pluginId={p.pluginId} />
                   </div>
                 )}
+                {p.pluginId === 'qq-onebot' && p.instances[0] && <QqGroupPanel instanceId={p.instances[0].id} />}
+                {p.pluginId === 'bilibili' && p.instances[0] && <BilibiliPanel instance={p.instances[0]} onSaved={refresh} />}
                 {p.instances.length > 0 && (
                   <div className="space-y-2">
                     <SectionHeader icon="sliders" title="插件配置" />
@@ -1905,7 +1908,7 @@ export default function Plugins() {
                     {p.provides.tools?.length ? <li>工具：{p.provides.tools.map((t) => t.name).join('、')}</li> : null}
                     {!p.provides.actions?.length && !p.provides.tools?.length && p.kind !== 'input_channel' && <li>无声明动作/工具</li>}
                   </ul>
-                  {(p.pluginId === 'qq-onebot' || p.pluginId === 'bilibili') && <p className="mt-2 text-sm text-amber-700">群聊筛选及平台写入的真实执行链尚需验证。此版不提供未经证实可生效的开关；QQ 空间发布、语音发送及 B站写入仍按服务端限制处理。</p>}
+                  {(p.pluginId === 'qq-onebot' || p.pluginId === 'bilibili') && <p className="mt-2 text-sm text-amber-700">真实 QQ OneBot 网关、B站账号读写、真实模型/TTS 与 24h 长时观察尚未在当前环境验证；本页可配置群授权、账号与独立开关，未验证能力不会显示为已通过，平台写入默认关闭并受逐稿审批限制。</p>}
                   <Button variant="secondary" onClick={() => setDetail({ pluginId: p.pluginId, tab: 'overview' })}>编辑插件配置</Button>
                 </div>
                 {isTestingCategory(p) && (

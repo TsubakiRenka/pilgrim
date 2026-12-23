@@ -20,6 +20,37 @@ import {
   upsertSocialPolicy,
 } from '../domain/social-service.js';
 import { query } from '../db/pool.js';
+import {
+  addQqBlock,
+  getQqInstanceStatus,
+  listQqBlocks,
+  listQqGroupSettings,
+  removeQqBlock,
+  upsertQqGroupSetting,
+  type QqGroupMode,
+} from '../domain/qq-group-service.js';
+import {
+  addBilibiliEvidence,
+  bilibiliUnsupportedCapability,
+  cancelBilibiliQr,
+  discoverBilibiliVideos,
+  fetchBilibiliMedia,
+  generateBilibiliQr,
+  getBilibiliAccountStatus,
+  getBilibiliSubtitles,
+  getBilibiliVideoDetail,
+  importBilibiliCookie,
+  listBilibiliComments,
+  listBilibiliEvidence,
+  logoutBilibili,
+  parseBilibiliVideoRef,
+  pollBilibiliNotifications,
+  pollBilibiliQr,
+  pollBilibiliNotificationCursors,
+  saveBilibiliWatchProgress,
+  writeBilibiliComment,
+} from '../domain/bilibili-service.js';
+import { getQqGroupSetting } from '../domain/qq-group-service.js';
 
 function agentOf(req: { auth?: { agentId?: string | null } }): string {
   const agentId = req.auth?.agentId;
@@ -277,4 +308,289 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as { id: string };
     return submitSocialDraftForApproval(a.tenantId, agentId, a.userId, id, { correlationId: req.correlationId ?? null });
   });
+  // ================= M15.4 QQ 插件：群授权 / 模式 / 拉黑 / 状态诊断（普通用户配置，不暴露实例/Manifest/路由） =================
+  app.get('/plugins/instances/:id/qq/status', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return getQqInstanceStatus(a.tenantId, id);
+  });
+
+  app.get('/plugins/instances/:id/qq/groups', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return { items: await listQqGroupSettings(a.tenantId, id) };
+  });
+
+  app.put('/plugins/instances/:id/qq/groups/:groupId', async (req) => {
+    if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可授权 QQ 群');
+    const a = req.auth!;
+    const { id, groupId } = req.params as { id: string; groupId: string };
+    const body = asRecord(req.body);
+    const mode = body.mode === undefined ? undefined : String(body.mode) as QqGroupMode;
+    return upsertQqGroupSetting(a.tenantId, id, groupId, {
+      displayName: typeof body.displayName === 'string' ? body.displayName : null,
+      enabled: body.enabled === undefined ? true : body.enabled === true,
+      mode,
+      allowNaturalContinuation: typeof body.allowNaturalContinuation === 'boolean' ? body.allowNaturalContinuation : undefined,
+      allowProactiveTopic: typeof body.allowProactiveTopic === 'boolean' ? body.allowProactiveTopic : undefined,
+      allowVoice: typeof body.allowVoice === 'boolean' ? body.allowVoice : undefined,
+      expectedVersion: typeof body.expectedVersion === 'number' ? body.expectedVersion : undefined,
+    }, { userId: a.userId, correlationId: req.correlationId ?? null });
+  });
+
+  app.delete('/plugins/instances/:id/qq/groups/:groupId', async (req) => {
+    if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可关闭 QQ 群授权');
+    const a = req.auth!;
+    const { id, groupId } = req.params as { id: string; groupId: string };
+    const cur = await getQqGroupSetting(a.tenantId, id, groupId);
+    if (!cur) return { groupId, enabled: false, mode: 'close' };
+    return upsertQqGroupSetting(a.tenantId, id, groupId, {
+      displayName: cur.displayName, enabled: false, mode: 'close',
+      allowNaturalContinuation: false, allowProactiveTopic: false, allowVoice: false,
+      expectedVersion: cur.version,
+    }, { userId: a.userId, correlationId: req.correlationId ?? null });
+  });
+
+  app.get('/plugins/instances/:id/qq/blocks', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return { items: await listQqBlocks(a.tenantId, id) };
+  });
+
+  app.post('/plugins/instances/:id/qq/blocks', async (req) => {
+    if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可管理 QQ 拉黑名单');
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    const body = asRecord(req.body);
+    return addQqBlock(a.tenantId, id, String(body.externalUserId ?? ''), typeof body.reason === 'string' ? body.reason : null, {
+      userId: a.userId, correlationId: req.correlationId ?? null,
+    });
+  });
+
+  app.delete('/plugins/instances/:id/qq/blocks/:externalUserId', async (req) => {
+    if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可管理 QQ 拉黑名单');
+    const a = req.auth!;
+    const { id, externalUserId } = req.params as { id: string; externalUserId: string };
+    await removeQqBlock(a.tenantId, id, externalUserId);
+    return { removed: true };
+  });
+
+  // ================= M15.4 B站插件：账号 / 发现 / 观看证据 / 评论 / 通知 / 写操作 =================
+  app.get('/plugins/instances/:id/bilibili/status', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return getBilibiliAccountStatus(a.tenantId, id);
+  });
+
+  app.post('/plugins/instances/:id/bilibili/login/qr', async (req) => {
+    if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可生成 B站登录二维码');
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return generateBilibiliQr(a.tenantId, id, { userId: a.userId, correlationId: req.correlationId ?? null });
+  });
+
+  app.post('/plugins/instances/:id/bilibili/login/qr/poll', async (req) => {
+    if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可轮询 B站登录状态');
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return pollBilibiliQr(a.tenantId, id, { userId: a.userId, correlationId: req.correlationId ?? null });
+  });
+
+  app.post('/plugins/instances/:id/bilibili/login/qr/cancel', async (req) => {
+    if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可取消 B站登录');
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return cancelBilibiliQr(a.tenantId, id);
+  });
+
+  app.post('/plugins/instances/:id/bilibili/login/cookie', async (req) => {
+    if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可导入 B站凭据');
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    const body = asRecord(req.body);
+    return importBilibiliCookie(a.tenantId, id, String(body.cookie ?? ''), { userId: a.userId, correlationId: req.correlationId ?? null });
+  });
+
+  app.post('/plugins/instances/:id/bilibili/logout', async (req) => {
+    if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可退出 B站账号');
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return logoutBilibili(a.tenantId, id, { userId: a.userId, correlationId: req.correlationId ?? null });
+  });
+
+  app.get('/plugins/instances/:id/bilibili/discover', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    const q = asRecord(req.query);
+    const mode = String(q.mode ?? 'recommend');
+    if (!['recommend', 'popular', 'search', 'following'].includes(mode)) throw AppError.validation('非法发现模式');
+    return discoverBilibiliVideos(a.tenantId, id, {
+      mode: mode as 'recommend' | 'popular' | 'search' | 'following',
+      keyword: typeof q.keyword === 'string' ? q.keyword : undefined,
+      maxCandidates: typeof q.max === 'string' ? Number(q.max) : undefined,
+    });
+  });
+
+  app.get('/plugins/instances/:id/bilibili/video', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    const q = asRecord(req.query);
+    return getBilibiliVideoDetail(a.tenantId, id, String(q.ref ?? ''));
+  });
+
+  app.get('/plugins/instances/:id/bilibili/subtitles', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    const q = asRecord(req.query);
+    return getBilibiliSubtitles(a.tenantId, id, String(q.ref ?? ''), typeof q.cid === 'string' ? q.cid : undefined);
+  });
+
+  app.post('/plugins/instances/:id/bilibili/media/fetch', async (req) => {
+    const a = req.auth!;
+    const agentId = agentOf(req);
+    const { id } = req.params as { id: string };
+    const body = asRecord(req.body);
+    const res = await fetchBilibiliMedia(a.tenantId, id, String(body.ref ?? ''), {
+      cid: typeof body.cid === 'string' ? body.cid : undefined,
+      quality: typeof body.quality === 'number' ? body.quality : undefined,
+      actor: { userId: a.userId, correlationId: req.correlationId ?? null },
+    });
+    void agentId;
+    return res;
+  });
+
+  app.get('/plugins/instances/:id/bilibili/evidence', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    const q = asRecord(req.query);
+    return { items: await listBilibiliEvidence(a.tenantId, id, typeof q.limit === 'string' ? Number(q.limit) : 50) };
+  });
+
+  app.post('/plugins/instances/:id/bilibili/evidence', async (req) => {
+    const a = req.auth!;
+    const agentId = agentOf(req);
+    const { id } = req.params as { id: string };
+    const body = asRecord(req.body);
+    const allowedSources = ['metadata', 'subtitle', 'frame', 'audio', 'danmaku', 'comment'];
+    if (!allowedSources.includes(String(body.sourceType ?? ''))) throw AppError.validation('非法证据来源');
+    return addBilibiliEvidence(a.tenantId, id, agentId, {
+      videoRef: String(body.videoRef ?? ''),
+      cid: typeof body.cid === 'string' ? body.cid : null,
+      partRef: typeof body.partRef === 'string' ? body.partRef : null,
+      sourceType: body.sourceType as 'metadata' | 'subtitle' | 'frame' | 'audio' | 'danmaku' | 'comment',
+      startMs: Number(body.startMs),
+      endMs: Number(body.endMs),
+      actualSampleTimestamps: Array.isArray(body.actualSampleTimestamps) ? body.actualSampleTimestamps.map(Number) : [],
+      mediaRef: typeof body.mediaRef === 'string' ? body.mediaRef : null,
+      contentHash: String(body.contentHash ?? ''),
+      modelRoute: typeof body.modelRoute === 'string' ? body.modelRoute : null,
+      limitations: Array.isArray(body.limitations) ? body.limitations.map(String) : [],
+    });
+  });
+
+  app.post('/plugins/instances/:id/bilibili/watch/progress', async (req) => {
+    const a = req.auth!;
+    const agentId = agentOf(req);
+    const { id } = req.params as { id: string };
+    const body = asRecord(req.body);
+    return saveBilibiliWatchProgress(a.tenantId, agentId, a.userId, id, {
+      activityId: typeof body.activityId === 'string' ? body.activityId : null,
+      bvid: String(body.bvid ?? body.videoRef ?? ''),
+      cid: String(body.cid ?? ''),
+      partRef: typeof body.partRef === 'string' ? body.partRef : undefined,
+      sourceVersion: typeof body.sourceVersion === 'string' ? body.sourceVersion : undefined,
+      title: typeof body.title === 'string' ? body.title : undefined,
+      durationMs: Number(body.durationMs),
+      playedRanges: Array.isArray(body.playedRanges) ? body.playedRanges as Array<[number, number]> : [],
+      subtitleRanges: Array.isArray(body.subtitleRanges) ? body.subtitleRanges as Array<[number, number]> : [],
+      analyzedFrameMs: Array.isArray(body.analyzedFrameMs) ? body.analyzedFrameMs.map(Number) : [],
+      paused: body.paused === true,
+      finished: body.finished === true,
+      reason: typeof body.reason === 'string' ? body.reason : null,
+      evidenceRefs: Array.isArray(body.evidenceRefs) ? body.evidenceRefs.map(String) : [],
+      mediaRef: typeof body.mediaRef === 'string' ? body.mediaRef : null,
+    });
+  });
+
+  app.get('/plugins/instances/:id/bilibili/comments', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    const q = asRecord(req.query);
+    return listBilibiliComments(a.tenantId, id, String(q.ref ?? ''), typeof q.root === 'string' && q.root ? q.root : undefined);
+  });
+
+  app.post('/plugins/instances/:id/bilibili/comments/write', async (req) => {
+    if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可批准并执行 B站公开写入');
+    const a = req.auth!;
+    const agentId = agentOf(req);
+    const { id } = req.params as { id: string };
+    const body = asRecord(req.body);
+    if (typeof body.expectedVersion !== 'number' || !body.draftId || !body.contentHash || !body.idempotencyKey) {
+      throw AppError.validation('缺少 draftId/expectedVersion/contentHash/idempotencyKey');
+    }
+    return writeBilibiliComment(a.tenantId, agentId, a.userId, id, {
+      draftId: String(body.draftId),
+      expectedVersion: body.expectedVersion,
+      contentHash: String(body.contentHash),
+      bvid: String(body.bvid ?? ''),
+      message: String(body.message ?? ''),
+      rootId: typeof body.rootId === 'string' ? body.rootId : null,
+      parentId: typeof body.parentId === 'string' ? body.parentId : null,
+      idempotencyKey: String(body.idempotencyKey),
+    }, { correlationId: req.correlationId ?? null });
+  });
+
+  app.post('/plugins/instances/:id/bilibili/notifications/poll', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return pollBilibiliNotifications(a.tenantId, id);
+  });
+
+  app.get('/plugins/instances/:id/bilibili/sync-state', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return { items: await pollBilibiliNotificationCursors(a.tenantId, id) };
+  });
+
+  app.post('/plugins/instances/:id/bilibili/actions/:action', async (req) => {
+    const a = req.auth!;
+    const { id, action } = req.params as { id: string; action: string };
+    // 未获明确授权的真实外发/发帖/私信/历史同步绝不启用；返回 unsupported 而不是模拟成功。
+    await getBilibiliAccountStatus(a.tenantId, id);
+    return bilibiliUnsupportedCapability(action);
+  });
+
+  // B站视频分享给 QQ：只创建经审批的草稿（目标群必须已授权），不绕过核心动作/审批网关。
+  app.post('/plugins/instances/:id/bilibili/share-qq', async (req) => {
+    const a = req.auth!;
+    const agentId = agentOf(req);
+    const { id } = req.params as { id: string };
+    const body = asRecord(req.body);
+    const status = await getBilibiliAccountStatus(a.tenantId, id);
+    if (!status.enabled) throw new AppError('POLICY_DENIED', '请先启用 B站插件');
+    if (!status.settings.allowQqShare) return { status: 'blocked', errorCode: 'QQ_SHARE_SWITCH_DISABLED' };
+    const ref = parseBilibiliVideoRef(String(body.bvid ?? body.ref ?? ''));
+    if (!ref || ref.kind === 'short') return { status: 'blocked', errorCode: 'VIDEO_REF_INVALID' };
+    const qqInstanceId = String(body.qqInstanceId ?? '');
+    const groupId = String(body.groupId ?? '');
+    if (!qqInstanceId || !groupId) throw AppError.validation('缺少 qqInstanceId/groupId');
+    const group = await getQqGroupSetting(a.tenantId, qqInstanceId, groupId);
+    if (!group || !group.enabled || group.mode === 'close' || group.mode === 'listen') {
+      return { status: 'blocked', errorCode: 'QQ_GROUP_NOT_AUTHORIZED' };
+    }
+    const url = `https://www.bilibili.com/video/${ref.value}`;
+    const draft = await createSocialDraft(a.tenantId, agentId, a.userId, {
+      pluginInstanceId: qqInstanceId,
+      platform: 'qq',
+      action: 'share.video',
+      audience: { kind: 'group', groupId },
+      targetRef: { groupId, videoRef: ref.value, url },
+      content: `${String(body.title ?? '分享一个B站视频').slice(0, 120)} ${url}`,
+      mediaRefs: [],
+      riskSummary: { source: 'bilibili', requiresApproval: true, realSend: false },
+      expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+    });
+    return { status: 'draft_created', draftId: draft.id, requiresApproval: true, delivered: false };
+  });
+
 }

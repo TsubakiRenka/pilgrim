@@ -78,6 +78,13 @@ await q(
   [randomUUID(), T, INST_CHANNEL, U],
 );
 
+// M15.4 Q2：显式群授权（默认空=拦截）；普通群消息不再直接入 canonical/旧 channel.reply。
+await q(
+  `INSERT INTO social_group_settings(id, tenant_id, plugin_instance_id, group_id, display_name, enabled, mode)
+   VALUES ($1,$2,$3,'88001','集成测试群',true,'natural')`,
+  [randomUUID(), T, INST_CHANNEL],
+);
+
 const envelope = (over = {}) => ({
   channel: 'qq', accountKey: 'acc1', externalEventId: randomUUID(), externalMessageId: randomUUID(),
   externalConversationId: 'group-88001', conversationType: 'group', externalUserId: 'bound-qq-user-111',
@@ -103,15 +110,40 @@ assert.equal(thirdEvents, 1);
 // H5：跨账号同原生消息 ID 允许；同账号同会话重复仍去重。
 const bound1 = await channelMod.ingestChannelEnvelope(T, INST_CHANNEL, manifestChannel,
   envelope({ eventId: undefined, externalEventId: 'evt-b1', externalMessageId: 'ext-shared', accountKey: 'acc1', externalUserId: 'bound-qq-user-111' }));
-assert.equal(bound1.accepted, true); assert.equal(bound1.enqueued, true); assert.equal(bound1.thirdParty, undefined);
+assert.equal(bound1.accepted, true); assert.equal(bound1.enqueued, false); assert.equal(bound1.thirdParty, false);
 const bound2 = await channelMod.ingestChannelEnvelope(T, INST_CHANNEL, manifestChannel,
   envelope({ externalEventId: 'evt-b2', externalMessageId: 'ext-shared', accountKey: 'acc2', externalUserId: 'bound-qq-user-111' }));
 assert.equal(bound2.accepted, true); assert.notEqual(bound2.messageId, bound1.messageId);
 const boundDup = await channelMod.ingestChannelEnvelope(T, INST_CHANNEL, manifestChannel,
   envelope({ externalEventId: 'evt-b2-dup', externalMessageId: 'ext-shared', accountKey: 'acc2', externalUserId: 'bound-qq-user-111' }));
 assert.equal(boundDup.accepted, false); assert.equal(boundDup.duplicate, true);
-const sharedMsgs = (await q(`SELECT external_account_ref, external_message_id FROM messages WHERE tenant_id=$1 AND external_message_id='ext-shared' ORDER BY external_account_ref`, [T])).rows;
-assert.deepEqual(sharedMsgs.map((r) => r.external_account_ref), ['acc1', 'acc2']);
+const sharedEvents = (await q(`SELECT account_ref, external_message_id FROM social_inbound_events WHERE tenant_id=$1 AND external_message_id='ext-shared' ORDER BY account_ref`, [T])).rows;
+assert.deepEqual(sharedEvents.map((r) => r.account_ref), ['acc1', 'acc2']);
+const canonicalShared = Number((await q(`SELECT count(*)::int n FROM messages WHERE tenant_id=$1 AND external_message_id='ext-shared'`, [T])).rows[0].n);
+assert.equal(canonicalShared, 0, '普通群消息不得写入 canonical 主对话');
+// Q2：真实 @ 只触发新社交流水线 social.reply，不触发旧 channel.reply。
+const directed = await channelMod.ingestChannelEnvelope(T, INST_CHANNEL, manifestChannel,
+  envelope({ externalEventId: 'evt-directed-1', externalMessageId: 'msg-directed-1', externalUserId: 'stranger-79002',
+    text: '你好', rawMeta: { selfId: '99999', platform: 'qq', accountRef: 'acc1', senderName: '群友', segments: [{ kind: 'at', target: '99999' }, { kind: 'text', text: '你好' }] } }));
+assert.equal(directed.accepted, true);
+assert.equal(directed.enqueued, true);
+const socialJobs = Number((await q(`SELECT count(*)::int n FROM jobs WHERE tenant_id=$1 AND job_type='social.reply'`, [T])).rows[0].n);
+const legacyJobs = Number((await q(`SELECT count(*)::int n FROM jobs WHERE tenant_id=$1 AND job_type='channel.reply' AND payload->>'externalConversationId' LIKE 'group:%'`, [T])).rows[0].n);
+assert.ok(socialJobs >= 1, '真实点名应入队 social.reply');
+assert.equal(legacyJobs, 0, '群聊不得入队旧 channel.reply');
+// 未授权群在落库前拦截：无事件/无缓存/无参与者/无任务副作用。
+const denied = await channelMod.ingestChannelEnvelope(T, INST_CHANNEL, manifestChannel,
+  envelope({ externalConversationId: 'group-99999', externalEventId: 'evt-denied', externalMessageId: 'msg-denied', externalUserId: 'stranger-79003', text: '未授权群消息' }));
+assert.equal(denied.accepted, false);
+assert.equal(Number((await q(`SELECT count(*)::int n FROM social_inbound_events WHERE tenant_id=$1 AND external_message_id='msg-denied'`, [T])).rows[0].n), 0);
+assert.equal(Number((await q(`SELECT count(*)::int n FROM social_group_context WHERE tenant_id=$1 AND group_id='99999'`, [T])).rows[0].n), 0);
+// 手打 @ 文本不是真实点名。
+const typedAt = await channelMod.ingestChannelEnvelope(T, INST_CHANNEL, manifestChannel,
+  envelope({ externalEventId: 'evt-typed-at', externalMessageId: 'msg-typed-at', externalUserId: 'stranger-79004',
+    text: '@99999 手打点名', rawMeta: { selfId: '99999', platform: 'qq', accountRef: 'acc1', segments: [{ kind: 'text', text: '@99999 手打点名' }] } }));
+assert.equal(typedAt.accepted, true); assert.equal(typedAt.enqueued, false);
+const typedRow = (await q(`SELECT decision FROM social_inbound_events WHERE tenant_id=$1 AND external_message_id='msg-typed-at'`, [T])).rows[0];
+assert.notEqual(typedRow?.decision?.addressKind, 'directed');
 
 // S2：暂停保存恢复点 -> 到期续接 -> 约束按组隔离；过期媒体提示重选；已取消目标不补跑；已取消不能重启。
 const act1 = await growthMod.createGrowthActivity(T, A, U, {

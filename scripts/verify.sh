@@ -47,6 +47,7 @@ node --check scripts/validate-plugin-zip.mjs
 node --check scripts/m15.3.1-ui-verify.mjs
 node --check scripts/m15.3.2-ui-verify.mjs
 node --check scripts/m15.3.3-ui-verify.mjs
+node --check scripts/m15.4-plugin-special-ui-verify.mjs
 node --check tests-ui/m15.3.2-ui-smoke.mjs
 node --check scripts/pack-plugin.mjs
 node --check scripts/plugin-mock-host.mjs
@@ -80,6 +81,7 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
     node scripts/test-migration-0049-upgrade.mjs
     node scripts/test-migration-0049-rollback.mjs
     node scripts/test-migration-0050-upgrade.mjs
+    node scripts/test-migration-0051-upgrade.mjs
   else
     echo "==> 迁移升级兼容测试已由调用方步骤单独执行（跳过重复执行）"
   fi
@@ -87,6 +89,8 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
   npm run test:integration
   echo "==> M15.3 S2/S5/S6/H2/H3/H5 服务级真实 PG 流程验证（不替代 HTTP/浏览器/真实平台）"
   node scripts/m15.3-integration.mjs > /tmp/m15.3-integration.json
+  echo "==> M15.4 QQ/B站专项服务级真实 PG 流程验证（群授权/指向/隔离/证据/开关；非真实 QQ/B站平台 E2E）"
+  node scripts/m15.4-plugin-special-verify.mjs > /tmp/m15.4-plugin-special-verify.json
   echo "==> M15.3 R05 插件额度真实 PG 20 并发争用（每日/后台每小时额度各 1 名额）"
   node scripts/m15.3-budget-concurrency.mjs > /tmp/m15.3-budget-concurrency.json
   echo "==> M15.3 R12 费用与效果对照（真实 PG 账本 + 确定性模拟供应商，非真实模型质量）"
@@ -111,6 +115,8 @@ if [[ "${RUN_BROWSER_E2E:-0}" == "1" ]]; then
   M1532_VERIFY_REPORT_PATH=/tmp/m15.3.2-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.3.2-ui-verify.mjs
   echo "==> M15.3.3 UI 规范 v1.2 真实栈浏览器验证（真实 PostgreSQL + API/Worker + Chromium 点击；不含真实模型/TTS/平台账号/第三方容器）"
   M1533_VERIFY_REPORT_PATH=/tmp/m15.3.3-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.3.3-ui-verify.mjs
+  echo "==> M15.4 QQ/B站插件专项 UI 真实栈浏览器验证（真实 PostgreSQL + API/Worker + Chromium 点击；不含真实平台账号/模型/TTS/容器）"
+  M154_UI_REPORT_PATH=/tmp/m15.4-plugin-special-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4-plugin-special-ui-verify.mjs
 else
   echo "==> 未设置 RUN_BROWSER_E2E=1，跳过浏览器 E2E 与 M15.3.1 UI 验证（未验证；CI 集成任务会执行）"
 fi

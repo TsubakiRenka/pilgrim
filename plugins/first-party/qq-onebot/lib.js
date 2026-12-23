@@ -57,14 +57,15 @@ export function parseOneBotMessage(event) {
         segments.push({ kind: 'text', text: t });
       }
     } else if (type === 'at') {
+      // Q2：保留真实 at 结构，绝不拼进正文后用字符串判断点名。
       const qq = String(data.qq ?? '');
-      if (qq) {
-        text += ` @${qq} `;
-        segments.push({ kind: 'at', target: qq });
-      }
+      if (qq) segments.push({ kind: 'at', target: qq });
     } else if (type === 'reply') {
       const id = String(data.id ?? '');
       if (id) segments.push({ kind: 'reply', messageId: id });
+    } else if (type === 'face') {
+      const id = String(data.id ?? '');
+      if (id) segments.push({ kind: 'face', target: id });
     } else if (type === 'image' || type === 'record') {
       const url =
         typeof data.url === 'string'
@@ -80,7 +81,10 @@ export function parseOneBotMessage(event) {
       if (handle) segments.push({ kind: 'file', handle });
     }
   }
-  if (!text.trim() && typeof event?.raw_message === 'string') text = event.raw_message;
+  // 仅在来源本来就没有结构化 message 且 raw_message 为纯文本时回退；不把 CQ 码二次解释。
+  if (!text.trim() && typeof event?.raw_message === 'string' && typeof message !== 'string') {
+    text = event.raw_message;
+  }
   return { text: text.trim(), media, segments };
 }
 
