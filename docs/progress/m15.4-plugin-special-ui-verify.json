@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-23T02:57:10.731Z",
+  "generatedAt": "2026-12-23T03:42:00.372Z",
   "head": null,
   "database": "isolated PostgreSQL 16 + pgvector (VM)",
   "scopeNote": "真实 Chromium/Playwright 点击 + 真实 API/Worker + 真实 PostgreSQL；不含真实 QQ OneBot 网关、真实 QQ/B站账号、真实模型/TTS 或第三方容器沙箱。",

@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { randomUUID } from 'node:crypto';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
 import { AppError } from '../lib/errors.js';
 import {
@@ -34,6 +35,7 @@ import {
   bilibiliUnsupportedCapability,
   cancelBilibiliQr,
   discoverBilibiliVideos,
+  executeBilibiliSocialAction,
   fetchBilibiliMedia,
   generateBilibiliQr,
   getBilibiliAccountStatus,
@@ -47,6 +49,7 @@ import {
   pollBilibiliNotifications,
   pollBilibiliQr,
   pollBilibiliNotificationCursors,
+  runBilibiliAutonomousActivity,
   saveBilibiliWatchProgress,
   writeBilibiliComment,
 } from '../domain/bilibili-service.js';
@@ -555,9 +558,30 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
   app.post('/plugins/instances/:id/bilibili/actions/:action', async (req) => {
     const a = req.auth!;
     const { id, action } = req.params as { id: string; action: string };
-    // 未获明确授权的真实外发/发帖/私信/历史同步绝不启用；返回 unsupported 而不是模拟成功。
+    const body = asRecord(req.body);
+    // like/favorite/follow 走独立开关与幂等账本；其余未授权/未实现能力明确 unsupported，不模拟成功。
+    if (['like', 'favorite', 'follow'].includes(action)) {
+      return executeBilibiliSocialAction(a.tenantId, a.userId, id, {
+        action,
+        bvid: String(body.bvid ?? body.videoRef ?? ''),
+        idempotencyKey: String(body.idempotencyKey ?? `bili-${action}-${randomUUID()}`),
+        folderId: body.folderId ? String(body.folderId) : null,
+      }, { correlationId: req.correlationId ?? null });
+    }
     await getBilibiliAccountStatus(a.tenantId, id);
     return bilibiliUnsupportedCapability(action);
+  });
+
+  // 手动触发一次自主活动链路（仍受 activityMode=autonomous/启用/登录与模型路由约束；非发布接口）。
+  app.post('/plugins/instances/:id/bilibili/activity/run', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    const body = asRecord(req.body);
+    return runBilibiliAutonomousActivity({
+      tenantId: a.tenantId, pluginInstanceId: id, triggerSource: 'manual_api',
+      mode: (['recommend', 'popular', 'search', 'following'].includes(String(body.mode)) ? String(body.mode) : 'popular') as 'recommend' | 'popular' | 'search' | 'following',
+      keyword: typeof body.keyword === 'string' ? body.keyword : undefined,
+    });
   });
 
   // B站视频分享给 QQ：只创建经审批的草稿（目标群必须已授权），不绕过核心动作/审批网关。

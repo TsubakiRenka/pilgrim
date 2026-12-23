@@ -82,6 +82,7 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
     node scripts/test-migration-0049-rollback.mjs
     node scripts/test-migration-0050-upgrade.mjs
     node scripts/test-migration-0051-upgrade.mjs
+    node scripts/test-migration-0052-upgrade.mjs
   else
     echo "==> 迁移升级兼容测试已由调用方步骤单独执行（跳过重复执行）"
   fi

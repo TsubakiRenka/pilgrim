@@ -8,7 +8,8 @@ import { runExport, cleanupExpiredExports } from '../privacy/export-service.js';
 import { applyActionFeedback } from '../domain/feedback-service.js';
 import { applyMessageFeedback } from '../domain/message-feedback-service.js';
 import { handleChannelReplyJob, handleChannelDeliverJob } from '../channels/channel-service.js';
-import { handleSocialReplyJob } from '../domain/qq-group-service.js';
+import { handleSocialBatchJob, handleSocialReplyJob } from '../domain/qq-group-service.js';
+import { handleBilibiliActivityJob } from '../domain/bilibili-service.js';
 import { evaluateObservationAttention } from '../perception/attention-service.js';
 import { runScheduledReadonlyExploration } from '../autonomy/exploration-service.js';
 import {
@@ -566,6 +567,26 @@ registerJobHandler('social.reply', async (job) => {
   const payload = { ...(job.payload as Record<string, unknown>), tenantId: job.tenant_id };
   try {
     await handleSocialReplyJob(payload);
+  } catch (err) {
+    if (err instanceof AppError && !err.retryable) throw new NonRetryableError(err.message);
+    throw err;
+  }
+});
+
+registerJobHandler('social.batch', async (job) => {
+  const payload = { ...(job.payload as Record<string, unknown>), tenantId: job.tenant_id };
+  try {
+    await handleSocialBatchJob(payload);
+  } catch (err) {
+    if (err instanceof AppError && !err.retryable) throw new NonRetryableError(err.message);
+    throw err;
+  }
+});
+
+registerJobHandler('bilibili.activity', async (job) => {
+  const payload = { ...(job.payload as Record<string, unknown>), tenantId: job.tenant_id };
+  try {
+    await handleBilibiliActivityJob(payload);
   } catch (err) {
     if (err instanceof AppError && !err.retryable) throw new NonRetryableError(err.message);
     throw err;

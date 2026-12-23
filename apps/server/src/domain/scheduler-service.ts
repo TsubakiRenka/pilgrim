@@ -56,6 +56,7 @@ export interface SchedulerScanResult {
   memoryDecayCandidates: number;
   behaviorExpired: number;
   behaviorDue: number;
+  bilibiliActivities: number;
   enqueued: number;
 }
 
@@ -109,6 +110,7 @@ export async function scanSchedulesForTenant(
     memoryDecayCandidates: 0,
     behaviorExpired: 0,
     behaviorDue: 0,
+    bilibiliActivities: 0,
     enqueued: 0,
   };
 
@@ -472,6 +474,40 @@ export async function scanSchedulesForTenant(
       tenantId,
       error: err instanceof Error ? err.message : String(err),
     });
+  }
+
+  // 3.8) M15.4 B站自主活动：仅 autonomous 且已启用实例；30 分钟窗口幂等入队，由核心 worker 执行。
+  try {
+    const biliInstances = await db.query<{ id: string; agent_id: string | null }>(
+      `SELECT i.id, (
+         SELECT b.agent_id FROM channel_agent_bindings b
+         WHERE b.tenant_id=i.tenant_id AND b.plugin_instance_id=i.id AND b.enabled=true
+         ORDER BY b.created_at ASC LIMIT 1
+       ) AS agent_id
+       FROM plugin_instances i
+       JOIN plugin_installations p ON p.id=i.installation_id AND p.tenant_id=i.tenant_id
+       WHERE i.tenant_id=$1 AND i.enabled=true AND p.deleted_at IS NULL AND p.plugin_id='bilibili'
+         AND COALESCE(i.config->>'activityMode','manual')='autonomous'
+       LIMIT 50`,
+      [tenantId],
+    );
+    const bucket = Math.floor(now.getTime() / (30 * 60_000));
+    for (const row of biliInstances.rows) {
+      if (!row.agent_id) continue;
+      result.bilibiliActivities += 1;
+      const ok = await enqueueJob(db, {
+        tenantId,
+        jobType: 'bilibili.activity',
+        idempotencyKey: `bilibili.activity:${row.id}:${bucket}`,
+        payload: { tenantId, pluginInstanceId: row.id, triggerSource: 'scheduler', mode: 'popular' },
+        aggregateId: row.id,
+        partitionKey: `bilibili:${row.id}`,
+        availableAt: now,
+      });
+      if (ok) result.enqueued += 1;
+    }
+  } catch (err) {
+    logger.warn('B站自主活动扫描失败', { tenantId, error: err instanceof Error ? err.message : String(err) });
   }
 
   // 4) 每日记忆衰减维护 Job：按 (tenant, agent, user) 与用户时区（默认 03:00，settings.memoryDecayHour）

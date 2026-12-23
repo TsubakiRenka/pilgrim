@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { classifyGroupAddress } from '../../src/domain/qq-group-service.js';
+import { classifyGroupAddress, parseQqDecision } from '../../src/domain/qq-group-service.js';
 import { dedupeKeyForSocialEvent } from '../../src/domain/social-service.js';
 import { parseBilibiliVideoRef, rankVideoCandidates } from '../../src/domain/bilibili-service.js';
 import { parseVideoRef as pluginParseRef, rankVideoCandidates as pluginRank } from '../../../../plugins/first-party/bilibili/lib/catalog.js';
@@ -45,6 +45,14 @@ describe('M15.4 QQ 群聊结构化指向与去重', () => {
     const c = dedupeKeyForSocialEvent({ platform: 'qq', accountRef: 'a', conversationRef: 'group:1', actorRef: 'u1', externalEventId: 'e9', externalMessageId: 'm1' });
     expect(a).not.toBe(b);
     expect(a).toBe(c);
+  });
+
+  it('主体决策必须为可校验 JSON，非法/空正文按沉默处理', () => {
+    expect(parseQqDecision('{"action":"reply","text":"可以呀","reason":"点名","confidence":0.9}')).toMatchObject({ action: 'reply', text: '可以呀' });
+    expect(parseQqDecision('```json\n{"action":"observe","text":"","reason":"无价值","confidence":0.2}\n```')).toMatchObject({ action: 'observe', text: '' });
+    expect(parseQqDecision('我就随便说一句').action).toBe('observe');
+    expect(parseQqDecision('{"action":"reply","text":"","confidence":0.9}').action).toBe('observe');
+    expect(parseQqDecision('{"action":"unknown","text":"x"}').action).toBe('observe');
   });
 
   it('OneBot 解析保留 at 结构且不再拼进正文', () => {

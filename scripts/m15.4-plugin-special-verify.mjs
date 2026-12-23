@@ -148,6 +148,18 @@ const listenDirect = await channelMod.ingestChannelEnvelope(T, qqInst, manifestQ
 assert.equal(listenDirect.accepted, true); assert.equal(listenDirect.enqueued, false);
 results.replyValidationAndModes = true;
 
+// P0：非点名兴趣消息进入 10 秒批量窗口，不逐条入旧回复；主体决策后才会创建 social.reply。
+await qqMod.upsertQqGroupSetting(T, qqInst, '88003', { mode: 'natural', enabled: true, displayName: '批量窗口群' }, { userId: U });
+const batchIngest = await channelMod.ingestChannelEnvelope(T, qqInst, manifestQq, env({ externalConversationId: 'group:88003', externalMessageId: 'batch-msg-1', text: '今天聊摄影构图' }));
+assert.equal(batchIngest.accepted, true);
+const batchJobs = await n(`SELECT count(*)::int n FROM jobs WHERE tenant_id=$1 AND job_type='social.batch'`, [T]);
+const batchReplyJobs = await n(`SELECT count(*)::int n FROM jobs WHERE tenant_id=$1 AND job_type='social.reply' AND payload->>'externalMessageId'='batch-msg-1'`, [T]);
+assert.ok(batchJobs >= 1, '非点名候选应进入 social.batch');
+assert.equal(batchReplyJobs, 0, '批量窗口前不得逐条入 social.reply');
+const pendingState = await q(`SELECT pending_items FROM social_group_states WHERE tenant_id=$1 AND plugin_instance_id=$2 AND group_id='88003'`, [T, qqInst]);
+assert.ok(Array.isArray(pendingState.rows[0]?.pending_items) && pendingState.rows[0].pending_items.length >= 1, '批量待处理事件应持久化');
+results.qqBatchWindow = true;
+
 // Q1/Q12：普通私聊仍沿用既有路径；群授权撤销后发送预检拒绝。
 const privateRes = await channelMod.ingestChannelEnvelope(T, qqInst, manifestQq, env({
   externalConversationId: 'private:owner-qq-1', conversationType: 'private', externalUserId: 'owner-qq-1', externalMessageId: 'private-msg-1', text: '私聊',
@@ -212,6 +224,9 @@ assert.equal(noLogin.status, 'blocked'); assert.equal(noLogin.errorCode, 'LOGIN_
 results.bilibiliDefaultsFeedback = true;
 results.bilibiliEvidenceAndResume = true;
 results.bilibiliWriteBlockedWithoutLogin = true;
+const autoBlocked = await biliMod.runBilibiliAutonomousActivity({ tenantId: T, pluginInstanceId: biliInst });
+assert.equal(autoBlocked.status, 'blocked'); assert.equal(autoBlocked.errorCode, 'MANUAL_MODE');
+results.bilibiliAutonomousRequiresMode = true;
 for (const action of ['dm.reply', 'dm.initiate', 'history.sync', 'dynamic.publish']) {
   const r = biliMod.bilibiliUnsupportedCapability(action);
   assert.equal(r.status, 'unsupported');

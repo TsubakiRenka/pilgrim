@@ -1,0 +1,1 @@
+{"ok":true,"migration":"0052_m15_4_qq_batch_activity.sql","downgradeScript":"scripts/rollback-0052.sql","columns":5,"table":"bilibili_autonomy_runs","legacyDataPreserved":true,"reapplyAfterRollback":true}

@@ -6,10 +6,10 @@ interface PluginInstanceLike { id: string; version: number; config?: Record<stri
 
 const MODE_OPTIONS: Array<{ value: string; label: string; hint: string }> = [
   { value: 'close', label: '关闭', hint: '不接收也不回复群消息' },
-  { value: 'mention', label: '仅点名', hint: '只处理真实 @ 或回复她消息' },
-  { value: 'natural', label: '自然参与', hint: '被点名或聊到兴趣话题时参与' },
-  { value: 'active', label: '积极参与', hint: '可自然接续/插话，不逐条自动回复' },
-  { value: 'listen', label: '仅旁听', hint: '只观察记录，绝不发言' },
+  { value: 'mention', label: '仅被提及时回复', hint: '只处理真实 @ 或引用她的消息，仍受权限约束' },
+  { value: 'natural', label: '自然参与', hint: '按兴趣、话题与上下文选择性参与，批量窗口决策' },
+  { value: 'active', label: '积极参与', hint: '限额内更主动参与，仍不逐条自动回复' },
+  { value: 'listen', label: '仅旁听', hint: '允许观察，不主动发言' },
 ];
 
 function errText(e: unknown) { return e instanceof Error ? e.message : '操作失败'; }
@@ -54,6 +54,10 @@ export function QqGroupPanel({ instanceId }: { instanceId: string }) {
   }, 'add-group');
   const connection = (status?.account as Record<string, unknown> | undefined) ?? {};
   const health = (status?.health as Record<string, unknown> | undefined) ?? {};
+  const conn = (status?.connection as Record<string, unknown> | undefined) ?? {};
+  const reverseUrl = conn.listenPort
+    ? `${typeof window !== 'undefined' && window.location.protocol === 'https:' ? 'wss' : 'ws'}://${typeof window !== 'undefined' ? window.location.hostname : '127.0.0.1'}:${String(conn.listenPort)}${String(conn.wsPath ?? '/onebot/v11/ws')}`
+    : '';
   return (
     <div className="space-y-4 rounded-xl border border-slate-200 p-3" data-testid="qq-group-panel">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -67,6 +71,12 @@ export function QqGroupPanel({ instanceId }: { instanceId: string }) {
       </div>
       <div className="grid gap-2 text-xs text-slate-600 md:grid-cols-2">
         <div>监听：{health.listening ? '已监听本机反向 WS' : '未监听'}</div>
+        <div className="break-all">
+          反向 WebSocket 地址：{reverseUrl || '请先在实例配置填写监听端口与路径'}
+          {reverseUrl && (
+            <button type="button" className="ml-2 text-brand-700 underline" onClick={() => { void navigator.clipboard?.writeText(reverseUrl); setNotice('已复制反向 WebSocket 地址。'); }}>复制地址</button>
+          )}
+        </div>
         <div>账号：{connection.configuredSelfId ? `配置 QQ ${String(connection.configuredSelfId)}` : '未填写机器人 QQ 号'} · {connection.state === 'unverified_until_self_id_observed' ? '真实账号未验证' : '按回执确认'}</div>
         <div>真实文字/引用收发：依赖真实 OneBot 网关与回执，当前环境未验证</div>
         <div>QQ 空间/语音：仅草稿或未验证，不显示为已实现能力</div>
@@ -289,7 +299,18 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
           {toggle('allowDm', '允许私信', '仅主人通道；真实接口未验收')}
           {toggle('allowHistorySync', '同步官方观看历史', '默认关；平台接口未验收')}
         </div>
-        <Button loading={busy === 'settings'} onClick={() => void saveSettings()}>保存 B站设置</Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button loading={busy === 'settings'} onClick={() => void saveSettings()}>保存 B站设置</Button>
+          {String(form.activityMode ?? 'manual') === 'autonomous' && (
+            <Button variant="secondary" loading={busy === 'activity'} onClick={() => void run('activity', async () => {
+              const res = await api.post<Record<string, unknown>>(`/plugins/instances/${instance.id}/bilibili/activity/run`, { mode: 'popular' });
+              setResult(res);
+              if (res.status === 'planned') setNotice('已由主体从候选中选择一条内容并写入今日活动计划；真实观看证据仍需后续步骤补齐。');
+              else if (res.status === 'skipped') setNotice(`主体选择暂不观看：${String(res.reason ?? res.errorCode ?? '暂无合适内容')}`);
+              else setErr(`自主活动未执行：${String(res.errorCode ?? res.reason ?? res.status ?? '')}`);
+            })}>试运行一次自主选择</Button>
+          )}
+        </div>
       </div>
       <div className="rounded-lg border border-slate-200 p-2.5">
         <div className="text-xs font-semibold text-slate-800">功能测试（只读，不调用模型）</div>
@@ -311,7 +332,12 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
             if (res.status !== 'success') setErr(`字幕读取结果：${String(res.errorCode ?? res.status ?? '')}`);
           })}>测试字幕读取</Button>
         </div>
-        {result && <pre className="mt-2 max-h-48 overflow-auto rounded-md bg-slate-50 p-2 text-[11px] text-slate-700">{JSON.stringify(result, null, 2)}</pre>}
+        {result && (
+          <details className="mt-2 rounded-md border border-slate-200 p-2 text-xs text-slate-600">
+            <summary className="cursor-pointer font-medium text-slate-700">查看本次读取诊断结果（技术信息）</summary>
+            <pre className="mt-2 max-h-48 overflow-auto break-words whitespace-pre-wrap rounded-md bg-slate-50 p-2 text-[11px] text-slate-700">{JSON.stringify(result, null, 2)}</pre>
+          </details>
+        )}
       </div>
     </div>
   );
