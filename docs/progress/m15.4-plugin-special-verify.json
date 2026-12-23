@@ -3,7 +3,7 @@
   "results": {
     "unauthorizedGroupNoSideEffects": true,
     "statusBeforeAuth": {
-      "instanceId": "2cca1778-e031-45bb-b28c-8f15388b3713",
+      "instanceId": "071754dc-2e62-4fc9-91f2-4d6e0e9f1cec",
       "pluginId": "qq-onebot",
       "enabled": true,
       "health": {},
@@ -12,6 +12,14 @@
       "account": {
         "configuredSelfId": "99999",
         "state": "source_connected_only_after_receipt"
+      },
+      "connection": {
+        "direction": "reverse_websocket",
+        "listenHost": "127.0.0.1",
+        "listenPort": null,
+        "wsPath": "/onebot/v11/ws",
+        "credentialBound": false,
+        "note": "由 pilgrim 提供反向 WebSocket 监听地址，在 OneBot 端填入该地址与相同 Access Token。"
       },
       "capability": {
         "realSend": "requires_onebot_http_and_verified_receipt",
@@ -29,13 +37,15 @@
     "directedVsTyped": true,
     "noLegacyChannelReplyForGroup": true,
     "replyValidationAndModes": true,
+    "qqBatchWindow": true,
     "privatePathPreservedAndSendPreflight": true,
     "bilibiliDefaultsFeedback": true,
     "bilibiliEvidenceAndResume": true,
     "bilibiliWriteBlockedWithoutLogin": true,
+    "bilibiliAutonomousRequiresMode": true,
     "bilibiliUnsupportedExplicit": true,
     "qqStatus": {
-      "instanceId": "2cca1778-e031-45bb-b28c-8f15388b3713",
+      "instanceId": "071754dc-2e62-4fc9-91f2-4d6e0e9f1cec",
       "pluginId": "qq-onebot",
       "enabled": true,
       "health": {},
@@ -45,6 +55,14 @@
         "configuredSelfId": "99999",
         "state": "source_connected_only_after_receipt"
       },
+      "connection": {
+        "direction": "reverse_websocket",
+        "listenHost": "127.0.0.1",
+        "listenPort": null,
+        "wsPath": "/onebot/v11/ws",
+        "credentialBound": false,
+        "note": "由 pilgrim 提供反向 WebSocket 监听地址，在 OneBot 端填入该地址与相同 Access Token。"
+      },
       "capability": {
         "realSend": "requires_onebot_http_and_verified_receipt",
         "realReceive": "requires_onebot_reverse_ws",
@@ -53,7 +71,7 @@
       },
       "groups": [
         {
-          "id": "01a2a0d5-5dc2-7ddd-b827-e0da638dd989",
+          "id": "01a2a108-4e8e-7eed-afa7-41edd03e89b7",
           "groupId": "88001",
           "displayName": "摄影群",
           "enabled": true,
@@ -62,10 +80,22 @@
           "allowProactiveTopic": false,
           "allowVoice": false,
           "version": 2,
-          "updatedAt": "2026-12-23T02:57:47.756Z"
+          "updatedAt": "2026-12-23T03:53:26.266Z"
         },
         {
-          "id": "01a2a0d5-5e66-7ddd-b828-c21719480200",
+          "id": "01a2a108-4f78-7eed-afa8-83bdcd9c4a31",
+          "groupId": "88003",
+          "displayName": "批量窗口群",
+          "enabled": true,
+          "mode": "natural",
+          "allowNaturalContinuation": true,
+          "allowProactiveTopic": false,
+          "allowVoice": false,
+          "version": 1,
+          "updatedAt": "2026-12-23T03:53:26.136Z"
+        },
+        {
+          "id": "01a2a108-4f4e-7eed-afa8-23cb174812ed",
           "groupId": "88002",
           "displayName": null,
           "enabled": true,
@@ -74,19 +104,28 @@
           "allowProactiveTopic": false,
           "allowVoice": false,
           "version": 2,
-          "updatedAt": "2026-12-23T02:57:47.640Z"
+          "updatedAt": "2026-12-23T03:53:26.117Z"
         }
       ],
       "blocks": [],
       "groupStates": [
+        {
+          "group_id": "88003",
+          "account_ref": "99999",
+          "state": "observing",
+          "topic_ref": "term:摄影",
+          "last_effective_at": null,
+          "last_observed_at": "2026-12-23T03:53:26.148Z",
+          "updated_at": "2026-12-23T03:53:26.143Z"
+        },
         {
           "group_id": "88002",
           "account_ref": "99999",
           "state": "observing",
           "topic_ref": "term:摄影",
           "last_effective_at": null,
-          "last_observed_at": "2026-12-23T02:57:47.652Z",
-          "updated_at": "2026-12-23T02:57:47.647Z"
+          "last_observed_at": "2026-12-23T03:53:26.131Z",
+          "updated_at": "2026-12-23T03:53:26.126Z"
         },
         {
           "group_id": "88001",
@@ -94,18 +133,18 @@
           "state": "observing",
           "topic_ref": null,
           "last_effective_at": null,
-          "last_observed_at": "2026-12-23T02:57:47.618Z",
-          "updated_at": "2026-12-23T02:57:47.615Z"
+          "last_observed_at": "2026-12-23T03:53:26.090Z",
+          "updated_at": "2026-12-23T03:53:26.086Z"
         }
       ],
       "recentReceipts": [
         {
-          "id": "4900e8d0-db4f-4943-be80-63d26310f5f8",
+          "id": "92275d68-8c97-4e3a-94d2-0155093363af",
           "external_conversation_id": "group:88001",
           "external_message_id": "self-msg-1",
           "status": "sent",
           "error_code": null,
-          "updated_at": "2026-12-23T02:57:47.584Z"
+          "updated_at": "2026-12-23T03:53:26.050Z"
         }
       ]
     },
