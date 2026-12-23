@@ -25,6 +25,7 @@ export { budgetExempt, estimateBudgetReserve } from './budget-ledger.js';
 import { getLlm, type ChatMessage, type StreamChunk } from '../llm/gateway.js';
 import type { ResolvedProvider } from '../settings/provider-service.js';
 import { localNetworkPolicyForUrl } from '../connections/model-network-policy.js';
+import { resolveConnectionProxy, type OutboundProxy } from '../connections/network-proxy.js';
 import { getCapabilityRouteRow, type CapabilityRouteRecord } from '../capability-routes/route-service.js';
 import { callOperationCapability } from '../operations/operation-service.js';
 
@@ -49,6 +50,12 @@ export interface CapabilityCallContext {
   attemptId?: string | null;
   /** B2：前台/后台优先级；后台不得占用前台保留预算。 */
   priorityClass?: 'foreground' | 'background';
+  /** M15.5：认知分级与追踪摘要，仅用于用量/上下文审计，不改变授权。 */
+  cognitiveTier?: 'L0' | 'L1' | 'L2' | 'L3';
+  taskPurpose?: string;
+  traceId?: string;
+  taskId?: string;
+  reasonCode?: string;
 }
 
 export interface CapabilityCallMeta {
@@ -198,6 +205,7 @@ function toResolvedProvider(conn: ConnectionRecord, capabilityKey: string, model
     apiKey: secret,
     config: conn.config ?? {},
     dataPolicy: (conn.data_policy ?? {}) as Record<string, unknown>,
+    proxy: resolveConnectionProxy(conn),
   };
 }
 
@@ -320,9 +328,17 @@ async function checkCandidate(
 
 
 /** 仅管理员显式配置的 local_only + allowPrivateNetwork 连接可为本机/私网端点构造精确授权。 */
-function localNetworkOptionsForConnection(conn: ConnectionRecord, url: string): { localNetworkPolicy?: NonNullable<ReturnType<typeof localNetworkPolicyForUrl>>; maxRedirects?: number } {
+function localNetworkOptionsForConnection(conn: ConnectionRecord, url: string): {
+  localNetworkPolicy?: NonNullable<ReturnType<typeof localNetworkPolicyForUrl>>;
+  maxRedirects?: number;
+  proxy?: OutboundProxy | null;
+} {
   const policy = localNetworkPolicyForUrl(url, (conn.data_policy ?? {}) as Record<string, unknown>);
-  return policy ? { localNetworkPolicy: policy, maxRedirects: 0 } : {};
+  if (policy) {
+    if (resolveConnectionProxy(conn)) throw new AppError('POLICY_DENIED', '本地/私网模型连接禁止经代理出站');
+    return { localNetworkPolicy: policy, maxRedirects: 0 };
+  }
+  return { proxy: resolveConnectionProxy(conn) };
 }
 
 /* ---------- adapter 调用 ---------- */
@@ -715,9 +731,10 @@ async function recordCapabilityUsage(args: {
          model, task_type, budget_category, input_tokens, output_tokens, total_tokens, latency_ms, usage_estimated,
          cost, cost_currency, price_version, cost_known, correlation_id, budget_reservation_id, plugin_instance_id,
          call_id, attempt_id, goal_id, media_session_id, route_id, source,
-         cache_input_tokens, image_count, audio_seconds, tts_characters, measurement_source, result_status
+         cache_input_tokens, image_count, audio_seconds, tts_characters, measurement_source, result_status,
+         cognitive_tier, task_purpose, trace_id, task_id, reason_code
        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,
-                 $22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34)
+                 $22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39)
        ON CONFLICT (tenant_id, attempt_id) WHERE attempt_id IS NOT NULL DO NOTHING
        RETURNING id`;
   const values = [
@@ -755,6 +772,11 @@ async function recordCapabilityUsage(args: {
     ttsCharacters ?? null,
     measurementSource,
     resultStatus,
+    ctx.cognitiveTier ?? null,
+    ctx.taskPurpose ?? null,
+    ctx.traceId ?? null,
+    ctx.taskId ?? null,
+    ctx.reasonCode ?? null,
   ];
   try {
     await withTransaction(async (client) => {

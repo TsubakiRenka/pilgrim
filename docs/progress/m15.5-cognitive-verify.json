@@ -1,0 +1,77 @@
+{
+  "generatedAt": "2026-12-23T16:38:40.618Z",
+  "head": "bc3b2f3",
+  "verificationLevel": "real-postgresql + real-api-worker + controlled-local-provider",
+  "realCloudModel": false,
+  "realPlatform": false,
+  "total": 13,
+  "passed": 13,
+  "failed": 0,
+  "checks": [
+    {
+      "name": "B01/B04 连续两条输入合并为同一 turn，两个请求均完成且只调用一次主体模型",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "B02 合并顺序按原始输入时间保留且消息绑定同一 turn/generation（不把不同来源混为一谈）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "B04 合并上下文包含两条输入并使用最后一条作为触发（同一主体持续存在）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A01 日常陪伴由 L2 主体模型承担：usage/context 记录 tier=L2/purpose/reason/trace，无轻量模型替代",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A01/F04 助手消息保存 turnId/traceId 且表达意图不授权自动外发",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A01/L0 当前进度由规则直接读取并回复：零模型调用、无伪造用量、保存 L0 元数据",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "B04 跨进程数据库取消在流式检查点中止当前生成：返回 cancelled 且不写助手消息",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "B06 已取消任务重放旧请求不复活旧生成：不调用模型、助手消息仍为 0",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "E04/S02 连接代理 URL 仅密文保存且视图脱敏；local_only 连接配置代理被拒绝",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D04 兴趣归属显式区分用户自述与伙伴自主探索，保存 owner_type/owner_user_id",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "E01/E02 字幕真实分段生成可追溯证据并更新字幕覆盖/观看进度，未播完时 watchedClaim=false",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D03 路径依赖识别集中探索并给出替代方向，同时写入受限审计且不调用模型/不自动外发",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "G/F 无个人工作台插件或专属桥接依赖（仓库源码扫描）",
+      "ok": true,
+      "detail": ""
+    }
+  ]
+}

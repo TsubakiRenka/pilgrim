@@ -81,6 +81,7 @@ const STATUS_BY_CODE: Record<ErrorCode, number> = {
   DEVICE_SIMULATOR_NOT_FOUND: 404,
   DEVICE_SIMULATOR_INVALID: 422,
   DEVICE_SIMULATOR_CONFLICT: 409,
+  PROXY_UNAVAILABLE: 502,
 };
 
 export interface AppErrorOptions {

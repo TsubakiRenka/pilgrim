@@ -175,7 +175,7 @@ export default async function cognitionRoutes(app: FastifyInstance): Promise<voi
   app.post('/interests', async (req) => {
     const a = req.auth!;
     const body = parse(createInterestSchema, req.body);
-    return createInterest(a.tenantId, agentOf(req), a.userId, body, req.correlationId);
+    return createInterest(a.tenantId, agentOf(req), a.userId, { ...body, ownerType: 'user' }, req.correlationId);
   });
   app.post('/interests/:id/transitions', async (req) => {
     const a = req.auth!;

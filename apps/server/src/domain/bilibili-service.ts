@@ -1489,6 +1489,96 @@ async function recordAutonomyRun(
  * 核心调度触发的 B站自主活动：模式校验 → 核心兴趣/关键词召回 → 规则粗排 → 主体模型选择 →
  * 写入既有 growth_activities（planned/selected，不伪造观看证据；证据由真实观看步骤补充）。
  */
+/**
+ * E01/E02：把真实读取到的字幕分段记成可追溯证据，并同步更新观看/字幕覆盖进度。
+ * 仅字幕覆盖不等于完整观看：watchedClaim 仍由 saveBilibiliWatchProgress 依据实际播放区间判定。
+ */
+export async function consumeBilibiliSubtitleRanges(input: {
+  tenantId: string;
+  instanceId: string;
+  agentId: string;
+  userId: string;
+  activityId?: string | null;
+  videoRef: string;
+  cid: string;
+  partRef?: string;
+  title?: string;
+  durationMs: number;
+  sourceVersion?: string;
+  subtitles: Array<{ startMs: number; endMs: number; text: string }>;
+}) {
+  const parsed = parseBilibiliVideoRef(input.videoRef);
+  if (!parsed || parsed.kind === 'short') return { status: 'failed' as const, errorCode: 'VIDEO_REF_INVALID' };
+  if (!input.subtitles.length) return { status: 'failed' as const, errorCode: 'SUBTITLE_EMPTY' };
+  const evidenceIds: string[] = [];
+  const subtitleRanges: Array<[number, number]> = [];
+  for (const line of input.subtitles) {
+    const startMs = Math.max(0, Math.floor(Number(line.startMs)));
+    const endMs = Math.max(startMs, Math.floor(Number(line.endMs)));
+    const text = String(line.text ?? '').trim();
+    if (!text) continue;
+    const contentHash = createHash('sha256').update(`${parsed.value}:${input.cid}:${startMs}:${endMs}:${text}`).digest('hex');
+    const existing = await query<{ id: string }>(
+      `SELECT id FROM bilibili_evidence
+        WHERE tenant_id=$1 AND video_ref=$2 AND source_type='subtitle' AND content_hash=$3
+        ORDER BY created_at ASC LIMIT 1`,
+      [input.tenantId, parsed.value, contentHash],
+    );
+    let evidenceId = existing.rows[0]?.id ?? null;
+    if (!evidenceId) {
+      const res = await addBilibiliEvidence(input.tenantId, input.instanceId, input.agentId, {
+        videoRef: parsed.value,
+        cid: input.cid,
+        partRef: input.partRef ?? null,
+        sourceType: 'subtitle',
+        startMs,
+        endMs,
+        contentHash,
+        limitations: ['字幕文本来自插件读取结果；仅字幕覆盖不等同于完整观看'],
+      });
+      if (res.status !== 'success' || !res.evidenceId) return { status: 'failed' as const, errorCode: res.errorCode ?? 'EVIDENCE_FAILED' };
+      evidenceId = res.evidenceId;
+    }
+    evidenceIds.push(evidenceId);
+    subtitleRanges.push([startMs, endMs]);
+  }
+  if (!evidenceIds.length) return { status: 'failed' as const, errorCode: 'SUBTITLE_EMPTY' };
+  const progress = await saveBilibiliWatchProgress(input.tenantId, input.agentId, input.userId, input.instanceId, {
+    activityId: input.activityId ?? null,
+    bvid: parsed.value,
+    cid: input.cid,
+    partRef: input.partRef,
+    sourceVersion: input.sourceVersion,
+    title: input.title,
+    durationMs: input.durationMs,
+    subtitleRanges,
+    evidenceRefs: evidenceIds,
+  });
+  if (progress.status !== 'success') return { ...progress, evidenceIds };
+  return {
+    ...progress,
+    evidenceIds,
+    limitations: [
+      ...(progress.limitations ?? []),
+      '字幕证据与观看进度分开计量；未播放完整视频时 watchedClaim=false',
+    ],
+  };
+}
+
+/** 把选中的自主活动绑定到已有核心兴趣，便于路径依赖/成长日视图追溯，不反向覆盖用户偏好。 */
+function resolveActivityTopicKey(
+  candidate: Record<string, unknown>,
+  interests: Array<{ display_name: string; topic_key: string }>,
+): string | null {
+  const haystack = `${String(candidate.title ?? '')} ${Array.isArray(candidate.tags) ? (candidate.tags as unknown[]).join(' ') : ''}`.toLowerCase();
+  const hit = interests.find((r) => {
+    const name = String(r.display_name ?? '').trim().toLowerCase();
+    const key = String(r.topic_key ?? '').trim().toLowerCase();
+    return (name && haystack.includes(name)) || (key && haystack.includes(key));
+  });
+  return hit?.topic_key ?? null;
+}
+
 export async function runBilibiliAutonomousActivity(input: {
   tenantId: string; pluginInstanceId: string; triggerSource?: string; mode?: 'recommend' | 'popular' | 'search' | 'following'; keyword?: string;
 }): Promise<BilibiliAutonomyResult> {
@@ -1577,6 +1667,7 @@ export async function runBilibiliAutonomousActivity(input: {
   const cid = candidate.cid ? String(candidate.cid) : null;
   const progress = {
     videoRef: candidate.bvid ?? candidate.aid ?? null,
+    topicKey: resolveActivityTopicKey(candidate, interests.rows),
     cid, partRef: String(candidate.partRef ?? 'p1'),
     title: String(candidate.title ?? '').slice(0, 300),
     source: String(candidate.source ?? `bilibili.${mode}`),

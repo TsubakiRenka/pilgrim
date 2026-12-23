@@ -22,6 +22,8 @@ export interface MergedTurn {
   turnId: string;
   generation: number;
   messages: string[];
+  /** 与 messages 一一对应的输入引用（宿主传数据库消息 id）；纠正保留上下文时用于重建有效意图。 */
+  inputRefs: string[];
   mergedText: string;
   firstMessageAt: number;
   flushedAt: number;
@@ -48,6 +50,8 @@ interface ActiveTurn {
 interface ScopeState {
   generation: number;
   pendingTexts: string[];
+  pendingRefs: string[];
+  pendingKinds: Array<'statement' | 'correction'>;
   firstAt: number | null;
   lastAt: number | null;
   dueAt: number | null;
@@ -79,6 +83,8 @@ export class TurnCoordinator {
       s = {
         generation: 0,
         pendingTexts: [],
+        pendingRefs: [],
+        pendingKinds: [],
         firstAt: null,
         lastAt: null,
         dueAt: null,
@@ -98,15 +104,23 @@ export class TurnCoordinator {
     scopeKey: string,
     text: string,
     now: number,
-    opts: { urgent?: boolean } = {},
+    opts: { urgent?: boolean; inputRef?: string; preservePending?: boolean } = {},
   ): EnqueueResult {
     const s = this.getScope(scopeKey);
     const trimmed = text.trim();
     if (opts.urgent) {
-      const cancelled = this.cancelInternal(s, 'urgent_interrupt', now, true);
+      // M15.5 B03：纠正不能只清空待合并文本；保留未处理输入及其引用，由调用方用引用重建有效意图。
+      // 急停/取消类仍清空待处理队列，避免停止后误发旧草稿。
+      const stopLike = /^(?:停止|停下|算了|不要了|取消|别发|撤回|不发了)[。！!~～]*$/.test(trimmed);
+      const preserve = opts.preservePending ?? !stopLike;
+      const cancelled = this.cancelInternal(s, 'urgent_interrupt', now, !preserve);
       if (trimmed) {
-        s.pendingTexts = [trimmed];
-        s.firstAt = now;
+        if (!s.pendingTexts.includes(trimmed)) {
+          s.pendingTexts.push(trimmed);
+          s.pendingRefs.push(opts.inputRef ?? `input:${this.newId()}`);
+          s.pendingKinds.push(stopLike ? 'statement' : 'correction');
+        }
+        s.firstAt = s.firstAt ?? now;
         s.lastAt = now;
         s.dueAt = now;
       }
@@ -126,6 +140,8 @@ export class TurnCoordinator {
     }
     const first = s.firstAt ?? now;
     s.pendingTexts.push(trimmed);
+    s.pendingRefs.push(opts.inputRef ?? `input:${this.newId()}`);
+    s.pendingKinds.push('statement');
     s.firstAt = first;
     s.lastAt = now;
     s.dueAt = Math.min(first + this.maxWaitMs, now + this.mergeWindowMs);
@@ -158,6 +174,8 @@ export class TurnCoordinator {
     const s = this.getScope(scopeKey);
     if (s.pendingTexts.length === 0) return null;
     const messages = s.pendingTexts.splice(0);
+    const inputRefs = s.pendingRefs.splice(0);
+    s.pendingKinds.splice(0);
     const firstMessageAt = s.firstAt ?? now;
     s.firstAt = null;
     s.lastAt = null;
@@ -176,6 +194,7 @@ export class TurnCoordinator {
       turnId: this.newId(),
       generation,
       messages,
+      inputRefs,
       mergedText: messages.join('\n'),
       firstMessageAt,
       flushedAt: now,
@@ -256,6 +275,8 @@ export class TurnCoordinator {
     s.generation += 1;
     if (clearPending) {
       s.pendingTexts = [];
+      s.pendingRefs = [];
+      s.pendingKinds = [];
       s.firstAt = null;
       s.lastAt = null;
       s.dueAt = null;
@@ -269,6 +290,7 @@ export class TurnCoordinator {
     return {
       generation: s.generation,
       pendingTexts: [...s.pendingTexts],
+      pendingRefs: [...s.pendingRefs],
       dueAt: s.dueAt,
       active: s.active ? { ...s.active } : null,
     };

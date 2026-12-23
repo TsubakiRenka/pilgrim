@@ -82,6 +82,7 @@ export const ERROR_CODES = [
   'DEVICE_SIMULATOR_NOT_FOUND',
   'DEVICE_SIMULATOR_INVALID',
   'DEVICE_SIMULATOR_CONFLICT',
+  'PROXY_UNAVAILABLE',
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];

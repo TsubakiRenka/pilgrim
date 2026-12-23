@@ -72,8 +72,10 @@ export function budgetExempt(conn: BudgetConnection, capabilityKey: string): boo
   if (conn.adapter === 'fake') return true;
   const policy = (conn.data_policy ?? {}) as Record<string, unknown>;
   const location = String(policy.processingLocation ?? policy.processing_location ?? '');
-  if (location === 'local_only') return true;
   const pricing = extractPricing(conn.config);
+  // M15.5：本地模型无价格配置时沿用升级前“不占付费预算”的兼容策略；
+  // 显式配置价格表后自动纳入预算（零价单价仍免除，非零单价按实际成本结算）。
+  if (location === 'local_only' && policy.localBudgetMode !== 'priced') return true;
   if (!pricing || !pricing.version || !pricing.currency) return false;
   const zero = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v === 0;
   switch (capabilityKey) {

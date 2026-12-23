@@ -360,6 +360,8 @@ export async function getActiveProviderId(tenantId: string): Promise<string> {
 }
 
 export interface ResolvedProvider {
+  /** 连接级解析后的运行态代理（凭据仅内存）；null 表示直连/未启用。 */
+  proxy?: import('../connections/network-proxy.js').OutboundProxy | null;
   providerId: string;
   kind: 'fake' | 'openai_compatible';
   baseUrl: string | null;

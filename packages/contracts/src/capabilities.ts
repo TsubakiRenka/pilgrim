@@ -95,6 +95,51 @@ export const capabilityKeyIdentifierSchema = z
     '能力标识不符合命名规则',
   );
 
+
+/** M15.5：模型连接级网络代理（仅作用于已绑定模型连接；本地/私网连接禁止指定代理）。 */
+export const modelNetworkProxySchema = z
+  .object({
+    mode: z.enum(['inherit', 'direct', 'proxy']),
+    protocol: z.enum(['http', 'socks5']).optional(),
+    url: z.string().trim().max(600).optional(),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.mode !== 'proxy') return;
+    if (!val.protocol) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['protocol'], message: '指定代理时必须选择 http 或 socks5' });
+      return;
+    }
+    let url: URL;
+    try {
+      url = new URL(val.url ?? '');
+    } catch {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['url'], message: '代理 URL 格式不正确' });
+      return;
+    }
+    const allowed = val.protocol === 'http' ? ['http:'] : ['socks5:'];
+    if (!allowed.includes(url.protocol)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['url'], message: `协议 ${val.protocol} 与代理 URL 不匹配` });
+    }
+    if (!url.hostname || !url.port) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['url'], message: '代理 URL 必须包含主机与端口' });
+    }
+    if (url.pathname && url.pathname !== '/') {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['url'], message: '代理 URL 不允许包含路径' });
+    }
+  });
+export type ModelNetworkProxy = z.infer<typeof modelNetworkProxySchema>;
+
+export const connectionNetworkProxyViewSchema = z.object({
+  mode: z.enum(['inherit', 'direct', 'proxy']),
+  protocol: z.enum(['http', 'socks5']).optional(),
+  host: z.string().optional(),
+  port: z.number().int().min(1).max(65535).optional(),
+  hasCredential: z.boolean().optional(),
+  endpointLabel: z.string().optional(),
+});
+export type ConnectionNetworkProxyView = z.infer<typeof connectionNetworkProxyViewSchema>;
+
 export const createConnectionSchema = z.object({
   connectionKey: connectionKeySchema,
   displayName: z.string().trim().min(1).max(120),
@@ -108,6 +153,7 @@ export const createConnectionSchema = z.object({
   pricing: connectionPricingSchema.optional(),
   config: z.record(z.string(), z.unknown()).default({}),
   dataPolicy: connectionDataPolicySchema.optional(),
+  networkProxy: modelNetworkProxySchema.optional(),
   enabled: z.boolean().default(true),
 });
 
@@ -124,6 +170,7 @@ export const updateConnectionSchema = z.object({
   pricing: connectionPricingSchema.nullable().optional(),
   config: z.record(z.string(), z.unknown()).optional(),
   dataPolicy: connectionDataPolicySchema.partial().optional(),
+  networkProxy: modelNetworkProxySchema.nullable().optional(),
   enabled: z.boolean().optional(),
   expectedVersion: z.number().int().min(1),
 });
@@ -511,6 +558,7 @@ export interface ConnectionDTO {
   declaredCapabilities: string[];
   pricing?: ConnectionPricing | null;
   config: Record<string, unknown>;
+  networkProxy?: ConnectionNetworkProxyView;
   dataPolicy: {
     processingLocation: string;
     allowPrivateNetwork: boolean;

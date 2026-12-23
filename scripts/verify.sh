@@ -60,6 +60,9 @@ node --check scripts/m15.4.2-isolated-run.mjs
 node --check scripts/m15.4.2-closeout-security-verify.mjs
 node --check scripts/m15.4.2-closeout-bilibili-qr-race.mjs
 node --check scripts/test-migration-0053-upgrade.mjs
+node --check scripts/test-migration-0054-upgrade.mjs
+node --check scripts/m15.5-cognitive-verify.mjs
+node --check scripts/m15.5-proxy-verify.mjs
 node --check tests-ui/m15.3.2-ui-smoke.mjs
 node --check scripts/pack-plugin.mjs
 node --check scripts/plugin-mock-host.mjs
@@ -96,6 +99,8 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
     node scripts/test-migration-0051-upgrade.mjs
     node scripts/test-migration-0052-upgrade.mjs
     node scripts/test-migration-0053-upgrade.mjs
+    echo "==> M15.5 迁移 0054 升级/幂等/回滚/重升级与旧数据保留（真实隔离 PostgreSQL）"
+    ADMIN_DATABASE_URL="${ADMIN_DATABASE_URL:-$DATABASE_URL}" node scripts/test-migration-0054-upgrade.mjs
   else
     echo "==> 迁移升级兼容测试已由调用方步骤单独执行（跳过重复执行）"
   fi
@@ -125,6 +130,10 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
   else
     echo "==> 未设置 RUN_REAL_BILIBILI=1，跳过真实 B站 passport 接口验证（真实账号扫码仍为未验证）"
   fi
+  echo "==> M15.5 认知协调与自主成长服务级验证（真实 PG + API/Worker + 受控本地模型；非真实云模型/平台）"
+  M155_VERIFY_REPORT_PATH=/tmp/m15.5-cognitive-verify.json node scripts/m15.5-cognitive-verify.mjs > /tmp/m15.5-cognitive-verify.out
+  echo "==> M15.5 本地受控代理路由/失败关闭/凭据隔离/重定向策略验证（非真实外部网络）"
+  M155_PROXY_REPORT_PATH=/tmp/m15.5-proxy-verify.json node scripts/m15.5-proxy-verify.mjs > /tmp/m15.5-proxy-verify.out
   echo "==> M15.3 R05 插件额度真实 PG 20 并发争用（每日/后台每小时额度各 1 名额）"
   node scripts/m15.3-budget-concurrency.mjs > /tmp/m15.3-budget-concurrency.json
   echo "==> M15.3 R12 费用与效果对照（真实 PG 账本 + 确定性模拟供应商，非真实模型质量）"

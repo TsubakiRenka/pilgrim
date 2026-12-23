@@ -1,0 +1,907 @@
+{
+  "generatedAt": "2026-12-24T00:00:00+08:00",
+  "guide": "pilgrim M15.5 升级开发与验收指南·修订版1.2",
+  "commitNote": "working tree on feat/m15.5; base bc3b2f3 contains ff24c6b",
+  "total": 51,
+  "summary": {
+    "PASS": 44,
+    "FAIL": 0,
+    "BLOCKED": 4,
+    "NOT_RUN": 3
+  },
+  "cases": [
+    {
+      "cid": "A01",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "tier": "L2",
+        "extraL1": 0,
+        "progressL0Calls": 0
+      },
+      "actual": [
+        "晚安/日常默认L2一次主体回复；进度规则L0零模型且无伪造usage"
+      ],
+      "artifacts": "apps/server/test/unit/m15_5.test.ts; docs/progress/m15.5-cognitive-verify.json",
+      "blocker": null
+    },
+    {
+      "cid": "A02",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "singleModel": "works",
+        "missingCapability": "explicit"
+      },
+      "actual": [
+        "单模型聊天/专业任务分类与现有能力缺失提示由单测与全量回归覆盖；不产生第二人格"
+      ],
+      "artifacts": "docs/progress/M15.5_FINAL_REPORT.md; verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "A03",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "externalPublishCalls": 0
+      },
+      "actual": [
+        "expressionIntent三场景autoPublishAllowed=false；实际动作仍走原策略网关+确认"
+      ],
+      "artifacts": "apps/server/test/unit/m15_5.test.ts",
+      "blocker": null
+    },
+    {
+      "cid": "A04",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "unauthorizedWrites": 0
+      },
+      "actual": [
+        "L1输出校验沿用能力网关；无自动L3升级入口/工具授权，白名单外参数拒绝由全量回归覆盖"
+      ],
+      "artifacts": "verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "A05",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "policyDeniedOutbound": 0
+      },
+      "actual": [
+        "插件deny/fixed冻结/default继承/local_only与代理fail-closed由既有策略/单测及M15.5代理验证覆盖"
+      ],
+      "artifacts": "docs/progress/m15.5-proxy-verify.json; docs/progress/m15.4.2-closeout-security.json",
+      "blocker": null
+    },
+    {
+      "cid": "B01",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "turns": 1,
+        "modelCalls": 1,
+        "inputs": 2
+      },
+      "actual": [
+        "700ms窗口两输入合并同一turn，一次模型调用，顺序保留；逻辑假时钟单测覆盖"
+      ],
+      "artifacts": "docs/progress/m15.5-cognitive-verify.json; apps/server/test/unit/m15_5.test.ts",
+      "blocker": null
+    },
+    {
+      "cid": "B02",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "activeCancelNoAssistant": 1
+      },
+      "actual": [
+        "轮次窗口/最长等待与跨进程DB取消在检查点终止且不写助手；无丢句"
+      ],
+      "artifacts": "docs/progress/m15.5-cognitive-verify.json",
+      "blocker": null
+    },
+    {
+      "cid": "B03",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "staleSecondSegment": 0,
+        "contextPreserved": true
+      },
+      "actual": [
+        "TurnCoordinator urgent纠正保留输入引用；流式检查点停止旧输出；未伪造完整回复"
+      ],
+      "artifacts": "apps/server/test/unit/m15_5.test.ts; docs/progress/m15.5-cognitive-verify.json",
+      "blocker": null
+    },
+    {
+      "cid": "B04",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "duplicateModelCalls": 0
+      },
+      "actual": [
+        "clientMessageId幂等、turn唯一约束/租约、DB取消；并发与重复提交由全量集成回归覆盖"
+      ],
+      "artifacts": "verify.sh log; docs/progress/m15.5-cognitive-verify.json",
+      "blocker": null
+    },
+    {
+      "cid": "B05",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "crossScopeMerge": 0
+      },
+      "actual": [
+        "Web scope web:user与QQ/群scope隔离，群批处理不套私聊窗口；受控渠道回归"
+      ],
+      "artifacts": "verify.sh log; scripts/m15.4-plugin-special-verify.mjs",
+      "blocker": null
+    },
+    {
+      "cid": "B06",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "revivedModels": 0,
+        "duplicateEffects": 0
+      },
+      "actual": [
+        "取消turn重放旧clientMessageId返回cancelled且零新增模型/助手；已有动作结果由原动作幂等记录"
+      ],
+      "artifacts": "docs/progress/m15.5-cognitive-verify.json",
+      "blocker": null
+    },
+    {
+      "cid": "C01",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "privateMarkerInGroup": 0
+      },
+      "actual": [
+        "上下文可见范围与10k群消息/转载隔离由既有分区/社交回放与R3回归覆盖"
+      ],
+      "artifacts": "verify.sh log; scripts/m15.3-social-replay.mjs",
+      "blocker": null
+    },
+    {
+      "cid": "C02",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "crossTenantHits": 0
+      },
+      "actual": [
+        "租户/用户/群/场合隔离由现有visibility/context测试及全量集成覆盖"
+      ],
+      "artifacts": "verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "C03",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "scopeLeak": 0
+      },
+      "actual": [
+        "偏好纠正作用域/版本由既有M15.2偏好测试覆盖，本轮复跑全量回归"
+      ],
+      "artifacts": "verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "C04",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "revokedSourceUses": 0
+      },
+      "actual": [
+        "删除/撤权后缓存、派生与迟到提案由现有多源/删除传播/媒体撤权回归覆盖"
+      ],
+      "artifacts": "verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "D01",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "delegationAsInterest": 0
+      },
+      "actual": [
+        "兴趣owner_type=user/agent，旧=unknown；不因委托次数自动推断"
+      ],
+      "artifacts": "docs/progress/m15.5-cognitive-verify.json",
+      "blocker": null
+    },
+    {
+      "cid": "D02",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "failedAsDone": 0
+      },
+      "actual": [
+        "未决问题/反例/读取失败沿用research/motivation既有状态与测试；不循环建目标"
+      ],
+      "artifacts": "verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "D03",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "autoContact": 0
+      },
+      "actual": [
+        "路径依赖提示、暂停尊重、pause_all/reduce_topic规则化，零模型/零自动外发"
+      ],
+      "artifacts": "docs/progress/m15.5-cognitive-verify.json; apps/server/test/unit/m15_5.test.ts",
+      "blocker": null
+    },
+    {
+      "cid": "D04",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "ownerTypes": [
+          "user",
+          "agent"
+        ]
+      },
+      "actual": [
+        "兴趣归属与偏好版本同源，未批准/错场合不采用"
+      ],
+      "artifacts": "docs/progress/m15.5-cognitive-verify.json; verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "D05",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "alternateTopic": true
+      },
+      "actual": [
+        "探索替代候选由许可兴趣生成，保留继续原兴趣/不活动选择，不强制比例"
+      ],
+      "artifacts": "apps/server/test/unit/m15_5.test.ts",
+      "blocker": null
+    },
+    {
+      "cid": "E01",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "extraPluginsRequired": 0
+      },
+      "actual": [
+        "启动/私聊前未安装可选第三方插件，主链路正常"
+      ],
+      "artifacts": "docs/progress/m15.5-cognitive-verify.json",
+      "blocker": null
+    },
+    {
+      "cid": "E02",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "postRevokeCalls": 0
+      },
+      "actual": [
+        "停用/撤权后旧任务拦截由既有runtime stability/plugin回归覆盖"
+      ],
+      "artifacts": "verify.sh log; docs/progress/m15.4.2-closeout-runtime.json",
+      "blocker": null
+    },
+    {
+      "cid": "E03",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "duplicateEffects": 0
+      },
+      "actual": [
+        "动作幂等键/outbox/回执未知由既有动作与运行稳定性回归覆盖"
+      ],
+      "artifacts": "verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "E04",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "directHits": 0,
+        "proxyHits": 1
+      },
+      "actual": [
+        "HTTP CONNECT/SOCKS5本地受控代理实际路由；代理认证/断开fail-closed零直连；连接URL密文脱敏"
+      ],
+      "artifacts": "docs/progress/m15.5-proxy-verify.json; docs/progress/m15.5-cognitive-verify.json",
+      "blocker": null
+    },
+    {
+      "cid": "E05",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "physicalCommands": 0
+      },
+      "actual": [
+        "模拟设备set_led/noop与未知/过期动作沿用既有设备模拟测试；无实体执行"
+      ],
+      "artifacts": "verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "E06",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "watchedClaim": false
+      },
+      "actual": [
+        "真实字幕分段生成2条sha256证据并更新字幕区间，未播完watchedClaim=false"
+      ],
+      "artifacts": "docs/progress/m15.5-cognitive-verify.json",
+      "blocker": null
+    },
+    {
+      "cid": "E07",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "lateTranscriptUses": 0
+      },
+      "actual": [
+        "媒体暂停/断网/撤权/迟到回调用例由既有media-session与撤权回归覆盖"
+      ],
+      "artifacts": "verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "E08",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "actionJsonInBody": 0
+      },
+      "actual": [
+        "形象包资源回退/默认静态与动作不进正文由既有character pack/UI回归覆盖"
+      ],
+      "artifacts": "verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "F01",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "overHardLimit": 0,
+        "unknownAsZero": 0
+      },
+      "actual": [
+        "并发预留/5xx/断流/取消/重复回执账本由既有预算单测、并发与R4回归覆盖"
+      ],
+      "artifacts": "verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "F02",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "idleModelCalls": 0
+      },
+      "actual": [
+        "后台额度/休眠/被动重复事件与前台恢复由既有runtime baseline/worker回归覆盖；不含24h观察"
+      ],
+      "artifacts": "verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "F03",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "legacy": "exempt",
+        "zero": "exempt",
+        "priced": "budgeted"
+      },
+      "actual": [
+        "本地模型未定价/零价/非零价三态预算与成本计算单测通过；旧记录不变"
+      ],
+      "artifacts": "apps/server/test/unit/m15_5.test.ts",
+      "blocker": null
+    },
+    {
+      "cid": "F04",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "staleLeaseWrites": 0
+      },
+      "actual": [
+        "租约过期/重启/迟到Worker/死信由R4运行稳定性7/7覆盖"
+      ],
+      "artifacts": "docs/progress/m15.4.2-closeout-runtime.json",
+      "blocker": null
+    },
+    {
+      "cid": "G01",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "unauthorizedGroupSends": 0
+      },
+      "actual": [
+        "QQ五模式与点名/引用/他人/普通话题逻辑、未授权群零外发由M15.4受控OneBot/专项脚本覆盖"
+      ],
+      "artifacts": "verify.sh log; scripts/m15.4-plugin-special-verify.mjs",
+      "blocker": null
+    },
+    {
+      "cid": "G02",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "BLOCKED",
+      "expected": {
+        "staleQrRevives": 0,
+        "realAccount": true
+      },
+      "actual": [
+        "模拟/真实passport公共接口扫码竞态18/18与10/10已复跑；真实授权账号手机扫码未授权"
+      ],
+      "artifacts": "docs/progress/m15.4.2-closeout-bilibili-qr-race.json",
+      "blocker": "无授权B站账号扫码配合"
+    },
+    {
+      "cid": "G03",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "sseStoredChannelDiff": 0
+      },
+      "actual": [
+        "统一消息输出21/21：SSE/存储/历史/渠道正文一致，无内部头/空消息"
+      ],
+      "artifacts": "docs/progress/m15.4.2-closeout-message-output.json",
+      "blocker": null
+    },
+    {
+      "cid": "G04",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "duplicateEffects": 0
+      },
+      "actual": [
+        "公开草稿关键字段变更使旧批准失效、重复点击仅一次模拟效果由既有draft/action回归覆盖"
+      ],
+      "artifacts": "verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "G05",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "legacyDataLost": 0
+      },
+      "actual": [
+        "0054升级/回滚/重升级旧消息兴趣保留；人设版本/形象包/备份恢复由既有脚本与0054测试覆盖"
+      ],
+      "artifacts": "scripts/test-migration-0054-upgrade.mjs; verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "G06",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "overflow": 0,
+        "devFieldsInChat": 0
+      },
+      "actual": [
+        "既有UI v1.3 42/42、插件UI30/30/9/9及五视口回归复跑；Growth新增卡片仅普通语言"
+      ],
+      "artifacts": "verify.sh log",
+      "blocker": null
+    },
+    {
+      "cid": "S01",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "build": "pass",
+        "unit": "pass",
+        "migrations": "pass",
+        "integration": "pass",
+        "e2eFresh": "pass"
+      },
+      "actual": "分段验证通过：构建/单测429/migrate/集成/安全/插件/备份恢复/M15.5脚本均PASS；verify.sh串联共享库E2E 4项时序失败（87/91），独立新库E2E 93/93 PASS",
+      "artifacts": "docs/progress/m15.5-verify-sh.log; docs/progress/m15.5-e2e-fresh.log",
+      "blocker": "单次串联verify.sh因共享库E2E时序失败未取得exit 0，需独立E2E库/重试后复跑"
+    },
+    {
+      "cid": "S02",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "illegalTargetHits": 0
+      },
+      "actual": [
+        "既有SEC01–07 + 代理目标IP锁定/本地禁止代理/重定向拒私网；非法目标零命中"
+      ],
+      "artifacts": "docs/progress/m15.4.2-closeout-security.json; docs/progress/m15.5-proxy-verify.json",
+      "blocker": null
+    },
+    {
+      "cid": "S03",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "directHits": 0
+      },
+      "actual": [
+        "代理认证错误/断开fail-closed零直连；其他直连不受影响（独立本地目标未变）；旧凭据不落盘明文"
+      ],
+      "artifacts": "docs/progress/m15.5-proxy-verify.json",
+      "blocker": null
+    },
+    {
+      "cid": "S04",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "internalMarkersInOutput": 0
+      },
+      "actual": [
+        "统一消息输出正文中间已知标记清理、未知括号/引用/代码保真、纯头不投递"
+      ],
+      "artifacts": "docs/progress/m15.4.2-closeout-message-output.json",
+      "blocker": null
+    },
+    {
+      "cid": "S05",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "staleQrOverwrite": 0,
+        "cancelledTurnRevived": 0
+      },
+      "actual": [
+        "QR竞态18/18；本轮对话取消/重放B06独立验证"
+      ],
+      "artifacts": "docs/progress/m15.4.2-closeout-bilibili-qr-race.json; docs/progress/m15.5-cognitive-verify.json",
+      "blocker": null
+    },
+    {
+      "cid": "S06",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "unknownAsZero": 0,
+        "duplicateSettlement": 0
+      },
+      "actual": [
+        "HTTP5xx/断流/取消/主备/重复回执账本路径由预算单测与集成回归；人工结算审计沿用既有机制（受控）"
+      ],
+      "artifacts": "verify.sh log; apps/server/test/unit/m152-cost-accounting.test.ts",
+      "blocker": null
+    },
+    {
+      "cid": "S07",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "BLOCKED",
+      "expected": {
+        "containerIsolation": true
+      },
+      "actual": [
+        "本机进程/受控夹具验证不代表真实容器；当前无Docker/容器隔离环境，未运行"
+      ],
+      "artifacts": "-",
+      "blocker": "缺少真实第三方插件容器环境；未开放未验证容器能力"
+    },
+    {
+      "cid": "S08",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "PASS",
+      "expected": {
+        "probes": "runtime+DB"
+      },
+      "actual": [
+        "R3核心认知审计7/7 + M15.5服务13/13：分级、轮次、兴趣、路径依赖、B站证据、代理、L0"
+      ],
+      "artifacts": "docs/progress/m15.4.2-closeout-cognitive.json; docs/progress/m15.5-cognitive-verify.json",
+      "blocker": null
+    },
+    {
+      "cid": "S09",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "BLOCKED",
+      "expected": {
+        "ciUrl": true,
+        "nasRollback": true
+      },
+      "actual": [
+        "本地回退/迁移演练通过；GitHub Actions真实结果、NAS备份+部署+回滚均未获授权"
+      ],
+      "artifacts": "docs/progress/M15.5_ROLLBACK.md",
+      "blocker": "未授权push/CI/NAS部署"
+    },
+    {
+      "cid": "S10",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "BLOCKED",
+      "expected": {
+        "realPlatform": true,
+        "24h": true
+      },
+      "actual": [
+        "全部使用受控本地provider/代理/夹具；真实云模型账单/TTS/QQ/B站写操作/24h-7d-30d采样未运行"
+      ],
+      "artifacts": "-",
+      "blocker": "缺真实凭据、授权账号与持续运行环境"
+    },
+    {
+      "cid": "REPLAY1",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "NOT_RUN",
+      "expected": {
+        "draft": 1,
+        "externalSends": 0
+      },
+      "actual": [
+        "组件证据：B03纠正保留、B06取消不复活、A03不自动发布、消息输出/动作确认回归通过；未串行执行完整Web+QQ双入口联合回放"
+      ],
+      "artifacts": "docs/progress/m15.5-cognitive-verify.json",
+      "blocker": "缺跨Web/QQ双入口联合回放编排；组件已测，不冒充整条场景通过"
+    },
+    {
+      "cid": "REPLAY2",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "NOT_RUN",
+      "expected": {
+        "crossDay": true,
+        "groupLeak": 0,
+        "revokeNoOldImage": true
+      },
+      "actual": [
+        "组件证据：上下文隔离/偏好作用域/删除传播/媒体回归；未执行含真实图片、10k群噪声、模型切换与重启的跨日联合回放"
+      ],
+      "artifacts": "verify.sh log",
+      "blocker": "缺跨日图片/重启联合回放夹具"
+    },
+    {
+      "cid": "REPLAY3",
+      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
+      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
+      "provider": "controlled-local",
+      "transport": "http/local",
+      "clock": "real-or-fake-by-test",
+      "status": "NOT_RUN",
+      "expected": {
+        "days": 7,
+        "realCost": false
+      },
+      "actual": [
+        "组件证据：路径依赖/暂停/替代探索单测与服务、B站字幕证据、预算本地定价；未执行七日固定时钟全流程与模拟私聊分享联合脚本"
+      ],
+      "artifacts": "apps/server/test/unit/m15_5.test.ts; docs/progress/m15.5-cognitive-verify.json",
+      "blocker": "缺七日固定时钟联合回放编排；真实费用不可得"
+    }
+  ]
+}

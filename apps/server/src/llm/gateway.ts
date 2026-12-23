@@ -367,10 +367,20 @@ class OpenAiCompatibleLlm implements LlmPort {
    * 仅当连接显式声明 local_only + allowPrivateNetwork 时，为“本次实际端点 URL”构造
    * 绑定协议/主机/端口/精确路径的本地网络策略；不再返回可扩散的布尔放行开关。
    */
-  private localNetworkOptions(suffix: string): { localNetworkPolicy?: NonNullable<ReturnType<typeof localNetworkPolicyForUrl>>; maxRedirects?: number } {
+  private localNetworkOptions(suffix: string): {
+    localNetworkPolicy?: NonNullable<ReturnType<typeof localNetworkPolicyForUrl>>;
+    maxRedirects?: number;
+    proxy?: import('../connections/network-proxy.js').OutboundProxy | null;
+  } {
     const url = this.endpoint(suffix);
     const policy = localNetworkPolicyForUrl(url, this.provider.dataPolicy);
-    return policy ? { localNetworkPolicy: policy, maxRedirects: 0 } : {};
+    if (policy) {
+      if (this.provider.proxy) {
+        throw new AppError('POLICY_DENIED', '本地/私网模型连接禁止经代理出站');
+      }
+      return { localNetworkPolicy: policy, maxRedirects: 0 };
+    }
+    return { proxy: this.provider.proxy ?? null };
   }
 
   /** 返回 signal 与清理函数；调用结束必须 cancel 以清除定时器。 */

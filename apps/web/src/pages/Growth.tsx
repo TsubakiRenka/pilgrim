@@ -459,6 +459,13 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
     queryFn: () =>
       api.get<GrowthDayData>(`/growth/day?date=${encodeURIComponent(date)}&tz=${encodeURIComponent(tz)}`),
   });
+  const autonomy = useQuery({
+    queryKey: ['growth-autonomy'],
+    queryFn: () => api.get<{
+      dependency: { concentrated: boolean; dominantTopic: string | null; suggestion: 'none' | 'explore_alternate'; alternate: { topicKey: string; displayName?: string } | null };
+      nextStep: { action: string; topicKey: string | null; reasonCode: string };
+    }>('/growth/autonomy'),
+  });
 
   useEffect(() => {
     setVisibleCount(24);
@@ -584,6 +591,21 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
                 </ul>
               )}
             </Card>
+
+            {autonomy.data && (autonomy.data.dependency.concentrated || autonomy.data.nextStep.action === 'respect_pause' || autonomy.data.nextStep.action === 'explore_alternate') && (
+              <Card data-testid="growth-autonomy" className="space-y-1.5">
+                <h2 className="text-sm font-semibold text-slate-800">她接下来的小方向</h2>
+                {autonomy.data.nextStep.action === 'respect_pause' ? (
+                  <p className="text-sm text-slate-600">这件事先按之前说好的停一停，等合适的时候再继续，不会催你。</p>
+                ) : autonomy.data.nextStep.action === 'explore_alternate' && autonomy.data.dependency.alternate ? (
+                  <p className="text-sm text-slate-600">
+                    最近在「{autonomy.data.dependency.dominantTopic ?? '同一个方向'}」上比较集中，下次会试着看看「{autonomy.data.dependency.alternate.displayName ?? autonomy.data.dependency.alternate.topicKey}」；只是她自己的小探索，不会自动对外发布。
+                  </p>
+                ) : (
+                  <p className="text-sm text-slate-600">最近她比较常停留在「{autonomy.data.dependency.dominantTopic ?? '同一个方向'}」，之后会试着自己换换口味。</p>
+                )}
+              </Card>
+            )}
 
             {pendingCount > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-3 text-sm text-amber-900">

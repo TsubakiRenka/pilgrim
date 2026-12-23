@@ -878,7 +878,7 @@ async function applyInterest(
       tenantId,
       agentId,
       userId,
-      { topicKey, displayName, evidenceRefs },
+      { topicKey, displayName, evidenceRefs, ownerType: 'agent' },
       correlationId,
       client,
     )) as Record<string, unknown>;

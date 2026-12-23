@@ -10,6 +10,7 @@ import { writeAudit } from '../lib/audit.js';
 import net from 'node:net';
 import { isExplicitLocalPrivateIp, isKnownMetadataAddress, isKnownMetadataHost } from '../policy/local-network.js';
 import { localNetworkPolicyForUrl } from './model-network-policy.js';
+import { normalizeProxyUrlForStorage, proxyAad, proxyViewMetadata, resolveConnectionProxy } from './network-proxy.js';
 import { appendEvent } from '../events/outbox.js';
 import {
   capabilityKeys,
@@ -48,6 +49,7 @@ export interface ConnectionRecord {
   secret_encrypted: string | null;
   secret_hint: string | null;
   secret_bound_base_url: string | null;
+  network_proxy_encrypted: string | null;
   declared_capabilities: string[];
   config: Record<string, unknown>;
   data_policy: Record<string, unknown>;
@@ -103,6 +105,19 @@ export function toConnectionView(row: ConnectionRecord): ConnectionDTO {
     secretHint: row.secret_hint ?? (row.secret_encrypted ? '已配置' : null),
     declaredCapabilities: normalizeCapabilities(row.declared_capabilities),
     pricing: extractPricing(row.config),
+    networkProxy: (() => {
+      const raw = ((row.config ?? {}) as Record<string, unknown>).networkProxy as Record<string, unknown> | undefined;
+      const mode = raw?.mode === 'proxy' || raw?.mode === 'direct' ? raw.mode : 'inherit';
+      if (mode !== 'proxy') return { mode };
+      return {
+        mode: 'proxy' as const,
+        protocol: raw?.protocol === 'socks5' ? 'socks5' as const : 'http' as const,
+        host: typeof raw?.host === 'string' ? raw.host : undefined,
+        port: typeof raw?.port === 'number' ? raw.port : undefined,
+        hasCredential: raw?.hasCredential === true,
+        endpointLabel: typeof raw?.endpointLabel === 'string' ? raw.endpointLabel : undefined,
+      };
+    })(),
     config: row.config ?? {},
     dataPolicy: {
       processingLocation: String(dp.processingLocation ?? 'approved_cloud'),
@@ -258,6 +273,33 @@ function authNeedsSecret(authType: string, config: Record<string, unknown>): boo
   return true;
 }
 
+
+/** 校验并构建连接级网络代理密文与公开展示元数据。 */
+function prepareNetworkProxy(
+  tenantId: string,
+  connectionKey: string,
+  input: CreateConnectionRequest['networkProxy'] | UpdateConnectionRequest['networkProxy'] | undefined,
+  dataPolicy: { processingLocation: string; allowPrivateNetwork: boolean },
+  existing: { metadata?: unknown; encrypted?: string | null } = {},
+): { metadata: Record<string, unknown>; encrypted: string | null } {
+  if (input === undefined) {
+    const metadata = (existing.metadata && typeof existing.metadata === 'object'
+      ? existing.metadata
+      : { mode: 'inherit' }) as Record<string, unknown>;
+    return { metadata, encrypted: existing.encrypted ?? null };
+  }
+  if (input === null || input.mode === 'inherit' || input.mode === 'direct') {
+    return { metadata: { mode: input?.mode === 'direct' ? 'direct' : 'inherit' }, encrypted: null };
+  }
+  if (dataPolicy.processingLocation === 'local_only') {
+    throw new AppError('POLICY_DENIED', '本地/私网模型连接禁止指定网络代理，避免私有数据经代理外送');
+  }
+  if (!input.protocol || !input.url) throw AppError.validation('指定模型代理时必须提供协议与 URL');
+  const { parsed, canonicalUrl } = normalizeProxyUrlForStorage({ protocol: input.protocol, url: input.url });
+  const encrypted = encryptSecret(getConfig().APP_MASTER_KEY, canonicalUrl, proxyAad(tenantId, connectionKey));
+  return { metadata: proxyViewMetadata(parsed), encrypted };
+}
+
 export async function createConnection(
   tenantId: string,
   input: CreateConnectionRequest,
@@ -284,6 +326,8 @@ export async function createConnection(
     ? encryptSecret(masterKey, secretPlain, secretAad(tenantId, input.connectionKey, baseUrl))
     : null;
   const secretHint = secretPlain ? maskSecretHint(secretPlain) : null;
+  const proxy = prepareNetworkProxy(tenantId, input.connectionKey, input.networkProxy, dataPolicy);
+  config.networkProxy = proxy.metadata;
 
   try {
     return await withTransaction(async (client) => {
@@ -292,8 +336,8 @@ export async function createConnection(
         `INSERT INTO connections(
            id, tenant_id, connection_key, display_name, kind, adapter, base_url,
            auth_type, auth_config, secret_encrypted, secret_hint, secret_bound_base_url,
-           declared_capabilities, config, data_policy, enabled, version, updated_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,1,now())
+           declared_capabilities, config, data_policy, enabled, network_proxy_encrypted, version, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,1,now())
          RETURNING *`,
         [
           id,
@@ -312,6 +356,7 @@ export async function createConnection(
           JSON.stringify(config),
           JSON.stringify(dataPolicy),
           input.enabled ?? true,
+          proxy.encrypted,
         ],
       );
       const row = rows[0]!;
@@ -388,6 +433,16 @@ export async function updateConnection(
     if (adapter === 'fake' && !config.pricing) {
       config.pricing = { version: 'fake-zero', currency: 'USD', inputPer1k: 0, outputPer1k: 0, perImage: 0, perAudioSecond: 0, perCharacter: 0 };
     }
+    const proxy = prepareNetworkProxy(tenantId, existing.connection_key, input.networkProxy, dataPolicy, {
+      metadata: (existing.config ?? {}).networkProxy,
+      encrypted: existing.network_proxy_encrypted,
+    });
+    if (adapter === 'fake') {
+      config.networkProxy = { mode: 'inherit' };
+    } else {
+      config.networkProxy = proxy.metadata;
+    }
+    const proxyEncrypted = adapter === 'fake' ? null : proxy.encrypted;
     const authType = input.authType ?? existing.auth_type;
     const baseUrlChanged = (existing.base_url ?? null) !== (baseUrl ?? null);
     const newSecret = input.secret?.trim() || null;
@@ -430,9 +485,9 @@ export async function updateConnection(
       `UPDATE connections SET
          display_name=$3, kind=$4, adapter=$5, base_url=$6, auth_type=$7, auth_config=$8,
          secret_encrypted=$9, secret_hint=$10, secret_bound_base_url=$11,
-         declared_capabilities=$12, config=$13, data_policy=$14, enabled=$15,
+         declared_capabilities=$12, config=$13, data_policy=$14, enabled=$15, network_proxy_encrypted=$16,
          version=version+1, updated_at=now()
-       WHERE tenant_id=$1 AND id=$2 AND version=$16 AND deleted_at IS NULL
+       WHERE tenant_id=$1 AND id=$2 AND version=$17 AND deleted_at IS NULL
        RETURNING *`,
       [
         tenantId,
@@ -450,6 +505,7 @@ export async function updateConnection(
         JSON.stringify(config),
         JSON.stringify(dataPolicy),
         nextEnabled,
+        proxyEncrypted,
         input.expectedVersion,
       ],
     );
@@ -633,6 +689,7 @@ export async function testConnection(
         try {
           const dp = (row.data_policy ?? {}) as Record<string, unknown>;
           const localPolicy = localNetworkPolicyForUrl(url, dp, { allowQuery: new URL(url).search.length > 0 });
+          const proxy = resolveConnectionProxy(row);
           const res = await safeFetch(url, {
             method: 'GET',
             headers,
@@ -640,6 +697,7 @@ export async function testConnection(
             timeoutMs: 5000,
             maxRedirects: 0,
             ...(localPolicy ? { localNetworkPolicy: localPolicy } : {}),
+            proxy,
             allowAuthorization: true,
           });
           // 不读取/返回上游响应体。
@@ -656,8 +714,8 @@ export async function testConnection(
           result = {
             ok: false,
             latencyMs: Date.now() - started,
-            errorCode: err instanceof AppError && err.code === 'POLICY_DENIED'
-              ? 'POLICY_DENIED'
+            errorCode: err instanceof AppError && (err.code === 'POLICY_DENIED' || err.code === 'PROXY_UNAVAILABLE')
+              ? err.code
               : aborted ? 'PROVIDER_TIMEOUT' : 'PROVIDER_UNAVAILABLE',
           };
         } finally {

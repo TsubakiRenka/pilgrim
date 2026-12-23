@@ -18,6 +18,8 @@ import { buildConversationContext } from '../context/builder.js';
 import { buildUnifiedConversationContext } from '../context/cognitive-context.js';
 import { recordMemoryRecall } from '../domain/memory-decay-service.js';
 import { completeChat } from '../capabilities/gateway.js';
+import { registerConversationTurn, completeConversationTurn } from '../domain/conversation-turn-service.js';
+import { classifyCognitiveTask, attachDecisionToContextPackage } from '../domain/cognitive-orchestrator.js';
 import { deliverViaPluginInstance } from '../plugins/manager.js';
 import { ingestQqGroupEnvelope, preflightQqGroupSend } from '../domain/qq-group-service.js';
 
@@ -544,6 +546,20 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
         inbound.rows[0].visibility_scope === 'group' && inbound.rows[0].group_id
           ? ({ scope: 'group', groupId: inbound.rows[0].group_id } as const)
           : null;
+      // M15.5：私聊渠道消息与 Web 共用持久化连续对话协调；群聊仍走各自隔离流水线，不混合来源/可见域。
+      const turn = conversationType === 'group'
+        ? null
+        : await registerConversationTurn({
+            tenantId,
+            conversationId,
+            scopeKey: `channel:${pluginInstanceId}:${externalConversationId}`,
+            messageId,
+          });
+      if (turn?.role === 'merged') {
+        return { assistantMessageId: null, delivered: false, decision: 'merged', suppressed: true, turnId: turn.turnId };
+      }
+      // 单条输入保持原契约 triggerMessageId: messageId；窗口合并时使用 turn 最后一条输入作为触发。
+      const triggerMessageId = turn?.triggerMessageId ?? messageId;
       const context =
         visibility?.scope === 'group'
           ? await buildUnifiedConversationContext({
@@ -551,7 +567,7 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
               agentId,
               userId,
               conversationId,
-              triggerMessageId: messageId,
+              triggerMessageId,
               visibility,
             })
           : await buildConversationContext({
@@ -559,12 +575,21 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
               agentId,
               userId,
               conversationId,
-              triggerMessageId: messageId,
+              triggerMessageId,
               visibility,
             });
+      const decision = classifyCognitiveTask({
+        taskType: 'conversation',
+        source: 'channel',
+        text: turn?.mergedContent?.trim() || inbound.rows[0].content,
+      });
+      await attachDecisionToContextPackage(tenantId, context.contextPackageId, decision);
       const result = await completeChat(
         tenantId,
-        { userId, agentId, taskType: 'conversation', source: 'channel', correlationId },
+        {
+          userId, agentId, taskType: 'conversation', source: 'channel', correlationId,
+          cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId, reasonCode: decision.reasonCode,
+        },
         { messages: context.messages, taskType: 'conversation' },
       );
       // R08：实际模型请求已返回后才记录召回统计。
@@ -573,6 +598,7 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
       }
       const normalized = normalizeAssistantOutput(result.text);
       if (!normalized.content.trim()) {
+        if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'failed', reason: 'EMPTY_OUTPUT' }).catch(() => undefined);
         await writeAudit(getPool(), {
           tenantId,
           actorType: 'system',
@@ -592,7 +618,7 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
         agentId,
         userId,
         conversationId,
-        replyToMessageId: messageId,
+        replyToMessageId: triggerMessageId,
         content: normalized.content,
         rawContent: result.text,
         contextPackageId: context.contextPackageId,
@@ -603,8 +629,13 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
         usage: result.usage,
         finishReason: result.finishReason,
         correlationId: correlationId ?? undefined,
+        extraMeta: {
+          ...(turn ? { turnId: turn.turnId, turnGeneration: turn.generation, mergedInputIds: turn.inputMessageIds } : {}),
+          cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId, reasonCode: decision.reasonCode,
+        },
       });
       assistantMessageId = saved.id;
+      if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'completed', assistantMessageId }).catch(() => undefined);
     }
     if (!assistantMessageId) throw new AppError('INTERNAL_ERROR', '渠道助手回复未能落库');
     // 助手回复与触发消息保持相同可见域与外部线程，群聊回复只回该群。

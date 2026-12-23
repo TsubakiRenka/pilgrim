@@ -26,7 +26,17 @@ import { proposeAction, parseActionProposals } from '../actions/gateway.js';
 import { maybeEnqueueSessionReflection } from '../domain/reflection-service.js';
 import { getLatestProactiveMessage } from '../domain/proactive-service.js';
 import { AppError } from '../lib/errors.js';
+import { query } from '../db/pool.js';
 import { loadMessageCitations } from '../knowledge/research-service.js';
+import {
+  registerConversationTurn,
+  waitForTurnTerminal,
+  isConversationTurnActive,
+  completeConversationTurn,
+  cancelConversationTurns,
+  type TurnRegistration,
+} from '../domain/conversation-turn-service.js';
+import { classifyCognitiveTask, expressionIntentForTurn, attachDecisionToContextPackage } from '../domain/cognitive-orchestrator.js';
 
 /** 正在生成的流式响应 AbortController 注册表（供 POST /conversations/:id/stop 主动取消）。 */
 const activeGenerations = new Map<string, Set<AbortController>>();
@@ -48,7 +58,7 @@ export function isConversationGenerating(conversationId: string): boolean {
   return (activeGenerations.get(conversationId)?.size ?? 0) > 0;
 }
 
-function stopConversationGeneration(id: string): { ok: true; stopped: number } {
+async function stopConversationGeneration(tenantId: string, id: string): Promise<{ ok: true; stopped: number; cancelledTurns: number }> {
   const set = activeGenerations.get(id);
   let stopped = 0;
   if (set) {
@@ -59,7 +69,9 @@ function stopConversationGeneration(id: string): { ok: true; stopped: number } {
       }
     }
   }
-  return { ok: true, stopped };
+  // M15.5：跨进程停止以数据库 turn 状态为准；即使生成本进程不是当前 API 进程也能在流检查点中止。
+  const cancelled = await cancelConversationTurns(tenantId, id, 'user_stopped').catch(() => ({ turnIds: [] as string[], assistantMessageIds: [] as string[] }));
+  return { ok: true, stopped, cancelledTurns: cancelled.turnIds.length };
 }
 
 export default async function chatRoutes(app: FastifyInstance): Promise<void> {
@@ -187,7 +199,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     const auth = req.auth!;
     const { id } = req.params as { id: string };
     await getConversation(auth.tenantId, agentOf(req), auth.userId, id);
-    return stopConversationGeneration(id);
+    return stopConversationGeneration(auth.tenantId, id);
   });
 
   // ---- F-12：设计对齐的嵌套路径 /api/agents/:agentId/conversation/*（路径 agentId 优先于 X-Agent-Id）----
@@ -272,7 +284,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     const auth = req.auth!;
     const agentId = agentOf(req);
     const conversation = await ensureCanonicalConversation(auth.tenantId, agentId, auth.userId);
-    return stopConversationGeneration(String(conversation.id));
+    return stopConversationGeneration(auth.tenantId, String(conversation.id));
   });
 
   app.post('/agents/:agentId/conversation/delete', async (req, reply) => {
@@ -429,6 +441,51 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       }
     }
     // 重复请求且已有回复时不构建上下文（直接回放）；重复但无回复（中断/停止/失败）时照常补生成。
+    // M15.5：窗口内连续输入合并到同一 turn；数据库为跨进程状态，不依赖单进程内存。
+    let turn: TurnRegistration | null = null;
+    if (!existingReply) {
+      turn = await registerConversationTurn({
+        tenantId: auth.tenantId,
+        conversationId,
+        scopeKey: `web:${auth.userId}`,
+        messageId: String(userMessage.id),
+      });
+    }
+    if (turn?.role === 'merged') {
+      reply.hijack();
+      const mraw = reply.raw;
+      mraw.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+        'x-correlation-id': req.correlationId ?? '',
+      });
+      const msend = (event: string, data: unknown) => {
+        if (mraw.writableEnded || mraw.destroyed) return;
+        try { mraw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch { /* ignore */ }
+      };
+      msend('message.created', { userMessageId: userMessage.id, content: messageContent, turnId: turn.turnId, merged: true });
+      if (processed && (processed.attachments.length > 0 || processed.failures.length > 0)) {
+        msend('media_observation', {
+          attachments: processed.attachments,
+          observations: processed.observations.map((o) => ({ id: o.id, mediaId: o.mediaId, modality: o.modality, observationType: o.observationType, label: o.label })),
+          failures: processed.failures,
+          transcriptionOf: processed.transcriptionOf,
+        });
+      }
+      const terminal = await waitForTurnTerminal(turn.turnId, auth.tenantId, 120_000);
+      if (terminal.status === 'completed' && terminal.assistantMessageId) {
+        msend('done', { merged: true, duplicate: false, cancelled: false, assistantMessageId: terminal.assistantMessageId, turnId: turn.turnId });
+      } else if (terminal.status === 'cancelled') {
+        msend('cancelled', { cancelled: true, reason: terminal.reason ?? 'cancelled', turnId: turn.turnId, merged: true });
+      } else {
+        msend('error', { code: 'TURN_NOT_COMPLETED', message: '本轮仍在处理中或未能完成，请稍后刷新查看。', retryable: true, turnId: turn.turnId });
+      }
+      mraw.end();
+      return;
+    }
+    // M15.5 连续输入合并时以 turn 最后一条输入为触发；单条输入保持原契约 triggerMessageId: String(userMessage.id)
     const context = existingReply
       ? null
       : await buildConversationContext({
@@ -436,7 +493,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           agentId,
           userId: auth.userId,
           conversationId,
-          triggerMessageId: String(userMessage.id),
+          triggerMessageId: turn?.triggerMessageId ?? String(userMessage.id),
           currentObservations: processed?.observations ?? [],
           mediaFailures: processed?.failures ?? [],
         });
@@ -460,7 +517,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       }
     };
 
-    send('message.created', { userMessageId: userMessage.id, content: messageContent });
+    send('message.created', { userMessageId: userMessage.id, content: messageContent, ...(turn ? { turnId: turn.turnId, mergedInputCount: turn.inputMessageIds.length } : {}) });
     if (processed && (processed.attachments.length > 0 || processed.failures.length > 0)) {
       // 新增 SSE 事件：旧客户端可忽略未知事件，不影响既有协议。
       send('media_observation', {
@@ -475,6 +532,92 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
         failures: processed.failures,
         transcriptionOf: processed.transcriptionOf,
       });
+    }
+
+    // M15.5：入口即记录认知分级；默认日常对话为 L2 主体模型，不能因消息短而交给轻量模型。
+    const turnText = turn?.mergedContent?.trim() || messageContent;
+    const decision = classifyCognitiveTask({
+      taskType: 'conversation',
+      source: 'web',
+      text: turnText,
+      hasTranscription: Boolean(processed?.transcripts.length),
+    });
+    const expressionIntent = expressionIntentForTurn({ text: turnText, hasActionProposal: false });
+    if (context) {
+      await attachDecisionToContextPackage(auth.tenantId, context.contextPackageId, decision, {
+        expressionIntent: expressionIntent.intent,
+        proactiveExpression: expressionIntent.proactiveExpression,
+      });
+    }
+    if (turn && decision.tier === 'L0' && decision.reasonCode === 'local_routine_rule') {
+      // L0：只读取已存在的活动进度并做确定性汇总，零模型请求、零外发、不伪造用量记录。
+      const active = await query<{ title: string; state: string; step: string | null }>(
+        `SELECT title, state, step FROM growth_activities
+          WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND state IN ('active','paused','watching')
+          ORDER BY updated_at DESC LIMIT 3`,
+        [auth.tenantId, agentId, auth.userId],
+      ).catch(() => ({ rows: [] as { title: string; state: string; step: string | null }[] }));
+      const stateLabel: Record<string, string> = { active: '进行中', paused: '已暂停', watching: '进行中' };
+      const routineText = active.rows.length
+        ? `当前进度：${active.rows.map((r) => `「${r.title}」（${stateLabel[r.state] ?? '进行中'}${r.step ? ` · ${r.step}` : ''}）`).join('；')}。`
+        : '目前没有正在进行的活动。';
+      const saved = await recordAssistantMessage({
+        tenantId: auth.tenantId,
+        agentId,
+        userId: auth.userId,
+        conversationId,
+        replyToMessageId: turn.triggerMessageId,
+        content: routineText,
+        contextPackageId: context?.contextPackageId ?? null,
+        provider: 'local-rule',
+        capabilityKey: 'local.routine',
+        model: 'local-rule',
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimated: true },
+        finishReason: 'stop',
+        correlationId: req.correlationId,
+        skipMemoryExtract: true,
+        extraMeta: { turnId: turn.turnId, turnGeneration: turn.generation, cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId },
+      });
+      await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'completed', assistantMessageId: saved.id });
+      send('delta', { text: routineText });
+      send('done', {
+        duplicate: saved.duplicate, cancelled: false, assistantMessageId: saved.id || null, citations: saved.citations ?? [],
+        provider: 'local-rule', model: 'local-rule', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimated: true }, finishReason: 'stop',
+        contextPackageId: context?.contextPackageId ?? null, turnId: turn.turnId, cognitiveTier: decision.tier,
+      });
+      raw.end();
+      return;
+    }
+    if (turn && decision.tier === 'L0' && decision.reasonCode === 'transcription_only_ready' && processed?.transcripts.length) {
+      // L0：转写结果已由受控媒体处理产生，只需返回文字，不再调用主体模型。
+      const transcriptText = processed.transcripts.map((t) => t.text).filter(Boolean).join('\n');
+      const zeroUsage: Usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimated: true };
+      const saved = await recordAssistantMessage({
+        tenantId: auth.tenantId,
+        agentId,
+        userId: auth.userId,
+        conversationId,
+        replyToMessageId: turn.triggerMessageId,
+        content: transcriptText,
+        contextPackageId: context?.contextPackageId ?? null,
+        provider: 'local-transcription',
+        capabilityKey: 'local.transcription',
+        model: 'local-transcription',
+        usage: zeroUsage,
+        finishReason: 'stop',
+        correlationId: req.correlationId,
+        skipMemoryExtract: true,
+        extraMeta: { turnId: turn.turnId, turnGeneration: turn.generation, cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId },
+      });
+      await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'completed', assistantMessageId: saved.id });
+      send('delta', { text: transcriptText });
+      send('done', {
+        duplicate: saved.duplicate, cancelled: false, assistantMessageId: saved.id || null, citations: saved.citations ?? [],
+        provider: 'local-transcription', model: 'local-transcription', usage: zeroUsage, finishReason: 'stop',
+        contextPackageId: context?.contextPackageId ?? null, turnId: turn.turnId, cognitiveTier: decision.tier,
+      });
+      raw.end();
+      return;
     }
 
     if (existingReply) {
@@ -502,6 +645,18 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
 
     const controller = new AbortController();
     registerController(conversationId, controller);
+    // 跨进程停止观察器：即使模型暂未返回 chunk，也会在 250ms 检查点中止当前流。
+    let checkingTurn = false;
+    const turnWatcher = turn
+      ? setInterval(() => {
+          if (checkingTurn || controller.signal.aborted) return;
+          checkingTurn = true;
+          void isConversationTurnActive(turn!.turnId, auth.tenantId)
+            .then((active) => { if (!active) controller.abort('user_stopped'); })
+            .catch(() => undefined)
+            .finally(() => { checkingTurn = false; });
+        }, 250)
+      : null;
     // 客户端断开（非正常写完）时中止生成；正常结束时 raw.writableEnded 为 true 不触发取消。
     const onClose = () => {
       if (!raw.writableEnded) controller.abort('disconnect');
@@ -517,11 +672,15 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     let currentMeta: CapabilityCallMeta = routeMeta;
     let streamError: { code: string; message: string; retryable: boolean } | null = null;
     let lastConsentCheck = Date.now();
+    let lastTurnCheck = Date.now();
 
     try {
       const handle = await streamChatCapability(
         auth.tenantId,
-        { userId: auth.userId, agentId, taskType: 'conversation', source: 'chat', correlationId: req.correlationId },
+        {
+          userId: auth.userId, agentId, taskType: 'conversation', source: 'chat', correlationId: req.correlationId,
+          cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId, reasonCode: decision.reasonCode,
+        },
         { messages: context.messages, taskType: 'conversation', signal: controller.signal },
       );
       // R08：请求已真实交给供应商后才记录本轮实际装包发送的记忆 ID。
@@ -532,6 +691,15 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       }
       for await (const chunk of handle.stream) {
         if (controller.signal.aborted) break;
+        // M15.5：多进程/显式停止以数据库 turn 状态为准；每个检查点发现已取消就立即中止，不再写助手消息。
+        if (turn && Date.now() - lastTurnCheck >= 250) {
+          lastTurnCheck = Date.now();
+          const stillActive = await isConversationTurnActive(turn.turnId, auth.tenantId).catch(() => false);
+          if (!stillActive) {
+            controller.abort('user_stopped');
+            break;
+          }
+        }
         const mNow = handle.current();
         if (mNow) {
           currentMeta = mNow;
@@ -580,6 +748,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
             : { code: 'PROVIDER_UNAVAILABLE', message: '模型调用失败', retryable: true };
       }
     } finally {
+      if (turnWatcher) clearInterval(turnWatcher);
       raw.off('close', onClose);
       unregisterController(conversationId, controller);
     }
@@ -587,6 +756,9 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     const stopReason = controller.signal.aborted ? String(controller.signal.reason ?? '') : '';
     if (stopReason) {
       // 用户主动停止 / 同意撤销 / 客户端断开：保留用户消息，不写助手消息。
+      if (turn) {
+        await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'cancelled', reason: stopReason === 'client_stop' ? 'user_stopped' : stopReason || 'cancelled' }).catch(() => undefined);
+      }
       if (streamError?.code === 'CONSENT_REQUIRED') {
         send('error', streamError);
       } else {
@@ -599,6 +771,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       return;
     }
     if (streamError) {
+      if (turn) await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'failed', reason: streamError.code }).catch(() => undefined);
       send('error', streamError);
       raw.end();
       return;
@@ -613,11 +786,18 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     const normalizedOutput = outputNormalizer.result();
     full = normalizedOutput.content;
     if (!full.trim()) {
+      if (turn) await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'failed', reason: 'CAPABILITY_OUTPUT_INVALID' }).catch(() => undefined);
       send('error', {
         code: 'CAPABILITY_OUTPUT_INVALID',
         message: '模型未生成可展示内容',
         retryable: false,
       });
+      raw.end();
+      return;
+    }
+    // 保存前最后核对当前 turn；跨进程停止已把 turn 标记 cancelled 时绝不写助手消息。
+    if (turn && !(await isConversationTurnActive(turn.turnId, auth.tenantId).catch(() => false))) {
+      send('cancelled', { cancelled: true, reason: 'user_stopped', turnId: turn.turnId });
       raw.end();
       return;
     }
@@ -650,13 +830,16 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           selectedKnowledgeRefs: context.selectedKnowledgeRefs ?? [],
           selectedPreferenceRefs: context.selectedPreferenceRefs ?? [],
           ...(skipMemoryExtractForTurn ? { skipMemoryExtract: true } : {}),
-          ...(replyMediaIds.length > 0
-            ? { extraMeta: { mediaIds: replyMediaIds, mediaDerived: true } }
-            : {}),
+          extraMeta: {
+            ...(replyMediaIds.length > 0 ? { mediaIds: replyMediaIds, mediaDerived: true } : {}),
+            ...(turn ? { turnId: turn.turnId, turnGeneration: turn.generation, mergedInputIds: turn.inputMessageIds } : {}),
+            cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId, reasonCode: decision.reasonCode,
+          },
         });
         assistantMessageId = saved.id || null;
         savedDuplicate = saved.duplicate;
         assistantCitations = saved.citations ?? [];
+        if (turn) await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'completed', assistantMessageId }).catch(() => undefined);
       } catch (err) {
         send('error', { code: 'INTERNAL_ERROR', message: '回复保存失败', retryable: true });
         req.log.error({ err }, '保存助手消息失败');
@@ -727,6 +910,9 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       contextPackageId: context.contextPackageId,
       selectedPreferenceRefs: context.selectedPreferenceRefs ?? [],
       proposals: proposalsOut,
+      ...(turn ? { turnId: turn.turnId, mergedInputCount: turn.inputMessageIds.length } : {}),
+      cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId,
+      expressionIntent: expressionIntent.intent,
     });
     raw.end();
   };
