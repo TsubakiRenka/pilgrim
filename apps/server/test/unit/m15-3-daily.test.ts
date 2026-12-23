@@ -208,7 +208,8 @@ describe('M15.3 日常体验与社交插件', () => {
     const growth = read('apps/web/src/pages/Growth.tsx');
     expect(growth).toContain("api.get<");
     expect(growth).toContain('/growth/day');
-    expect(growth).toContain('她的今天');
+    expect(growth).toContain('她的世界');
+    expect(growth).toContain('这一天发生的事');
     expect(read('apps/server/src/http/routes-m153.ts')).toContain("app.get('/growth/day'");
     expect(read('apps/server/src/domain/growth-day-service.ts')).toContain('modelCalls: 0');
     expect(socialContentHash('a', { kind: 'group' }, [])).toHaveLength(64);

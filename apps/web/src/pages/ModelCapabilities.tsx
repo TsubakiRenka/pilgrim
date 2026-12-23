@@ -427,7 +427,7 @@ export function ModelCapabilitiesPanel() {
                 <div key={cap.capabilityKey} className="space-y-2 rounded-xl border border-slate-200 p-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-slate-800">{cap.title}</span>
-                    <span className="font-mono text-xs text-slate-600">{cap.capabilityKey}</span>
+                    <span className="font-mono text-xs text-slate-500">{cap.capabilityKey}</span>
                     <Badge tone={cap.available ? 'green' : cap.configured ? 'amber' : 'gray'}>
                       {cap.available ? '可用' : cap.configured ? '已配置不可用' : '未配置'}
                     </Badge>
@@ -497,7 +497,7 @@ export function ModelCapabilitiesPanel() {
         <div>
           <div className="flex flex-wrap items-center justify-between gap-2"><div className="text-base font-semibold text-slate-800">模型服务商</div><Button onClick={() => { setEditingConn(null); setConnForm(EMPTY_CONNECTION); setShowConnectionForm(true); }}>添加服务商</Button></div>
           <p className="mt-1 text-xs text-slate-600">
-            每个服务商只配置一次 API 地址、密钥和模型名称。密钥加密保存；模型测试不代表实际质量。
+            每个服务商只配置一次 API 地址、密钥和模型名称。密钥会加密保存，不会在页面中明文显示；连接测试只检查服务是否能用，不代表回答质量。
           </p>
         </div>
 
@@ -521,7 +521,7 @@ export function ModelCapabilitiesPanel() {
                 placeholder="https://api.openai.com/v1"
               />
             </Field>
-            <Field label="API Key / Secret" hint={editingConn ? '留空表示不修改已保存密钥' : '将使用 AES-256-GCM 加密存储'}>
+            <Field label="API Key / Secret" hint={editingConn ? '留空表示不修改已保存密钥' : '密钥会加密保存，页面不会回显'}>
               <Input
                 type="password"
                 value={connForm.secret}
@@ -651,8 +651,8 @@ export function ModelCapabilitiesPanel() {
                   }));
                 }}
               >
-                <option value="openai_compatible">openai_compatible</option>
-                <option value="fake">fake（离线测试）</option>
+                <option value="openai_compatible">OpenAI 兼容接口</option>
+                <option value="fake">离线测试（不连接真实服务）</option>
               </Select>
             </Field>
             <Field label="认证方式">
@@ -695,25 +695,32 @@ export function ModelCapabilitiesPanel() {
                       <span className="font-medium text-slate-800">{c.displayName}</span>
 
                       <Badge tone={c.adapter === 'fake' ? 'amber' : 'blue'}>
-                        {c.adapter === 'fake' ? 'fake 测试提供方' : c.dataPolicy.processingLocation === 'local_only' ? '本地处理' : '云端处理'}
+                        {c.adapter === 'fake' ? '离线测试提供方' : c.dataPolicy.processingLocation === 'local_only' ? '本地处理' : '云端处理'}
                       </Badge>
                       <Badge tone={c.enabled ? 'green' : 'gray'}>{c.enabled ? '启用' : '停用'}</Badge>
                       {c.hasSecret ? <Badge tone="green">密钥已保存</Badge> : <Badge>无密钥</Badge>}
                     </div>
                     <div className="text-xs text-slate-600">
-                      {c.baseUrl ?? '本地离线/无外部地址'} · {typeof c.config.chatModel === 'string' ? c.config.chatModel : '未填写对话模型'}
-                      {c.declaredCapabilities.length ? ' · ' + c.declaredCapabilities.map(k => CAPABILITY_LABELS[k as CapabilityKey] ?? k).join('、') : ''}
-                    </div>
-                    <div className="text-xs text-slate-600">
-                      {c.pricing
-                        ? `价格版本 ${c.pricing.version}（${c.pricing.currency}）`
-                        : '价格未配置：成本未知（CNY/USD 预算将 fail-closed）'}
+                      {c.declaredCapabilities.length ? c.declaredCapabilities.map(k => CAPABILITY_LABELS[k as CapabilityKey] ?? '其他用途').join('、') : '尚未声明用途'}
+                      {typeof c.config.chatModel === 'string' && c.config.chatModel ? ` · ${c.config.chatModel}` : ''}
                     </div>
                     {tr && (
                       <div className={`text-xs ${tr.ok ? 'text-emerald-600' : 'text-rose-600'}`}>
-                        测试结果：{tr.ok ? '连接正常' : `失败（${tr.errorCode ?? 'UNKNOWN'}）`} · {tr.latencyMs}ms
+                        测试结果：{tr.ok ? (c.adapter === 'fake' ? '离线测试通过（未连接真实服务）' : '连接正常') : '连接失败，请检查服务地址与密钥'}
+                        {!tr.ok && tr.errorCode ? `（${tr.errorCode}）` : ''} · {tr.latencyMs}ms
                       </div>
                     )}
+                    <details className="text-xs text-slate-500">
+                      <summary className="cursor-pointer">连接详情</summary>
+                      <div className="mt-1 space-y-0.5 break-words rounded bg-slate-50 px-2 py-1.5">
+                        <div>接口地址：{c.baseUrl ?? '本地离线/无外部地址'}</div>
+                        <div>
+                          {c.pricing
+                            ? `价格版本 ${c.pricing.version}（${c.pricing.currency}）`
+                            : '尚未配置价格：预算无法换算时会停止调用，避免超支'}
+                        </div>
+                      </div>
+                    </details>
                   </div>
                   <div className="flex gap-2">
                     <Button variant="secondary" onClick={() => testConnection(c)}>
@@ -749,7 +756,7 @@ export function ModelCapabilitiesPanel() {
             const provider = route && connById.get(route.primaryConnectionId);
             const cap = capabilities.data?.items.find(c => c.capabilityKey === key);
             return <div key={key} className="flex min-h-16 flex-wrap items-center justify-between gap-2 py-3">
-              <div className="min-w-0"><div className="text-sm font-medium">{CAPABILITY_LABELS[key]}</div><div className="break-all text-xs text-slate-500">{route ? `${provider?.displayName ?? '连接不可用'}${route.primaryModel ? ' / ' + route.primaryModel : ''}` : '尚未配置默认服务'}</div></div>
+              <div className="min-w-0"><div className="text-sm font-medium">{CAPABILITY_LABELS[key]}</div><div className="break-words text-xs text-slate-500">{route ? `${provider?.displayName ?? '连接不可用'}${route.primaryModel ? ' / ' + route.primaryModel : ''}` : '尚未配置默认服务'}</div></div>
               <div className="flex items-center gap-2"><Badge tone={cap?.available ? 'green' : route ? 'amber' : 'gray'}>{capabilities.isError ? '状态未知' : cap?.available ? '可用' : route ? '待检查' : '未配置'}</Badge><Button variant="secondary" onClick={() => { setQuickCapability(key); setQuickConnection(route?.primaryConnectionId ?? ''); document.getElementById('quick-model-use')?.scrollIntoView({block: 'nearest'}); }}>设置</Button></div>
             </div>;
           })}
@@ -759,7 +766,7 @@ export function ModelCapabilitiesPanel() {
           <Field label="选择服务商"><Select value={quickConnection} onChange={e => setQuickConnection(e.target.value)}><option value="">请选择</option>{connItems.filter(c => c.enabled && c.declaredCapabilities.includes(quickCapability)).map(c => <option key={c.id} value={c.id}>{c.displayName}{c.adapter === 'fake' ? '（离线测试）' : ''}</option>)}</Select></Field>
           <div className="md:col-span-2"><Button loading={quickBusy} disabled={!quickConnection || routes.isError || routes.isLoading} onClick={() => void saveQuickRoute()}>保存默认服务</Button></div>
         </div>
-        <InfoBanner tone="gray">主模型不等于所有能力：语音、视觉、向量检索需对应服务支持；未配置的能力不会伪装成已启用。</InfoBanner>
+        <InfoBanner tone="gray">不是所有能力都共用同一个模型：语音、图片与检索需要各自可用的服务；未配置的能力会显示为未配置。</InfoBanner>
       </Card>
 
       {/* 路由管理 */}
@@ -786,7 +793,7 @@ export function ModelCapabilitiesPanel() {
             >
               {capabilityKeys.map((k) => (
                 <option key={k} value={k}>
-                  {CAPABILITY_LABELS[k]}（{k}）
+                  {CAPABILITY_LABELS[k]}
                 </option>
               ))}
             </Select>

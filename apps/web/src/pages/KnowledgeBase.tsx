@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, uploadFormData } from '../api/client';
 import { useAuth } from '../auth/auth';
-import { Badge, Button, Card, Empty, ErrorText, Field, Input, PageHeader, Select, Spinner, Textarea, formatDate } from '../components/ui';
+import { Badge, Button, Card, Empty, ErrorText, Field, Input, PageHeader, Select, Spinner, Tabs, Textarea, formatDate } from '../components/ui';
 
 type Tab = 'sources' | 'knowledge' | 'research';
 
@@ -88,26 +88,23 @@ export default function KnowledgeBase() {
     <div className="space-y-5">
       <PageHeader
         eyebrow="她的世界"
-        title="知识与探索"
-        description="资料来源 → 知识条目与证据 → 探索主题与验证 → 反例、失效与保留期。supported 仅表示有支持证据，不等于已验证事实；成员账号只读。"
+        title="探索"
+        description="她读到的资料、记住的知识和正在弄明白的问题；每条内容都能回到原来的来源。"
       />
-      <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2">
-        <Button variant={tab === 'knowledge' ? 'primary' : 'secondary'} onClick={() => setTab('knowledge')}>
-          知识条目
-        </Button>
-        <Button variant={tab === 'research' ? 'primary' : 'secondary'} onClick={() => setTab('research')}>
-          探索主题
-        </Button>
-        <Button variant={tab === 'sources' ? 'primary' : 'secondary'} onClick={() => setTab('sources')}>
-          资料来源
-        </Button>
-      </div>
+      <Tabs
+        ariaLabel="探索内容分组"
+        value={tab}
+        onChange={(key) => setTab(key as Tab)}
+        tabs={[
+          { key: 'knowledge', label: '学到的内容' },
+          { key: 'research', label: '正在探索的问题' },
+          { key: 'sources', label: '资料来源' },
+        ]}
+      />
       {readOnly && (
-        <Card>
-          <p data-testid="knowledge-readonly" className="text-sm text-slate-600">
-            成员只读：可查看来源、知识候选与研究问题；采集来源、发起研究、变更知识与删除仅所有者可操作。
-          </p>
-        </Card>
+        <p data-testid="knowledge-readonly" className="text-sm leading-6 text-slate-600">
+          当前为成员账户，可查看探索资料、知识记录与研究问题；新增来源或修改内容由所有者操作。
+        </p>
       )}
       {tab === 'sources' ? <SourcesTab readOnly={readOnly} /> : tab === 'knowledge' ? <KnowledgeTab readOnly={readOnly} /> : <ResearchTab readOnly={readOnly} />}
     </div>
@@ -199,16 +196,16 @@ function SourcesTab({ readOnly = false }: { readOnly?: boolean }) {
             </Field>
             <Field label="可见域">
               <Select value={visibilityScope} onChange={(e) => setVisibilityScope(e.target.value as 'user' | 'agent')}>
-                <option value="user">仅自己（user）</option>
-                <option value="agent">当前伙伴（agent）</option>
+                <option value="user">仅自己可见</option>
+                <option value="agent">当前伙伴可用</option>
               </Select>
             </Field>
             <Field label="保留期">
               <Select value={retentionClass} onChange={(e) => setRetentionClass(e.target.value)}>
-                <option value="standard">standard</option>
-                <option value="ephemeral">ephemeral</option>
-                <option value="session">session</option>
-                <option value="user_managed">user_managed</option>
+                <option value="standard">标准保留</option>
+                <option value="ephemeral">阅后即清理</option>
+                <option value="session">仅本次会话</option>
+                <option value="user_managed">由我管理</option>
               </Select>
             </Field>
           </div>
@@ -256,9 +253,7 @@ function SourcesTab({ readOnly = false }: { readOnly?: boolean }) {
                   <div className="flex items-center gap-2">
                     <Badge tone={sourceTone(s.sourceStatus)}>{SOURCE_STATUS_LABEL[s.sourceStatus] ?? s.sourceStatus}</Badge>
                     <span className="font-medium">{s.title || '未命名来源'}</span>
-                    <span className="text-xs text-gray-500">
-                      {s.sourceType} · {s.visibilityScope} · {s.retentionClass}
-                    </span>
+                    <span className="text-xs text-gray-500">{s.sourceType === 'web' ? '网页' : '本地文档'}</span>
                   </div>
                   {!readOnly && (
                   <Button variant="danger" disabled={deletingId === s.id} onClick={() => remove(s.id)}>
@@ -267,10 +262,17 @@ function SourcesTab({ readOnly = false }: { readOnly?: boolean }) {
                   )}
                 </div>
                 {s.canonicalUrl && (
-                  <div className="mt-1 break-all text-xs text-blue-700" title={s.canonicalUrl}>
+                  <a href={s.canonicalUrl} target="_blank" rel="noreferrer" className="mt-1 block break-words text-xs text-blue-700" title={s.canonicalUrl}>
                     {s.canonicalUrl}
-                  </div>
+                  </a>
                 )}
+                <details className="mt-1 text-xs text-slate-500">
+                  <summary className="cursor-pointer">来源详情</summary>
+                  <div className="mt-1 break-words rounded bg-slate-50 px-2 py-1">
+                    可见范围：{s.visibilityScope === 'user' ? '仅自己' : '当前伙伴'} · 保留方式：
+                    {{ standard: '标准保留', ephemeral: '阅后即清理', session: '仅本次会话', user_managed: '由我管理' }[s.retentionClass as string] ?? '默认'}
+                  </div>
+                </details>
                 {s.summary && <div className="mt-2 text-sm text-gray-700">{s.summary}</div>}
                 {s.permittedExcerpt && (
                   <div className="mt-1 rounded bg-gray-50 p-2 text-xs text-gray-600">摘录：{s.permittedExcerpt}</div>
@@ -538,15 +540,18 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
                     <div key={e.id} className="rounded border p-2 text-xs">
                       <div className="flex flex-wrap items-center gap-2">
                         <Badge tone={e.evidenceRole === 'refutes' ? 'red' : e.evidenceRole === 'supports' ? 'green' : 'gray'}>
-                          {e.evidenceRole}
+                          {e.evidenceRole === 'supports' ? '支持' : e.evidenceRole === 'refutes' ? '反驳' : '参考资料'}
                         </Badge>
                         <span className="text-gray-600">{e.source?.title || e.source?.canonicalUrl || e.externalSourceId}</span>
                         {e.source?.sourceStatus && <span className="text-gray-400">[{e.source.sourceStatus}]</span>}
                       </div>
                       {e.excerptRef && <div className="mt-1 text-gray-700">摘录：{e.excerptRef}</div>}
-                      <div className="mt-1 break-all text-gray-400">
-                        定位：{e.locator ?? '—'} · 独立性组：{e.independenceGroup ?? '—'} · 摘录哈希：{e.excerptHash ?? '—'}
-                      </div>
+                      <details className="mt-1 text-gray-400">
+                        <summary className="cursor-pointer">查看证据详情</summary>
+                        <div className="mt-1 break-words">
+                          定位：{e.locator ?? '—'} · 独立性组：{e.independenceGroup ?? '—'} · 摘录哈希：{e.excerptHash ?? '—'}
+                        </div>
+                      </details>
                     </div>
                   ))}
                 </div>
@@ -891,10 +896,15 @@ function ResearchTab({ readOnly = false }: { readOnly?: boolean }) {
                   <div>模型调用：{detail.data.modelCallsUsed}/{detail.data.maxModelCalls}</div>
                   <div>截止：{formatDate(detail.data.deadlineAt)}</div>
                 </div>
-                {detail.data.reasonCode && <div className="text-xs text-gray-500">原因码：{detail.data.reasonCode}</div>}
+                {detail.data.reasonCode && (
+                  <details className="text-xs text-gray-500">
+                    <summary className="cursor-pointer">查看结束原因</summary>
+                    <span className="mt-1 block">原因码：{detail.data.reasonCode}</span>
+                  </details>
+                )}
                 {detail.data.conclusion && (
                   <div className="rounded border border-emerald-200 bg-emerald-50 p-2">
-                    <div className="mb-1 text-xs font-medium text-emerald-800">结论（仅基于支持证据；supported ≠ 已验证事实）</div>
+                    <div className="mb-1 text-xs font-medium text-emerald-800">结论（仅基于当前支持证据，不等于已经验证的事实）</div>
                     <div className="whitespace-pre-wrap">{detail.data.conclusion}</div>
                   </div>
                 )}

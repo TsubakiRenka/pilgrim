@@ -4,6 +4,7 @@ import type { ChangePasswordRequest } from '@pilgrim/contracts';
 import { api } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { ModelCapabilitiesPanel } from './ModelCapabilities';
+import { MediaManager } from '../components/MediaManager';
 import {
   Badge,
   Button,
@@ -22,8 +23,12 @@ export default function Settings() {
     <div className="space-y-5">
       <PageHeader title="模型与能力" description="添加模型服务商，选择她在不同场合使用的能力。" />
       <ModelCapabilitiesPanel />
-      <div className="flex flex-wrap gap-4 text-sm text-brand-700">
-        <Link to="/plugins">插件模型覆盖</Link><Link to="/consents">模型授权与隐私</Link><Link to="/ops">运行与费用</Link><Link to="/audit">审计记录</Link>
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-200 pt-3 text-sm text-brand-700">
+        <span className="text-xs text-slate-500">相关设置：</span>
+        <Link to="/plugins" className="underline-offset-2 hover:underline">插件能力</Link>
+        <Link to="/consents" className="underline-offset-2 hover:underline">授权与隐私</Link>
+        <Link to="/ops" className="underline-offset-2 hover:underline">运行与费用</Link>
+        <Link to="/audit" className="underline-offset-2 hover:underline">操作记录</Link>
       </div>
     </div>
   );
@@ -66,7 +71,7 @@ export function AccountSecurityCard() {
       <SectionHeader
         icon="lock"
         title="账户与安全"
-        description="修改密码与账户信息归入账户设置，不再混在模型连接中。"
+        description="定期更新密码，保护你的账户安全。"
       />
       {typeof pwMsg === 'string' ? (
         <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
@@ -105,8 +110,22 @@ export function AccountSecurityCard() {
         <Button variant="secondary" onClick={changePassword} loading={pwBusy}>
           更新密码
         </Button>
-        <span className="text-xs text-slate-600">当前登录用户：{me?.user.username}</span>
+        <span className="text-xs text-slate-500">当前登录账户：{me?.user.username}</span>
       </div>
     </Card>
+  );
+}
+
+
+export function SettingsMedia() {
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        eyebrow="设置"
+        title="媒体与设备"
+        description="管理你们保存的照片、语音和视频记录；删除前会先告诉你会影响哪些内容。"
+      />
+      <MediaManager />
+    </div>
   );
 }

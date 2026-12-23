@@ -162,7 +162,11 @@ export function Memories() {
   const [keyword, setKeyword] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Record<string, any> | null>(null);
+  const [retractTarget, setRetractTarget] = useState<Record<string, any> | null>(null);
   const [deleteReceipt, setDeleteReceipt] = useState<string | null>(null);
   const [content, setContent] = useState('');
   const [memoryType, setMemoryType] = useState('semantic');
@@ -189,6 +193,42 @@ export function Memories() {
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
   });
   const visibleMemories = query.data?.pages.flatMap((page) => page.items ?? []) ?? [];
+  const hasFilters = !!status || !!type || !!keyword.trim() || !!dateFrom || !!dateTo;
+
+  const clearFilters = () => {
+    setStatus('');
+    setType('');
+    setKeyword('');
+    setDateFrom('');
+    setDateTo('');
+    setFiltersOpen(false);
+  };
+
+  const grouped = (() => {
+    const map = new Map<string, Record<string, any>[]>();
+    for (const m of visibleMemories) {
+      const raw = String(m.createdAt ?? m.updatedAt ?? '');
+      const d = new Date(raw);
+      const key = Number.isNaN(d.getTime())
+        ? raw.slice(0, 10) || 'unknown'
+        : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      map.set(key, [...(map.get(key) ?? []), m]);
+    }
+    return [...map.entries()];
+  })();
+
+  const dayLabel = (key: string) => {
+    if (key === 'unknown') return '日期未知';
+    const now = new Date();
+    const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const yest = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const yKey = `${yest.getFullYear()}-${String(yest.getMonth() + 1).padStart(2, '0')}-${String(yest.getDate()).padStart(2, '0')}`;
+    if (key === todayKey) return '今天';
+    if (key === yKey) return '昨天';
+    const [y, m, d] = key.split('-').map((x) => Number(x));
+    return y && m && d ? `${y}年${m}月${d}日` : key;
+  };
+
   const requestMemoryDeletion = async () => {
     if (!deleteTarget) return;
     try {
@@ -197,22 +237,27 @@ export function Memories() {
         ids: [deleteTarget.id],
       });
       const jobId = res?.id ?? res?.deletionId ?? '';
-      setDeleteReceipt(jobId ? `已提交删除任务（回执 ${jobId.slice(0, 8)}），正在异步清除记忆与向量引用。` : '已提交删除任务，正在异步清除。');
+      setDeleteReceipt(
+        jobId
+          ? `已提交删除请求（回执 ${jobId.slice(0, 8)}）。正在后台异步清除记忆与相关引用，完成后会自动消失。`
+          : '已提交删除请求。正在后台异步清除记忆与相关引用。',
+      );
       setDeleteTarget(null);
       await qc.invalidateQueries({ queryKey: ['memories'] });
       await qc.invalidateQueries({ queryKey: ['deletions'] });
     } catch (err) {
-      setDeleteReceipt(err instanceof Error ? err.message : '删除任务提交失败');
+      setDeleteReceipt(err instanceof Error ? err.message : '删除请求提交失败');
     }
   };
 
   const create = async () => {
     if (!content.trim()) return;
     await run(
-      () => api.post('/memories', { content, memoryType, confidence: 0.9, importance: 0.5 }),
+      () => api.post('/memories', { content: content.trim(), memoryType, confidence: 0.9, importance: 0.5 }),
       ['memories'],
     );
     setContent('');
+    setCreateOpen(false);
   };
 
   const transition = (m: Record<string, any>, action: string) =>
@@ -222,64 +267,147 @@ export function Memories() {
     );
 
   return (
-    <div>
+    <div className="space-y-4">
       <PageHeader
         eyebrow="共同回忆"
-        title="回忆时间线"
-        description="按日期、关键词、类型与状态筛选长期记忆；可反查原对话，删除后异步清除记忆、向量与可访问引用。"
+        title="她的记忆"
+        description="这里是她记住的关于你们的事。可以按日期、类型或关键词查找，也可以手动补充一条。"
+        action={<Button onClick={() => setCreateOpen(true)}>添加记忆</Button>}
       />
-      <Card className="mb-4 space-y-3">
-        <ErrorText error={error} />
-        <Textarea
-          placeholder="手动添加一条记忆，例如：用户不喜欢被催促。"
-          value={content}
-          onChange={(e) => setContent(e.target.value)}
-        />
+
+      <ErrorText error={error} />
+      {deleteReceipt && (
+        <div role="status" data-testid="delete-receipt" className="rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-sm text-sky-800">
+          {deleteReceipt}
+        </div>
+      )}
+
+      <div className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
-          <Select aria-label="记忆类型" value={memoryType} onChange={(e) => setMemoryType(e.target.value)} className="w-36">
+          <Input
+            aria-label="按关键词筛选记忆"
+            placeholder="搜索她记住的事…"
+            value={keyword}
+            onChange={(e) => setKeyword(e.target.value)}
+            className="min-w-[180px] flex-1"
+          />
+          <div role="group" aria-label="记忆类型快捷筛选" className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              aria-pressed={type === ''}
+              onClick={() => setType('')}
+              className={`rounded-full border px-3 py-1.5 text-sm transition-colors ${
+                type === '' ? 'border-brand-200 bg-brand-50 font-medium text-brand-700' : 'border-slate-200 bg-white text-slate-600'
+              }`}
+            >
+              全部
+            </button>
+            {MEMORY_TYPES.map(([v, l]) => (
+              <button
+                key={v}
+                type="button"
+                aria-pressed={type === v}
+                onClick={() => setType(type === v ? '' : v)}
+                className={`rounded-full border px-3 py-1.5 text-sm transition-colors ${
+                  type === v ? 'border-brand-200 bg-brand-50 font-medium text-brand-700' : 'border-slate-200 bg-white text-slate-600'
+                }`}
+              >
+                {l}
+              </button>
+            ))}
+          </div>
+          <Button variant="secondary" onClick={() => setFiltersOpen((v) => !v)} aria-expanded={filtersOpen}>
+            筛选{hasFilters ? ' · 已启用' : ''}
+          </Button>
+          {hasFilters && (
+            <Button variant="ghost" onClick={clearFilters}>
+              清除筛选
+            </Button>
+          )}
+        </div>
+
+        {filtersOpen && (
+          <div className="flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-3">
+            <Field label="起始日期">
+              <Input aria-label="记忆起始日期" type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="w-40" />
+            </Field>
+            <Field label="结束日期">
+              <Input aria-label="记忆结束日期" type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} className="w-40" />
+            </Field>
+            <Field label="状态">
+              <Select aria-label="按状态筛选记忆" value={status} onChange={(e) => setStatus(e.target.value)} className="w-40">
+                <option value="">全部状态</option>
+                <option value="candidate">候选</option>
+                <option value="validated">已校验</option>
+                <option value="active">生效中</option>
+                <option value="conflicted">存在冲突</option>
+                <option value="superseded">已替代</option>
+                <option value="retracted">已撤回</option>
+              </Select>
+            </Field>
+            <Field label="类型">
+              <Select aria-label="按类型筛选记忆" value={type} onChange={(e) => setType(e.target.value)} className="w-40">
+                <option value="">全部类型</option>
+                {MEMORY_TYPES.map(([v, l]) => (
+                  <option key={v} value={v}>
+                    {l}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          </div>
+        )}
+      </div>
+
+      <Modal open={createOpen} title="添加一条记忆" onClose={() => setCreateOpen(false)}>
+        <ErrorText error={error} />
+        <Field label="记忆内容">
+          <Textarea
+            aria-label="记忆内容"
+            placeholder="例如：用户不喜欢被催促。"
+            value={content}
+            onChange={(e) => setContent(e.target.value)}
+          />
+        </Field>
+        <Field label="类型">
+          <Select aria-label="记忆类型" value={memoryType} onChange={(e) => setMemoryType(e.target.value)}>
             {MEMORY_TYPES.map(([v, l]) => (
               <option key={v} value={v}>
                 {l}
               </option>
             ))}
           </Select>
-          <Button onClick={create} loading={busy} disabled={!content.trim()}>
-            添加记忆
-          </Button>
+        </Field>
+        <div className="flex justify-end gap-2 pt-1">
+          <Button variant="secondary" onClick={() => setCreateOpen(false)}>取消</Button>
+          <Button onClick={() => void create()} loading={busy} disabled={!content.trim()}>保存记忆</Button>
         </div>
-      </Card>
+      </Modal>
 
-      <div className="mb-3 flex flex-wrap gap-2">
-        <Input aria-label="按关键词筛选记忆" placeholder="关键词…" value={keyword} onChange={(e) => setKeyword(e.target.value)} className="w-44" />
-        <Input aria-label="记忆起始日期" type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="w-40" />
-        <Input aria-label="记忆结束日期" type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} className="w-40" />
-        <Select aria-label="按状态筛选记忆" value={status} onChange={(e) => setStatus(e.target.value)} className="w-40">
-          <option value="">全部状态</option>
-          <option value="candidate">候选</option>
-          <option value="validated">已校验</option>
-          <option value="active">生效中</option>
-          <option value="conflicted">存在冲突</option>
-          <option value="superseded">已替代</option>
-          <option value="retracted">已撤回</option>
-        </Select>
-        <Select aria-label="按类型筛选记忆" value={type} onChange={(e) => setType(e.target.value)} className="w-40">
-          <option value="">全部类型</option>
-          {MEMORY_TYPES.map(([v, l]) => (
-            <option key={v} value={v}>
-              {l}
-            </option>
-          ))}
-        </Select>
-      </div>
-
-      {deleteReceipt && (
-        <div role="status" data-testid="delete-receipt" className="mb-3 rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-sm text-sky-800">
-          {deleteReceipt}
+      <Modal open={!!retractTarget} title="撤回这条记忆？" onClose={() => setRetractTarget(null)}>
+        <div className="space-y-3 text-sm text-slate-700">
+          <p>撤回后，这条记忆不再作为正常回忆使用，但仍保留记录；如需永久移除请使用「删除」。</p>
+          <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-600">{retractTarget?.content?.slice(0, 200)}</div>
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" onClick={() => setRetractTarget(null)}>取消</Button>
+            <Button
+              variant="secondary"
+              loading={busy}
+              onClick={() => {
+                const target = retractTarget;
+                setRetractTarget(null);
+                if (target) void transition(target, 'retract');
+              }}
+            >
+              确认撤回
+            </Button>
+          </div>
         </div>
-      )}
+      </Modal>
+
       <Modal open={!!deleteTarget} title="确认删除这条记忆？" onClose={() => setDeleteTarget(null)}>
         <div className="space-y-3 text-sm text-slate-700">
-          <p>删除后将移除记忆、其向量与可访问引用，相关聊天中的来源定位会显示为“内容已不可见”。该操作异步执行并保留最小审计回执。</p>
+          <p>删除后将移除记忆、其向量与可访问引用，相关聊天中的来源定位会显示为“内容已不可见”。删除在后台异步执行，完成后会保留最小处理回执。</p>
           <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-600">{deleteTarget?.content?.slice(0, 200)}</div>
           <div className="flex justify-end gap-2">
             <Button variant="secondary" onClick={() => setDeleteTarget(null)}>取消</Button>
@@ -289,60 +417,130 @@ export function Memories() {
       </Modal>
 
       {query.isLoading ? (
-        <Spinner />
+        <Spinner text="正在整理记忆…" />
+      ) : query.isError ? (
+        <ErrorText error={query.error} />
       ) : visibleMemories.length ? (
-        <div className="space-y-3">
-          {visibleMemories.map((m) => (
-            <Card key={m.id}>
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="mb-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                    <time dateTime={String(m.createdAt ?? m.updatedAt ?? '')}>{formatDate(m.createdAt ?? m.updatedAt)}</time>
-                    {m.visibilityScope && <span>可见域：{String(m.visibilityScope)}</span>}
-                    {m.provenance?.source && <span>来源：{String(m.provenance.source)}</span>}
-                  </div>
-                  <p className="whitespace-pre-wrap text-sm text-slate-800">{m.content}</p>
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <Badge>{MEMORY_TYPES.find(([v]) => v === m.memoryType)?.[1] ?? m.memoryType}</Badge>
-                    <StatusBadge status={m.status} />
-                    <VersionLine version={m.version} updatedAt={m.updatedAt} />
-                    {typeof m.confidence === 'number' && (
-                      <span className="text-xs text-slate-600">
-                        置信度 {Math.round(m.confidence * 100)}%
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <div className="flex shrink-0 gap-1">
-                  {m.status === 'candidate' && (
-                    <Button variant="secondary" loading={busy} onClick={() => transition(m, 'validate')}>
-                      校验
-                    </Button>
-                  )}
-                  {['validated', 'conflicted'].includes(m.status) && (
-                    <Button variant="secondary" loading={busy} onClick={() => transition(m, 'activate')}>
-                      激活
-                    </Button>
-                  )}
-                  {['candidate', 'validated', 'active', 'conflicted'].includes(m.status) && (
-                    <Button variant="danger" loading={busy} onClick={() => transition(m, 'retract')}>
-                      撤回
-                    </Button>
-                  )}
-                  <Button variant="danger" loading={busy} data-testid="delete-memory" onClick={() => { setDeleteReceipt(null); setDeleteTarget(m); }}>
-                    删除
-                  </Button>
-                </div>
+        <div className="space-y-5">
+          {grouped.map(([dayKey, rows]) => (
+            <section key={dayKey} className="space-y-1">
+              <h2 className="sticky top-0 z-10 bg-[#f3f5f9]/95 py-1 text-xs font-semibold text-slate-600 backdrop-blur">
+                {dayLabel(dayKey)}
+              </h2>
+              <div className="divide-y divide-slate-200/80 border-y border-slate-200/80 bg-white">
+                {rows.map((m) => {
+                  const expanded = expandedId === String(m.id);
+                  const sourceMsg = m.sourceMessageId ?? m.source_message_id;
+                  const sourceConv = m.sourceConversationId ?? m.source_conversation_id;
+                  const abnormal = ['retracted', 'superseded', 'conflicted'].includes(String(m.status));
+                  return (
+                    <div key={m.id} className="min-w-0 px-3 py-3 sm:px-4">
+                      <div className="flex min-w-0 items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <p className="whitespace-pre-wrap break-words text-[15px] leading-6 text-slate-800">{m.content}</p>
+                          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                            <Badge>{MEMORY_TYPES.find(([v]) => v === m.memoryType)?.[1] ?? '记忆'}</Badge>
+                            {abnormal && <StatusBadge status={m.status} />}
+                            <time dateTime={String(m.createdAt ?? m.updatedAt ?? '')}>{formatDate(m.createdAt ?? m.updatedAt)}</time>
+                          </div>
+                        </div>
+                        <details className="relative shrink-0">
+                          <summary
+                            aria-label={`更多：记忆操作 ${String(m.content ?? '').slice(0, 12)}`}
+                            className="flex cursor-pointer list-none items-center rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
+                          >
+                            更多
+                          </summary>
+                          <div
+                            className="absolute right-0 z-30 mt-1 grid w-48 max-w-[calc(100vw-2rem)] gap-0.5 rounded-xl border border-slate-200 bg-white p-1.5 text-sm shadow-lg"
+                            onClick={(e) => {
+                              const target = e.target as HTMLElement;
+                              if (target.closest('button, a')) {
+                                const details = (e.currentTarget as HTMLElement).closest('details');
+                                if (details) details.open = false;
+                              }
+                            }}
+                          >
+                            <button
+                              type="button"
+                              className="rounded-lg px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50"
+                              onClick={() => setExpandedId(expanded ? null : String(m.id))}
+                            >
+                              {expanded ? '收起详情' : '查看详情'}
+                            </button>
+                            {(sourceMsg || sourceConv) && (
+                              <a
+                                href={`/chat${sourceMsg ? `?messageId=${encodeURIComponent(String(sourceMsg))}` : ''}`}
+                                className="rounded-lg px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50"
+                              >
+                                查看原对话
+                              </a>
+                            )}
+                            {m.status === 'candidate' && (
+                              <button
+                                type="button"
+                                className="rounded-lg px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50"
+                                onClick={() => void transition(m, 'validate')}
+                              >
+                                校验
+                              </button>
+                            )}
+                            {['validated', 'conflicted'].includes(m.status) && (
+                              <button
+                                type="button"
+                                className="rounded-lg px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50"
+                                onClick={() => void transition(m, 'activate')}
+                              >
+                                启用
+                              </button>
+                            )}
+                            {['candidate', 'validated', 'active', 'conflicted'].includes(m.status) && (
+                              <button
+                                type="button"
+                                className="rounded-lg px-3 py-1.5 text-left text-amber-800 hover:bg-amber-50"
+                                onClick={() => setRetractTarget(m)}
+                              >
+                                撤回记忆
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              data-testid="delete-memory"
+                              className="rounded-lg px-3 py-1.5 text-left text-rose-700 hover:bg-rose-50"
+                              onClick={() => {
+                                setDeleteReceipt(null);
+                                setDeleteTarget(m);
+                              }}
+                            >
+                              删除记忆
+                            </button>
+                          </div>
+                        </details>
+                      </div>
+                      {expanded && (
+                        <dl className="mt-2 grid gap-x-4 gap-y-1 rounded-lg bg-slate-50 p-2.5 text-xs text-slate-600 sm:grid-cols-2">
+                          <div><dt className="inline text-slate-500">版本：</dt><dd className="inline">v{m.version ?? 0}</dd></div>
+                          <div><dt className="inline text-slate-500">状态：</dt><dd className="inline">{<StatusBadge status={m.status} />}</dd></div>
+                          {typeof m.confidence === 'number' && (
+                            <div><dt className="inline text-slate-500">置信度：</dt><dd className="inline">{Math.round(m.confidence * 100)}%</dd></div>
+                          )}
+                          {m.visibilityScope && (
+                            <div><dt className="inline text-slate-500">可见范围：</dt><dd className="inline">{m.visibilityScope === 'user' ? '仅你可见' : m.visibilityScope === 'agent' ? '她可用' : String(m.visibilityScope)}</dd></div>
+                          )}
+                          {m.provenance?.source && (
+                            <div><dt className="inline text-slate-500">来源：</dt><dd className="inline break-words">{String(m.provenance.source)}</dd></div>
+                          )}
+                          <div><dt className="inline text-slate-500">更新时间：</dt><dd className="inline">{formatDate(m.updatedAt)}</dd></div>
+                          <div className="sm:col-span-2"><dt className="inline text-slate-500">记录标识：</dt><dd className="inline break-words">{String(m.id)}</dd></div>
+                          {sourceMsg && <div className="sm:col-span-2"><dt className="inline text-slate-500">来源消息：</dt><dd className="inline break-words">{String(sourceMsg)}</dd></div>}
+                          {sourceConv && <div className="sm:col-span-2"><dt className="inline text-slate-500">原对话：</dt><dd className="inline break-words">{String(sourceConv)}</dd></div>}
+                        </dl>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-              {(m.sourceMessageId || m.sourceConversationId) && (
-                <div className="mt-2 text-xs">
-                  <a href={`/chat${m.sourceMessageId ? `?messageId=${encodeURIComponent(String(m.sourceMessageId))}` : ''}`} className="text-sky-700 underline">
-                    查看原对话
-                  </a>
-                  {m.sourceMessageId && <span className="ml-2 text-slate-600">来源消息 {String(m.sourceMessageId).slice(0, 8)}</span>}
-                </div>
-              )}
-            </Card>
+            </section>
           ))}
           {query.hasNextPage && (
             <div className="flex justify-center">
@@ -359,7 +557,12 @@ export function Memories() {
         </div>
       ) : (
         <Card>
-          <Empty text="暂无记忆" />
+          <Empty text={hasFilters ? '没有符合筛选条件的记忆' : '还没有记住任何事'} />
+          {hasFilters && (
+            <div className="flex justify-center">
+              <Button variant="secondary" onClick={clearFilters}>清除筛选</Button>
+            </div>
+          )}
         </Card>
       )}
     </div>
@@ -395,8 +598,35 @@ function localInputToIso(value: string): string | undefined {
   return d.toISOString();
 }
 
+const GOAL_STATE_LABEL: Record<string, string> = {
+  proposed: '提出待确认',
+  evaluating: '规划中',
+  active: '进行中',
+  paused: '已暂停',
+  blocked: '受阻',
+  completed: '已完成',
+  abandoned: '已放弃',
+  expired: '已过期',
+  cancelled: '已取消',
+  rejected: '未通过',
+};
+
+const PLAN_STATUS_LABEL: Record<string, string> = {
+  succeeded: '已完成规划',
+  success: '已完成规划',
+  failed: '规划失败',
+  blocked: '规划受阻',
+  timed_out: '规划超时',
+  budget_exceeded: '超出预算',
+  cancelled: '已取消',
+  skipped: '已跳过',
+  planned: '已安排',
+  pending: '等待规划',
+};
+
 export function Goals() {
   const timezone = browserTimeZone();
+  const [createOpen, setCreateOpen] = useState(false);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [priority, setPriority] = useState(50);
@@ -436,7 +666,7 @@ export function Goals() {
     const nowMs = Date.now();
     if (planningMode === 'scheduled') {
       if (!firstIso) {
-        setFormError('“指定时间规划”需要填写规划时间（时区：' + timezone + '）');
+        setFormError('“指定时间规划”需要填写规划时间（当前时区：' + timezone + '）');
         return Promise.resolve();
       }
       if (new Date(firstIso).getTime() <= nowMs) {
@@ -475,6 +705,7 @@ export function Goals() {
       setFirstPlanAt('');
       setDueAt('');
       setPlanningMode('record');
+      setCreateOpen(false);
     });
   };
 
@@ -520,21 +751,25 @@ export function Goals() {
   };
 
   return (
-    <div>
+    <div className="space-y-4">
       <PageHeader
         eyebrow="她的世界"
         title="目标与计划"
-        description="目标状态迁移受状态机约束并携带版本号防止并发覆盖。规划时机明确区分只记录、现在规划一次与指定时间规划一次；不会在任意空闲时间自行规划。"
+        description="记下她想完成的事，并决定什么时候开始规划。只记录的目标会安静地放在这里，不会自行规划或执行。"
+        action={<Button onClick={() => setCreateOpen(true)}>新建目标</Button>}
       />
-      <Card className="mb-4 space-y-3">
-        <ErrorText error={error ?? (formError ? new Error(formError) : null)} />
-        <Field label="目标标题">
-          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="例如：完成本周胶片整理" />
-        </Field>
-        <Field label="描述">
-          <Textarea value={description} onChange={(e) => setDescription(e.target.value)} />
-        </Field>
-        <div className="grid gap-3 md:grid-cols-3">
+
+      <ErrorText error={error ?? (formError && !createOpen ? new Error(formError) : null)} />
+
+      <Modal open={createOpen} title="新建目标" onClose={() => setCreateOpen(false)}>
+        <div className="space-y-3">
+          <ErrorText error={error ?? (formError ? new Error(formError) : null)} />
+          <Field label="目标标题">
+            <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="例如：完成本周胶片整理" />
+          </Field>
+          <Field label="描述（可选）">
+            <Textarea value={description} onChange={(e) => setDescription(e.target.value)} placeholder="写下她为什么想做这件事…" />
+          </Field>
           <Field label="规划时机">
             <Select
               aria-label="规划时机"
@@ -547,126 +782,111 @@ export function Goals() {
               <option value="scheduled">指定时间规划一次</option>
             </Select>
           </Field>
-          <Field label={`首次规划时间（本地时区 ${timezone}）`}>
-            <Input
-              type="datetime-local"
-              data-testid="goal-first-plan-at"
-              aria-label="首次规划时间"
-              disabled={planningMode !== 'scheduled'}
-              value={firstPlanAt}
-              onChange={(e) => setFirstPlanAt(e.target.value)}
-            />
-          </Field>
-          <Field label="截止时间（可选，不影响只记录是否调度）">
-            <Input
-              type="datetime-local"
-              data-testid="goal-due-at"
-              aria-label="截止时间"
-              value={dueAt}
-              onChange={(e) => setDueAt(e.target.value)}
-            />
-          </Field>
-        </div>
-        <div data-testid="goal-planning-hint" className="rounded-lg border border-slate-100 bg-slate-50/70 px-3 py-2 text-xs text-slate-600">
-          {planningMode === 'record'
-            ? '“只记录”不会自行执行或进入定时规划；即使填写截止时间也不会触发模型调用。'
-            : planningMode === 'now'
-              ? `保存后立即规划一次（当前时区 ${timezone}，UTC 存储）；首次完成后不再自动规划，失败可在目标详情手动重试。`
-              : `将在 ${firstPlanAt ? formatDate(new Date(firstPlanAt).toISOString()) : '指定时间'}（${timezone}）首次规划一次；首次完成后不再自动规划，改期会使旧任务失效。`}
-          {' '}当前时区：{timezone}；所有时间按本地时区输入、UTC 存储。
-        </div>
-        <Field label={`优先级：${priority}`}>
-          <input
-            type="range"
-            min={0}
-            max={100}
-            value={priority}
-            onChange={(e) => setPriority(Number(e.target.value))}
-          />
-        </Field>
-        <div className="rounded-lg border border-slate-100 bg-slate-50/60 p-3">
-          <div className="mb-2 text-xs font-medium text-slate-600">
-            资源预算（可选，留空套用默认：20 次调用 / 20000 tokens / 1.0 成本 / 300 秒）
-          </div>
-          <div className="grid gap-3 md:grid-cols-4">
-            <Field label="最大模型调用">
-              <Input type="number" min={0} value={maxCalls} onChange={(e) => setMaxCalls(e.target.value)} placeholder="默认" />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="首次规划时间（本地时区）">
+              <Input
+                type="datetime-local"
+                data-testid="goal-first-plan-at"
+                aria-label="首次规划时间"
+                disabled={planningMode !== 'scheduled'}
+                value={firstPlanAt}
+                onChange={(e) => setFirstPlanAt(e.target.value)}
+              />
             </Field>
-            <Field label="最大 Token">
-              <Input type="number" min={0} value={maxTokens} onChange={(e) => setMaxTokens(e.target.value)} placeholder="默认" />
-            </Field>
-            <Field label="最大成本">
-              <Input type="number" min={0} step="0.01" value={maxCost} onChange={(e) => setMaxCost(e.target.value)} placeholder="默认" />
-            </Field>
-            <Field label="最大时长（秒）">
-              <Input type="number" min={0} value={maxDuration} onChange={(e) => setMaxDuration(e.target.value)} placeholder="默认" />
+            <Field label="截止时间（可选）">
+              <Input
+                type="datetime-local"
+                data-testid="goal-due-at"
+                aria-label="截止时间"
+                value={dueAt}
+                onChange={(e) => setDueAt(e.target.value)}
+              />
             </Field>
           </div>
+          <div data-testid="goal-planning-hint" className="rounded-lg border border-slate-100 bg-slate-50/70 px-3 py-2 text-xs leading-5 text-slate-600">
+            {planningMode === 'record'
+              ? '“只记录”不会自行执行或进入定时规划；即使填写截止时间也不会触发模型调用。'
+              : planningMode === 'now'
+                ? `保存后立即规划一次；首次完成后不再自动规划，失败可在目标列表手动重试。`
+                : `将在 ${firstPlanAt ? formatDate(new Date(firstPlanAt).toISOString()) : '指定时间'} 首次规划一次；首次完成后不再自动规划，改期会使旧任务失效。`}
+            {' '}当前时区：{timezone}。
+          </div>
+          <Field label={`优先级：${priority}`}>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={priority}
+              onChange={(e) => setPriority(Number(e.target.value))}
+              className="w-full"
+            />
+          </Field>
+          <details className="rounded-lg border border-slate-100 bg-slate-50/60 p-3">
+            <summary className="cursor-pointer text-xs font-medium text-slate-600">资源预算（可选，高级）</summary>
+            <div className="mt-2 grid gap-3 sm:grid-cols-2">
+              <Field label="最大模型调用">
+                <Input type="number" min={0} value={maxCalls} onChange={(e) => setMaxCalls(e.target.value)} placeholder="默认 20" />
+              </Field>
+              <Field label="最大 Token">
+                <Input type="number" min={0} value={maxTokens} onChange={(e) => setMaxTokens(e.target.value)} placeholder="默认 20000" />
+              </Field>
+              <Field label="最大成本">
+                <Input type="number" min={0} step="0.01" value={maxCost} onChange={(e) => setMaxCost(e.target.value)} placeholder="默认 1.0" />
+              </Field>
+              <Field label="最大时长（秒）">
+                <Input type="number" min={0} value={maxDuration} onChange={(e) => setMaxDuration(e.target.value)} placeholder="默认 300" />
+              </Field>
+            </div>
+          </details>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button variant="secondary" onClick={() => setCreateOpen(false)}>取消</Button>
+            <Button onClick={() => void create()} loading={busy} disabled={!title.trim()}>创建目标</Button>
+          </div>
         </div>
-        <Button onClick={create} loading={busy} disabled={!title.trim()}>
-          新建目标
-        </Button>
-      </Card>
+      </Modal>
 
       {list.isLoading ? (
-        <Spinner />
+        <Spinner text="正在整理目标…" />
+      ) : list.isError ? (
+        <ErrorText error={list.error} />
       ) : list.data?.items?.length ? (
         <div className="space-y-3">
           {list.data.items.map((g) => (
             <div key={g.id} className="rounded-xl border border-slate-200 bg-white p-4">
               <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="font-medium text-slate-800">{g.title}</span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-slate-900">{g.title}</span>
                     <StatusBadge status={g.state ?? g.status} />
                     <Badge>优先级 {g.priority ?? '—'}</Badge>
-                    {g.source && <Badge tone="blue">来源 {String(g.source)}</Badge>}
                     {g.budgetExceeded && <Badge tone="red">预算超限</Badge>}
                   </div>
-                  {g.description && (
-                    <p className="mt-1 text-sm text-slate-600">{g.description}</p>
-                  )}
-                  {g.budget && g.usage && (
-                    <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600">
-                      <span>
-                        模型调用：已用 {g.usage.modelCalls} / 上限 {g.budget.maxModelCalls}
-                      </span>
-                      <span>
-                        Token：已用 {g.usage.totalTokens} / 上限 {g.budget.maxTokens}
-                      </span>
-                      <span>
-                        成本：已用 {Number(g.usage.cost ?? 0).toFixed(2)} / 上限 {g.budget.maxCost}
-                      </span>
-                      <span>
-                        时长：已用 {Math.round(Number(g.usage.durationMs ?? 0) / 1000)}s / 上限 {g.budget.maxDurationSeconds}s
-                      </span>
-                    </div>
-                  )}
+                  {g.description && <p className="mt-1 break-words text-sm leading-6 text-slate-600">{g.description}</p>}
                   {g.nextPlanAt ? (
-                    <div data-testid="goal-next-plan" className="mt-1 text-xs text-slate-600">
+                    <div data-testid="goal-next-plan" className="mt-1.5 text-xs text-slate-600">
                       预计下次规划：{formatDate(g.nextPlanAt)}（{timezone}）
                     </div>
                   ) : (
-                    <div data-testid="goal-next-plan" className="mt-1 text-xs text-slate-600">
+                    <div data-testid="goal-next-plan" className="mt-1.5 text-xs text-slate-600">
                       下一步：{g.planningMode === 'record' ? '仅记录，不会自行规划或执行' : g.planningMode === 'now_once' || g.planningMode === 'scheduled_once' ? '单次规划已结束或尚未入队，不再自动重复；可在下方手动重试或改期' : '暂无下一触发时间'}
                     </div>
                   )}
-                  <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600">
-                    <span>规划时机：{PLANNING_MODE_LABEL[String(g.planningMode ?? 'legacy')] ?? g.planningMode}</span>
+                  <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-500">
+                    <span>规划时机：{PLANNING_MODE_LABEL[String(g.planningMode ?? 'legacy')] ?? '只记录'}</span>
                     <span>计划版本：v{g.planVersion ?? 1}</span>
                     {g.firstPlanAt && <span>首次计划：{formatDate(g.firstPlanAt)}</span>}
                     {g.dueAt && <span>截止：{formatDate(g.dueAt)}</span>}
                   </div>
                   {(g.lastPlanStatus || g.lastPlanAt) && (
-                    <div data-testid="goal-last-plan" className="mt-1 rounded-lg border border-slate-100 bg-slate-50/60 px-2 py-1 text-xs text-slate-600">
-                      最近结果：{g.lastPlanStatus ?? '—'}
+                    <div data-testid="goal-last-plan" className="mt-1.5 rounded-lg border border-slate-100 bg-slate-50/60 px-2.5 py-1.5 text-xs text-slate-600">
+                      最近结果：{PLAN_STATUS_LABEL[String(g.lastPlanStatus)] ?? (g.lastPlanStatus ? '已有结果' : '尚未规划')}
                       {g.lastPlanReason ? ` · 受阻/原因：${g.lastPlanReason}` : ''}
                       {g.lastPlanSummary ? ` · ${g.lastPlanSummary}` : ''}
                       {g.lastPlanAt ? ` · ${formatDate(g.lastPlanAt)}` : ''}
                     </div>
                   )}
-                  {(g.state === 'active') && (
-                    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                  {g.state === 'active' && (
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
                       <Select
                         aria-label={`改期模式 ${g.title ?? g.id}`}
                         className="w-36"
@@ -696,8 +916,23 @@ export function Goals() {
                       <Button variant="secondary" loading={busy} onClick={() => retryPlan(g)}>手动重试规划</Button>
                     </div>
                   )}
-                  <div className="mt-2">
+                  <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
                     <VersionLine version={g.version} updatedAt={g.updatedAt} />
+                    <details className="text-xs text-slate-500">
+                      <summary className="cursor-pointer">更多信息</summary>
+                      <div className="mt-1 space-y-1 rounded-lg bg-slate-50 px-2.5 py-2">
+                        {g.source && <div>来源：{String(g.source)}</div>}
+                        {g.budget && g.usage && (
+                          <>
+                            <div>模型调用：已用 {g.usage.modelCalls} / 上限 {g.budget.maxModelCalls}</div>
+                            <div>Token：已用 {g.usage.totalTokens} / 上限 {g.budget.maxTokens}</div>
+                            <div>成本：已用 {Number(g.usage.cost ?? 0).toFixed(2)} / 上限 {g.budget.maxCost}</div>
+                            <div>时长：已用 {Math.round(Number(g.usage.durationMs ?? 0) / 1000)}s / 上限 {g.budget.maxDurationSeconds}s</div>
+                          </>
+                        )}
+                        <div>记录标识：{String(g.id)}</div>
+                      </div>
+                    </details>
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
@@ -712,7 +947,7 @@ export function Goals() {
                     </option>
                     {GOAL_STATES.filter((s) => s !== (g.state ?? g.status)).map((s) => (
                       <option key={s} value={s}>
-                        {s}
+                        {GOAL_STATE_LABEL[s] ?? '其他状态'}
                       </option>
                     ))}
                   </Select>
@@ -737,10 +972,19 @@ export function Goals() {
 
 const INTEREST_STATES = ['discovered', 'exploring', 'established', 'dormant', 'archived'];
 
+const INTEREST_STATE_LABEL: Record<string, string> = {
+  discovered: '刚发现',
+  exploring: '探索中',
+  established: '持续喜欢',
+  dormant: '暂时搁置',
+  archived: '已归档',
+};
+
 export function Interests() {
   const { error, busy, run } = useAction();
   const list = useList<Record<string, any>>('interests', '/interests');
   const [target, setTarget] = useState<Record<string, string>>({});
+  const [createOpen, setCreateOpen] = useState(false);
   const [topicKey, setTopicKey] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [createError, setCreateError] = useState<unknown>(null);
@@ -763,6 +1007,7 @@ export function Interests() {
     );
     setTopicKey('');
     setDisplayName('');
+    setCreateOpen(false);
   };
 
   const move = (it: Record<string, any>) => {
@@ -779,74 +1024,90 @@ export function Interests() {
   };
 
   return (
-    <div>
+    <div className="space-y-4">
       <PageHeader
         eyebrow="她的世界"
-        title="兴趣档案"
-        description="记录伙伴观察到的兴趣及其发展阶段；普通用户只需填写名称，内部主题键会自动生成并可展开修改。"
+        title="兴趣"
+        description="她最近喜欢和正在了解的事。你只需写下一个名字，其余细节可以慢慢补充。"
+        action={<Button onClick={() => setCreateOpen(true)}>添加兴趣</Button>}
       />
-      <Card className="mb-4 space-y-3">
-        <ErrorText error={createError ?? error} />
-        <Field label="兴趣名称">
-          <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="例如：胶片摄影" />
-        </Field>
-        <details className="rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-600">
-          <summary className="cursor-pointer select-none py-1 font-medium text-slate-700">高级：内部主题键（留空自动生成）</summary>
-          <Field label="主题标识" hint="仅用于稳定关联；例如 film-photography">
-            <Input value={topicKey} onChange={(e) => setTopicKey(e.target.value)} placeholder="留空将自动生成" />
+      <ErrorText error={error ?? (createOpen ? null : createError)} />
+
+      <Modal open={createOpen} title="添加一项兴趣" onClose={() => setCreateOpen(false)}>
+        <div className="space-y-3">
+          <ErrorText error={createError ?? error} />
+          <Field label="兴趣名称">
+            <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="例如：胶片摄影" />
           </Field>
-        </details>
-        <Button onClick={create} loading={busy} disabled={!displayName.trim()}>
-          添加兴趣
-        </Button>
-      </Card>
+          <details className="rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-600">
+            <summary className="cursor-pointer select-none py-1 font-medium text-slate-700">高级：主题标识（留空自动生成）</summary>
+            <Field label="主题标识" hint="仅用于稳定关联，平时无需填写">
+              <Input value={topicKey} onChange={(e) => setTopicKey(e.target.value)} placeholder="留空将自动生成" />
+            </Field>
+          </details>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button variant="secondary" onClick={() => setCreateOpen(false)}>取消</Button>
+            <Button onClick={() => void create()} loading={busy} disabled={!displayName.trim()}>保存兴趣</Button>
+          </div>
+        </div>
+      </Modal>
+
       {list.isLoading ? (
-        <Spinner />
+        <Spinner text="正在整理兴趣…" />
+      ) : list.isError ? (
+        <ErrorText error={list.error} />
       ) : list.data?.items?.length ? (
-        <div className="grid gap-3 md:grid-cols-2">
+        <div className="feature-grid">
           {list.data.items.map((it) => (
-            <Card key={it.id}>
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <div className="font-medium text-slate-800">{it.displayName ?? it.topicKey ?? '未命名'}</div>
-                  <div className="mt-1 flex items-center gap-2">
-                    <StatusBadge status={it.state ?? it.status} />
-                    {it.topicKey && <span className="font-mono text-xs text-slate-600">{it.topicKey}</span>}
-                    <VersionLine version={it.version} />
-                  </div>
-                  <div className="mt-1 text-xs text-slate-600">
-                    下次复审：{formatDate(it.nextReviewAt)} · 上次探索：{formatDate(it.lastExploredAt)} · 已探索 {it.explorationCount ?? 0} 次
-                    {Array.isArray(it.evidenceRefs) ? ` · 证据 ${it.evidenceRefs.length} 条` : ''}
-                  </div>
-                  {it.source && <div className="mt-1 text-xs text-slate-500">来源：{String(it.source)}</div>}
-                </div>
-                <div className="flex items-center gap-2">
-                  <Select
-                    aria-label={`迁移兴趣状态 ${it.displayName ?? it.topicKey ?? it.id}`}
-                    className="w-32"
-                    value={target[it.id] ?? ''}
-                    onChange={(e) => setTarget((t) => ({ ...t, [it.id]: e.target.value }))}
-                  >
-                    <option value="" disabled>
-                      迁移…
-                    </option>
-                    {INTEREST_STATES.filter((s) => s !== (it.state ?? it.status)).map((s) => (
-                      <option key={s} value={s}>
-                        {s}
-                      </option>
-                    ))}
-                  </Select>
-                  <Button variant="secondary" loading={busy} onClick={() => move(it)}>
-                    应用
-                  </Button>
-                </div>
+            <article key={it.id} className="feature-card">
+              <div className="flex items-start justify-between gap-2">
+                <h2 className="feature-card-title">{it.displayName ?? it.topicKey ?? '未命名兴趣'}</h2>
+                <StatusBadge status={it.state ?? it.status} />
               </div>
-            </Card>
+              <p className="feature-card-desc">
+                {it.explorationCount
+                  ? `已经探索过 ${it.explorationCount} 次`
+                  : '还没有开始探索'}
+                {it.lastExploredAt ? ` · 上次探索 ${formatDate(it.lastExploredAt)}` : ''}
+              </p>
+              {it.nextReviewAt && (
+                <p className="text-xs text-slate-500">下次一起看看：{formatDate(it.nextReviewAt)}</p>
+              )}
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <Select
+                  aria-label={`迁移兴趣状态 ${it.displayName ?? it.topicKey ?? it.id}`}
+                  className="w-32 flex-1"
+                  value={target[it.id] ?? ''}
+                  onChange={(e) => setTarget((t) => ({ ...t, [it.id]: e.target.value }))}
+                >
+                  <option value="" disabled>
+                    调整进度…
+                  </option>
+                  {INTEREST_STATES.filter((s) => s !== (it.state ?? it.status)).map((s) => (
+                    <option key={s} value={s}>
+                      {INTEREST_STATE_LABEL[s] ?? '其他状态'}
+                    </option>
+                  ))}
+                </Select>
+                <Button variant="secondary" loading={busy} onClick={() => move(it)}>
+                  应用
+                </Button>
+              </div>
+              <details className="mt-1 text-xs text-slate-500">
+                <summary className="cursor-pointer">更多信息</summary>
+                <div className="mt-1 space-y-1 break-words rounded-lg bg-slate-50 px-2.5 py-2">
+                  {it.topicKey && <div>主题标识：{String(it.topicKey)}</div>}
+                  {it.source && <div>来源：{String(it.source)}</div>}
+                  {Array.isArray(it.evidenceRefs) && <div>相关证据：{it.evidenceRefs.length} 条</div>}
+                  <div><VersionLine version={it.version} /></div>
+                </div>
+              </details>
+            </article>
           ))}
         </div>
       ) : (
         <Card>
-          <Empty text="暂无兴趣记录，对话中提取的候选会出现在提案页" />
+          <Empty text="还没有记录下她的兴趣" />
         </Card>
       )}
     </div>
@@ -893,6 +1154,14 @@ export function Relationship() {
   });
   const [toState, setToState] = useState('active');
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const history = useQuery({
+    queryKey: ['relationship-history'],
+    enabled: isOwner,
+    queryFn: () =>
+      api.get<{ items: Array<{ id: string; title: string; summary?: string; occurredAt: string }> }>(
+        '/growth/timeline?types=relationship&limit=30',
+      ),
+  });
 
   const doMove = () =>
     run(
@@ -924,7 +1193,7 @@ export function Relationship() {
       <PageHeader
         eyebrow="共同回忆"
         title="关系与约定"
-        description="用自然语言说明当前关系状态与影响；暂停、结束与归档需要明确确认。状态迁移受严格状态机约束。"
+        description="查看你们现在的关系和相处约定。暂停、结束或归档前会先说明影响，并由你确认。"
       />
       {rel.isLoading ? (
         <Spinner />
@@ -944,7 +1213,7 @@ export function Relationship() {
             <Select value={toState} onChange={(e) => setToState(e.target.value)}>
               {REL_STATES.map((s) => (
                 <option key={s} value={s}>
-                  {REL_STATE_TEXT[s]?.label ?? s}（{s}）
+                  {REL_STATE_TEXT[s]?.label ?? '其他状态'}
                 </option>
               ))}
             </Select>
@@ -956,6 +1225,33 @@ export function Relationship() {
       )}
 
       {isOwner && <ContactControlsCard />}
+
+      {isOwner && (
+        <Card className="max-w-2xl space-y-2.5">
+          <h2 className="text-base font-semibold text-slate-900">关系变化历史</h2>
+          {history.isLoading ? (
+            <Spinner text="正在读取关系历史…" />
+          ) : history.isError ? (
+            <ErrorText error={history.error} />
+          ) : history.data?.items?.length ? (
+            <ol className="divide-y divide-slate-100 text-sm">
+              {history.data.items.map((item) => (
+                <li key={item.id} className="flex min-w-0 flex-wrap items-start justify-between gap-2 py-2.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="break-words text-slate-700">{item.title}</div>
+                    {item.summary && <p className="mt-0.5 break-words text-xs text-slate-500">{item.summary}</p>}
+                  </div>
+                  <time className="shrink-0 text-xs text-slate-500" dateTime={item.occurredAt}>
+                    {formatDate(item.occurredAt)}
+                  </time>
+                </li>
+              ))}
+            </ol>
+          ) : (
+            <p className="text-sm text-slate-500">还没有关系变化记录。</p>
+          )}
+        </Card>
+      )}
 
       <Modal
         open={confirmOpen}

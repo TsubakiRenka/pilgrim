@@ -46,6 +46,7 @@ echo "==> M15.2 C 插件 SDK v1 模板/示例：验证器、独立打包与模�
 node --check scripts/validate-plugin-zip.mjs
 node --check scripts/m15.3.1-ui-verify.mjs
 node --check scripts/m15.3.2-ui-verify.mjs
+node --check scripts/m15.3.3-ui-verify.mjs
 node --check tests-ui/m15.3.2-ui-smoke.mjs
 node --check scripts/pack-plugin.mjs
 node --check scripts/plugin-mock-host.mjs
@@ -108,6 +109,8 @@ if [[ "${RUN_BROWSER_E2E:-0}" == "1" ]]; then
   SCREENSHOT_DIR=/tmp/m15.3.2-ui-smoke CHROMIUM_PATH="${PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH:-}" node tests-ui/m15.3.2-ui-smoke.mjs
   echo "==> M15.3.2 真实栈浏览器验证（真实 PostgreSQL + API/Worker + Chromium 点击；不含真实模型/TTS/平台账号/第三方容器）"
   M1532_VERIFY_REPORT_PATH=/tmp/m15.3.2-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.3.2-ui-verify.mjs
+  echo "==> M15.3.3 UI 规范 v1.2 真实栈浏览器验证（真实 PostgreSQL + API/Worker + Chromium 点击；不含真实模型/TTS/平台账号/第三方容器）"
+  M1533_VERIFY_REPORT_PATH=/tmp/m15.3.3-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.3.3-ui-verify.mjs
 else
   echo "==> 未设置 RUN_BROWSER_E2E=1，跳过浏览器 E2E 与 M15.3.1 UI 验证（未验证；CI 集成任务会执行）"
 fi

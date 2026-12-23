@@ -22,14 +22,31 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   const navigate = useNavigate();
   const location = useLocation();
   const [menuOpen, setMenuOpen] = useState(false);
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return window.localStorage.getItem('pilgrim:sidebar-collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [switchingId, setSwitchingId] = useState<string | null>(null);
   const [switchError, setSwitchError] = useState<string | null>(null);
   const zone = zoneForPath(location.pathname);
+  const isGlobalPending = location.pathname === '/proposals' || location.pathname === '/todos';
+  const activeZone = isGlobalPending ? null : zone;
   const activeItem = activeItemForPath(location.pathname, zone);
   const currentZone = ZONES.find((z) => z.key === zone) ?? ZONES[0]!;
   const isOwner = me?.user?.role === 'owner';
   const secondaryItems = visibleNavItems(zone, isOwner);
-  const showMobileSecondary = secondaryItems.length > 1;
+  const showSecondary = secondaryItems.length > 1;
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('pilgrim:sidebar-collapsed', collapsed ? '1' : '0');
+    } catch {
+      /* ignore unavailable storage */
+    }
+  }, [collapsed]);
 
   const agents = useQuery({
     queryKey: ['agents'],
@@ -113,24 +130,25 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           ? `待确认，${todoCount} 项等待确认`
           : '待确认，无待处理项';
 
-  const renderBell = (mobile: boolean) => (
+  const renderBell = (compact: boolean) => (
     <Link
       to="/proposals"
       data-testid="todo-bell"
       aria-label={bellLabel}
       title={bellLabel}
+      aria-current={isGlobalPending ? 'page' : undefined}
       className={cn(
         'relative flex items-center justify-center rounded-xl text-slate-600 transition-colors hover:bg-slate-100',
-        mobile ? 'h-11 w-11' : 'mt-1 min-h-[44px] gap-2 px-3 py-2 text-sm',
+        compact ? 'h-11 w-11' : 'min-h-[40px] w-full gap-2 px-3 py-2 text-sm',
       )}
     >
-      <Icon name="bell" className="h-5 w-5" />
-      {!mobile && <span>待确认</span>}
+      <Icon name="bell" className="h-5 w-5 shrink-0" />
+      {!compact && <span className="min-w-0 flex-1 truncate text-left">待确认</span>}
       {todoCount > 0 && (
         <span
           className={cn(
             'flex items-center justify-center rounded-full bg-rose-600 font-semibold text-white',
-            mobile
+            compact
               ? 'absolute right-1.5 top-1.5 h-4 min-w-4 px-1 text-[10px]'
               : 'ml-auto min-w-5 px-1.5 py-0.5 text-[11px]',
           )}
@@ -138,12 +156,12 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           {todoCount > 99 ? '99+' : todoCount}
         </span>
       )}
-      {todoCount === 0 && pendingFailed && !mobile && (
+      {todoCount === 0 && pendingFailed && !compact && (
         <span className="ml-auto rounded-full bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-900">
           读取失败
         </span>
       )}
-      {todoCount === 0 && pendingFailed && mobile && (
+      {todoCount === 0 && pendingFailed && compact && (
         <span className="absolute right-1.5 top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-bold text-white">
           !
         </span>
@@ -162,7 +180,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
     >
       {activeAgents.length > 0 && (
         <>
-          <div className="shrink-0 px-2 py-1 text-[11px] font-medium uppercase tracking-wide text-slate-600">
+          <div className="shrink-0 px-2 py-1 text-[11px] font-medium tracking-wide text-slate-600">
             切换伙伴
           </div>
           <div className={cn('overflow-y-auto', mobile ? 'min-h-0' : 'max-h-72')}>
@@ -249,6 +267,24 @@ export default function Layout({ children }: { children: React.ReactNode }) {
 
   const activeFor = (to: string) => activeItem === to || (!activeItem && currentZone.home === to);
 
+  const onTabsKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const links = Array.from(e.currentTarget.querySelectorAll<HTMLAnchorElement>('a[href]')).filter(
+      (a) => !a.hasAttribute('disabled'),
+    );
+    if (links.length === 0) return;
+    const current = links.indexOf(document.activeElement as HTMLAnchorElement);
+    let next = current;
+    if (e.key === 'ArrowRight') next = current < 0 ? 0 : (current + 1) % links.length;
+    if (e.key === 'ArrowLeft') next = current <= 0 ? links.length - 1 : current - 1;
+    if (e.key === 'Home') next = 0;
+    if (e.key === 'End') next = links.length - 1;
+    if (next >= 0 && next < links.length) {
+      e.preventDefault();
+      links[next]?.focus();
+    }
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-[#f3f5f9] text-slate-800 md:flex-row">
       {/* 移动端顶部栏：头像=伙伴切换，铃铛=待确认中心；退出仅在头像菜单/设置账户，不悬浮遮挡输入区。 */}
@@ -277,8 +313,6 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         </button>
         {renderBell(true)}
       </header>
-      {/* 移动端菜单与遮罩必须作为 header 的兄弟节点：header 带 backdrop-blur，会成为 fixed 子元素的包含块，
-          导致遮罩只覆盖 header、点击页面其余区域关不掉菜单。 */}
       {menuOpen && (
         <div className="md:hidden">
           <button
@@ -291,136 +325,156 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         </div>
       )}
 
-      <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200/80 bg-white/90 backdrop-blur md:flex">
-        <div className="px-3 pt-4">
-          <Link to="/chat" className="mb-3 flex items-center gap-2 rounded-lg px-2 py-0.5">
-            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-brand-600 text-xs font-bold text-white">
+      <aside
+        className={cn(
+          'hidden shrink-0 flex-col border-r border-slate-200/80 bg-white/90 backdrop-blur transition-[width] duration-150 md:flex',
+          collapsed ? 'w-[72px]' : 'w-60',
+        )}
+      >
+        <div className={cn('flex items-center gap-2 px-3 pt-4', collapsed ? 'justify-center' : 'justify-between')}>
+          <Link
+            to="/chat"
+            title="pilgrim 首页"
+            className={cn('flex min-w-0 items-center gap-2 rounded-lg px-1 py-0.5', collapsed && 'justify-center')}
+          >
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-brand-600 text-xs font-bold text-white">
               P
             </span>
-            <span className="min-w-0">
-              <span className="block text-sm font-semibold leading-tight text-slate-900">pilgrim</span>
-              <span className="block text-[11px] leading-tight text-slate-500">朝圣者</span>
-            </span>
-          </Link>
-          <div className="relative">
-            <button
-              type="button"
-              data-testid="partner-switcher"
-              aria-haspopup="menu"
-              aria-expanded={menuOpen}
-              onClick={() => setMenuOpen((v) => !v)}
-              className="flex min-h-[52px] w-full items-center gap-2.5 rounded-2xl px-2 py-2 text-left hover:bg-slate-50"
-            >
-              {me?.agent?.avatarUrl ? (
-                <img src={me.agent.avatarUrl} alt="" className="h-10 w-10 shrink-0 rounded-full object-cover shadow-sm" />
-              ) : (
-                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-brand-50 text-sm font-semibold text-brand-700">
-                  {(me?.agent?.name ?? 'P').slice(0, 1)}
-                </span>
-              )}
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-sm font-semibold text-slate-900">{me?.agent?.name ?? '尚未创建伙伴'}</div>
-                <div className="truncate text-xs text-slate-500">
-                  {me?.agent?.tagline || 'pilgrim · 本地优先陪伴'}
-                </div>
-              </div>
-              <Icon name="chevron-down" className={cn('h-4 w-4 text-slate-500 transition-transform', menuOpen && 'rotate-180')} />
-            </button>
-            {menuOpen && (
-              <>
-                <button
-                  type="button"
-                  aria-label="关闭菜单"
-                  className="fixed inset-0 z-40 cursor-default"
-                  onClick={() => setMenuOpen(false)}
-                />
-                <div className="absolute left-3 top-[calc(100%+6px)] z-50 w-72 max-w-[calc(100vw-1.5rem)]">
-                  {renderAccountMenu(false)}
-                </div>
-              </>
+            <span className="sr-only"> pilgrim 首页</span>
+            {!collapsed && (
+              <span className="min-w-0">
+                <span className="block text-sm font-semibold leading-tight text-slate-900">pilgrim</span>
+                <span className="block text-[11px] leading-tight text-slate-500">朝圣者</span>
+              </span>
             )}
-          </div>
-          {renderBell(false)}
+          </Link>
+          <button
+            type="button"
+            aria-label={collapsed ? '展开侧栏' : '折叠侧栏'}
+            title={collapsed ? '展开侧栏' : '折叠侧栏'}
+            onClick={() => setCollapsed((v) => !v)}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100"
+          >
+            <Icon name="arrow-left" className={cn('h-4 w-4 transition-transform', collapsed && 'rotate-180')} />
+          </button>
         </div>
 
-        <nav aria-label="四区主导航" className="mt-3 grid grid-cols-2 gap-1.5 px-3">
+        <div className={cn('relative px-2 pt-4', collapsed && 'flex justify-center')}>
+          <button
+            type="button"
+            data-testid="partner-switcher"
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            onClick={() => setMenuOpen((v) => !v)}
+            className={cn(
+              'flex items-center gap-2.5 rounded-xl p-2 text-left hover:bg-slate-50',
+              collapsed ? 'h-12 w-12 justify-center' : 'min-h-[52px] w-full',
+            )}
+          >
+            <span className="sr-only">切换伙伴 {me?.agent?.name ?? '尚未创建伙伴'}</span>
+            {me?.agent?.avatarUrl ? (
+              <img src={me.agent.avatarUrl} alt="" className="h-10 w-10 shrink-0 rounded-full object-cover shadow-sm" />
+            ) : (
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-brand-50 text-sm font-semibold text-brand-700">
+                {(me?.agent?.name ?? 'P').slice(0, 1)}
+              </span>
+            )}
+            {!collapsed && (
+              <>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-semibold text-slate-900">{me?.agent?.name ?? '尚未创建伙伴'}</span>
+                  <span className="block truncate text-xs text-slate-500">
+                    {me?.agent?.tagline || 'pilgrim · 本地优先陪伴'}
+                  </span>
+                </span>
+                <Icon name="chevron-down" className={cn('h-4 w-4 shrink-0 text-slate-500 transition-transform', menuOpen && 'rotate-180')} />
+              </>
+            )}
+          </button>
+          {menuOpen && (
+            <>
+              <button
+                type="button"
+                aria-label="关闭菜单"
+                className="fixed inset-0 z-40 cursor-default"
+                onClick={() => setMenuOpen(false)}
+              />
+              <div
+                className={cn(
+                  'absolute z-50 w-72 max-w-[calc(100vw-1.5rem)]',
+                  collapsed ? 'left-[72px] top-2' : 'left-2 top-[calc(100%+6px)]',
+                )}
+              >
+                {renderAccountMenu(false)}
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* 桌面一级导航：固定四项纵向排列，二级入口不在此重复。 */}
+        <nav aria-label="四区主导航" className={cn('mt-4 flex flex-col gap-1 px-2', collapsed && 'items-center px-2')}>
           {ZONES.map((z) => (
             <Link
               key={z.key}
               to={z.home}
               data-zone={z.key}
-              aria-current={zone === z.key ? 'page' : undefined}
+              aria-label={z.label}
+              title={z.label}
+              aria-current={activeZone === z.key ? 'page' : undefined}
               className={cn(
-                'flex min-h-[44px] items-center gap-2 rounded-xl px-3 py-2 text-sm transition-colors',
-                zone === z.key
+                'relative flex min-h-[44px] items-center gap-2.5 rounded-xl px-3 py-2 text-sm transition-colors',
+                collapsed ? 'w-12 justify-center px-0' : 'w-full',
+                activeZone === z.key
                   ? 'bg-brand-50 font-semibold text-brand-700'
                   : 'text-slate-600 hover:bg-slate-100/80',
               )}
             >
-              <Icon name={z.icon} className="h-4 w-4 shrink-0" />
-              <span className="truncate">{z.label}</span>
+              <Icon name={z.icon} className="h-[18px] w-[18px] shrink-0" />
+              <span className={collapsed ? 'sr-only' : 'min-w-0 flex-1 truncate'}>{z.label}</span>
               {z.key === 'companion' && showProactiveDot && (
-                <span className="ml-auto h-2 w-2 rounded-full bg-rose-500" title="有新的主动消息" />
+                <span className="absolute right-2.5 top-2.5 h-2 w-2 rounded-full bg-rose-500" title="有新的主动消息" />
               )}
             </Link>
           ))}
         </nav>
 
-        <nav aria-label={`${currentZone.label}二级导航`} className="mt-4 flex-1 overflow-y-auto border-t border-slate-100 px-3 py-3">
-          <div className="px-2 pb-1.5 text-[11px] font-medium uppercase tracking-wider text-slate-500">
-            {currentZone.label}
-          </div>
-          <div className="space-y-0.5">
-            {secondaryItems.map((item) => {
-              const isActive = activeFor(item.to);
-              return (
-                <NavLink
-                  key={item.to}
-                  to={item.to}
-                  aria-current={isActive ? 'page' : undefined}
-                  title={item.desc}
-                  className={cn(
-                    'flex min-h-[44px] items-center rounded-xl px-3 py-2 text-sm transition-colors',
-                    isActive ? 'bg-slate-100 font-medium text-slate-900' : 'text-slate-600 hover:bg-slate-50',
-                  )}
-                >
-                  <span className="truncate">{item.label}</span>
-                </NavLink>
-              );
-            })}
-          </div>
-        </nav>
-
-        <div className="border-t border-slate-100 px-3 py-3">
-          <Link to="/system" className="flex min-h-[44px] items-center gap-2 rounded-xl px-2 py-1.5 hover:bg-slate-50">
-            <span className="flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 text-xs font-semibold text-slate-600">
+        <div className={cn('mt-auto space-y-1.5 border-t border-slate-100 px-2 py-3', collapsed && 'flex flex-col items-center')}>
+          {renderBell(collapsed)}
+          <Link
+            to="/system"
+            title="账户与设置"
+            className={cn(
+              'flex min-h-[44px] items-center gap-2 rounded-xl px-2 py-1.5 hover:bg-slate-50',
+              collapsed ? 'w-12 justify-center px-0' : 'w-full',
+            )}
+          >
+            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-slate-100 text-xs font-semibold text-slate-600">
               {(me?.user.username ?? 'U').slice(0, 1).toUpperCase()}
             </span>
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-sm text-slate-700">{me?.user.username}</span>
-              <span className="block text-[11px] text-slate-500">{isOwner ? '所有者' : '成员'}</span>
-            </span>
-            <Icon name="chevron-right" className="h-4 w-4 text-slate-400" />
+            <span className="sr-only">账户与设置</span>
+            {!collapsed && (
+              <>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm text-slate-700">{me?.user.username}</span>
+                  <span className="block text-[11px] text-slate-500">{isOwner ? '所有者' : '成员'}</span>
+                </span>
+                <Icon name="chevron-right" className="h-4 w-4 shrink-0 text-slate-400" />
+              </>
+            )}
           </Link>
         </div>
       </aside>
 
-      <main className="min-w-0 flex-1 overflow-y-auto px-0 pb-[calc(72px+env(safe-area-inset-bottom))] pt-2 md:p-6 md:pb-6">
+      <main className="min-w-0 flex-1 overflow-y-auto px-0 pb-[calc(72px+env(safe-area-inset-bottom))] pt-2 md:p-5 md:pb-6">
         <div className="mx-auto h-full w-full max-w-6xl px-3 md:px-0">
-          {showMobileSecondary && (
-            <div className="mb-3 md:hidden">
-              {location.pathname !== currentZone.home && (
-                <div className="mb-2">
-                  <Link
-                    to={currentZone.home}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-1 py-1 text-xs font-medium text-brand-700"
-                  >
-                    <Icon name="arrow-left" className="h-4 w-4" />
-                    返回{currentZone.label}首页
-                  </Link>
-                </div>
-              )}
-              <nav aria-label="移动端二级导航" className="pilgrim-scroll-x flex max-w-full gap-1.5 pb-0.5">
+          {showSecondary && (
+            <div className="mb-4">
+              {/* 桌面/平板：内容区顶部横向二级 tabs；不重复出现在侧栏。 */}
+              <nav
+                aria-label="内容区二级导航"
+                className="pilgrim-content-tabs hidden md:flex"
+                onKeyDown={onTabsKeyDown}
+              >
                 {secondaryItems.map((item) => {
                   const isActive = activeFor(item.to);
                   return (
@@ -428,18 +482,53 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                       key={item.to}
                       to={item.to}
                       aria-current={isActive ? 'page' : undefined}
-                      className={cn(
-                        'flex min-h-[44px] shrink-0 items-center whitespace-nowrap rounded-full border px-3.5 py-1.5 text-sm transition-colors',
-                        isActive
-                          ? 'border-brand-200 bg-brand-50 font-semibold text-brand-700'
-                          : 'border-slate-200 bg-white text-slate-600',
-                      )}
+                      title={item.desc}
+                      className="pilgrim-content-tab"
                     >
                       {item.label}
                     </NavLink>
                   );
                 })}
               </nav>
+              {/* 移动端：保留返回区域首页链接 + 可横向滚动的二级 tabs。 */}
+              <div className="md:hidden">
+                {location.pathname !== currentZone.home && (
+                  <div className="mb-2">
+                    <Link
+                      to={currentZone.home}
+                      className="inline-flex items-center gap-1.5 rounded-lg px-1 py-1 text-xs font-medium text-brand-700"
+                    >
+                      <Icon name="arrow-left" className="h-4 w-4" />
+                      返回{currentZone.label}首页
+                    </Link>
+                  </div>
+                )}
+                <nav
+                  aria-label="移动端二级导航"
+                  className="pilgrim-scroll-x flex max-w-full gap-1.5 pb-0.5"
+                  onKeyDown={onTabsKeyDown}
+                >
+                  {secondaryItems.map((item) => {
+                    const isActive = activeFor(item.to);
+                    return (
+                      <NavLink
+                        key={item.to}
+                        to={item.to}
+                        aria-current={isActive ? 'page' : undefined}
+                        title={item.desc}
+                        className={cn(
+                          'flex min-h-[44px] shrink-0 items-center whitespace-nowrap rounded-full border px-3.5 py-1.5 text-sm transition-colors',
+                          isActive
+                            ? 'border-brand-200 bg-brand-50 font-semibold text-brand-700'
+                            : 'border-slate-200 bg-white text-slate-600',
+                        )}
+                      >
+                        {item.label}
+                      </NavLink>
+                    );
+                  })}
+                </nav>
+              </div>
             </div>
           )}
           {children}
@@ -456,10 +545,10 @@ export default function Layout({ children }: { children: React.ReactNode }) {
             key={z.key}
             to={z.home}
             data-zone={z.key}
-            aria-current={zone === z.key ? 'page' : undefined}
+            aria-current={activeZone === z.key ? 'page' : undefined}
             className={cn(
               'relative flex min-h-[56px] flex-col items-center justify-center gap-0.5 px-1 py-1.5 text-[11px]',
-              zone === z.key ? 'font-semibold text-brand-700' : 'text-slate-500',
+              activeZone === z.key ? 'font-semibold text-brand-700' : 'text-slate-500',
             )}
           >
             <Icon name={z.icon} className="h-5 w-5" />

@@ -315,8 +315,11 @@ describe('Phase 6 Ops hardening / product shell / vision extras', () => {
     expect(app).toContain('path="/settings"');
     expect(webSrc('pages/Partners.tsx')).toContain('ProactiveSettingsCard');
     expect(webSrc('pages/Growth.tsx')).not.toContain('ProactiveSettingsCard');
-    expect(webSrc('pages/Growth.tsx')).toContain('/autonomy/world-entries');
-    expect(webSrc('pages/Growth.tsx')).toContain('/autonomy/attention');
+    // M15.3.3：她的世界首屏不再堆叠六宫格概览/待办摘要，改为生活化今天视图 + 顶部二级页签。
+    expect(webSrc('pages/Growth.tsx')).toContain('data-testid="growth-today"');
+    expect(webSrc('pages/Growth.tsx')).not.toContain('world-summary');
+    expect(webSrc('pages/Growth.tsx')).not.toContain('/autonomy/world-entries');
+    expect(webSrc('pages/Growth.tsx')).not.toContain('/autonomy/attention');
     expect(webSrc('pages/SystemHub.tsx')).toContain('设置');
     expect(webSrc('pages/SystemHub.tsx')).toContain('退出登录');
     expect(webSrc('pages/System.tsx')).toContain('OpsHardeningPanel');

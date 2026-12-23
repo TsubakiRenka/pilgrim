@@ -285,6 +285,9 @@ async function main() {
   await qqCard.getByRole('button', { name: '详情', exact: true }).click();
   await page.getByText('QQ插件 · 插件详情', { exact: true }).waitFor({ timeout: 10000 });
   const modal = page.locator('[role="dialog"]');
+  // ChannelConnectionPanel 需要读取连接/实例数据；等待异步内容完成后再断言，避免把加载态误判为文案缺失。
+  await modal.getByText(qqAlreadyInstalled ? 'OneBot 连接' : '请先安装插件并创建实例', { exact: false }).waitFor({ timeout: 10000 }).catch(() => undefined);
+  await page.waitForTimeout(150);
   const overviewText = await modal.innerText();
   const allGroups = ['常规与连接', '功能与行为', '模型与能力', '权限与隐私', '高级维护'];
   const visibleTabs = (await modal.getByRole('tab').allInnerTexts()).map((x) => x.trim());
@@ -302,7 +305,8 @@ async function main() {
     }
   }
   await modal.getByRole('tab', { name: '常规与连接', exact: true }).click();
-  await page.waitForTimeout(300);
+  await modal.getByText(qqAlreadyInstalled ? 'OneBot 连接' : '请先安装插件并创建实例', { exact: false }).waitFor({ timeout: 10000 }).catch(() => undefined);
+  await page.waitForTimeout(200);
   const qqDetailText = await modal.innerText();
   if (qqAlreadyInstalled) {
     check(

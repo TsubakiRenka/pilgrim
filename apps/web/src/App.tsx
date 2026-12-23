@@ -14,7 +14,8 @@ import {
 import Proposals from './pages/Proposals';
 import { Consents, Actions } from './pages/Governance';
 import { Privacy, Audit, Ops } from './pages/System';
-import Settings from './pages/Settings';
+import Settings, { SettingsMedia } from './pages/Settings';
+import { SharedExperiences, MemoryAlbum } from './pages/SharedMemories';
 import Plugins from './pages/Plugins';
 import KnowledgeBase from './pages/KnowledgeBase';
 import Channels from './pages/Channels';
@@ -59,6 +60,38 @@ export default function App() {
             <Shell>
               <Chat />
             </Shell>
+          }
+        />
+        <Route
+          path="/growth/diary"
+          element={
+            <Shell>
+              <Growth initialView="diary" />
+            </Shell>
+          }
+        />
+        <Route
+          path="/memories/experiences"
+          element={
+            <Shell>
+              <SharedExperiences />
+            </Shell>
+          }
+        />
+        <Route
+          path="/memories/album"
+          element={
+            <Shell>
+              <MemoryAlbum />
+            </Shell>
+          }
+        />
+        <Route
+          path="/settings/media"
+          element={
+            <OwnerShell>
+              <SettingsMedia />
+            </OwnerShell>
           }
         />
         <Route

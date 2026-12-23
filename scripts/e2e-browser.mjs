@@ -1524,8 +1524,7 @@ async function run() {
       throw new Error(`删除夹具上传失败：${up.res.status} ${JSON.stringify(up.data)}`);
     }
     const deleteMediaId = up.data.media.mediaId;
-    await page.goto(`${webBase}/growth`, { waitUntil: 'domcontentloaded' });
-    await page.getByRole('button', { name: '媒体与设备', exact: true }).click();
+    await page.goto(`${webBase}/settings/media`, { waitUntil: 'domcontentloaded' });
     const card = page.locator(`[data-testid="media-card"][data-media-id="${deleteMediaId}"]`);
     await card.waitFor({ timeout: 15_000 });
     await card.getByRole('button', { name: '删除（先看影响）', exact: true }).click();
@@ -2827,12 +2826,14 @@ async function run() {
 
       await page.goto(`${webBase}/goals`, { waitUntil: 'domcontentloaded' });
       await page.getByRole('button', { name: '新建目标', exact: true }).waitFor({ timeout: 15_000 });
+      await page.getByRole('button', { name: '新建目标', exact: true }).click();
+      await page.getByPlaceholder('例如：完成本周胶片整理').waitFor({ timeout: 10_000 });
       await page.getByPlaceholder('例如：完成本周胶片整理').fill(title);
       await page.getByTestId('goal-planning-mode').selectOption('record');
       await page.getByTestId('goal-due-at').fill(datetimeLocal(120));
       const hintText = await page.getByTestId('goal-planning-hint').innerText();
       check('A2 浏览器：创建表单选择只记录时提示不自行执行（即使填写截止时间）', hintText.includes('只记录') && hintText.includes('不会触发模型调用'), hintText.slice(0, 400));
-      await page.getByRole('button', { name: '新建目标', exact: true }).click();
+      await page.getByRole('button', { name: '创建目标', exact: true }).click();
       await page.getByText(title, { exact: true }).waitFor({ timeout: 15_000 });
       const createdGoal = await waitUntil(async () => {
         const g = await getGoal();
@@ -3244,10 +3245,14 @@ async function run() {
     await page.waitForURL((u) => u.pathname === '/growth', { timeout: 15_000 });
     const todayCard = page.getByTestId('growth-today');
     await todayCard.waitFor({ timeout: 15_000 });
-    const expand = todayCard.getByRole('button', { name: '展开今天', exact: true });
-    if (await expand.count()) await expand.click();
-    await todayCard.getByText('本地日期', { exact: false }).waitFor({ timeout: 15_000 });
-    const card = todayCard.locator('[data-testid^="draft-approval-"]').filter({ hasText: draftText }).first();
+    await todayCard.getByText('这一天发生的事', { exact: true }).waitFor({ timeout: 15_000 });
+    await page.waitForFunction(() => !(document.querySelector('[data-testid="growth-today"]')?.textContent ?? '').includes('正在看这一天'), null, { timeout: 15_000 });
+    const todayText = await todayCard.innerText();
+    const noDuplicateApproval = !(await todayCard.getByRole('button', { name: '确认最终文案并执行', exact: true }).count());
+    check('S1 浏览器：她的今天展示真实日程与日记入口，不在世界页重复审批按钮', noDuplicateApproval && todayText.includes('这一天发生的事') && todayText.includes('当天日记'), todayText.slice(0, 300));
+    await page.locator('[data-testid="todo-bell"]:visible').click();
+    await page.waitForURL((u) => u.pathname === '/proposals', { timeout: 15_000 });
+    const card = page.locator('[data-testid^="draft-approval-"]').filter({ hasText: draftText }).first();
     await card.waitFor({ timeout: 15_000 });
     const confirmBtn = card.getByRole('button', { name: '确认最终文案并执行', exact: true });
     await confirmBtn.waitFor({ timeout: 10_000 });

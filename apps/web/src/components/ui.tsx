@@ -31,7 +31,7 @@ export function PageHeader({
     <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
       <div className="min-w-0">
         {eyebrow && (
-          <div className="mb-1 text-xs font-medium uppercase tracking-[0.12em] text-brand-700">{eyebrow}</div>
+          <div className="mb-1 text-xs font-medium tracking-normal text-brand-700">{eyebrow}</div>
         )}
         <h1 className="text-xl font-semibold tracking-tight text-slate-900 md:text-2xl">{title}</h1>
         {description && <p className="mt-1.5 max-w-3xl text-sm leading-6 text-slate-600">{description}</p>}
@@ -81,7 +81,7 @@ export function Card({
   className?: string;
 }) {
   return (
-    <div {...rest} className={cn('rounded-2xl border border-slate-200/90 bg-white p-5 shadow-sm', className)}>
+    <div {...rest} className={cn('pilgrim-card p-4', className)}>
       {children}
     </div>
   );
@@ -109,7 +109,7 @@ export function Button({
   return (
     <button
       className={cn(
-        'inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed',
+        'inline-flex items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed',
         styles[variant],
         className,
       )}
@@ -148,7 +148,7 @@ export function Field({
 }
 
 const inputClass =
-  'min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none placeholder:text-slate-400 focus:border-brand-600 focus:ring-2 focus:ring-brand-100 disabled:bg-slate-50 disabled:text-slate-500';
+  'w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none placeholder:text-slate-400 focus:border-brand-600 focus:ring-2 focus:ring-brand-100 disabled:bg-slate-50 disabled:text-slate-500';
 
 export function Input(props: React.InputHTMLAttributes<HTMLInputElement>) {
   return <input {...props} className={cn(inputClass, props.className)} />;
@@ -258,11 +258,28 @@ export function Tabs({
   ariaLabel: string;
   className?: string;
 }) {
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="tab"]'));
+    if (buttons.length === 0) return;
+    const idx = buttons.findIndex((b) => b === document.activeElement);
+    let next = idx;
+    if (e.key === 'ArrowRight') next = idx < 0 ? 0 : (idx + 1) % buttons.length;
+    if (e.key === 'ArrowLeft') next = idx <= 0 ? buttons.length - 1 : idx - 1;
+    if (e.key === 'Home') next = 0;
+    if (e.key === 'End') next = buttons.length - 1;
+    e.preventDefault();
+    const target = buttons[next];
+    target?.focus();
+    const key = target?.getAttribute('data-tab-key');
+    if (key) onChange(key);
+  };
   return (
     <div
       role="tablist"
       aria-label={ariaLabel}
-      className={cn('flex max-w-full gap-1 overflow-x-auto rounded-xl bg-slate-100/80 p-1', className)}
+      onKeyDown={onKeyDown}
+      className={cn('pilgrim-scroll-x flex max-w-full gap-1 rounded-lg bg-slate-100/80 p-1', className)}
     >
       {tabs.map((tab) => {
         const active = tab.key === value;
@@ -271,7 +288,9 @@ export function Tabs({
             key={tab.key}
             type="button"
             role="tab"
+            data-tab-key={tab.key}
             aria-selected={active}
+            tabIndex={active ? 0 : -1}
             onClick={() => onChange(tab.key)}
             className={cn(
               'inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm transition-colors',
@@ -425,8 +444,6 @@ const STATUS_META: Record<string, { label: string; tone: BadgeTone }> = {
   dormant: { label: '休眠', tone: 'gray' },
   archived: { label: '已归档', tone: 'gray' },
   repair_pending: { label: '待修复', tone: 'amber' },
-  paused_by_user: { label: '用户暂停', tone: 'gray' },
-  ended_by_user: { label: '用户结束', tone: 'red' },
   approved: { label: '已批准', tone: 'blue' },
   applied: { label: '已应用', tone: 'green' },
   pending: { label: '待确认', tone: 'amber' },
@@ -448,11 +465,24 @@ const STATUS_META: Record<string, { label: string; tone: BadgeTone }> = {
   pending_confirmation: { label: '待确认', tone: 'amber' },
   pending_approval: { label: '待批准', tone: 'amber' },
   draft: { label: '草稿', tone: 'gray' },
+  planned: { label: '已计划', tone: 'blue' },
+  attempted: { label: '已尝试', tone: 'amber' },
+  skipped: { label: '已跳过', tone: 'gray' },
+  withdrawn: { label: '已撤回', tone: 'gray' },
+  inactive: { label: '未启用', tone: 'gray' },
+  enabled: { label: '已启用', tone: 'green' },
+  disabled: { label: '已停用', tone: 'gray' },
+  connected: { label: '已连接', tone: 'green' },
+  unverified: { label: '未验证', tone: 'amber' },
+  owner: { label: '所有者', tone: 'blue' },
+  member: { label: '成员', tone: 'gray' },
+  paused_by_user: { label: '你已暂停', tone: 'gray' },
+  ended_by_user: { label: '你已结束', tone: 'red' },
 };
 
 export function StatusBadge({ status }: { status?: string | null }) {
   if (!status) return <Badge>未知</Badge>;
-  const meta = STATUS_META[status] ?? { label: status, tone: 'gray' as const };
+  const meta = STATUS_META[status] ?? { label: '状态未知', tone: 'gray' as const };
   return <Badge tone={meta.tone}>{meta.label}</Badge>;
 }
 

@@ -1107,30 +1107,37 @@ export default function Plugins() {
         </div>
       )}
 
-      <Card className="space-y-3">
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          <span className="flex items-center gap-1.5 font-medium text-slate-800">
-            <Icon name="shield" className="h-4 w-4 text-slate-500" /> 第三方插件沙箱：
+      <details className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-600">
+        <summary className="flex cursor-pointer flex-wrap items-center gap-2 text-sm text-slate-700">
+          <span className="flex items-center gap-1.5 font-medium">
+            <Icon name="shield" className="h-4 w-4 text-slate-500" /> 运行环境
           </span>
           {data.sandbox.thirdPartyRunnable ? (
-            <Badge tone="green">已配置（{data.sandbox.mode}）</Badge>
+            <Badge tone="green">第三方插件沙箱已配置</Badge>
           ) : (
-            <Badge tone="amber">未配置</Badge>
+            <Badge tone="amber">第三方插件运行环境未配置</Badge>
           )}
-          {data.sandbox.reason && <span className="text-xs text-slate-600">{data.sandbox.reason}</span>}
-        </div>
-        <p className="text-xs leading-5 text-slate-600">
-          第三方插件启动需要容器沙箱。平台未验证的写入能力只能生成草稿或模拟回执。
+        </summary>
+        <p className="mt-2 text-xs leading-5">
+          {data.sandbox.thirdPartyRunnable
+            ? '第三方插件会在隔离环境中运行；尚未验证的写入能力只会生成草稿或模拟回执。'
+            : '当前环境尚未提供真实容器沙箱，第三方插件可以安装和审阅权限，但暂时不能启用运行。'}
+          {data.sandbox.reason ? ` ${data.sandbox.reason}` : ''}
         </p>
-        {zipPreview && (
+      </details>
+      {zipPreview && (
+        <Card className="space-y-3">
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700" data-testid="plugin-zip-preview">
             <div className="font-medium text-slate-900">安装前预览（尚未安装）</div>
             <div className="mt-2 grid gap-1 md:grid-cols-2">
               <div>包名：{zipPreview.packageName}（{zipPreview.manifest.id}）</div>
               <div>版本：{zipPreview.version}</div>
               <div>作者：{zipPreview.author ?? '未提供'}</div>
-              <div>来源：{zipPreview.source} · {zipPreview.trustLevel}</div>
-              <div className="md:col-span-2 break-all">校验：{zipPreview.validation.ok ? '通过' : '未通过'} · sha256 {zipPreview.checksum}</div>
+              <div>来源：{zipPreview.source === 'uploaded' ? '本地上传 ZIP' : '本地来源'} · {zipPreview.trustLevel === 'third_party' ? '第三方插件' : '第一方插件'}</div>
+              <details className="md:col-span-2">
+                <summary className="cursor-pointer">校验：{zipPreview.validation.ok ? '通过' : '未通过'} · 查看校验摘要</summary>
+                <div className="mt-1 break-words">校验摘要 {zipPreview.checksum}</div>
+              </details>
               <div className="md:col-span-2">所需能力：{zipPreview.requiredCapabilities.length ? zipPreview.requiredCapabilities.join('、') : '无'}</div>
               <div className="md:col-span-2">
                 沙箱：{zipPreview.sandbox.thirdPartyRunnable ? `已配置（${zipPreview.sandbox.mode}）` : '未配置（可安装审阅，禁止启动）'}
@@ -1153,15 +1160,15 @@ export default function Plugins() {
               <Button variant="secondary" onClick={() => { setZipPreview(null); setPendingZip(null); }}>取消预览</Button>
             </div>
           </div>
-        )}
-      </Card>
+        </Card>
+      )}
 
       {/* 插件产品目录 */}
       <section className="space-y-3" aria-label="插件目录">
         <SectionHeader
           icon="grid"
           title="插件目录"
-          description="按产品聚合卡片：名称、用途、来源、版本、状态与主操作。测试设备不混入普通推荐，可在分类「开发与测试」查看。"
+          description="安装、连接账号并管理她可以使用的能力；测试设备单独标注，不混入普通推荐。"
         />
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative min-w-[200px] flex-1">
@@ -1236,10 +1243,11 @@ export default function Plugins() {
                     </div>
                     <Badge tone={status.tone}>{status.label}</Badge>
                   </div>
-                  <p className="mt-2 line-clamp-3 min-h-[3.75rem] text-xs leading-5 text-slate-600">{p.description || '暂无描述'}</p>
-                  <div className="mt-2 text-[11px] text-slate-500">
-                    来源：{sourceLabel(p)} · 作者：{p.author} · 实例 {p.instances.length} 个
-                  </div>
+                  <p className="mt-2 flex-1 text-xs leading-5 text-slate-600">{p.description || '暂无描述'}</p>
+                  <details className="mt-1 text-[11px] text-slate-500">
+                    <summary className="cursor-pointer">插件信息</summary>
+                    <div className="mt-1 break-words">来源：{sourceLabel(p)} · 作者：{p.author} · 版本 v{p.version} · 已配置 {p.instances.length} 个</div>
+                  </details>
                   <div className="mt-3 flex flex-wrap items-center gap-2">
                     {primaryAction()}
                     <Button variant="secondary" onClick={() => setDetail({ pluginId: p.pluginId, tab: 'overview' })}>

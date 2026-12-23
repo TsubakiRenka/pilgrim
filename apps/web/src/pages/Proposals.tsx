@@ -98,6 +98,8 @@ export default function Proposals() {
   const [draftEdit, setDraftEdit] = useState<{ id: string; content: string; version: number; canSubmit: boolean } | null>(null);
   const [genBusy, setGenBusy] = useState(false);
   const [genMsg, setGenMsg] = useState<string | null>(null);
+  const [draftApprovingId, setDraftApprovingId] = useState<string | null>(null);
+  const [draftApprovalNote, setDraftApprovalNote] = useState<string | null>(null);
 
   const historyStatus = ['approved', 'applied', 'rejected'].includes(statusFilter) ? statusFilter : '';
 
@@ -177,6 +179,50 @@ export default function Proposals() {
       setError(err);
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const approveDraft = async (draft: PendingRecord) => {
+    const actionId = String(draft.approval_action_id ?? '');
+    if (!actionId) {
+      setDraftApprovalNote('这条草稿缺少对应的操作请求，请先提交审批后再确认。');
+      return;
+    }
+    setError(null);
+    setNotice(null);
+    setDraftApprovalNote(null);
+    setDraftApprovingId(String(draft.id));
+    try {
+      const centerAction = center.data?.actions.find((a) => String(a.id) === actionId);
+      const action = centerAction ?? (await api.get<Record<string, any>>(`/actions/${actionId}`));
+      const actionState = String(action.state ?? '');
+      if (actionState === 'proposed') {
+        if (!action.argsHash || action.version === null || action.version === undefined) {
+          throw new Error('该审批对象缺少参数摘要或版本，请刷新后重试');
+        }
+        await api.post(`/actions/${actionId}/confirm`, {
+          argsHash: action.argsHash,
+          expectedVersion: action.version,
+        });
+      } else if (actionState !== 'authorized') {
+        throw new Error('当前审批状态不可确认，请刷新后重试');
+      }
+      const res = await api.post<{
+        result?: { status?: string; outputSummary?: { summary?: { delivered?: boolean; simulated?: boolean } } };
+      }>(`/actions/${actionId}/execute`, {}, { 'Idempotency-Key': `social-draft-web:${actionId}` });
+      const delivered = res.result?.outputSummary?.summary?.delivered === true;
+      setDraftApprovalNote(
+        delivered
+          ? '已执行并收到真实外发回执。'
+          : '已确认执行：当前版本仅返回模拟回执（未真实外发），草稿不会标记为已发送。',
+      );
+      invalidateAll();
+      qc.invalidateQueries({ queryKey: ['social-drafts'] });
+      qc.invalidateQueries({ queryKey: ['growth-day'] });
+    } catch (err) {
+      setDraftApprovalNote(`确认失败：${err instanceof Error ? err.message : '未知错误'}`);
+    } finally {
+      setDraftApprovingId(null);
     }
   };
 
@@ -309,9 +355,9 @@ export default function Proposals() {
   return (
     <div className="space-y-5">
       <PageHeader
-        eyebrow="设置 · 待确认中心"
+        eyebrow="待确认"
         title="待确认中心"
-        description="成长提案、操作请求与社交草稿在同一处审阅。模型生成的记忆、身份与关系变更只能以提案形式存在，经你批准后才会应用；所有平台外发请求在获得明确批准前不会真实执行。"
+        description="成长提案、操作请求与社交草稿都在这里由你决定。需要外发的内容会先展示最终文案；未获你确认前不会真实发送。"
         action={
           <Button loading={genBusy} onClick={generateReflection}>
             生成反思
@@ -374,7 +420,7 @@ export default function Proposals() {
         <SectionHeader
           icon="sliders"
           title="筛选"
-          description="按来源、状态、风险与时间筛选；历史提案状态可切换查看。"
+          description="按来源、状态、风险或时间筛选，也可以查看已处理的历史记录。"
           action={
             <Button variant="secondary" loading={center.isFetching} onClick={() => void center.refetch()}>
               刷新
@@ -445,6 +491,16 @@ export default function Proposals() {
         </div>
       </Card>
 
+      {draftApprovalNote && (
+        <div
+          role="status"
+          data-testid="draft-approval-note"
+          className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-700"
+        >
+          {draftApprovalNote}
+        </div>
+      )}
+
       {historyStatus ? (
         <section className="space-y-3">
           <SectionHeader icon="clock" title={`历史提案 · ${stateLabel(historyStatus)}`} description="历史提案只读展示；待处理提案请切回「待处理」。" />
@@ -492,8 +548,14 @@ export default function Proposals() {
             const state = String(d.state ?? '');
             const canEdit = ['draft', 'rejected', 'pending_confirmation'].includes(state);
             const canSubmit = ['draft', 'rejected'].includes(state);
+            const approvalAction = d.approval_action_id
+              ? (center.data?.actions ?? []).find((a) => String(a.id) === String(d.approval_action_id))
+              : null;
+            const approvalActionState = String(approvalAction?.state ?? '');
+            const canApprove = state === 'pending_confirmation' && !!d.approval_action_id &&
+              (!approvalAction || ['proposed', 'authorized'].includes(approvalActionState));
             return (
-              <Card key={item.key}>
+              <Card key={item.key} data-testid={`draft-approval-${String(d.id)}`}>
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <div className="mb-1 flex flex-wrap items-center gap-2">
@@ -509,17 +571,33 @@ export default function Proposals() {
                     <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
                       {String(d.content ?? '')}
                     </pre>
-                    <div className="mt-2 text-xs text-slate-600">
-                      目标/受众：{JSON.stringify(d.target_ref ?? {}, null, 2)} · 受众：{JSON.stringify(d.audience ?? {}, null, 0)}
-                    </div>
-                    {d.approval_action_id && (
-                      <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs text-amber-900">
-                        已关联操作请求 <span className="font-mono">{String(d.approval_action_id)}</span>：请在对应操作请求中确认参数/执行或取消。直接修改草稿会使旧审批确认失效，需重新提交审批。
+                    <details className="mt-2 text-xs text-slate-600">
+                      <summary className="cursor-pointer">查看草稿详情</summary>
+                      <div className="mt-1 space-y-1 rounded-lg bg-slate-50 p-2">
+                        <div>可见范围：{Object.keys(d.audience ?? {}).length ? Object.entries(d.audience as Record<string, unknown>).map(([k, v]) => `${k}=${String(v)}`).join('、') : '默认'}</div>
+                        <div>目标：{Object.keys(d.target_ref ?? {}).length ? Object.keys(d.target_ref as Record<string, unknown>).join('、') : '未指定'}</div>
+                        <div>版本 v{String(d.version ?? '—')} · 更新 {formatDate(d.updated_at ?? d.created_at)} · 过期 {formatDate(d.expires_at)}</div>
+                        {d.approval_action_id && <div>关联审批记录：{String(d.approval_action_id).slice(0, 8)}…</div>}
+                      </div>
+                    </details>
+                    {state === 'pending_confirmation' && (
+                      <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50/60 p-2.5 text-xs text-amber-900">
+                        <div>请确认最终文案后再执行；修改草稿会使旧审批失效，需要重新提交。</div>
+                        {canApprove ? (
+                          <Button
+                            className="mt-2"
+                            variant="secondary"
+                            loading={draftApprovingId === String(d.id)}
+                            disabled={draftApprovingId !== null}
+                            onClick={() => void approveDraft(d)}
+                          >
+                            确认最终文案并执行
+                          </Button>
+                        ) : (
+                          <div className="mt-1">对应操作请求当前不可确认，请刷新列表后重试。</div>
+                        )}
                       </div>
                     )}
-                    <div className="mt-2 text-xs text-slate-600">
-                      版本 v{String(d.version ?? '—')} · 更新 {formatDate(d.updated_at ?? d.created_at)} · 过期 {formatDate(d.expires_at)}
-                    </div>
                   </div>
                   <div className="flex shrink-0 flex-col gap-2">
                     {canSubmit && (
@@ -554,7 +632,7 @@ export default function Proposals() {
       )}
 
       <section className="space-y-2">
-        <SectionHeader icon="lock" title="权限申请" description="当前后端尚未提供独立的权限申请审批条目/API（待接入）。" />
+        <SectionHeader icon="lock" title="权限申请" description="权限申请审批入口待接入；当前授权统一在「权限与隐私」中查看与调整。" />
         <InfoBanner tone="gray">
           本区域不会伪造权限申请数据。涉及云端模型、媒体处理、网页抓取等授权，请前往「权限与隐私」页面查看和授予；未获项目负责人明确授权的真实外发、发帖、评论与私信不会开启。
           <Link to="/consents" className="ml-1 font-medium text-brand-700 underline underline-offset-2">

@@ -42,6 +42,69 @@ export function newClientMessageId() {
   }
   return `c-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
+
+/**
+ * 展示层空行整理：仅合并正文段之间的连续空行，不修改持久化正文；
+ * 代码块、列表、引用及流式文本的原有内容保持不变。
+ */
+export function buildChatBlocks(content: string): Array<{ kind: 'text' | 'code'; text: string }> {
+  const normalized = content.replace(/\r\n?/g, '\n');
+  if (!normalized.trim()) return [];
+  const lines = normalized.split('\n');
+  const blocks: Array<{ kind: 'text' | 'code'; text: string }> = [];
+  let textLines: string[] = [];
+  let codeLines: string[] | null = null;
+  const flushText = () => {
+    while (textLines.length && textLines[0]!.trim() === '') textLines.shift();
+    while (textLines.length && textLines[textLines.length - 1]!.trim() === '') textLines.pop();
+    if (textLines.length) blocks.push({ kind: 'text', text: textLines.join('\n') });
+    textLines = [];
+  };
+  for (const line of lines) {
+    const isFence = /^\s*```/.test(line);
+    if (codeLines !== null) {
+      codeLines.push(line);
+      if (isFence) {
+        blocks.push({ kind: 'code', text: codeLines.slice(1, -1).join('\n') });
+        codeLines = null;
+      }
+      continue;
+    }
+    if (isFence) {
+      flushText();
+      codeLines = [line];
+      continue;
+    }
+    if (line.trim() === '') {
+      // 连续空行在展示层合并为一次段落分隔。
+      if (textLines.length) flushText();
+      continue;
+    }
+    textLines.push(line);
+  }
+  if (codeLines !== null) blocks.push({ kind: 'code', text: codeLines.slice(1).join('\n') });
+  flushText();
+  return blocks;
+}
+
+function ChatBody({ content }: { content: string }) {
+  const blocks = buildChatBlocks(content);
+  return (
+    <div className="chat-body">
+      {blocks.map((block, index) =>
+        block.kind === 'code' ? (
+          <pre key={index} tabIndex={0} aria-label="代码块">
+            <code>{block.text}</code>
+          </pre>
+        ) : (
+          <p key={index} className={/^\s*>/.test(block.text) ? 'chat-blockquote' : undefined}>
+            {block.text}
+          </p>
+        ),
+      )}
+    </div>
+  );
+}
 function MessageAttachmentView({ attachment }: { attachment: MessageAttachment }) {
   const [unavailable, setUnavailable] = useState(false);
   if (unavailable) {
@@ -406,7 +469,7 @@ export function MessageBubble({
       <div
         className="min-w-0 max-w-[90%] sm:max-w-[76%]"
       >
-        <div className={`whitespace-pre-wrap break-words rounded-2xl px-4 py-3 text-[15px] leading-[1.75] ${isUser ? 'rounded-br-md bg-brand-600 text-white' : 'rounded-bl-md bg-white text-slate-800 border border-slate-200/70'}`}>
+        <div className={`min-w-0 rounded-2xl px-4 py-2.5 ${isUser ? 'rounded-br-md bg-brand-600 text-white' : 'rounded-bl-md border border-slate-200/70 bg-white text-slate-800'}`}>
         {proactive && (
           <div className="mb-1">
             <Badge tone="violet">主动关心</Badge>
@@ -426,7 +489,7 @@ export function MessageBubble({
             ))}
           </div>
         )}
-        {displayContent}
+        <ChatBody content={displayContent} />
         {streaming && <span className="ml-0.5 inline-block animate-pulse">▍</span>}
         {!isUser && role === 'assistant' && citationInvalidated && !streaming && (
           <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800">
@@ -520,7 +583,7 @@ export function MessageBubble({
               <summary aria-label="消息操作" title="消息操作" className="flex w-11 cursor-pointer list-none items-center justify-center rounded-full hover:bg-slate-200">
                 <Icon name="more" className="h-5 w-5" />
               </summary>
-              <div className="relative z-10 mt-1 grid w-52 max-w-full gap-0.5 rounded-xl border border-slate-200 bg-white p-1.5 shadow-sm">
+              <div className={`absolute top-full z-30 mt-1 grid w-56 max-w-[min(18rem,calc(100vw-1.5rem))] gap-0.5 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg ${isUser ? 'right-0' : 'left-0'}`}>
                 <button type="button" data-testid="message-copy" onClick={() => void navigator.clipboard?.writeText(displayContent).catch(() => undefined)} className="rounded-lg px-3 text-left hover:bg-slate-50">复制</button>
                 {!isUser && role === 'assistant' && displayContent.trim() && <>
                   <button type="button" disabled={ttsBusy} onClick={() => void speak()} className="rounded-lg px-3 text-left hover:bg-slate-50 disabled:opacity-50">{ttsBusy ? '生成语音…' : '朗读'}</button>
@@ -531,7 +594,7 @@ export function MessageBubble({
                 </>}
                 <details className="border-t border-slate-100 px-2">
                   <summary className="cursor-pointer leading-[44px]">消息详情</summary>
-                  <div className="space-y-1 break-all pb-2 text-xs">
+                  <div className="space-y-1 break-words pb-2 text-xs">
                     <div>消息 ID：{id}</div>
                     {createdAt && <div>时间：{new Date(createdAt).toLocaleString()}</div>}
                     {provenance && <div>{provenance}</div>}

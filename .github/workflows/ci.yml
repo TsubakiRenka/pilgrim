@@ -27,6 +27,7 @@ jobs:
           node --check scripts/e2e-browser.mjs
           node --check scripts/m15.3.1-ui-verify.mjs
           node --check scripts/m15.3.2-ui-verify.mjs
+          node --check scripts/m15.3.3-ui-verify.mjs
           node --check tests-ui/m15.3.2-ui-smoke.mjs
           node --check scripts/run-integration.mjs
           node --check scripts/test-migration-0040-upgrade.mjs

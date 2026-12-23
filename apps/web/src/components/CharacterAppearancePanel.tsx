@@ -217,7 +217,7 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
 
   if (appearance.isLoading) return <Spinner />;
   return (
-    <div className="space-y-4">
+    <div className="character-panel space-y-4">
       <ErrorText error={error} />
       {msg && <div className="rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">{msg}</div>}
       <Card className="space-y-3">
