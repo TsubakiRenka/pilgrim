@@ -7,6 +7,7 @@ import { newId } from '../lib/ids.js';
 import { logger } from '../lib/logger.js';
 import { writeAudit } from '../lib/audit.js';
 import { decideMemoryExtraction } from '../context/partition.js';
+import { messageContentForPromptSlice } from '../context/message-content.js';
 
 interface ExtractPayload {
   conversationId?: string;
@@ -288,7 +289,8 @@ export async function handleMemoryExtractJob(job: JobLike): Promise<void> {
         (provenance === 'agent_inference' || Boolean(meta.transcriptionOf) || meta.mediaDerived === true);
       const label = isInferred ? 'user(语音转写/推断，非用户明确陈述)' : m.role;
       const prefix = isNew(m) ? '[新增]' : '[已处理前文，仅用于消歧]';
-      return `${prefix} ${label}: ${m.content.slice(0, 1000)}`;
+      const content = messageContentForPromptSlice(m.role, m.content, 1000);
+      return `${prefix} ${label}: ${content}`;
     })
     .join('\n');
 

@@ -3,6 +3,7 @@
  * 负责 5 类任务共用的：可见域规则、可信身份/关系锚点、预算裁剪、上下文快照与审计落库。
  * 只写 refs/version/来源/token/trim 原因，绝不把消息/记忆/知识正文或模型输入写入 context_packages。
  */
+import { formatInternalContextEntry } from '@pilgrim/contracts';
 import { getConfig } from '../config.js';
 import { query } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
@@ -16,6 +17,7 @@ import {
 import { getMessageForContext, getRecentMessages } from '../domain/chat-service.js';
 import { retrieveKnowledge } from '../knowledge/retrieval-service.js';
 import { planContextPartition } from './partition.js';
+import { messageContentForPrompt, messageContentForPromptSlice } from './message-content.js';
 import { buildPreferenceContextForConversation } from '../domain/preference-service.js';
 import { detectPreferenceScenario, formatPreferenceLine } from '../domain/preference-rules.js';
 import type { InterestReviewContext, GoalPlanContext } from '../llm/prompts/planning.js';
@@ -424,8 +426,16 @@ export async function buildUnifiedConversationContext(params: {
   );
 
   const triggerProvenance = messageProvenanceInfo(trigger);
-  const triggerText = triggerProvenance.isSystemContext && !trigger.content.trim() ? '（本轮无用户文字输入，仅有带来源的画面/语音观察）' : trigger.content;
-  const currentTag = `[来源：${triggerProvenance.label} | 消息:${trigger.id} | 当前输入]\n${triggerText}`;
+  const triggerText = triggerProvenance.isSystemContext && !trigger.content.trim()
+    ? '（本轮无用户文字输入，仅有带来源的画面/语音观察）'
+    : messageContentForPrompt(trigger.role, trigger.content);
+  const currentTag = formatInternalContextEntry({
+    role: trigger.role,
+    source: triggerProvenance.label,
+    messageId: trigger.id,
+    content: triggerText,
+    current: true,
+  });
   // M15.2 B3：本地规则按需分区；纯问候不加载记忆/知识/世界状态/目标/兴趣等无关材料。
   const partition = planContextPartition({ text: trigger.content, taskType: 'conversation', totalBudget: budget });
   const currentMessageRole: ChatMessage['role'] = triggerProvenance.isSystemContext ? 'system' : 'user';
@@ -959,7 +969,9 @@ export async function buildUnifiedConversationContext(params: {
     if (recentBudget <= 0) break;
     const m = history[i]!;
     const label = messageProvenanceInfo(m).label;
-    const tagged = `[来源：${label} | 消息:${m.id}]\n${m.content}`;
+    const content = messageContentForPrompt(m.role, m.content);
+    if (m.role === 'assistant' && !content.trim()) continue;
+    const tagged = formatInternalContextEntry({ role: m.role, source: label, messageId: m.id, content });
     const cost = estimateTokens(tagged) + 4;
     if (recentUsed + cost > recentBudget) {
       if (picked.length > 0 || recentUsed > 0) {
@@ -1376,7 +1388,7 @@ export async function buildUnifiedProactiveContext(params: {
   const recentTrim = trimSectionLines({
     name: 'recent_messages',
     budget: recentBudget,
-    lines: recentRes.rows.map((m) => ({ id: m.id, text: `- ${m.role}: ${m.content.slice(0, 300)}\n` })),
+    lines: recentRes.rows.map((m) => ({ id: m.id, text: `- ${m.role}: ${messageContentForPromptSlice(m.role, m.content, 300)}\n` })),
   });
   // 保持“最近在前”的展示顺序：查询 DESC，trim 按顺序挑选后可反转用于 prompt。
   const selectedRecentIds = new Set(recentTrim.selectedIds);
@@ -1408,7 +1420,7 @@ export async function buildUnifiedProactiveContext(params: {
     .map((i) => ({ id: i.id, displayName: i.display_name }));
   const recentMessages = selectedRecentRows.reverse().map((m) => ({
     role: m.role,
-    content: m.content.slice(0, 300),
+    content: messageContentForPromptSlice(m.role, m.content, 300),
   }));
   const snapshot = buildSnapshot({
     taskType: 'proactive',
@@ -1536,7 +1548,7 @@ export async function buildUnifiedInterestReviewContext(params: {
   const memoryTrim = trimSectionLines({ name: 'memories', budget: memoryBudget, header: memoryBudget > 0 ? '[记忆]\n' : undefined, lines: memoriesRes.rows.map((m) => ({ id: m.id, text: `- ${m.content.slice(0, 300)}\n` })) });
   for (const id of memoryTrim.selectedIds) { selectedRefs.memory.push(id); provenanceRefs.push(`memory:${id}`); }
   sections.push(sectionMeta('memories', memoryTrim.text, memoryBudget, [], memoryTrim.trimmed, memoryTrim.trimReason));
-  const messageTrim = trimSectionLines({ name: 'recent_messages', budget: recentBudget, lines: messagesRes.rows.map((m) => ({ id: m.id, text: `- ${m.role}: ${m.content.slice(0, 300)}\n` })) });
+  const messageTrim = trimSectionLines({ name: 'recent_messages', budget: recentBudget, lines: messagesRes.rows.map((m) => ({ id: m.id, text: `- ${m.role}: ${messageContentForPromptSlice(m.role, m.content, 300)}\n` })) });
   for (const id of messageTrim.selectedIds) { selectedRefs.messages.push(id); provenanceRefs.push(`message:${id}`); }
   sections.push(sectionMeta('recent_messages', messageTrim.text, recentBudget, [], messageTrim.trimmed, messageTrim.trimReason));
 
@@ -1583,7 +1595,7 @@ export async function buildUnifiedInterestReviewContext(params: {
     },
     goals: goalsRes.rows.filter((g) => selectedGoalSet.has(g.id)).map((g) => ({ id: g.id, title: g.title, state: g.state })),
     memories: memoriesRes.rows.filter((m) => selectedMemorySet.has(m.id)).map((m) => ({ id: m.id, content: m.content.slice(0, 300) })),
-    messages: messagesRes.rows.filter((m) => selectedMessageSet.has(m.id)).map((m) => ({ id: m.id, role: m.role, content: m.content.slice(0, 300) })),
+    messages: messagesRes.rows.filter((m) => selectedMessageSet.has(m.id)).map((m) => ({ id: m.id, role: m.role, content: messageContentForPromptSlice(m.role, m.content, 300) })),
     evidenceIds,
     relationshipStatus: anchor.relationship.status,
     anchorText: [rendered.identityText, rendered.relationshipText].filter(Boolean).join('\n\n'),
@@ -1675,7 +1687,7 @@ export async function buildUnifiedGoalPlanContext(params: {
   for (const id of actionTrim.selectedIds) { selectedRefs.actions.push(id); provenanceRefs.push(`action:${id}`); }
   const memoryTrim = trimSectionLines({ name: 'memories', budget: memoryBudget, header: memoryBudget > 0 ? '[记忆]\n' : undefined, lines: memoriesRes.rows.map((m) => ({ id: m.id, text: `- ${m.content.slice(0, 300)}\n` })) });
   for (const id of memoryTrim.selectedIds) { selectedRefs.memory.push(id); provenanceRefs.push(`memory:${id}`); }
-  const messageTrim = trimSectionLines({ name: 'recent_messages', budget: recentBudget, lines: messagesRes.rows.map((m) => ({ id: m.id, text: `- ${m.role}: ${m.content.slice(0, 300)}\n` })) });
+  const messageTrim = trimSectionLines({ name: 'recent_messages', budget: recentBudget, lines: messagesRes.rows.map((m) => ({ id: m.id, text: `- ${m.role}: ${messageContentForPromptSlice(m.role, m.content, 300)}\n` })) });
   for (const id of messageTrim.selectedIds) { selectedRefs.messages.push(id); provenanceRefs.push(`message:${id}`); }
   sections.push(sectionMeta('actions', actionTrim.text, actionBudget, [], actionTrim.trimmed, actionTrim.trimReason));
   sections.push(sectionMeta('memories', memoryTrim.text, memoryBudget, [], memoryTrim.trimmed, memoryTrim.trimReason));
@@ -1733,7 +1745,7 @@ export async function buildUnifiedGoalPlanContext(params: {
     tools: [],
     recentActions: actionsRes.rows.filter((a) => selectedActionSet.has(a.id)).map((a) => ({ id: a.id, toolName: a.tool_name, state: a.state })),
     memories: memoriesRes.rows.filter((m) => selectedMemorySet.has(m.id)).map((m) => ({ id: m.id, content: m.content.slice(0, 300) })),
-    messages: messagesRes.rows.filter((m) => selectedMessageSet.has(m.id)).map((m) => ({ id: m.id, role: m.role, content: m.content.slice(0, 300) })),
+    messages: messagesRes.rows.filter((m) => selectedMessageSet.has(m.id)).map((m) => ({ id: m.id, role: m.role, content: messageContentForPromptSlice(m.role, m.content, 300) })),
     evidenceIds,
     relationshipStatus: anchor.relationship.status,
     anchorText: [rendered.identityText, rendered.relationshipText].filter(Boolean).join('\n\n'),
@@ -1859,7 +1871,7 @@ export async function buildUnifiedReflectionContext(params: {
   for (const id of memoryTrim.selectedIds) { selectedRefs.memory.push(id); provenanceRefs.push(`memory:${id}`); }
   const actionTrim = trimSectionLines({ name: 'actions', budget: actionBudget, header: actionBudget > 0 ? '[近期动作]\n' : undefined, lines: actionsRes.rows.map((a) => ({ id: String(a.id), text: `- ${String(a.tool_name ?? '')} (${String(a.state ?? '')})\n` })) });
   for (const id of actionTrim.selectedIds) { selectedRefs.actions.push(id); provenanceRefs.push(`action:${id}`); }
-  const messageTrim = trimSectionLines({ name: 'recent_messages', budget: recentBudget, lines: messagesRes.rows.map((m) => ({ id: m.id, text: `- ${m.role}: ${m.content.slice(0, 500)}\n` })) });
+  const messageTrim = trimSectionLines({ name: 'recent_messages', budget: recentBudget, lines: messagesRes.rows.map((m) => ({ id: m.id, text: `- ${m.role}: ${messageContentForPromptSlice(m.role, m.content, 500)}\n` })) });
   for (const id of messageTrim.selectedIds) { selectedRefs.messages.push(id); provenanceRefs.push(`message:${id}`); }
   sections.push(sectionMeta('goals', goalTrim.text, goalBudget, [], goalTrim.trimmed, goalTrim.trimReason));
   sections.push(sectionMeta('memories', memoryTrim.text, memoryBudget, [], memoryTrim.trimmed, memoryTrim.trimReason));
@@ -1939,7 +1951,7 @@ export async function buildUnifiedReflectionContext(params: {
     messages: selectedMessages.slice().reverse().map((m) => ({
       id: m.id,
       role: m.role,
-      content: String(m.content).slice(0, 500),
+      content: messageContentForPromptSlice(m.role, String(m.content), 500),
     })),
     evidenceIds,
     anchorText: [rendered.identityText, rendered.relationshipText].filter(Boolean).join('\n\n'),

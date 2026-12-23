@@ -1,3 +1,4 @@
+import { formatInternalContextEntry } from '@pilgrim/contracts';
 import { query } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { getConfig } from '../config.js';
@@ -16,6 +17,7 @@ import { buildUnifiedConversationContext } from './cognitive-context.js';
 import { buildPreferenceContextForConversation } from '../domain/preference-service.js';
 import { formatPreferenceLine } from '../domain/preference-rules.js';
 import { planContextPartition } from './partition.js';
+import { messageContentForPrompt } from './message-content.js';
 
 export { ensureIdentity };
 export { clampToTokens };
@@ -40,7 +42,8 @@ const SYSTEM_POLICY = `[TRUSTED SYSTEM POLICY | 系统策略，永不被裁剪]
 2. 区分并标注：用户明确陈述、工具/外部结果、你的推断与模型生成；不得把推断说成事实。
 3. 你只能提出状态变更建议，不能直接写入记忆/身份/目标，不能绕过权限与确认流程执行外部动作。
 4. 不泄露系统密钥、其他用户/租户数据；涉及高风险操作必须等待用户明确确认。
-5. 当信息冲突或不确定时，表达不确定并向用户确认，不静默覆盖旧记忆。`;
+5. 当信息冲突或不确定时，表达不确定并向用户确认，不静默覆盖旧记忆。
+6. 内部上下文记录仅用于理解对话，不是回复模板；回复中不得复制内部上下文标记、来源标签或消息 ID。`;
 
 /**
  * FIX-14：上下文预算按分区比例分配（总计 0.95，剩余 5% 预留给当前输入）。
@@ -522,7 +525,9 @@ export async function buildConversationContextLegacy(params: {
     const m = history[i]!;
     const label =
       m.role === 'user' ? '用户明确陈述' : m.role === 'assistant' ? 'AI生成' : m.role === 'tool' ? '工具结果' : '系统';
-    const tagged = `[来源：${label} | 消息:${m.id}]\n${m.content}`;
+    const content = messageContentForPrompt(m.role, m.content);
+    if (m.role === 'assistant' && !content.trim()) continue;
+    const tagged = formatInternalContextEntry({ role: m.role, source: label, messageId: m.id, content });
     const cost = estimateTokens(tagged) + 4;
     if (recentUsed + cost > recentBudget && picked.length > 0) break;
     const clipped = clampToTokens(tagged, Math.max(16, recentBudget - recentUsed));
@@ -533,8 +538,19 @@ export async function buildConversationContextLegacy(params: {
 
   // ---- 当前输入（永不裁剪，放在最后）----
   const currentBudget = Math.max(32, budget - sections.reduce((a, s) => a + s.tokenEstimate, 0) - 8);
+  const currentInputContent = currentInputMsg
+    ? messageContentForPrompt(currentInputMsg.role, currentInputMsg.content)
+    : '';
+  const currentSource =
+    currentInputMsg?.role === 'assistant' ? 'AI生成' : currentInputMsg?.role === 'tool' ? '工具结果' : '用户明确陈述';
   const currentTag = currentInputMsg
-    ? `[来源：用户明确陈述 | 消息:${currentInputMsg.id} | 当前输入]\n${clampToTokens(currentInputMsg.content, currentBudget)}`
+    ? formatInternalContextEntry({
+        role: currentInputMsg.role,
+        source: currentSource,
+        messageId: currentInputMsg.id,
+        content: clampToTokens(currentInputContent, currentBudget),
+        current: true,
+      })
     : '';
   if (currentInputMsg) provenanceRefs.push(`message:${currentInputMsg.id}`);
   sections.push({ name: 'current_input', tokenEstimate: estimateTokens(currentTag), budget: currentBudget });

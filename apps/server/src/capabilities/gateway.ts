@@ -196,6 +196,7 @@ function toResolvedProvider(conn: ConnectionRecord, capabilityKey: string, model
     embeddingModel: capabilityKey === 'embedding' ? model || null : null,
     apiKey: secret,
     config: conn.config ?? {},
+    dataPolicy: (conn.data_policy ?? {}) as { processingLocation?: string; allowPrivateNetwork?: boolean },
   };
 }
 

@@ -645,6 +645,8 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
     polling.current = true;
     try {
       const res = await api.post<Record<string, unknown>>(`/plugins/instances/${instance.id}/bilibili/login/qr/poll`);
+      // 取消登录/退出/重新生成会清理定时器；在途轮询回来时如果轮询已停止，丢弃旧响应，避免把二维码重新显示出来。
+      if (!pollTimer.current) return;
       setQr((prev) => ({ ...(prev ?? {}), ...res }));
       if (res.status === 'qr_scanned') {
         setNotice('已扫码，请在手机上的哔哩哔哩 App 确认登录。');
@@ -714,8 +716,8 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
     stopPolling();
     setQr(null);
     await api.post(`/plugins/instances/${instance.id}/bilibili/login/qr/cancel`);
-    setNotice('已取消本次扫码登录。');
     await loadStatus();
+    setNotice('已取消本次扫码登录。');
   });
 
   const logout = () => run('logout', async () => {

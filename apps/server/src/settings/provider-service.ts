@@ -367,6 +367,8 @@ export interface ResolvedProvider {
   embeddingModel: string | null;
   apiKey: string | null;
   config: Record<string, unknown>;
+  /** 连接级数据处理策略；仅 local_only + allowPrivateNetwork 时允许模型请求访问显式私网/本机端点。 */
+  dataPolicy?: { processingLocation?: string; allowPrivateNetwork?: boolean };
 }
 
 /** 仅在实际调用模型的瞬间解密 API Key；调用方不得记录/返回该值。 */

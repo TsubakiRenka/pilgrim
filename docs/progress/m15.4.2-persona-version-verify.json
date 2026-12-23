@@ -1,0 +1,84 @@
+{
+  "generatedAt": "2026-12-23T10:53:54.135Z",
+  "scopeNote": "真实 PostgreSQL 服务层验证；权限需验证 owner-only 路由/UI 点击；不含真实外部模型/平台",
+  "total": 15,
+  "passed": 15,
+  "failed": 0,
+  "checks": [
+    {
+      "name": "初始人设卡创建 v1",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "保存生成 v2/v3 且历史快照保留",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "版本列表包含当前状态与修改摘要",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "归档历史版本 v1 成功且不改当前使用版本",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "当前使用版本归档被服务端拒绝",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "已归档版本不可直接切换，必须先恢复归档",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "恢复归档后切换版本生成 v4 且历史保留",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "当前使用版本删除被服务端拒绝",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "并发版本过期（expectedVersion 不匹配）拒绝删除",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "并发版本过期拒绝归档",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "未引用历史版本 v2 软删除成功且不再出现在版本列表",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "被历史上下文引用的版本删除被拒绝并提示改为归档",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "被成长记录引用的版本删除被拒绝",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "归档/切换/删除历史版本不改变记忆、关系、成长与历史消息",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "最终当前人设卡仍为 v4 且名称/签名正确",
+      "ok": true,
+      "detail": ""
+    }
+  ]
+}

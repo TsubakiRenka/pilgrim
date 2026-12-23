@@ -33,6 +33,7 @@ import {
 import { getBudgetDefaults } from '../settings/proactive-service.js';
 import { proposeAction } from '../actions/gateway.js';
 import { getConfig } from '../config.js';
+import { messageContentForPromptSlice } from '../context/message-content.js';
 import { upsertMotivationCandidateInTx } from './motivation-service.js';
 import {
   MOTIVATION_TERMINAL_COOLDOWN_DAYS,
@@ -280,7 +281,7 @@ async function loadInterestReviewContext(
     },
     goals: goals.map((g) => ({ id: g.id, title: g.title, state: g.state })),
     memories: memories.map((m) => ({ id: m.id, content: m.content.slice(0, 300) })),
-    messages: messages.map((m) => ({ id: m.id, role: m.role, content: m.content.slice(0, 300) })),
+    messages: messages.map((m) => ({ id: m.id, role: m.role, content: messageContentForPromptSlice(m.role, m.content, 300) })),
     evidenceIds,
     relationshipStatus: await getRelationshipStatus(tenantId, agentId, userId),
   };

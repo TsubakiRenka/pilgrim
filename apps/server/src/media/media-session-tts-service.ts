@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { normalizeAssistantOutput } from '@pilgrim/contracts';
 import type pg from 'pg';
 import { withTransaction } from '../db/pool.js';
 import { AppError } from '../lib/errors.js';
@@ -199,7 +200,7 @@ export async function synthesizeMediaSessionTurnSpeech(
        WHERE id=$1 AND tenant_id=$2 AND conversation_id=$3 AND role='assistant'`,
       [turn.assistant_message_id, tenantId, session.conversation_id],
     );
-    const text = String(messageRes.rows[0]?.content ?? '').trim();
+    const text = normalizeAssistantOutput(String(messageRes.rows[0]?.content ?? '')).content.trim();
     if (!text) throw new AppError('VALIDATION_ERROR', '该回复没有可朗读的文本');
     const textHash = createHash('sha256').update(text).digest('hex');
     // M15.2 B5：同会话同文本版本/有效权限可直接复用既有已生成音频，不重复计费合成。

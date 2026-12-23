@@ -18,6 +18,7 @@ import {
   type CognitiveContextSnapshot,
 } from '../context/cognitive-context.js';
 import { createProposal } from './proposal-service.js';
+import { messageContentForPromptSlice } from '../context/message-content.js';
 import { enqueueJob } from '../jobs/queue.js';
 
 const reflectionItemSchema = z.object({
@@ -306,7 +307,7 @@ export async function loadReflectionContext(
     messages: messages.rows.slice().reverse().map((m) => ({
       id: m.id,
       role: m.role,
-      content: String(m.content).slice(0, 500),
+      content: messageContentForPromptSlice(m.role, String(m.content), 500),
     })),
     evidenceIds: ids.slice(0, 30),
   };

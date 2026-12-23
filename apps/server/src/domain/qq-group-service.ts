@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { normalizeAssistantOutput } from '@pilgrim/contracts';
 import type pg from 'pg';
 import { getPool, query, withTransaction } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
@@ -228,7 +229,8 @@ export function parseQqDecision(raw: string): QqDecision {
   if (!actions.includes(action)) return fallback;
   const confidenceRaw = Number(obj.confidence);
   const confidence = Number.isFinite(confidenceRaw) ? Math.min(1, Math.max(0, confidenceRaw)) : 0.5;
-  const text = typeof obj.text === 'string' ? obj.text.trim().slice(0, 1000) : '';
+  const rawText = typeof obj.text === 'string' ? obj.text : '';
+  const text = normalizeAssistantOutput(rawText).content.trim().slice(0, 1000);
   const reason = typeof obj.reason === 'string' ? obj.reason.trim().slice(0, 240) : '';
   if (['reply', 'chime_in', 'continue_topic'].includes(action) && !text) {
     return { action: 'observe', text: '', reason: reason || 'empty_reply_text', confidence };
@@ -1046,13 +1048,16 @@ export async function handleSocialReplyJob(payload: Record<string, unknown>): Pr
   let chosenAction: QqDecisionAction = 'observe';
   let decisionReason = '';
   try {
-    const precomposed = typeof payload.precomposedText === 'string' ? payload.precomposedText.trim().slice(0, 1000) : '';
+    const hasPrecomposed = typeof payload.precomposedText === 'string' && payload.precomposedText.trim().length > 0;
+    const precomposed = hasPrecomposed
+      ? normalizeAssistantOutput(String(payload.precomposedText)).content.trim().slice(0, 1000)
+      : '';
     let parsed: QqDecision;
-    if (precomposed) {
+    if (hasPrecomposed) {
       const a = String(payload.decisionAction ?? '');
-      parsed = ['reply', 'chime_in', 'continue_topic'].includes(a)
+      parsed = ['reply', 'chime_in', 'continue_topic'].includes(a) && precomposed
         ? { action: a as QqDecisionAction, text: precomposed, reason: String(payload.decisionReason ?? 'batch_decision').slice(0, 240), confidence: 1 }
-        : { action: 'observe', text: '', reason: 'invalid_batch_action', confidence: 0 };
+        : { action: 'observe', text: '', reason: precomposed ? 'invalid_batch_action' : 'empty_reply_text', confidence: 0 };
     } else {
       const result = await completeChat(
         tenantId,
@@ -1086,6 +1091,7 @@ export async function handleSocialReplyJob(payload: Record<string, unknown>): Pr
     await failReceipt(tenantId, receipt.receiptId, eventId, outboxKey, code, agentId, pluginInstanceId);
     return { dropped: true, reason: code };
   }
+  text = normalizeAssistantOutput(text).content.trim();
   if (!text) {
     // 沉默/观察是成功终态：不重试、不伪造空消息，也不保留失败回执。
     await markEventSilent(tenantId, receipt.receiptId, eventId, outboxKey, decisionReason || chosenAction, chosenAction, agentId, pluginInstanceId);

@@ -4,6 +4,7 @@
  * 再在同一事务内以事件幂等键防重写入 assistant 消息（meta.proactive=true）。
  */
 import { z } from 'zod';
+import { normalizeAssistantOutput } from '@pilgrim/contracts';
 import { query, withTransaction } from '../db/pool.js';
 import { now as clockNow } from '../lib/clock.js';
 import { isUuid, newId } from '../lib/ids.js';
@@ -21,6 +22,7 @@ import {
 import { preflightCapability, completeChat } from '../capabilities/gateway.js';
 import { AppError } from '../lib/errors.js';
 import { ensureCanonicalConversation } from './chat-service.js';
+import { messageContentForPromptSlice } from '../context/message-content.js';
 import { buildProactiveMessages } from '../llm/prompts/proactive.js';
 import type { ProactiveContextDTO, ProactiveSettings } from '@pilgrim/contracts';
 import { getConfig } from '../config.js';
@@ -96,8 +98,13 @@ export function mapRelationshipSkip(status: string): string | null {
   return 'RELATIONSHIP_NOT_ACTIVE';
 }
 
-/** 解析主动消息 JSON：{"message":"..."}，trim 后 1..500 字。 */
-export function parseProactiveOutput(text: string): string | null {
+export interface ParsedProactiveOutput {
+  content: string;
+  raw: string;
+  provenance: ReturnType<typeof normalizeAssistantOutput>['provenance'];
+}
+
+function parseProactiveOutputInternal(text: string): ParsedProactiveOutput | null {
   let t = text.trim();
   const fence = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(t);
   if (fence) t = fence[1]!.trim();
@@ -109,9 +116,20 @@ export function parseProactiveOutput(text: string): string | null {
   }
   const parsed = z.object({ message: z.string() }).safeParse(json);
   if (!parsed.success) return null;
-  const message = parsed.data.message.trim();
-  if (message.length < 1 || message.length > 500) return null;
-  return message;
+  const rawMessage = parsed.data.message.trim();
+  const normalized = normalizeAssistantOutput(rawMessage);
+  const content = normalized.content.trim();
+  if (content.length < 1 || content.length > 500) return null;
+  return { content, raw: rawMessage, provenance: normalized.provenance };
+}
+
+/** 解析主动消息 JSON：{"message":"..."}，规范正文 trim 后 1..500 字。 */
+export function parseProactiveOutput(text: string): string | null {
+  return parseProactiveOutputInternal(text)?.content ?? null;
+}
+
+export function parseProactiveOutputDetailed(text: string): ParsedProactiveOutput | null {
+  return parseProactiveOutputInternal(text);
 }
 
 type DbLike = { query: (text: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[]; rowCount: number | null }> };
@@ -578,7 +596,7 @@ export async function runProactiveMessage(
     }));
     const recentMessages = (recentRes.rows as { role: string; content: string }[])
       .reverse()
-      .map((m) => ({ role: m.role, content: m.content.slice(0, 300) }));
+      .map((m) => ({ role: m.role, content: messageContentForPromptSlice(m.role, m.content, 300) }));
     goalId = goals[0]?.id ?? null;
     reason = goalId ? 'goal_followup' : interests[0] ? 'interest_review' : 'check_in';
     messages = buildProactiveMessages({
@@ -611,8 +629,20 @@ export async function runProactiveMessage(
   }
   void started;
 
-  const content = parseProactiveOutput(res.text);
-  if (!content) return fail('INVALID_PROACTIVE_OUTPUT', '主动消息输出不是合法 JSON 或为空/超长', currentClock());
+  const parsedProactive = parseProactiveOutputDetailed(res.text);
+  const content = parsedProactive?.content ?? null;
+  if (!content || !parsedProactive) return fail('INVALID_PROACTIVE_OUTPUT', '主动消息输出不是合法 JSON 或为空/超长', currentClock());
+  const proactiveOutputMeta = {
+    outputProvenance: {
+      version: parsedProactive.provenance.version,
+      origin: parsedProactive.provenance.origin,
+      strippedHeaderCount: parsedProactive.provenance.strippedHeaderCount,
+      strippedHeaderKinds: parsedProactive.provenance.headers.map((h) => h.kind),
+      rawLength: parsedProactive.provenance.rawLength,
+      canonicalLength: parsedProactive.provenance.canonicalLength,
+      rawStored: false,
+    },
+  };
 
   // 写前事务：锁 + 复检 + 幂等 + 先写 requested 审计/事件，再写消息与 created 事件。
   try {
@@ -845,7 +875,7 @@ export async function runProactiveMessage(
           tenantId,
           conversationId,
           content,
-          JSON.stringify({ proactive: true, goalId, reason, jobId, proactiveContext: finalContext }),
+          JSON.stringify({ proactive: true, goalId, reason, jobId, proactiveContext: finalContext, ...proactiveOutputMeta }),
           finalNow,
         ],
       );

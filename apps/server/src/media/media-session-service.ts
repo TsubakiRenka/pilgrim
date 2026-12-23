@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { normalizeAssistantOutput } from '@pilgrim/contracts';
 import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type pg from 'pg';
@@ -1457,7 +1458,7 @@ export async function submitMediaSessionTurn(
       );
       if (msg.rows[0]) {
         reply = {
-          text: msg.rows[0].content,
+          text: normalizeAssistantOutput(msg.rows[0].content).content,
           model: typeof msg.rows[0].meta?.model === 'string' ? String(msg.rows[0].meta.model) : null,
         };
       }
@@ -1611,13 +1612,27 @@ export async function submitMediaSessionTurn(
   } catch (err) {
     generateError = err;
   }
+  let rawReplyText = replyText;
+  if (!generateError) {
+    const normalizedReply = normalizeAssistantOutput(replyText);
+    if (!normalizedReply.content.trim()) {
+      generateError = new AppError('CAPABILITY_OUTPUT_INVALID', '模型未生成可展示内容', {
+        retryable: false,
+        details: { turnId, retryable: false, state: 'failed' },
+      });
+    } else {
+      rawReplyText = replyText;
+      replyText = normalizedReply.content;
+    }
+  }
   if (deps.beforeReplyCommit) await deps.beforeReplyCommit();
 
   if (generateError) {
+    const emptyOutput = generateError instanceof AppError && generateError.code === 'CAPABILITY_OUTPUT_INVALID';
     const failed = await query<{ state: string }>(
-      `UPDATE media_session_turns SET state='failed', reason_code='model_failed'
+      `UPDATE media_session_turns SET state='failed', reason_code=$2
         WHERE id=$1 AND state='generating' RETURNING state`,
-      [turnId],
+      [turnId, emptyOutput ? 'empty_output' : 'model_failed'],
     );
     if (!failed.rows[0]) {
       const stateRow = await query<{ state: string; epoch: number; user_message_id: string | null }>(
@@ -1638,6 +1653,9 @@ export async function submitMediaSessionTurn(
         processing: false,
         empty: false,
       };
+    }
+    if (generateError instanceof AppError && generateError.code === 'CAPABILITY_OUTPUT_INVALID') {
+      throw generateError;
     }
     // 保留失败轮次归属回执：客户端用 details.turnId 显式 retryTurnId 重试原轮次，不重新领取片段。
     throw new AppError(
@@ -1663,6 +1681,7 @@ export async function submitMediaSessionTurn(
       conversationId: session.conversation_id,
       replyToMessageId: userMessageId,
       content: replyText,
+      rawContent: rawReplyText,
       contextPackageId: context.contextPackageId,
       provider: replyModel ? 'capability-gateway' : 'media-session-simulator',
       capabilityKey: 'llm.chat',

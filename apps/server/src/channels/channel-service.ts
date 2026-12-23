@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import {
   channelInputEnvelopeSchema,
   channelDeliveryResultSchema,
+  normalizeAssistantOutput,
   type ChannelDeliveryResult,
 } from '@pilgrim/contracts';
 import { getPool, query, withTransaction } from '../db/pool.js';
@@ -570,13 +571,30 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
       if (context.selectedMemoryRefs.length > 0) {
         await recordMemoryRecall(tenantId, context.selectedMemoryRefs, { userId, agentId }).catch(() => undefined);
       }
+      const normalized = normalizeAssistantOutput(result.text);
+      if (!normalized.content.trim()) {
+        await writeAudit(getPool(), {
+          tenantId,
+          actorType: 'system',
+          actorId: 'channel.reply',
+          action: 'channel.reply.suppressed',
+          targetType: 'conversation',
+          targetId: conversationId,
+          outcome: 'denied',
+          reasonCode: 'EMPTY_OUTPUT',
+          correlationId,
+          metadata: { messageId, channel, rawLength: normalized.raw.length },
+        }).catch(() => undefined);
+        return { assistantMessageId: null, delivered: false, decision: 'silent', reason: 'EMPTY_OUTPUT', suppressed: true };
+      }
       const saved = await recordAssistantMessage({
         tenantId,
         agentId,
         userId,
         conversationId,
         replyToMessageId: messageId,
-        content: result.text,
+        content: normalized.content,
+        rawContent: result.text,
         contextPackageId: context.contextPackageId,
         provider: result.meta.connectionKey,
         connectionId: result.meta.connectionId,
@@ -681,6 +699,26 @@ export async function handleChannelDeliverJob(payload: Record<string, unknown>):
     [messageId, tenantId],
   );
   if (!msg.rows[0]) throw new AppError('NOT_FOUND', '待投递消息不存在');
+  const canonicalText = normalizeAssistantOutput(msg.rows[0].content).content;
+  if (!canonicalText.trim()) {
+    await query(
+      `UPDATE messages SET meta = meta || $3::jsonb WHERE id=$1 AND tenant_id=$2`,
+      [messageId, tenantId, JSON.stringify({ delivery: 'suppressed', reason: 'EMPTY_OUTPUT' })],
+    ).catch(() => undefined);
+    await writeAudit(getPool(), {
+      tenantId,
+      actorType: 'system',
+      actorId: 'channel.deliver',
+      action: 'channel.deliver',
+      targetType: 'message',
+      targetId: messageId,
+      outcome: 'denied',
+      reasonCode: 'EMPTY_OUTPUT',
+      correlationId,
+      metadata: { pluginInstanceId, externalConversationId, suppressed: true },
+    }).catch(() => undefined);
+    return { messageId, status: 'suppressed', delivered: false, suppressed: true, reason: 'EMPTY_OUTPUT' };
+  }
   const idempotencyKey = `channel-deliver:${messageId}`;
   // QQ12：入队后发送前再次检查群授权/停用/账号代际，避免已撤销群仍发出。
   const msgMetaRes = await query<{ agent_id: string; user_id: string }>(
@@ -752,7 +790,7 @@ export async function handleChannelDeliverJob(payload: Record<string, unknown>):
     const raw = await deliverViaPluginInstance(tenantId, pluginInstanceId, {
       externalConversationId,
       conversationType,
-      text: msg.rows[0].content,
+      text: canonicalText,
       idempotencyKey,
       messageId,
     });

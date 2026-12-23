@@ -1,3 +1,4 @@
+import { normalizeAssistantOutput } from '@pilgrim/contracts';
 import { query } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';
@@ -127,11 +128,15 @@ export async function getGrowthDay(tenantId: string, agentId: string, userId: st
       [tenantId, range.start, range.end, agentId],
     );
     for (const r of msgs.rows) {
-      const text = String(r.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      const isAssistant = r.role === 'assistant';
+      const rawContent = String(r.content ?? '');
+      const canonical = isAssistant ? normalizeAssistantOutput(rawContent).content : rawContent;
+      if (isAssistant && !canonical.trim()) continue;
+      const text = canonical.replace(/\s+/g, ' ').trim().slice(0, 80);
       today.push({
         id: `message:${r.id}`,
         source: 'conversation',
-        title: `${r.role === 'assistant' ? '她' : '你'}${r.role === 'assistant' ? '说' : '说'}：${text || '（媒体/语音）'}`,
+        title: `${isAssistant ? '她说' : '你说'}：${text || '（媒体/语音）'}`,
         occurredAt: new Date(String(r.created_at)).toISOString(),
         refs: [{ type: 'message', id: r.id }, { type: 'conversation', id: r.conversation_id }],
       });

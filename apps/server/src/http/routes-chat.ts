@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { createConversationSchema, sendMessageSchema } from '@pilgrim/contracts';
+import { AssistantOutputNormalizer, createConversationSchema, sendMessageSchema } from '@pilgrim/contracts';
 import { parse } from './validate.js';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
 import {
@@ -509,6 +509,8 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     raw.on('close', onClose);
 
     let full = '';
+    let rawFull = '';
+    const outputNormalizer = new AssistantOutputNormalizer();
     let usage: Usage | null = null;
     let finishReason = 'stop';
     let model = routeMeta.model;
@@ -552,8 +554,13 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           }
         }
         if (chunk.type === 'delta') {
-          full += chunk.text;
-          send('delta', { text: chunk.text });
+          rawFull += chunk.text;
+          const pieces = outputNormalizer.push(chunk.text);
+          for (const piece of pieces) {
+            if (!piece) continue;
+            full += piece;
+            send('delta', { text: piece });
+          }
         } else if (chunk.type === 'done') {
           usage = chunk.usage;
           finishReason = chunk.finishReason;
@@ -597,6 +604,24 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       return;
     }
 
+    const trailingPieces = outputNormalizer.finish();
+    for (const piece of trailingPieces) {
+      if (!piece) continue;
+      full += piece;
+      send('delta', { text: piece });
+    }
+    const normalizedOutput = outputNormalizer.result();
+    full = normalizedOutput.content;
+    if (!full.trim()) {
+      send('error', {
+        code: 'CAPABILITY_OUTPUT_INVALID',
+        message: '模型未生成可展示内容',
+        retryable: false,
+      });
+      raw.end();
+      return;
+    }
+
     let assistantMessageId: string | null = null;
     let savedDuplicate = false;
     let assistantCitations: unknown[] = [];
@@ -604,7 +629,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       ? ((((existingUserMsg?.meta ?? {}) as Record<string, unknown>).mediaIds as unknown[]).map(String))
       : [];
     const replyMediaIds = Array.from(new Set([...mediaIds, ...existingMediaIds]));
-    if (full.trim() && usage) {
+    if (usage) {
       try {
         const saved = await recordAssistantMessage({
           tenantId: auth.tenantId,
@@ -613,6 +638,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           conversationId,
           replyToMessageId: String(userMessage.id),
           content: full,
+          rawContent: rawFull,
           contextPackageId: context.contextPackageId,
           provider: currentMeta.connectionKey,
           connectionId: currentMeta.connectionId,

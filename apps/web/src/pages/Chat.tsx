@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { AssistantOutputNormalizer } from '@pilgrim/contracts';
 import { api, postSse, uploadFormData, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { Badge, Spinner, Empty } from '../components/ui';
@@ -10,6 +11,7 @@ import { MediaSessionPanel } from '../components/MediaSessionPanel';
 import { CharacterStage } from '../components/CharacterAppearancePanel';
 import { MessageBubble, newClientMessageId, type MessageAttachment } from './ChatMessage';
 import { writeProactiveSeen } from '../lib/proactive-seen';
+import { stripMessageProvenance } from '../lib/message-presentation';
 
 interface Conversation {
   id: string;
@@ -719,6 +721,7 @@ export default function Chat() {
     window.setTimeout(() => scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight }), 0);
     const stillSame = () =>
       token === sendTokenRef.current && agentRef.current === targetAgent && convRef.current === targetConv && !controller.signal.aborted;
+    const streamNormalizer = new AssistantOutputNormalizer();
     try {
       const finalData = await postSse(
         targetRouteConv
@@ -729,7 +732,10 @@ export default function Chat() {
           signal: controller.signal,
           onEvent: (event, data) => {
             if (!stillSame()) return;
-            if (event === 'delta' && data?.text) setStreaming((s) => s + data.text);
+            if (event === 'delta' && data?.text) {
+              const pieces = streamNormalizer.push(String(data.text));
+              if (pieces.length) setStreaming((s) => s + pieces.join(''));
+            }
             else if (event === 'action_proposal' && data) setProposals((cur) => [...cur, data as ActionProposalNotice]);
             else if (event === 'media_observation' && data?.failures?.length) {
               setSendError(`部分附件未能理解：${(data.failures as { message?: string }[]).map((f) => f.message).filter(Boolean).join('；')}`);
@@ -1115,7 +1121,13 @@ export default function Chat() {
                     <span>{formatLocal(r.createdAt)}</span>
                     {r.unavailable && <Badge tone="amber">内容已不可见</Badge>}
                   </div>
-                  <div className="mt-0.5 break-words text-slate-700">{r.unavailable ? '该内容已不可见或已删除' : r.snippet || r.content.slice(0, 120)}</div>
+                  <div className="mt-0.5 break-words text-slate-700">
+                    {r.unavailable
+                      ? '该内容已不可见或已删除'
+                      : r.role === 'assistant'
+                        ? stripMessageProvenance(r.snippet || r.content.slice(0, 120)) || '（无正文）'
+                        : r.snippet || r.content.slice(0, 120)}
+                  </div>
                 </button>
               ))}
               {searchCursor && (

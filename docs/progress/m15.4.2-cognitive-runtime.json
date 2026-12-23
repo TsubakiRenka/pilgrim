@@ -1,0 +1,185 @@
+{
+  "generatedAt": "2026-12-23T10:42:24.272Z",
+  "scope": "real PostgreSQL 16 + API/Worker + controlled local OpenAI-compatible provider; no real cloud model/billing/TTS/QQ/Bilibili platform E2E",
+  "total": 7,
+  "passed": 7,
+  "failed": 0,
+  "checks": [
+    {
+      "name": "R3-1 对话主模型按默认路由选择并携带显式 max_tokens=1024 与 stream_options",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R3-1 统一上下文包包含真实目标与兴趣引用、token 预算与裁剪原因",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R3-1 真实用量记录写入模型、token、连接/路由与成功状态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R3-2 记忆提取真实调用模型并生成待确认记忆候选（不自动生效）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R3-3 主模型 500 且在 0 输出时自动回退到 fallback 模型，客户端只收到最终规范回答",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R3-4 已输出部分 token 后断流不回退重答、不落库半截回复，并记录失败与估算用量",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R3-5 反思生成走真实 Worker Job 与模型路由，写入成功审计和用量记录（空提案不落越权变更）",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "evidence": {
+    "route": {
+      "id": "01a2a27e-aee7-711e-bd48-eeee92d9fb74",
+      "primaryConnectionId": "01a2a27e-afc2-711e-bd49-44d2986df434",
+      "fallbackConnectionId": "01a2a27e-afcd-711e-bd49-621f3622b0a8"
+    },
+    "llmRequests": [
+      {
+        "model": "mock-primary-model",
+        "stream": true,
+        "kind": "conversation_stream",
+        "maxTokens": 1024,
+        "streamOptions": {
+          "include_usage": true
+        },
+        "systemLen": 564,
+        "messageCount": 3
+      },
+      {
+        "model": "mock-primary-model",
+        "stream": false,
+        "kind": "memory_extraction",
+        "maxTokens": 1024,
+        "streamOptions": null,
+        "systemLen": 286,
+        "messageCount": 2
+      },
+      {
+        "model": "mock-primary-model",
+        "stream": true,
+        "kind": "conversation_stream",
+        "maxTokens": 1024,
+        "streamOptions": {
+          "include_usage": true
+        },
+        "systemLen": 564,
+        "messageCount": 5
+      },
+      {
+        "model": "mock-fallback-model",
+        "stream": true,
+        "kind": "conversation_stream",
+        "maxTokens": 1024,
+        "streamOptions": {
+          "include_usage": true
+        },
+        "systemLen": 564,
+        "messageCount": 5
+      },
+      {
+        "model": "mock-primary-model",
+        "stream": true,
+        "kind": "conversation_stream",
+        "maxTokens": 1024,
+        "streamOptions": {
+          "include_usage": true
+        },
+        "systemLen": 564,
+        "messageCount": 7
+      },
+      {
+        "model": "mock-primary-model",
+        "stream": false,
+        "kind": "reflection",
+        "maxTokens": 1024,
+        "streamOptions": null,
+        "systemLen": 1075,
+        "messageCount": 2
+      }
+    ],
+    "mockTrace": [
+      {
+        "model": "mock-primary-model",
+        "kind": "conversation_stream",
+        "queueBefore": 1,
+        "next": "text"
+      },
+      {
+        "model": "mock-primary-model",
+        "kind": "conversation_stream",
+        "queueBefore": 2,
+        "next": "httpError"
+      },
+      {
+        "model": "mock-fallback-model",
+        "kind": "conversation_stream",
+        "queueBefore": 1,
+        "next": "text"
+      },
+      {
+        "model": "mock-primary-model",
+        "kind": "conversation_stream",
+        "queueBefore": 1,
+        "next": "text,errorAfter"
+      }
+    ],
+    "usageSummary": [
+      {
+        "task_type": "conversation",
+        "model": "mock-primary-model",
+        "result_status": "failed",
+        "n": 1,
+        "tokens": 412
+      },
+      {
+        "task_type": "conversation",
+        "model": "mock-primary-model",
+        "result_status": "pending_reconcile",
+        "n": 1,
+        "tokens": 0
+      },
+      {
+        "task_type": "conversation",
+        "model": "mock-fallback-model",
+        "result_status": "succeeded",
+        "n": 1,
+        "tokens": 133
+      },
+      {
+        "task_type": "conversation",
+        "model": "mock-primary-model",
+        "result_status": "succeeded",
+        "n": 1,
+        "tokens": 133
+      },
+      {
+        "task_type": "memory_extraction",
+        "model": "mock-primary-model",
+        "result_status": "succeeded",
+        "n": 1,
+        "tokens": 52
+      },
+      {
+        "task_type": "reflection",
+        "model": "mock-primary-model",
+        "result_status": "succeeded",
+        "n": 1,
+        "tokens": 64
+      }
+    ]
+  }
+}

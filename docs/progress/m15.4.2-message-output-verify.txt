@@ -1,0 +1,20 @@
+[PASS] MSG07/01 SSE 逐步输出中不出现来源头/UUID 前缀
+[PASS] MSG01/02/03 SSE 拼接正文与批处理规范结果一致（空行折叠、代码空行保留）
+[PASS] MSG01/07 持久化仅保存规范正文且 meta.outputProvenance 记录剔除来源
+[PASS] MSG01 发生剔除时写入受限审计（rawSha256/rawStored:false，不存原正文）
+[PASS] MSG08/10 系统策略显式禁止复制内部来源标签/消息 ID
+[PASS] MSG08 当前输入采用内部上下文包装且带禁止复制声明
+[PASS] MSG08/11 历史助手消息进入提示词前只读规范化（不出现旧 [来源：AI生成] 头）
+[PASS] MSG08 历史数据库 content 不被改写
+[PASS] R3 真实对话产生统一上下文包（unified、task_type 与预算/选中引用可见）
+[PASS] MSG06 纯来源头/空输出返回 CAPABILITY_OUTPUT_INVALID 且不落库助手消息
+[PASS] MSG06 上游流中断时返回可理解错误且不落库半截助手消息
+[PASS] MSG07/09 QQ 渠道回复与 Web 使用同一规范正文且不重复/分叉
+[PASS] MSG07 QQ 渠道最终投递夹具收到的文本就是规范正文（无来源头、无消息 ID、无重复段）
+[PASS] MSG09 历史遗留含头消息实际投递前再次规范化，不向外部发送来源头
+[PASS] MSG06/09 渠道模型仅输出来源头时沉默抑制、不落库、不入队投递并写审计
+[PASS] MSG09 投递前纯头消息被标记 suppressed 且夹具插件未被调用
+[PASS] MSG07 主动消息解析输出与 Web/QQ 使用同一规范正文且来源摘要一致
+[PASS] MSG06 主动消息规范后为空返回 null，不伪造空消息
+[PASS] MSG11 后台记忆提取等非流式模型请求不携带旧来源头（若已触发）
+[m15.4.2-message-output] 19/19 通过

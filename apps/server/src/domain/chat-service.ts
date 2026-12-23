@@ -1,4 +1,6 @@
 import type pg from 'pg';
+import { createHash } from 'node:crypto';
+import { normalizeAssistantOutput } from '@pilgrim/contracts';
 import { query, withTransaction } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { camelRows, camelRow } from '../lib/mapper.js';
@@ -8,6 +10,7 @@ import { appendObservationCreatedEvent } from '../events/observation-events.js';
 import { decodeLatestCursor, encodeLatestCursor, pageParams, parseLimit, slicePage } from '../lib/pagination.js';
 import { loadMessageCitations, writeMessageCitationsInTx } from '../knowledge/research-service.js';
 import { deriveProactiveContextFromMeta } from './contact-rules.js';
+import { writeAudit } from '../lib/audit.js';
 
 const CONV_COLUMNS = 'id, tenant_id, agent_id, user_id, title, created_at, updated_at';
 const MSG_COLUMNS = 'id, tenant_id, conversation_id, role, content, meta, client_message_id, created_at';
@@ -311,13 +314,14 @@ export async function searchConversationMessages(
       const meta = (m.meta && typeof m.meta === 'object' ? m.meta : {}) as Record<string, unknown>;
       const unavailable = meta.mediaDeleted === true;
       const text = String(m.content ?? '');
-      const lower = text.toLowerCase();
+      const displayText = m.role === 'assistant' ? normalizeAssistantOutput(text).content : text;
+      const lower = displayText.toLowerCase();
       const idx = needle ? lower.indexOf(needle.toLowerCase()) : -1;
       const snippet = unavailable
         ? '该内容已不可见或已删除'
         : idx >= 0
-          ? text.slice(Math.max(0, idx - 24), Math.min(text.length, idx + needle!.length + 48))
-          : text.slice(0, 80);
+          ? displayText.slice(Math.max(0, idx - 24), Math.min(displayText.length, idx + needle!.length + 48))
+          : displayText.slice(0, 80);
       if (unavailable) {
         // 不向客户端返回已删除媒体派生消息的正文或原始 meta（仅保留中性定位字段与不可见提示）。
         return {
@@ -673,13 +677,49 @@ export async function addAssistantMessage(
       [conversationId, tenantId, userId],
     );
     if (!conv.rows[0]) throw AppError.notFound('对话不存在');
+    const normalized = normalizeAssistantOutput(input.content);
+    if (!normalized.content) throw AppError.validation('模型未生成可展示内容');
     const id = newId();
+    const meta = {
+      ...(input.meta ?? {}),
+      outputProvenance: {
+        version: normalized.provenance.version,
+        origin: normalized.provenance.origin,
+        strippedHeaderCount: normalized.provenance.strippedHeaderCount,
+        strippedHeaderKinds: normalized.provenance.headers.map((h) => h.kind),
+        rawLength: normalized.provenance.rawLength,
+        canonicalLength: normalized.provenance.canonicalLength,
+        rawStored: false,
+      },
+    };
     const { rows } = await client.query(
       `INSERT INTO messages(id, tenant_id, conversation_id, role, content, meta, client_message_id)
        VALUES ($1,$2,$3,'assistant',$4,$5,$6)
        RETURNING ${MSG_COLUMNS}`,
-      [id, tenantId, conversationId, input.content, JSON.stringify(input.meta ?? {}), input.clientMessageId ?? null],
+      [id, tenantId, conversationId, normalized.content, JSON.stringify(meta), input.clientMessageId ?? null],
     );
+    if (normalized.provenance.strippedHeaderCount > 0) {
+      await writeAudit(client, {
+        tenantId,
+        actorType: 'system',
+        actorId: 'chat-service',
+        action: 'message.output_normalized',
+        targetType: 'message',
+        targetId: id,
+        outcome: 'success',
+        correlationId: input.correlationId ?? null,
+        metadata: {
+          messageId: id,
+          conversationId,
+          strippedHeaderCount: normalized.provenance.strippedHeaderCount,
+          strippedHeaderKinds: normalized.provenance.headers.map((h) => h.kind),
+          rawLength: normalized.raw.length,
+          canonicalLength: normalized.content.length,
+          rawSha256: createHash('sha256').update(normalized.raw).digest('hex'),
+          rawStored: false,
+        },
+      });
+    }
     await client.query(`UPDATE conversations SET updated_at=now() WHERE id=$1`, [conversationId]);
     return camelRow(rows[0]!);
   });
@@ -734,6 +774,8 @@ export interface RecordAssistantMessageInput {
   extraMeta?: Record<string, unknown>;
   /** M15.1：纯画面占位等无用户明确陈述场景不触发记忆提取。 */
   skipMemoryExtract?: boolean;
+  /** M15.4.2：调用方已做规范化展示时，可单独传入模型原始输出用于来源摘要审计（不落正文）。 */
+  rawContent?: string;
 }
 
 type RecordAssistantResult = { id: string; duplicate: boolean; citations: Awaited<ReturnType<typeof loadMessageCitations>> extends Map<string, infer V> ? V : never };
@@ -750,6 +792,21 @@ export async function recordAssistantMessageInTx(
     [input.conversationId, input.tenantId, input.userId, input.agentId],
   );
   if (!conv.rows[0]) throw AppError.notFound('对话不存在');
+  const rawOutput = input.rawContent ?? input.content;
+  const normalized = normalizeAssistantOutput(rawOutput);
+  if (!normalized.content) throw AppError.validation('模型未生成可展示内容');
+  const canonicalContent = normalized.content;
+  const outputMeta = {
+    outputProvenance: {
+      version: normalized.provenance.version,
+      origin: normalized.provenance.origin,
+      strippedHeaderCount: normalized.provenance.strippedHeaderCount,
+      strippedHeaderKinds: normalized.provenance.headers.map((h) => h.kind),
+      rawLength: normalized.provenance.rawLength,
+      canonicalLength: normalized.provenance.canonicalLength,
+      rawStored: false,
+    },
+  };
   const id = newId();
   // A5：派生回复/记忆继承触发消息的可见范围与群标识，避免群聊内容私有化或私聊内容进群。
   const origin = await client.query<{ visibility_scope: string; owner_user_id: string | null; group_id: string | null }>(
@@ -771,7 +828,7 @@ export async function recordAssistantMessageInTx(
       id,
       input.tenantId,
       input.conversationId,
-      input.content,
+      canonicalContent,
       JSON.stringify({
         contextPackageId: input.contextPackageId,
         provider: input.provider,
@@ -784,6 +841,7 @@ export async function recordAssistantMessageInTx(
           : {}),
         ...(input.skipMemoryExtract ? { skipMemoryExtract: true } : {}),
         ...(input.extraMeta ?? {}),
+        ...outputMeta,
       }),
       input.replyToMessageId,
       originVis,
@@ -808,6 +866,28 @@ export async function recordAssistantMessageInTx(
     return { id: existingId, duplicate: true, citations };
   }
   await client.query(`UPDATE conversations SET updated_at=now() WHERE id=$1`, [input.conversationId]);
+  if (normalized.provenance.strippedHeaderCount > 0) {
+    await writeAudit(client, {
+      tenantId: input.tenantId,
+      actorType: 'system',
+      actorId: 'chat-service',
+      action: 'message.output_normalized',
+      targetType: 'message',
+      targetId: id,
+      outcome: 'success',
+      correlationId: input.correlationId ?? null,
+      metadata: {
+        messageId: id,
+        conversationId: input.conversationId,
+        strippedHeaderCount: normalized.provenance.strippedHeaderCount,
+        strippedHeaderKinds: normalized.provenance.headers.map((h) => h.kind),
+        rawLength: normalized.raw.length,
+        canonicalLength: canonicalContent.length,
+        rawSha256: createHash('sha256').update(normalized.raw).digest('hex'),
+        rawStored: false,
+      },
+    });
+  }
   const citations = await writeMessageCitationsInTx(client, {
     tenantId: input.tenantId,
     agentId: input.agentId,

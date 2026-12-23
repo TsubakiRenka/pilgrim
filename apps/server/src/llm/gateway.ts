@@ -359,6 +359,14 @@ class OpenAiCompatibleLlm implements LlmPort {
     };
   }
 
+  /** 仅当连接显式声明 local_only + allowPrivateNetwork 时，放行管理员配置的本机/私网模型端点。 */
+  private privateNetworkOptions(): { allowPrivateNetwork?: boolean; allowHttp?: boolean } {
+    const dp = this.provider.dataPolicy;
+    return dp?.processingLocation === 'local_only' && dp?.allowPrivateNetwork === true
+      ? { allowPrivateNetwork: true, allowHttp: true }
+      : {};
+  }
+
   /** 返回 signal 与清理函数；调用结束必须 cancel 以清除定时器。 */
   private timeoutSignal(timeoutMs: number, external?: AbortSignal): { signal: AbortSignal; cancel: () => void } {
     const controller = new AbortController();
@@ -390,6 +398,7 @@ class OpenAiCompatibleLlm implements LlmPort {
         timeoutMs,
         maxBytes: 50 * 1024 * 1024,
         allowAuthorization: true,
+        ...this.privateNetworkOptions(),
         body: JSON.stringify({
           model: this.provider.chatModel ?? 'default',
           messages: args.messages,
@@ -488,6 +497,7 @@ class OpenAiCompatibleLlm implements LlmPort {
         signal,
         timeoutMs,
         allowAuthorization: true,
+        ...this.privateNetworkOptions(),
         body: JSON.stringify({
           model: this.provider.chatModel ?? 'default',
           messages: args.messages,
@@ -557,6 +567,7 @@ class OpenAiCompatibleLlm implements LlmPort {
           signal,
           timeoutMs: 30_000,
           allowAuthorization: true,
+          ...this.privateNetworkOptions(),
           body: JSON.stringify({ model, input }),
         });
       } catch (err) {
