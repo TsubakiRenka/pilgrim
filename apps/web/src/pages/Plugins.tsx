@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useSearchParams } from 'react-router-dom';
 import { api, uploadFormData } from '../api/client';
 import {
   Badge,
@@ -28,6 +29,7 @@ import {
 } from '../components/PluginSchemaForm';
 import { ChannelConnectionPanel } from '../components/ChannelConnectionPanel';
 import { BilibiliPanel, QqGroupPanel } from '../components/PluginSpecialPanels';
+import { useDeveloperMode } from '../lib/developer-mode';
 
 interface PluginManifestShape {
   id: string;
@@ -76,6 +78,7 @@ interface PluginInstance {
   running: boolean;
   replayed?: boolean;
   config?: Record<string, unknown>;
+  platformBinding?: Record<string, unknown>;
   quota?: {
     maxCallsPerDay: number | null;
     maxBackgroundPerHour: number | null;
@@ -263,6 +266,11 @@ function productStatus(p: ProductView): { label: string; tone: 'gray' | 'amber' 
   }
   if (enabled.some((i) => i.running)) return { label: '运行中', tone: 'green' };
   return { label: '已启用', tone: 'green' };
+}
+
+function statusError(inst: PluginInstance): string {
+  if (inst.health?.status === 'error' || inst.health?.status === 'degraded') return inst.health.error || '运行状态需检查';
+  return '';
 }
 
 function sourceLabel(p: ProductView): string {
@@ -847,9 +855,39 @@ export default function Plugins() {
   const [deleteDataOnRemove, setDeleteDataOnRemove] = useState<Record<string, boolean>>({});
 
   const [search, setSearch] = useState('');
-  const [scopeFilter, setScopeFilter] = useState<'all' | 'installed' | 'available'>('all');
+  const [scopeFilter, setScopeFilter] = useState<'all' | 'installed' | 'available'>('installed');
   const [categoryFilter, setCategoryFilter] = useState('all');
-  const [detail, setDetail] = useState<{ pluginId: string; tab: string } | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const listScrollRef = useRef(0);
+  const wasDetailOpenRef = useRef(false);
+  const detail = useMemo(() => {
+    const pluginId = searchParams.get('plugin');
+    if (!pluginId) return null;
+    return { pluginId, tab: searchParams.get('tab') || 'overview' };
+  }, [searchParams]);
+  const setDetail = (next: { pluginId: string; tab: string } | null) => {
+    setSearchParams((prev) => {
+      const params = new URLSearchParams(prev);
+      if (next) {
+        if (!params.get('plugin')) listScrollRef.current = window.scrollY;
+        params.set('plugin', next.pluginId);
+        params.set('tab', next.tab);
+      } else {
+        params.delete('plugin');
+        params.delete('tab');
+      }
+      return params;
+    }, { replace: false });
+  };
+  useEffect(() => {
+    const open = Boolean(detail);
+    if (!open && wasDetailOpenRef.current) {
+      requestAnimationFrame(() => window.scrollTo(0, listScrollRef.current));
+    }
+    wasDetailOpenRef.current = open;
+  }, [detail]);
+  const [developerMode] = useDeveloperMode();
+  const [selectedInstanceByPlugin, setSelectedInstanceByPlugin] = useState<Record<string, string>>({});
   const [wizardProduct, setWizardProduct] = useState<ProductView | null>(null);
   const [maintenanceOpen, setMaintenanceOpen] = useState(false);
 
@@ -1058,7 +1096,9 @@ export default function Plugins() {
       base.push({ key: 'model', label: '模型与能力' });
     }
     base.push({ key: 'permissions', label: '权限与隐私' });
-    if (p.installations.length > 0 || p.instances.length > 0) base.push({ key: 'advanced', label: '高级维护' });
+    if (developerMode && (p.installations.length > 0 || p.instances.length > 0)) {
+      base.push({ key: 'advanced', label: '开发者维护' });
+    }
     return base;
   };
 
@@ -1071,9 +1111,30 @@ export default function Plugins() {
   const installBuiltin = (pluginId: string) =>
     run(
       `seed-${pluginId}`,
-      () => api.post('/plugins/install', { source: 'builtin', pluginId }),
-      '已安装并创建默认实例（禁用中）',
+      async () => {
+        const res = await api.post<{ instance?: { id?: string } }>('/plugins/install', { source: 'builtin', pluginId });
+        if (res?.instance?.id) setSelectedInstanceByPlugin((cur) => ({ ...cur, [pluginId]: res.instance!.id! }));
+      },
+      '已安装并准备默认实例（禁用中）',
     );
+
+  const ensureDefaultFor = async (product: ProductView) => {
+    const installation = product.installations.find(isApprovedInstallation) ?? product.installations[0];
+    if (!installation) return;
+    setBusy(`ensure-${product.pluginId}`); setError(null); setNotice(null);
+    try {
+      const res = await api.post<{ instance?: { id?: string }; created?: boolean }>(`/plugins/installations/${installation.id}/ensure-default`, {});
+      if (res?.instance?.id) {
+        setSelectedInstanceByPlugin((cur) => ({ ...cur, [product.pluginId]: res.instance!.id! }));
+      }
+      setNotice(res?.created === false ? '已复用当前唯一的默认实例。' : '已按需自动准备默认实例（禁用中）；多账号时会要求明确选择，不会串用其他账号。');
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '自动准备默认实例失败');
+    } finally {
+      setBusy(null);
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -1194,9 +1255,8 @@ export default function Plugins() {
             value={scopeFilter}
             onChange={(v) => setScopeFilter(v as typeof scopeFilter)}
             tabs={[
-              { key: 'all', label: '全部' },
               { key: 'installed', label: '已安装' },
-              { key: 'available', label: '可安装' },
+              { key: 'available', label: '插件库' },
             ]}
           />
         </div>
@@ -1206,7 +1266,7 @@ export default function Plugins() {
             <Empty text="没有匹配的插件；可切换分类或清空搜索。" />
           </Card>
         ) : (
-          <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          <div className="feature-grid">
             {filteredProducts.map((p) => {
               const status = productStatus(p);
               const cat = categoryOf(p);
@@ -1218,42 +1278,32 @@ export default function Plugins() {
                     </Button>
                   );
                 }
-                if (p.instances.length > 0 && p.installations.some(isApprovedInstallation)) {
-                  return (
-                    <Button onClick={() => setDetail({ pluginId: p.pluginId, tab: 'overview' })}>
-                      配置
-                    </Button>
-                  );
-                }
+                const approved = p.installations.some(isApprovedInstallation);
                 return (
-                  <Button onClick={() => setWizardProduct(p)}>
-                    {status.label === '待批准权限' ? '审阅并批准' : '配置并启用'}
+                  <Button
+                    variant={approved ? 'primary' : 'secondary'}
+                    onClick={() => setDetail({ pluginId: p.pluginId, tab: approved ? 'overview' : 'permissions' })}
+                  >
+                    {approved ? '打开' : '审阅并批准'}
                   </Button>
                 );
               };
               return (
-                <div key={p.pluginId} className="flex flex-col rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                <div key={p.pluginId} className="feature-card">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <h3 className="text-sm font-semibold text-slate-900">{p.name}</h3>
+                        <h3 className="feature-card-title">{p.name}</h3>
                         <Badge tone={CATEGORY_TONE[cat] ?? 'gray'}>{CATEGORY_LABEL[cat] ?? '其他'}</Badge>
                         {isTestingCategory(p) && <Badge tone="amber">测试/模拟</Badge>}
                       </div>
-                      <div className="mt-1 text-[11px] text-slate-500">v{p.version}</div>
+                      {developerMode && <div className="mt-1 break-words text-[11px] text-slate-500">v{p.version} · {p.pluginId} · {sourceLabel(p)} · {p.author}</div>}
                     </div>
                     <Badge tone={status.tone}>{status.label}</Badge>
                   </div>
-                  <p className="mt-2 flex-1 text-xs leading-5 text-slate-600">{p.description || '暂无描述'}</p>
-                  <details className="mt-1 text-[11px] text-slate-500">
-                    <summary className="cursor-pointer">插件信息</summary>
-                    <div className="mt-1 break-words">来源：{sourceLabel(p)} · 作者：{p.author} · 版本 v{p.version} · 已配置 {p.instances.length} 个</div>
-                  </details>
-                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <p className="feature-card-desc flex-1">{p.description || '暂无描述'}</p>
+                  <div className="mt-1 flex flex-wrap items-center gap-2">
                     {primaryAction()}
-                    <Button variant="secondary" onClick={() => setDetail({ pluginId: p.pluginId, tab: 'overview' })}>
-                      详情
-                    </Button>
                   </div>
                 </div>
               );
@@ -1262,7 +1312,8 @@ export default function Plugins() {
         )}
       </section>
 
-      <details open={maintenanceOpen} onToggle={(e) => setMaintenanceOpen(e.currentTarget.open)} className="space-y-4"><summary className="cursor-pointer rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700">高级维护 · 安装版本、实例与额度</summary>
+      {developerMode ? (
+      <details open={maintenanceOpen} onToggle={(e) => setMaintenanceOpen(e.currentTarget.open)} className="space-y-4"><summary className="cursor-pointer rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700">开发者模式 · 诊断与维护</summary>
       {/* 安装与权限审批 */}
       <section className="space-y-3">
         <SectionHeader
@@ -1824,6 +1875,11 @@ export default function Plugins() {
       </section>
 
       </details>
+      ) : (
+        <InfoBanner tone="gray" className="mt-2">
+          高级维护与诊断信息已隐藏。普通页面只保留账号连接、群聊授权与权限审阅；需要维护诊断时，请到 <a className="font-medium underline" href="/audit">高级系统管理</a> 开启“开发者模式”（仅影响界面显示，不改变权限）。
+        </InfoBanner>
+      )}
       {detail && detailProduct && (() => {
         const p = detailProduct;
         const tabs = detailTabsFor(p);
@@ -1831,20 +1887,29 @@ export default function Plugins() {
         const latestIns = p.installations[0] ?? null;
         const perms = (latestIns?.manifest.permissions ?? p.permissions ?? {}) as Record<string, unknown>;
         const category = categoryOf(p);
+        const special = p.pluginId === 'qq-onebot' || p.pluginId === 'bilibili';
+        const approvedIns = p.installations.find(isApprovedInstallation) ?? null;
+        const selectedInstanceId = selectedInstanceByPlugin[p.pluginId] ?? '';
+        const selectedInstance = p.instances.find((i) => i.id === selectedInstanceId) ?? (p.instances.length === 1 ? p.instances[0]! : null);
         return (
           <Modal
             open
             size="xl"
-            title={`${p.name} · 插件详情`}
+            title={`${p.name} · 设置`}
             onClose={() => setDetail(null)}
           >
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button type="button" onClick={() => setDetail(null)} className="text-xs font-medium text-brand-700 underline underline-offset-2">← 返回插件列表</button>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
               <span>v{p.version}</span>
               <Badge tone={CATEGORY_TONE[category] ?? 'gray'}>{CATEGORY_LABEL[category] ?? '其他'}</Badge>
               <Badge tone={productStatus(p).tone}>{productStatus(p).label}</Badge>
               {p.uiSchema.recommended === false && <Badge tone="amber">非默认推荐</Badge>}
               {isTestingCategory(p) && <Badge tone="amber">测试/模拟，不代表真实设备</Badge>}
+              </div>
             </div>
+            {error && <ErrorText error={error} />}
+            {notice && <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">{notice}</div>}
             <Tabs
               ariaLabel="插件详情分组"
               tabs={tabs}
@@ -1854,40 +1919,107 @@ export default function Plugins() {
             {activeTab === 'overview' && (
               <div className="space-y-4">
                 <p className="text-sm leading-6 text-slate-600">{p.description || '暂无描述'}</p>
-                <div className="grid gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs text-slate-600 md:grid-cols-2">
-                  <div>类型：{KIND_LABEL[p.kind] ?? p.kind}（{p.kind}）</div>
-                  <div>来源：{sourceLabel(p)}</div>
-                  <div>作者：{p.author}</div>
-                  <div>安装版本：{p.installations.length ? p.installations.map((i) => `v${i.version}`).join(' / ') : '未安装'}</div>
-                  {p.provides.channel && <div>提供渠道：{p.provides.channel}</div>}
-                  {p.provides.actions?.length ? <div>提供动作：{p.provides.actions.join('、')}</div> : null}
-                </div>
-                {p.provides.channel && (
-                  <div className="space-y-2">
-                    <SectionHeader icon="link" title="连接与身份绑定" description="填写连接信息并绑定你的账号与伙伴。" />
-                    <ChannelConnectionPanel pluginId={p.pluginId} />
-                  </div>
+                {developerMode && (
+                  <details className="text-xs text-slate-600"><summary className="cursor-pointer">开发者信息 · manifest 与安装记录</summary><div className="grid gap-2 p-3 md:grid-cols-2">
+                    <div>类型：{KIND_LABEL[p.kind] ?? p.kind}（{p.kind}）</div>
+                    <div>插件标识：{p.pluginId}</div>
+                    <div>来源：{sourceLabel(p)}</div>
+                    <div>作者：{p.author}</div>
+                    <div>安装版本：{p.installations.length ? p.installations.map((i) => `v${i.version}`).join(' / ') : '未安装'}</div>
+                    {p.provides.channel && <div>提供渠道：{p.provides.channel}</div>}
+                    {p.provides.actions?.length ? <div>提供动作：{p.provides.actions.join('、')}</div> : null}
+                  </div></details>
                 )}
-                {p.pluginId === 'qq-onebot' && p.instances[0] && <QqGroupPanel instanceId={p.instances[0].id} />}
-                {p.pluginId === 'bilibili' && p.instances[0] && <BilibiliPanel instance={p.instances[0]} onSaved={refresh} />}
-                {p.instances.length > 0 && (
-                  <div className="space-y-2">
-                    <SectionHeader icon="sliders" title="插件配置" />
-                    {p.instances.map((inst) => {
-                      const schema = presentationSchema(p.installations.find((i) => i.id === inst.installationId)?.manifest.configSchema ?? p.configSchema, p.pluginId);
-                      return <div key={inst.id} className="rounded-xl border border-slate-200 p-3 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-medium text-slate-900">{inst.displayName}</span>
-                          <Badge tone={inst.enabled ? 'green' : 'gray'}>{inst.enabled ? '已启用' : '已停用'}</Badge>
-                        </div>
-                        <InstanceConfigEditor key={inst.id} instance={inst} schema={schema} onSaved={refresh} />
-                        <div className="flex flex-wrap gap-2">
-                          {!inst.enabled && <Button variant="secondary" onClick={() => { setDetail(null); setWizardProduct(p); }}>启用向导</Button>}
-                          <Button variant="secondary" onClick={() => scrollToInstance(inst.id)}>高级维护</Button>
-                        </div>
-                      </div>;
-                    })}
+
+                {special ? (
+                  <div className="space-y-3">
+                    {!approvedIns ? (
+                      <InfoBanner tone="amber">该插件尚未批准所需权限。请先到「权限与隐私」审阅并批准，再连接账号；批准不会自动启用。</InfoBanner>
+                    ) : p.instances.length === 0 ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button loading={busy === `ensure-${p.pluginId}`} onClick={() => void ensureDefaultFor(p)}>自动准备默认配置</Button>
+                        <span className="text-xs text-slate-500">按需创建一个默认实例，不会自动启用，也不会重复创建。</span>
+                      </div>
+                    ) : (
+                      <>
+                        {p.instances.length > 1 && (
+                          <Field label="选择要管理的账号实例" hint="存在多个账号时必须明确选择，不会默认串用第一个账号。">
+                            <Select
+                              aria-label="选择账号实例"
+                              value={selectedInstanceId}
+                              onChange={(e) => setSelectedInstanceByPlugin((cur) => ({ ...cur, [p.pluginId]: e.target.value }))}
+                            >
+                              <option value="">请选择账号实例…</option>
+                              {p.instances.map((inst) => (
+                                <option key={inst.id} value={inst.id}>{inst.displayName} · {inst.instanceKey}{inst.enabled ? '（已启用）' : '（已停用）'}</option>
+                              ))}
+                            </Select>
+                          </Field>
+                        )}
+                        {selectedInstance ? (
+                          <div className="space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+                              <div className="text-xs text-slate-700">
+                                <span className="font-medium">{selectedInstance.displayName}</span>
+                                {' · '}
+                                {selectedInstance.enabled ? '已启用' : '已停用'}
+                                {statusError(selectedInstance) ? ` · ${statusError(selectedInstance)}` : ''}
+                              </div>
+                              <Button
+                                variant={selectedInstance.enabled ? 'secondary' : 'primary'}
+                                loading={busy === `toggle-${selectedInstance.id}`}
+                                onClick={() => void toggleInstance(selectedInstance.id, selectedInstance.enabled, selectedInstance.version)}
+                              >
+                                {selectedInstance.enabled ? '停用' : '启用插件'}
+                              </Button>
+                            </div>
+                            {p.pluginId === 'qq-onebot' ? (
+                              <QqGroupPanel instance={selectedInstance} onSaved={refresh} />
+                            ) : (
+                              <BilibiliPanel instance={selectedInstance} onSaved={refresh} />
+                            )}
+                          </div>
+                        ) : (
+                          <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">请选择一个账号实例后继续；系统不会替你猜测要使用哪个账号。</div>
+                        )}
+                      </>
+                    )}
                   </div>
+                ) : (
+                  <>
+                    {p.provides.channel && (
+                      <div className="space-y-2">
+                        <SectionHeader icon="link" title="连接与身份绑定" description="填写连接信息并绑定你的账号与伙伴。" />
+                        <ChannelConnectionPanel pluginId={p.pluginId} />
+                      </div>
+                    )}
+                    {p.installations.length > 0 && p.instances.length === 0 && (
+                      approvedIns ? (
+                        <Button onClick={() => { setDetail(null); setWizardProduct(p); }}>开始配置并启用</Button>
+                      ) : (
+                        <InfoBanner tone="amber">请先到「权限与隐私」批准插件声明的权限。</InfoBanner>
+                      )
+                    )}
+                    {p.instances.length > 0 && (
+                      <details className="space-y-2" open>
+                        <summary className="cursor-pointer font-medium">插件配置</summary>
+                        {p.instances.map((inst) => {
+                          const schema = presentationSchema(p.installations.find((i) => i.id === inst.installationId)?.manifest.configSchema ?? p.configSchema, p.pluginId);
+                          return <div key={inst.id} className="rounded-xl border border-slate-200 p-3 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-medium text-slate-900">{inst.displayName}</span>
+                              <Badge tone={inst.enabled ? 'green' : 'gray'}>{inst.enabled ? '已启用' : '已停用'}</Badge>
+                            </div>
+                            <InstanceConfigEditor key={inst.id} instance={inst} schema={schema} onSaved={refresh} />
+                            <div className="flex flex-wrap gap-2">
+                              {!inst.enabled && <Button variant="secondary" onClick={() => { setDetail(null); setWizardProduct(p); }}>启用向导</Button>}
+                              {developerMode && <Button variant="secondary" onClick={() => scrollToInstance(inst.id)}>高级维护</Button>}
+                            </div>
+                          </div>;
+                        })}
+                      </details>
+                    )}
+                  </>
                 )}
                 {p.installations.length === 0 && (
                   <div className="flex flex-wrap items-center gap-2">
@@ -1958,7 +2090,7 @@ export default function Plugins() {
                         )}
                       </div>
                     ))}
-                    {p.instances.length > 0 && (
+                    {p.instances.length > 0 && developerMode && (
                       <div className="flex flex-wrap gap-2">
                         {p.instances.map((inst) => (
                           <Button key={inst.id} variant="secondary" onClick={() => scrollToInstance(inst.id)}>
@@ -1966,6 +2098,9 @@ export default function Plugins() {
                           </Button>
                         ))}
                       </div>
+                    )}
+                    {p.instances.length > 0 && !developerMode && (
+                      <div className="text-xs text-slate-500">模型绑定按实例独立配置；如需查看实例标识或维护诊断，请在高级系统管理开启开发者模式。</div>
                     )}
                   </>
                 )}
@@ -1985,19 +2120,32 @@ export default function Plugins() {
                   {p.installations.map((ins) => (
                     <div key={ins.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 text-xs">
                       <span>
-                        v{ins.version} · {ins.source} · {isApprovedInstallation(ins) ? '权限已批准' : '待批准权限'}
+                        v{ins.version} · {isApprovedInstallation(ins) ? '权限已批准' : '待批准权限'}
+                        {developerMode ? ` · ${ins.source}` : ''}
                       </span>
-                      <Button
-                        variant="secondary"
-                        onClick={() => {
-                          setDetail(null);
-                          setHighlightInstallationId(ins.id);
-                          setMaintenanceOpen(true);
-                          setTimeout(() => document.getElementById(`installation-${ins.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
-                        }}
-                      >
-                        前往安装记录
-                      </Button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {!isApprovedInstallation(ins) && (
+                          <Button
+                            loading={busy === `approve-${ins.id}`}
+                            onClick={() => void run(`approve-${ins.id}`, () => api.post(`/plugins/installations/${ins.id}/approve`, {}), '权限已批准；不会自动创建或启用实例。')}
+                          >
+                            批准权限
+                          </Button>
+                        )}
+                        {developerMode && (
+                          <Button
+                            variant="secondary"
+                            onClick={() => {
+                              setDetail(null);
+                              setHighlightInstallationId(ins.id);
+                              setMaintenanceOpen(true);
+                              setTimeout(() => document.getElementById(`installation-${ins.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
+                            }}
+                          >
+                            前往安装记录
+                          </Button>
+                        )}
+                      </div>
                     </div>
                   ))}
                   {p.installations.length === 0 && <div className="text-xs text-slate-600">尚未安装此插件。</div>}

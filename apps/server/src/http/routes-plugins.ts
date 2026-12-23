@@ -14,6 +14,7 @@ import {
   approveInstallation,
   createInstance,
   deleteInstance,
+  ensureDefaultInstance,
   getInstanceUsage,
   healthCheckInstance,
   installBuiltinPlugin,
@@ -98,6 +99,16 @@ export default async function pluginRoutes(app: FastifyInstance): Promise<void> 
     const { id } = req.params as { id: string };
     const body = parse(pluginApproveSchema, req.body ?? {});
     return approveInstallation(auth.tenantId, id, { userId: auth.userId, correlationId: req.correlationId ?? null }, body.approvedPermissions);
+  });
+
+  app.post('/plugins/installations/:id/ensure-default', async (req) => {
+    const auth = req.auth!;
+    requireOwner(req);
+    const { id } = req.params as { id: string };
+    return ensureDefaultInstance(auth.tenantId, id, {
+      userId: auth.userId,
+      correlationId: req.correlationId ?? null,
+    });
   });
 
   app.delete('/plugins/installations/:id', async (req) => {

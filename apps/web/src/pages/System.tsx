@@ -10,6 +10,7 @@ import type {
 } from '@pilgrim/contracts';
 import { api, getCsrfToken } from '../api/client';
 import { useAuth } from '../auth/auth';
+import { useDeveloperMode } from '../lib/developer-mode';
 import { ModelCapabilitiesPanel } from './ModelCapabilities';
 import {
   PageHeader,
@@ -212,6 +213,32 @@ interface AuditItem {
   createdAt?: string;
 }
 
+function DeveloperModeCard() {
+  const [enabled, setEnabled] = useDeveloperMode();
+  return (
+    <Card className="mb-4" data-testid="developer-mode-card">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-base font-semibold text-slate-900">开发者模式</div>
+          <p className="mt-1 max-w-2xl text-sm leading-6 text-slate-600">
+            仅在当前浏览器显示插件 manifest、实例标识、原始配置 JSON、版本与诊断维护入口。开启不会提升或降低任何账号权限，也不会开启对外发送或平台写入。
+          </p>
+        </div>
+        <label className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-700">
+          <input
+            type="checkbox"
+            role="switch"
+            aria-label="开发者模式"
+            checked={enabled}
+            onChange={(e) => setEnabled(e.target.checked)}
+          />
+          {enabled ? '已开启（高级维护可见）' : '未开启（普通界面）'}
+        </label>
+      </div>
+    </Card>
+  );
+}
+
 export function Audit() {
   const [action, setAction] = useState('');
   const list = useQuery({
@@ -225,6 +252,7 @@ export function Audit() {
   return (
     <div>
       <PageHeader title="审计日志" description="记录认证、授权、等待确认、操作执行与删除等关键操作（仅所有者可见）。" />
+      <DeveloperModeCard />
       <div className="mb-4">
         <Input
           className="max-w-xs"

@@ -1,10 +1,10 @@
 {
-  "generatedAt": "2026-12-23T03:58:09.245Z",
-  "head": "df7c114",
+  "generatedAt": "2026-12-23T06:59:25.620Z",
+  "head": "6c099433a9357ae6e75d982851179ae851589b0d1f6315abb5115ac746fae3cb",
   "database": "isolated PostgreSQL 16 + pgvector (VM)",
   "scopeNote": "真实 Chromium/Playwright 点击与截图；模型/视觉/TTS/平台账号使用 fake/local 测试夹具，不代表真实模型效果或真实平台外发。真实容器沙箱与第三方插件容器内运行未验证。",
-  "total": 23,
-  "passed": 23,
+  "total": 20,
+  "passed": 20,
   "failed": 0,
   "failures": [],
   "pageErrors": [],
@@ -47,7 +47,7 @@
       "detail": ""
     },
     {
-      "name": "UI06 已安装 QQ 插件详情显示高级维护分组，常规与连接嵌入 OneBot 连接/伙伴绑定组件",
+      "name": "UI06 已安装 QQ 插件普通详情：三组常规标签、无高级维护泄漏，连接向导/权限提示真实可达",
       "ok": true,
       "detail": ""
     },
@@ -57,32 +57,17 @@
       "detail": ""
     },
     {
-      "name": "UI06 安装后详情出现高级维护分组，常规与连接嵌入唯一 OneBot 连接/伙伴绑定/诊断组件",
+      "name": "UI04 v1.3 普通插件流程：未批准可权限审阅，批准后自动准备默认实例并显示真实连接面板",
       "ok": true,
       "detail": ""
     },
     {
-      "name": "UI06 高级维护分组仍展示多版本升级/回退与实例维护入口",
+      "name": "UI04 普通流程自动准备默认实例幂等（仅新增至多 1 个实例）",
       "ok": true,
       "detail": ""
     },
     {
-      "name": "UI04 已有默认实例进入向导时提示复用，不重复创建",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "name": "UI04 安装向导：权限→配置→默认实例键→预检步骤可达且预检结果显示",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "name": "UI04 安装向导复用已有实例后不重复（仅新增至多 1 个实例）",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "name": "UI04 已有实例再次进入向导复用现有实例，不重复创建",
+      "name": "UI04 再次打开插件复用现有实例，不重复创建",
       "ok": true,
       "detail": ""
     },

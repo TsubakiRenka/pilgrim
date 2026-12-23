@@ -48,6 +48,11 @@ node --check scripts/m15.3.1-ui-verify.mjs
 node --check scripts/m15.3.2-ui-verify.mjs
 node --check scripts/m15.3.3-ui-verify.mjs
 node --check scripts/m15.4-plugin-special-ui-verify.mjs
+node --check scripts/m15.4.1-plugin-service-verify.mjs
+node --check scripts/m15.4.1-bilibili-real-qr.mjs
+node --check scripts/m15.4.1-ui-verify.mjs
+node --check scripts/m15.4.1-persona-version-verify.mjs
+node --check scripts/test-migration-0053-upgrade.mjs
 node --check tests-ui/m15.3.2-ui-smoke.mjs
 node --check scripts/pack-plugin.mjs
 node --check scripts/plugin-mock-host.mjs
@@ -83,6 +88,7 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
     node scripts/test-migration-0050-upgrade.mjs
     node scripts/test-migration-0051-upgrade.mjs
     node scripts/test-migration-0052-upgrade.mjs
+    node scripts/test-migration-0053-upgrade.mjs
   else
     echo "==> 迁移升级兼容测试已由调用方步骤单独执行（跳过重复执行）"
   fi
@@ -92,6 +98,16 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
   node scripts/m15.3-integration.mjs > /tmp/m15.3-integration.json
   echo "==> M15.4 QQ/B站专项服务级真实 PG 流程验证（群授权/指向/隔离/证据/开关；非真实 QQ/B站平台 E2E）"
   node scripts/m15.4-plugin-special-verify.mjs > /tmp/m15.4-plugin-special-verify.json
+  echo "==> M15.4.1 幂等默认实例与 QQ OneBot 已认证只读目录服务验证（真实 PG + 受控本地 OneBot 网关）"
+  M1541_REPORT_PATH=/tmp/m15.4.1-plugin-service-verify.json node scripts/m15.4.1-plugin-service-verify.mjs > /tmp/m15.4.1-plugin-service-verify.out
+  echo "==> M15.4.1 人设卡版本归档/删除/服务端引用检查/并发校验（真实 PG）"
+  M1541_PERSONA_REPORT_PATH=/tmp/m15.4.1-persona-version-verify.json node scripts/m15.4.1-persona-version-verify.mjs > /tmp/m15.4.1-persona-version-verify.out
+  if [[ "${RUN_REAL_BILIBILI:-0}" == "1" ]]; then
+    echo "==> M15.4.1 B站真实 passport 接口二维码生命周期验证（不含真实账号扫码）"
+    M1541_BILI_REPORT_PATH=/tmp/m15.4.1-bilibili-real-qr.json node scripts/m15.4.1-bilibili-real-qr.mjs > /tmp/m15.4.1-bilibili-real-qr.out
+  else
+    echo "==> 未设置 RUN_REAL_BILIBILI=1，跳过真实 B站 passport 接口验证（真实账号扫码仍为未验证）"
+  fi
   echo "==> M15.3 R05 插件额度真实 PG 20 并发争用（每日/后台每小时额度各 1 名额）"
   node scripts/m15.3-budget-concurrency.mjs > /tmp/m15.3-budget-concurrency.json
   echo "==> M15.3 R12 费用与效果对照（真实 PG 账本 + 确定性模拟供应商，非真实模型质量）"
@@ -118,6 +134,8 @@ if [[ "${RUN_BROWSER_E2E:-0}" == "1" ]]; then
   M1533_VERIFY_REPORT_PATH=/tmp/m15.3.3-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.3.3-ui-verify.mjs
   echo "==> M15.4 QQ/B站插件专项 UI 真实栈浏览器验证（真实 PostgreSQL + API/Worker + Chromium 点击；不含真实平台账号/模型/TTS/容器）"
   M154_UI_REPORT_PATH=/tmp/m15.4-plugin-special-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4-plugin-special-ui-verify.mjs
+  echo "==> M15.4.1 QQ 首次连接向导/OneBot 好友群列表/开发者模式隔离/B站本地二维码 UI 验证（真实 PG+API/Worker+Chromium+受控 OneBot 网关+真实 B站二维码接口）"
+  M1541_UI_REPORT_PATH=/tmp/m15.4.1-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.1-ui-verify.mjs
 else
   echo "==> 未设置 RUN_BROWSER_E2E=1，跳过浏览器 E2E 与 M15.3.1 UI 验证（未验证；CI 集成任务会执行）"
 fi

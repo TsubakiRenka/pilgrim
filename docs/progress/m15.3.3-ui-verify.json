@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-23T01:37:39.827Z",
-  "head": "e04972c4a5f6c765cf73ea5f33bc1c43515b76dee3cbd6796fd6778c688c3d72",
+  "generatedAt": "2026-12-23T07:01:45.694Z",
+  "head": "6c099433a9357ae6e75d982851179ae851589b0d1f6315abb5115ac746fae3cb",
   "database": "isolated PostgreSQL 16 + pgvector (VM)",
   "scopeNote": "真实 PostgreSQL + 真实 API/Worker + 真实 Chromium/Playwright 点击；模型为 fake/local provider，真实模型/账单、真实 TTS、QQ/B站真实账号、第三方真实容器沙箱不在本脚本覆盖范围。",
   "total": 42,

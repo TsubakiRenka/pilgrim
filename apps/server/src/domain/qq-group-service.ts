@@ -6,6 +6,8 @@ import { AppError } from '../lib/errors.js';
 import { writeAudit } from '../lib/audit.js';
 import { enqueueJob } from '../jobs/queue.js';
 import { completeChat } from '../capabilities/gateway.js';
+import { getConnectionRow } from '../connections/connection-service.js';
+import { buildQqConnectionGuide } from './qq-onebot-directory.js';
 import {
   advanceSocialPipeline,
   dedupeKeyForSocialEvent,
@@ -1215,25 +1217,53 @@ export async function getQqInstanceStatus(tenantId: string, pluginInstanceId: st
      FROM social_group_states WHERE tenant_id=$1 AND plugin_instance_id=$2 ORDER BY updated_at DESC LIMIT 50`,
     [tenantId, pluginInstanceId],
   );
+  const connectionId = typeof row.platform_binding?.connectionId === 'string' ? row.platform_binding.connectionId : '';
+  const connectionRow = connectionId ? await getConnectionRow(tenantId, connectionId) : null;
+  const tokenConfigured = Boolean(connectionRow?.secret_encrypted);
+  const guide = buildQqConnectionGuide(row.config ?? {}, { tokenConfigured });
+  const identities = await query<{ external_user_id: string; user_name: string | null }>(
+    `SELECT ci.external_user_id, u.username AS user_name
+     FROM channel_identity_bindings ci JOIN users u ON u.id=ci.user_id AND u.tenant_id=ci.tenant_id
+     WHERE ci.tenant_id=$1 AND ci.plugin_instance_id=$2 ORDER BY ci.created_at ASC`,
+    [tenantId, pluginInstanceId],
+  );
+  const channelBinding = await query<{ agent_id: string; agent_name: string | null }>(
+    `SELECT b.agent_id, a.name AS agent_name
+     FROM channel_agent_bindings b JOIN agents a ON a.id=b.agent_id AND a.tenant_id=b.tenant_id
+     WHERE b.tenant_id=$1 AND b.plugin_instance_id=$2 AND b.enabled=true ORDER BY b.created_at ASC LIMIT 1`,
+    [tenantId, pluginInstanceId],
+  );
   return {
     instanceId: pluginInstanceId,
     pluginId: String(row.manifest?.id ?? ''),
     enabled: row.enabled === true,
     health: row.health ?? {},
-    connectionBound: typeof row.platform_binding?.connectionId === 'string',
+    connectionBound: Boolean(connectionRow),
     process: row.enabled ? (row.health?.status === 'ok' ? 'running' : 'not_running') : 'disabled',
     account: {
       configuredSelfId: String(row.config?.selfId ?? ''),
+      observedSelfId: String(row.health?.observedSelfId ?? ''),
       state: 'source_connected_only_after_receipt',
+      companions: channelBinding.rows.map((r) => ({ agentId: r.agent_id, name: r.agent_name ?? '' })),
+      owners: identities.rows.map((r) => ({ externalUserId: r.external_user_id, userName: r.user_name ?? '' })),
     },
     connection: {
       direction: 'reverse_websocket',
-      listenHost: String(row.config?.listenHost ?? '127.0.0.1'),
-      listenPort: Number(row.config?.listenPort ?? 0) || null,
-      wsPath: String(row.config?.wsPath ?? '/onebot/v11/ws'),
-      credentialBound: typeof row.platform_binding?.connectionId === 'string',
+      listenHost: guide.listenHost,
+      listenPort: guide.listenPort,
+      wsPath: guide.wsPath,
+      credentialBound: Boolean(connectionRow),
+      tokenConfigured: guide.tokenRequired && tokenConfigured,
+      httpConfigured: Boolean(connectionRow?.base_url),
+      httpBaseUrl: connectionRow?.base_url ?? null,
+      reverseUrl: guide.candidates[0]?.url ?? '',
+      candidates: guide.candidates,
+      publicUrl: guide.publicUrl,
+      tls: guide.tls,
+      tokenRequired: guide.tokenRequired,
       note: '由 pilgrim 提供反向 WebSocket 监听地址，在 OneBot 端填入该地址与相同 Access Token。',
     },
+    connectionGuide: guide,
     capability: {
       realSend: 'requires_onebot_http_and_verified_receipt',
       realReceive: 'requires_onebot_reverse_ws',

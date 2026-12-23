@@ -273,9 +273,9 @@ async function main() {
     const qqGroupId = String(70000000 + (Date.now() % 9999999));
     const blockUid = String(10001 + (Date.now() % 8000));
     await page.goto(`${webBase}/plugins`, { waitUntil: 'domcontentloaded' });
-    const qqCard = page.locator('section[aria-label="插件目录"] div.rounded-2xl').filter({ hasText: 'QQ插件' }).first();
+    const qqCard = page.locator('section[aria-label="插件目录"] .feature-card').filter({ hasText: 'QQ插件' }).first();
     await qqCard.waitFor({ timeout: 12000 });
-    await qqCard.getByRole('button', { name: '配置', exact: true }).click();
+    await qqCard.getByRole('button', { name: '打开', exact: true }).click();
     const qqModal = page.locator('[role="dialog"]');
     await qqModal.getByTestId('qq-group-panel').waitFor({ timeout: 12000 });
     check('M15.4 UI：QQ 插件详情显示群授权面板与真实未验证边界', (await qqModal.getByTestId('qq-group-panel').innerText()).includes('真实文字/引用收发'), 'panel missing');
@@ -302,15 +302,16 @@ async function main() {
     check('M15.4 UI：浏览器真实点击拉黑 QQ 用户并落库', blockRow?.reason === 'M154 联调', JSON.stringify(blockRow));
     await qqModal.getByTestId('modal-close').click();
 
-    const biliCard = page.locator('section[aria-label="插件目录"] div.rounded-2xl').filter({ hasText: 'B站插件' }).first();
+    const biliCard = page.locator('section[aria-label="插件目录"] .feature-card').filter({ hasText: 'B站插件' }).first();
     await biliCard.waitFor({ timeout: 12000 });
-    await biliCard.getByRole('button', { name: '配置', exact: true }).click();
+    await biliCard.getByRole('button', { name: '打开', exact: true }).click();
     const biliModal = page.locator('[role="dialog"]');
     await biliModal.getByTestId('bilibili-panel').waitFor({ timeout: 12000 });
     const biliText = await biliModal.getByTestId('bilibili-panel').innerText();
     check('M15.4 UI：B站详情显示未登录/默认写关闭/真实平台未验证', biliText.includes('未登录（仅公开读取）') && biliText.includes('社交权限（默认全部关闭') && biliText.includes('真实平台状态'), biliText.slice(0, 800));
 
     await biliModal.getByLabel('B站活动模式').selectOption('paused');
+    await biliModal.getByText('高级 · 补充兴趣词', { exact: true }).click();
     await biliModal.getByLabel('B站兴趣词').fill('摄影, 胶片');
     await biliModal.getByRole('button', { name: '保存 B站设置' }).click();
     await biliModal.getByText('B站设置已保存。所有写能力默认关闭，开启后仍需逐稿审批。', { exact: false }).waitFor({ timeout: 10000 });
@@ -332,9 +333,9 @@ async function main() {
     await mPage.getByRole('button', { name: '登录', exact: true }).click();
     await mPage.waitForURL((u) => !u.pathname.startsWith('/login') && !u.pathname.startsWith('/setup'), { timeout: 20000 });
     await mPage.goto(`${webBase}/plugins`, { waitUntil: 'domcontentloaded' });
-    const mCard = mPage.locator('section[aria-label="插件目录"] div.rounded-2xl').filter({ hasText: 'B站插件' }).first();
+    const mCard = mPage.locator('section[aria-label="插件目录"] .feature-card').filter({ hasText: 'B站插件' }).first();
     await mCard.waitFor({ timeout: 12000 });
-    await mCard.getByRole('button', { name: '配置', exact: true }).click();
+    await mCard.getByRole('button', { name: '打开', exact: true }).click();
     await mPage.locator('[role="dialog"]').getByTestId('bilibili-panel').waitFor({ timeout: 12000 });
     const overflow = await mPage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     check('M15.4 UI：390px 移动端插件详情无横向溢出', overflow <= 1, `overflow=${overflow}`);

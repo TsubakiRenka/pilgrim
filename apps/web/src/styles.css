@@ -193,15 +193,15 @@ th a[href] {
 }
 .feature-grid {
   display: grid;
-  gap: 12px;
+  gap: 16px;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
 }
 .feature-card {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 8px;
   min-width: 0;
-  padding: 14px 16px;
+  padding: 16px;
   border: 1px solid var(--pilgrim-border);
   border-radius: var(--pilgrim-radius-md);
   background: var(--pilgrim-surface);
@@ -218,13 +218,13 @@ th a[href] {
   min-width: 0;
   font-size: 16px;
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.5;
   color: var(--pilgrim-text);
 }
 .feature-card-desc {
   display: block;
   min-width: 0;
-  font-size: 13.5px;
+  font-size: 14px;
   line-height: 1.6;
   color: var(--pilgrim-text-secondary);
 }

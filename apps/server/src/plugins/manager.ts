@@ -537,6 +537,88 @@ export async function installBuiltinPlugin(tenantId: string, pluginId: string, a
   return { installation: result, instance };
 }
 
+function defaultConfigFromManifest(manifest: PluginManifest): Record<string, unknown> {
+  const schema = manifest.configSchema as Record<string, unknown> | undefined;
+  const props = schema?.properties;
+  if (!props || typeof props !== 'object' || Array.isArray(props)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, raw] of Object.entries(props as Record<string, unknown>)) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const prop = raw as Record<string, unknown>;
+    if (prop.writeOnly === true || prop['x-sensitive'] === true || prop.format === 'password') continue;
+    if (prop.default !== undefined) out[key] = prop.default;
+  }
+  return out;
+}
+
+/**
+ * 普通用户配置插件时按需幂等创建默认实例：
+ * 已有唯一实例时复用；已有多个账号实例时要求明确选择，不默认串用第一个；未批准权限时拒绝创建。
+ */
+export async function ensureDefaultInstance(
+  tenantId: string,
+  installationId: string,
+  actor: { userId: string; correlationId?: string | null },
+) {
+  const installation = await getInstallation(tenantId, installationId);
+  const manifest = parseManifest(installation.manifest);
+  if (!isApproved(installation, manifest)) {
+    throw new AppError('PLUGIN_INSTALL_INVALID', '请先批准插件权限');
+  }
+  const existing = await query(
+    `SELECT ${INSTANCE_COLUMNS} FROM plugin_instances WHERE tenant_id=$1 AND installation_id=$2 ORDER BY created_at ASC`,
+    [tenantId, installationId],
+  );
+  if (existing.rows.length === 1) return { instance: camelRow(existing.rows[0]!), created: false };
+  if (existing.rows.length > 1) {
+    throw new AppError('PLUGIN_ALREADY_EXISTS', '该插件已有多个账号实例，请明确选择要配置的实例');
+  }
+  const baseKey = `default-${manifest.id}`;
+  let instanceKey = baseKey;
+  const keyOwner = await query(`SELECT id, installation_id FROM plugin_instances WHERE tenant_id=$1 AND instance_key=$2`, [tenantId, baseKey]);
+  if (keyOwner.rows[0]) instanceKey = `${baseKey}-${String(installation.id).slice(0, 8)}`;
+  const clientRequestId = `default_${String(installation.id)}`.slice(0, 80);
+  const id = newId();
+  const config = defaultConfigFromManifest(manifest);
+  try {
+    await withTransaction(async (client) => {
+      const inserted = await client.query(
+        `INSERT INTO plugin_instances(id, tenant_id, installation_id, instance_key, display_name, config, platform_binding, enabled, client_request_id)
+         VALUES ($1,$2,$3,$4,$5,$6::jsonb,'{}'::jsonb,false,$7)
+         ON CONFLICT (tenant_id, client_request_id) WHERE client_request_id IS NOT NULL DO NOTHING
+         RETURNING ${INSTANCE_COLUMNS}`,
+        [id, tenantId, installationId, instanceKey, manifest.name, JSON.stringify(config), clientRequestId],
+      );
+      if (!inserted.rows[0]) return;
+      const trustLevel = installation.trust_level === 'first_party' ? 'first_party' : 'third_party';
+      const initialMode: PluginBindingMode = trustLevel === 'first_party' ? 'default' : 'deny';
+      const declaredCaps = Array.from(new Set(manifest.requires.capabilities.map((c) => c.key)));
+      for (const capabilityKey of declaredCaps) {
+        await client.query(
+          `INSERT INTO plugin_route_bindings(id, tenant_id, plugin_instance_id, capability_key, route_id, mode)
+           VALUES ($1,$2,$3,$4,NULL,$5)`,
+          [newId(), tenantId, id, capabilityKey, initialMode],
+        );
+      }
+      await writeAudit(client, {
+        tenantId, actorType: 'user', actorId: actor.userId, action: 'plugin.instance.ensure_default',
+        targetType: 'plugin_instance', targetId: id, outcome: 'success',
+        correlationId: actor.correlationId ?? null, metadata: { pluginId: manifest.id, installationId },
+      });
+    });
+  } catch (err) {
+    if ((err as { code?: string })?.code !== '23505') throw err;
+  }
+  const resolved = await query(
+    `SELECT ${INSTANCE_COLUMNS} FROM plugin_instances
+     WHERE tenant_id=$1 AND (client_request_id=$2 OR (installation_id=$3 AND instance_key=$4))
+     ORDER BY created_at ASC LIMIT 1`,
+    [tenantId, clientRequestId, installationId, instanceKey],
+  );
+  if (!resolved.rows[0]) throw new AppError('PLUGIN_INSTALL_INVALID', '默认实例创建失败，请重试');
+  return { instance: camelRow(resolved.rows[0]), created: String(resolved.rows[0].id) === id };
+}
+
 function manifestFromZipEntries(entries: Array<{ name: string; data: Buffer }>): {
   manifest: PluginManifest;
   checksum: string;

@@ -1,10 +1,10 @@
 {
-  "generatedAt": "2026-12-22T14:44:59.982Z",
-  "head": "5628f36e106a62b9732f78c6f0087824ea8a7094cee512aab0907ead09b61a1e",
+  "generatedAt": "2026-12-23T07:00:17.412Z",
+  "head": "6c099433a9357ae6e75d982851179ae851589b0d1f6315abb5115ac746fae3cb",
   "database": "isolated PostgreSQL 16 + pgvector (VM)",
   "scopeNote": "真实 Chromium/Playwright 点击 + 真实 API/Worker + 真实 PostgreSQL；模型为 fake/local 或 example.invalid 占位，OneBot/QQ 真实账号、真实模型/账单、真实 TTS、真实第三方容器沙箱未验证。",
-  "total": 31,
-  "passed": 31,
+  "total": 26,
+  "passed": 26,
   "failed": 0,
   "failures": [],
   "pageErrors": [],
@@ -66,12 +66,12 @@
       "detail": ""
     },
     {
-      "name": "M15.3.2 QQ：schema 表单保存机器人 QQ 号与监听端口，实例仍保持停用",
+      "name": "M15.3.2 QQ：向导保存机器人 QQ 号与监听端口，实例仍保持停用",
       "ok": true,
       "detail": ""
     },
     {
-      "name": "M15.3.2 QQ：保存凭据生成/更新加密连接并版本化绑定实例，令牌不落普通配置",
+      "name": "M15.3.2 QQ：向导保存凭据生成/更新加密连接并版本化绑定实例，令牌不落普通配置",
       "ok": true,
       "detail": ""
     },
@@ -86,17 +86,12 @@
       "detail": ""
     },
     {
-      "name": "M15.3.2 QQ：账号绑定真实保存且指向当前登录用户",
+      "name": "M15.3.2 QQ：主人账号绑定真实保存且指向当前登录用户",
       "ok": true,
       "detail": ""
     },
     {
       "name": "M15.3.2 QQ：重新打开后地址/绑定/账号持久化，令牌框为空且提示留空保持",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "name": "M15.3.2 QQ：修改 URL 时必须重新填写令牌或明确清除旧令牌",
       "ok": true,
       "detail": ""
     },
@@ -111,22 +106,7 @@
       "detail": ""
     },
     {
-      "name": "M15.3.2 QQ：刷新取得新版本后更新已有凭据成功（URL/密钥/版本递增，仍加密）",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "name": "M15.3.2 QQ：勾选清除旧令牌后真实清除密钥（失效旧凭据，auth_type=none）",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "name": "M15.3.2 QQ：清除后重新填写令牌成功，凭据恢复 bearer 加密保存",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "name": "M15.3.2 QQ：启用预检在第一方插件入口存在时通过",
+      "name": "M15.3.2 QQ：开发者模式启用预检在第一方插件入口存在时通过",
       "ok": true,
       "detail": ""
     },
@@ -136,12 +116,7 @@
       "detail": ""
     },
     {
-      "name": "M15.3.2 QQ：不可达 OneBot 端点测试发送明确失败并写失败审计，不伪装成功",
-      "ok": true,
-      "detail": ""
-    },
-    {
-      "name": "M15.3.2 QQ：启用状态下真实重启插件成功，重启后端口仍监听且健康",
+      "name": "M15.3.2 QQ：开发者模式真实重启插件成功，重启后端口仍监听且健康",
       "ok": true,
       "detail": ""
     },

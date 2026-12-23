@@ -15,7 +15,7 @@ const agent = {id:'33333333-3333-4333-8333-333333333333',name:'久远彼方',dis
 const user = {id:'44444444-4444-4444-8444-444444444444',username:'椿',role:'owner'};
 const connection = {id:'55555555-5555-4555-8555-555555555555',connectionKey:'model-demo',displayName:'示例模型服务',kind:'model_api',adapter:'openai_compatible',baseUrl:'https://example.invalid/v1',authType:'bearer',authConfig:{},hasSecret:true,secretHint:'••••',declaredCapabilities:['llm.chat'],config:{chatModel:'demo-model'},dataPolicy:{processingLocation:'approved_cloud',allowPrivateNetwork:false},enabled:true,version:1};
 let inst={id,installationId:insId,instanceKey:'qq-onebot-main',displayName:'QQ插件',enabled:false,health:{status:'unknown'},version:1,running:false,config:{accountKey:'main',listenHost:'127.0.0.1',listenPort:8090,wsPath:'/onebot/v11/ws',selfId:''},platformBinding:{}};
-let connections=[connection], routes=[], bindings=[], identities=[];
+let connections=[connection], routes=[], bindings=[], identities=[], groups=[];
 const received = [];
 const errors = [];
 const browser = await chromium.launch({headless:true,...(process.env.CHROMIUM_PATH ? {executablePath:process.env.CHROMIUM_PATH} : {}),args:['--no-sandbox']});
@@ -53,6 +53,13 @@ await page.route('**/api/**',async route=>{
   else if(p==='/connections' && method==='POST') {const c={...body,id:body.kind==='model_api'?'77777777-7777-4777-8777-777777777777':'66666666-6666-4666-8666-666666666666',version:1,hasSecret:!!body.secret,secretHint:'••••',authConfig:{}};delete c.secret;connections.push(c);result=c;}
   else if(p==='/connections') result={items:connections};
   else if(p===`/plugins/instances/${id}` && method==='PUT'){assert.equal(body.expectedVersion,inst.version);inst={...inst,...body,version:inst.version+1};result=inst;}
+  else if(p===`/plugins/instances/${id}/qq/status`) result={enabled:false,account:{connectionBound:false,selfId:inst.config.selfId||null},health:{connectionState:'disconnected'},connection:{configured:false,listenHost:inst.config.listenHost,listenPort:inst.config.listenPort,wsPath:inst.config.wsPath,candidates:[]},connectionGuide:{listenHost:inst.config.listenHost,listenPort:inst.config.listenPort,wsPath:inst.config.wsPath,candidates:[{label:'仅本机',url:`ws://${inst.config.listenHost}:${inst.config.listenPort}${inst.config.wsPath}`,scope:'loopback'}],publicUrl:null,tls:{direct:'none',reverseProxyWss:true,note:''},tokenRequired:true,tokenConfigured:false,note:''}};
+  else if(p===`/plugins/instances/${id}/qq/groups`) result={items:groups};
+  else if(p===`/plugins/instances/${id}/qq/blocks`) result={items:[]};
+  else if(p===`/plugins/instances/${id}/qq/onebot/test` && method==='POST') result={ok:true,status:'success',bot:{userId:'87654321',nickname:'测试机器人'},configuredSelfId:inst.config.selfId||'',selfIdMatches:!inst.config.selfId||inst.config.selfId==='87654321'};
+  else if(p===`/plugins/instances/${id}/qq/onebot/friends`) result={ok:true,status:'success',items:[{userId:'12345678',nickname:'主人',remark:''}]};
+  else if(p===`/plugins/instances/${id}/qq/onebot/groups`) result={ok:true,status:'success',items:[{groupId:'987654321',groupName:'测试群',memberCount:10,maxMemberCount:200}]};
+  else if(p===`/plugins/instances/${id}/qq/groups/987654321` && method==='PUT'){groups.push({group_id:'987654321',display_name:body.displayName,enabled:true,mode:body.mode});result={ok:true};}
   else if(p==='/channels/bindings' && method==='PUT'){bindings=[{id:'binding',plugin_instance_id:id,channel_key:body.channelKey,agent_id:body.agentId,enabled:true}];result={id:'binding'};}
   else if(p==='/channels/identities' && method==='POST'){identities=[{id:'identity',plugin_instance_id:id,external_user_id:body.externalUserId,user_id:user.id,user_name:user.username}];result={id:'identity'};}
   else if(p==='/capability-routes' && method==='POST'){routes.push({...body,id:'route-demo',taskType:null,version:1,primaryModel:null,fallbackChain:[],constraints:{},primaryParams:{}});result=routes.at(-1);}
@@ -74,28 +81,35 @@ const menu=page.locator('[data-message-id="01a29dc2-1234-4567-8910-abcdeffedcba"
 await menu.hover();await menu.click();
 await page.locator('[data-message-id="01a29dc2-1234-4567-8910-abcdeffedcba"]').getByText('消息详情',{exact:true}).click();
 assert.ok(await page.getByText('消息 ID：01a29dc2-1234-4567-8910-abcdeffedcba').isVisible());
-await go('/plugins');await page.getByRole('button',{name:'配置',exact:true}).click();
-await page.getByLabel('OneBot HTTP 地址').waitFor();
+await go('/plugins');
+await page.locator('.feature-card').filter({hasText:'QQ插件'}).first().getByRole('button',{name:'打开',exact:true}).click();
+await page.getByText('QQ插件 · 设置',{exact:true}).waitFor();
+await page.getByText('QQ 连接与群聊',{exact:true}).waitFor();
 await screenshot('desktop-qq-connection');
 await page.getByLabel('OneBot HTTP 地址').fill('http://127.0.0.1:3000');
 await page.getByLabel('Access Token').fill('FAKE-MOCK-TOKEN');
-await page.getByRole('button',{name:'保存并绑定连接'}).click();
-await page.getByText('连接已保存并绑定。启用前仍需通过预检。').waitFor();
+await page.getByRole('button',{name:'保存并测试连接'}).click();
+await page.getByText('连接已保存并验证到 OneBot 机器人账号',{exact:false}).waitFor();
 assert.ok(received.some(x=>x.p==='/connections'&&x.body.secret==='FAKE-MOCK-TOKEN'));
 assert.ok(received.some(x=>x.p===`/plugins/instances/${id}`&&x.body.platformBinding?.connectionId));
 assert.equal(JSON.stringify(inst.config).includes('FAKE-MOCK-TOKEN'),false);
+assert.equal(JSON.stringify(inst.platformBinding).includes('FAKE-MOCK-TOKEN'),false);
 await page.getByRole('button',{name:'保存伙伴绑定'}).click();
-await page.getByText('伙伴绑定已保存',{exact:true}).waitFor();
+await page.getByText('伙伴绑定已保存。',{exact:true}).waitFor();
 assert.equal(bindings[0].channel_key,'qq:main');
-await page.getByLabel('你的 QQ 号').fill('12345678');
-await page.getByRole('button',{name:'绑定我的账号'}).click();
-await page.getByText('账号已绑定',{exact:true}).waitFor();
+await page.getByLabel('主人 QQ 号').fill('12345678');
+await page.getByRole('button',{name:'绑定主人 QQ'}).click();
+await page.getByText('主人 QQ 已绑定',{exact:false}).waitFor();
+assert.equal(identities[0].external_user_id,'12345678');
+await page.getByText('调整监听地址与机器人 QQ 号',{exact:false}).click();
 await page.getByLabel('机器人 QQ 号').fill('87654321');
-await page.getByRole('button',{name:'保存配置',exact:true}).click();
-await page.getByText('配置已保存，下次启用时生效。').waitFor();
+await page.getByRole('button',{name:'保存监听设置'}).click();
+await page.getByText('监听地址与机器人 QQ 号已保存',{exact:false}).waitFor();
 assert.equal(inst.config.selfId,'87654321');
 assert.equal(inst.enabled,false);
 await screenshot('desktop-qq');await overflow();
+await page.getByTestId('modal-close').click();
+await page.waitForTimeout(200);
 await go('/settings');
 await page.getByText('模型服务商',{exact:true}).waitFor();await screenshot('desktop-models');await overflow();
 await page.getByLabel('选择服务商').selectOption(connection.id);
@@ -114,7 +128,7 @@ await page.setViewportSize({width:390,height:844});
 for(const [p,n] of [['/chat','mobile-chat'],['/settings','mobile-models'],['/plugins','mobile-plugins']]){
   await go(p); await overflow(); await screenshot(n);
 }
-await page.getByRole('button',{name:'配置',exact:true}).click();
+await page.locator('.feature-card').filter({hasText:'QQ插件'}).first().getByRole('button',{name:'打开',exact:true}).click();
 await page.getByLabel('OneBot HTTP 地址').waitFor();await overflow();await screenshot('mobile-qq');
 assert.deepEqual(errors,[]);
 console.log('PASS: mock chat metadata/menu, QQ credential + binding + config persistence, model default and auto-ID, desktop/mobile overflow, no page errors');

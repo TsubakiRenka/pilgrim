@@ -126,7 +126,7 @@ function ChannelEditor({ inst, data, versioned, agents, connections, hideCredent
       </div>
       <Button loading={busy === 'credential'} disabled={!!busy || !http.trim()} onClick={() => void saveCredential()}>保存并绑定连接</Button>
     </Card>}
-    {channel === 'bilibili' && <InfoBanner tone="amber">B站当前仅支持离线导入、草稿及模拟；没有可验证的扫码登录或真实发布入口。</InfoBanner>}
+    {channel === 'bilibili' && <InfoBanner tone="amber">B站扫码登录已迁移到插件中心「B站」插件详情；此处保留的是旧渠道连接兼容入口，不代表真实平台写入能力。</InfoBanner>}
     <Card className="space-y-3">
       <h3 className="font-semibold">绑定伙伴与账号</h3>
       {currentBinding && <div className="text-xs text-emerald-700">当前已绑定伙伴：{agents.find((a) => a.id === currentBinding.agent_id)?.name ?? agents.find((a) => a.id === currentBinding.agent_id)?.displayName ?? '已绑定'}</div>}

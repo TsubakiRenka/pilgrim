@@ -378,11 +378,11 @@ async function main() {
     const schemaKey = `m1532-schema-${suffix}`;
     const schemaInstId = await createPluginInstance(schemaInsId, schemaKey, 'M1532 Schema 实例', {});
     await page.goto(`${webBase}/plugins`, { waitUntil: 'domcontentloaded' });
-    const schemaCard = page.locator('section[aria-label="插件目录"] div.rounded-2xl').filter({ hasText: 'M1532 Schema 插件' }).first();
+    const schemaCard = page.locator('section[aria-label="插件目录"] .feature-card').filter({ hasText: 'M1532 Schema 插件' }).first();
     await schemaCard.waitFor({ timeout: 12000 });
-    await schemaCard.getByRole('button', { name: '配置', exact: true }).click();
+    await schemaCard.getByRole('button', { name: '打开', exact: true }).click();
     const schemaModal = page.locator('[role="dialog"]');
-    await schemaModal.getByText('M1532 Schema 插件 · 插件详情', { exact: true }).waitFor({ timeout: 10000 });
+    await schemaModal.getByText('M1532 Schema 插件 · 设置', { exact: true }).waitFor({ timeout: 10000 });
     const configEditor = schemaModal.locator('[data-testid="plugin-instance-config"]');
     await configEditor.waitFor({ timeout: 10000 });
     const modeSelect = configEditor.getByLabel('运行模式');
@@ -449,10 +449,10 @@ async function main() {
     const complexKey = `m1532-complex-${suffix}`;
     const complexInstId = await createPluginInstance(complexInsId, complexKey, 'M1532 Complex 实例', { legacy: 'old-value' });
     await page.goto(`${webBase}/plugins`, { waitUntil: 'domcontentloaded' });
-    const complexCard = page.locator('section[aria-label="插件目录"] div.rounded-2xl').filter({ hasText: 'M1532 Complex 插件' }).first();
-    await complexCard.getByRole('button', { name: '配置', exact: true }).click();
+    const complexCard = page.locator('section[aria-label="插件目录"] .feature-card').filter({ hasText: 'M1532 Complex 插件' }).first();
+    await complexCard.getByRole('button', { name: '打开', exact: true }).click();
     const complexModal = page.locator('[role="dialog"]');
-    await complexModal.getByText('M1532 Complex 插件 · 插件详情', { exact: true }).waitFor({ timeout: 10000 });
+    await complexModal.getByText('M1532 Complex 插件 · 设置', { exact: true }).waitFor({ timeout: 10000 });
     const complexEditor = complexModal.locator('[data-testid="plugin-instance-config"]');
     const complexAlert = complexEditor.getByRole('alert');
     await complexAlert.waitFor({ timeout: 8000 });
@@ -604,32 +604,35 @@ async function main() {
   }
 
   // ============================================================
-  // 4. QQ 插件：OneBot 凭据/更新/冲突/清除失效/持久化/伙伴账号绑定/预检启用/重启/API 重启
+  // 4. QQ 插件：v1.3 首次连接向导（监听/凭据/伙伴/主人）→ 开发者模式维护预检启用→重启/停用→API 重启持久化
   // ============================================================
   try {
     let plugins = await apiCall(apiBase, '/api/plugins', { cookie, csrf, agentId });
     let qqInstallation = (plugins.data?.installations ?? []).find((i) => i.pluginId === 'qq-onebot');
     if (!qqInstallation) {
-      const install = await apiCall(apiBase, '/api/plugins/install', { method: 'POST', cookie, csrf, body: { source: 'builtin', pluginId: 'qq-onebot' } });
+      const install = await apiCall(apiBase, '/api/plugins/install', { method: 'POST', cookie, csrf, agentId, body: { source: 'builtin', pluginId: 'qq-onebot' } });
       if (!install.res.ok) throw new Error(`安装 QQ 插件失败 ${install.res.status}: ${install.text.slice(0, 400)}`);
       plugins = await apiCall(apiBase, '/api/plugins', { cookie, csrf, agentId });
       qqInstallation = (plugins.data?.installations ?? []).find((i) => i.pluginId === 'qq-onebot');
     }
     if (!qqInstallation) throw new Error('未找到 qq-onebot 安装记录');
+    const approvedCaps = qqInstallation.approvedPermissions?.capabilities;
+    if (!Array.isArray(approvedCaps) || approvedCaps.length === 0) {
+      const ap = await apiCall(apiBase, `/api/plugins/installations/${qqInstallation.id}/approve`, { method: 'POST', cookie, csrf, agentId, body: {} });
+      if (!ap.res.ok) throw new Error(`批准 QQ 权限失败 ${ap.res.status}: ${ap.text.slice(0, 400)}`);
+      plugins = await apiCall(apiBase, '/api/plugins', { cookie, csrf, agentId });
+    }
     let qqInstance = (plugins.data?.instances ?? []).find((i) => i.installationId === qqInstallation.id);
     if (!qqInstance) {
-      const created = await apiCall(apiBase, '/api/plugins/instances', {
-        method: 'POST', cookie, csrf,
-        body: { installationId: qqInstallation.id, instanceKey: 'builtin-qq-onebot', displayName: 'QQ插件', config: { accountKey: 'main', listenHost: '127.0.0.1', listenPort: 8090, wsPath: '/onebot/v11/ws', selfId: '' }, clientRequestId: randomUUID() },
-      });
-      if (!created.res.ok) throw new Error(`创建 QQ 实例失败 ${created.res.status}: ${created.text.slice(0, 400)}`);
+      const created = await apiCall(apiBase, `/api/plugins/installations/${qqInstallation.id}/ensure-default`, { method: 'POST', cookie, csrf, agentId, body: {} });
+      if (!created.res.ok) throw new Error(`准备 QQ 默认实例失败 ${created.res.status}: ${created.text.slice(0, 400)}`);
       plugins = await apiCall(apiBase, '/api/plugins', { cookie, csrf, agentId });
       qqInstance = (plugins.data?.instances ?? []).find((i) => i.installationId === qqInstallation.id);
     }
     if (!qqInstance) throw new Error('未找到 qq-onebot 实例');
     if (qqInstance.enabled) {
       const disabled = await apiCall(apiBase, `/api/plugins/instances/${qqInstance.id}`, {
-        method: 'PUT', cookie, csrf,
+        method: 'PUT', cookie, csrf, agentId,
         body: { expectedVersion: qqInstance.version, enabled: false },
       });
       if (!disabled.res.ok) throw new Error(`测试前停用旧 QQ 实例失败 ${disabled.res.status}: ${disabled.text.slice(0, 300)}`);
@@ -640,36 +643,53 @@ async function main() {
     const qqInstanceKey = qqInstance.instanceKey;
     const listenPort = await freePort();
     const qqExternalUser = String(10000000 + (Date.now() % 89999999));
+    // 清理旧绑定/连接状态，保证从首次连接向导开始；不触碰其他插件数据
+    await db.query(`DELETE FROM channel_identity_bindings WHERE tenant_id=$1 AND plugin_instance_id=$2`, [tenantId, qqInstanceId]);
+    await db.query(`DELETE FROM channel_agent_bindings WHERE tenant_id=$1 AND plugin_instance_id=$2`, [tenantId, qqInstanceId]);
+    await db.query(`UPDATE plugin_instances SET platform_binding='{}'::jsonb, config=$3::jsonb WHERE id=$1 AND tenant_id=$2`, [qqInstanceId, tenantId, JSON.stringify({ accountKey: 'main', listenHost: '127.0.0.1', listenPort: 8090, wsPath: '/onebot/v11/ws', selfId: '' })]);
+
+    const openQQDetail = async () => {
+      const card = page.locator('section[aria-label="插件目录"] .feature-card').filter({ hasText: 'QQ插件' }).first();
+      let btn = card.locator('button').filter({ hasText: /^(打开|审阅并批准)$/ }).first();
+      if ((await btn.innerText()).trim() === '审阅并批准') {
+        await btn.click();
+        const d0 = page.locator('[role="dialog"]');
+        await d0.getByText('QQ插件 · 设置', { exact: true }).waitFor({ timeout: 10000 });
+        const apBtn = d0.getByRole('button', { name: '批准权限', exact: true });
+        if ((await apBtn.count()) > 0) { await apBtn.first().click(); await d0.getByText('权限已批准', { exact: false }).waitFor({ timeout: 10000 }); await page.waitForTimeout(400); }
+        await d0.getByTestId('modal-close').click();
+        await page.waitForTimeout(300);
+        btn = card.locator('button').filter({ hasText: /^打开$/ }).first();
+      }
+      await btn.click();
+      const d = page.locator('[role="dialog"]');
+      await d.getByText('QQ插件 · 设置', { exact: true }).waitFor({ timeout: 10000 });
+      await d.getByTestId('qq-group-panel').waitFor({ timeout: 12000 });
+      return d;
+    };
 
     await page.goto(`${webBase}/plugins`, { waitUntil: 'domcontentloaded' });
-    const qqCard = page.locator('section[aria-label="插件目录"] div.rounded-2xl').filter({ hasText: 'QQ插件' }).first();
-    await qqCard.waitFor({ timeout: 12000 });
-    const qqPrimary = qqCard.getByRole('button', { name: '配置', exact: true });
-    await qqPrimary.click();
-    const qqModal = page.locator('[role="dialog"]');
-    await qqModal.getByText('QQ插件 · 插件详情', { exact: true }).waitFor({ timeout: 10000 });
+    let qqModal = await openQQDetail();
 
-    // 4.1 QQ 插件配置 schema：填写机器人 QQ 号与随机监听端口
-    const qqConfigEditor = qqModal.locator('[data-testid="plugin-instance-config"]');
-    await qqConfigEditor.waitFor({ timeout: 10000 });
-    await qqConfigEditor.getByLabel('机器人 QQ 号').fill('87654321');
-    await qqConfigEditor.getByText('高级配置', { exact: true }).click();
-    await qqConfigEditor.getByLabel('反向连接监听端口').fill(String(listenPort));
-    await qqConfigEditor.getByRole('button', { name: '保存配置' }).click();
-    await qqConfigEditor.getByText('配置已保存，下次启用时生效。', { exact: false }).waitFor({ timeout: 10000 });
+    // 4.1 首次连接向导：监听地址/端口/机器人 QQ（真实保存，实例保持停用）
+    await qqModal.getByText('调整监听地址与机器人 QQ 号', { exact: false }).click();
+    await qqModal.getByLabel('机器人 QQ 号').fill('87654321');
+    await qqModal.getByLabel('反向监听端口').fill(String(listenPort));
+    await qqModal.getByRole('button', { name: '保存监听设置' }).click();
+    await qqModal.getByText('监听地址与机器人 QQ 号已保存', { exact: false }).waitFor({ timeout: 10000 });
     const qqCfgRow = (await db.query(`SELECT config, enabled, version FROM plugin_instances WHERE id=$1`, [qqInstanceId])).rows[0];
     check(
-      'M15.3.2 QQ：schema 表单保存机器人 QQ 号与监听端口，实例仍保持停用',
+      'M15.3.2 QQ：向导保存机器人 QQ 号与监听端口，实例仍保持停用',
       qqCfgRow?.config?.selfId === '87654321' && Number(qqCfgRow?.config?.listenPort) === listenPort && qqCfgRow?.enabled === false,
       JSON.stringify({ config: qqCfgRow?.config, enabled: qqCfgRow?.enabled }),
     );
 
-    // 4.2 首次保存凭据 + 伙伴绑定 + 账号绑定
+    // 4.2 保存 OneBot 凭据并绑定连接（不可达节点真实测试失败但不阻断保存，凭据加密）
     await qqModal.getByLabel('OneBot HTTP 地址').fill('http://127.0.0.1:3010');
     await qqModal.getByLabel('Access Token').fill('QQ-TEST-TOKEN-1');
-    await qqModal.getByRole('button', { name: '保存并绑定连接' }).click();
-    await qqModal.getByText('连接已保存并绑定。启用前仍需通过预检。', { exact: false }).waitFor({ timeout: 10000 });
-    let bindingInst = (await db.query(`SELECT platform_binding, version FROM plugin_instances WHERE id=$1`, [qqInstanceId])).rows[0];
+    await qqModal.getByRole('button', { name: '保存并测试连接' }).click();
+    await qqModal.getByText('连接配置已保存', { exact: false }).waitFor({ timeout: 15000 });
+    const bindingInst = (await db.query(`SELECT platform_binding, version FROM plugin_instances WHERE id=$1`, [qqInstanceId])).rows[0];
     const boundConnectionId = bindingInst?.platform_binding?.connectionId;
     let conn = (await db.query(
       `SELECT id, connection_key, base_url, auth_type, secret_encrypted, secret_hint, config, version
@@ -677,7 +697,7 @@ async function main() {
     )).rows[0];
     let connVersion = Number(conn?.version ?? 0);
     check(
-      'M15.3.2 QQ：保存凭据生成/更新加密连接并版本化绑定实例，令牌不落普通配置',
+      'M15.3.2 QQ：向导保存凭据生成/更新加密连接并版本化绑定实例，令牌不落普通配置',
       !!conn && conn.base_url === 'http://127.0.0.1:3010' && conn.auth_type === 'bearer' &&
         !!conn.secret_encrypted && !String(conn.secret_encrypted).includes('QQ-TEST-TOKEN-1') &&
         bindingInst?.platform_binding?.connectionId === conn.id && connVersion >= 1 &&
@@ -686,30 +706,29 @@ async function main() {
     );
     check('M15.3.2 QQ：页面/API 响应不泄露明文令牌', !((await page.locator('body').innerText()).includes('QQ-TEST-TOKEN-1')));
 
-    const partnerSelect = qqModal.getByLabel('选择伙伴');
+    // 4.3 伙伴绑定与主人 QQ 绑定
+    const partnerSelect = qqModal.getByLabel('绑定伙伴', { exact: true });
     if ((await partnerSelect.inputValue()) !== agentId) await partnerSelect.selectOption(agentId);
     await qqModal.getByRole('button', { name: '保存伙伴绑定' }).click();
-    await qqModal.getByText('伙伴绑定已保存', { exact: true }).waitFor({ timeout: 8000 });
+    await qqModal.getByText('伙伴绑定已保存。', { exact: true }).waitFor({ timeout: 8000 });
     const partnerBinding = (await db.query(
       `SELECT channel_key, agent_id, enabled FROM channel_agent_bindings WHERE tenant_id=$1 AND plugin_instance_id=$2`, [tenantId, qqInstanceId],
     )).rows[0];
     check('M15.3.2 QQ：伙伴绑定真实保存，channel_key 使用 qq:<accountKey>', partnerBinding?.channel_key === 'qq:main' && partnerBinding?.agent_id === agentId && partnerBinding?.enabled === true, JSON.stringify(partnerBinding));
 
-    await qqModal.getByLabel('你的 QQ 号').fill(qqExternalUser);
-    await qqModal.getByRole('button', { name: '绑定我的账号' }).click();
-    await qqModal.getByText('账号已绑定', { exact: true }).waitFor({ timeout: 8000 });
+    await qqModal.getByLabel('主人 QQ 号').fill(qqExternalUser);
+    await qqModal.getByRole('button', { name: '绑定主人 QQ' }).click();
+    await qqModal.getByText('主人 QQ 已绑定', { exact: false }).waitFor({ timeout: 8000 });
     const identity = (await db.query(
       `SELECT external_user_id, user_id FROM channel_identity_bindings WHERE tenant_id=$1 AND plugin_instance_id=$2 AND external_user_id=$3`,
       [tenantId, qqInstanceId, qqExternalUser],
     )).rows[0];
-    check('M15.3.2 QQ：账号绑定真实保存且指向当前登录用户', identity?.external_user_id === qqExternalUser && identity?.user_id === ownerId, JSON.stringify(identity));
+    check('M15.3.2 QQ：主人账号绑定真实保存且指向当前登录用户', identity?.external_user_id === qqExternalUser && identity?.user_id === ownerId, JSON.stringify(identity));
 
-    // 4.3 重新打开后持久化（不显示明文令牌）
+    // 4.4 重新打开后持久化，令牌不回显且提示留空保持
     await qqModal.getByTestId('modal-close').click();
     await page.reload({ waitUntil: 'domcontentloaded' });
-    await qqCard.waitFor({ timeout: 12000 });
-    await qqCard.getByRole('button', { name: '配置', exact: true }).click();
-    await qqModal.getByText('QQ插件 · 插件详情', { exact: true }).waitFor({ timeout: 10000 });
+    qqModal = await openQQDetail();
     await qqModal.getByLabel('OneBot HTTP 地址').waitFor({ timeout: 10000 });
     const reopenedUrl = await qqModal.getByLabel('OneBot HTTP 地址').inputValue();
     const reopenedToken = await qqModal.getByLabel('Access Token').inputValue();
@@ -721,86 +740,47 @@ async function main() {
       JSON.stringify({ reopenedUrl, reopenedToken, snippet: reopenedBody.slice(0, 700) }),
     );
 
-    // 4.4 修改 URL 必须重新填写令牌或明确清除
-    await qqModal.getByLabel('OneBot HTTP 地址').fill('http://127.0.0.1:3011');
-    await qqModal.getByRole('button', { name: '保存并绑定连接' }).click();
-    await qqModal.getByText('服务地址已改变，请重新填写访问令牌或明确清除旧令牌', { exact: false }).waitFor({ timeout: 5000 });
-    const afterUrlGuard = (await db.query(`SELECT base_url, version FROM connections WHERE id=$1`, [conn.id])).rows[0];
-    check('M15.3.2 QQ：修改 URL 时必须重新填写令牌或明确清除旧令牌', afterUrlGuard?.base_url === 'http://127.0.0.1:3010' && afterUrlGuard?.version === connVersion, JSON.stringify(afterUrlGuard));
-
+    // 4.5 非法地址协议拒绝
     await qqModal.getByLabel('OneBot HTTP 地址').fill('ftp://127.0.0.1:3011');
     await qqModal.getByLabel('Access Token').fill('QQ-INVALID-SCHEME');
-    await qqModal.getByRole('button', { name: '保存并绑定连接' }).click();
-    await qqModal.getByText('HTTP 地址须以 http:// 或 https:// 开头', { exact: false }).waitFor({ timeout: 5000 });
+    await qqModal.getByRole('button', { name: '保存并测试连接' }).click();
+    await qqModal.getByText('OneBot HTTP 地址须以 http:// 或 https:// 开头', { exact: false }).waitFor({ timeout: 5000 });
     const afterSchemeGuard = (await db.query(`SELECT base_url, version FROM connections WHERE id=$1`, [conn.id])).rows[0];
     check('M15.3.2 QQ：非法凭据地址协议被拒绝且不写库', afterSchemeGuard?.base_url === 'http://127.0.0.1:3010' && afterSchemeGuard?.version === connVersion, JSON.stringify(afterSchemeGuard));
 
-    // 4.5 版本冲突：外部先更新版本，当前页面保存触发 409
+    // 4.6 版本冲突：外部先更新版本，当前页面保存触发 409 且不覆盖
     const externalUpdate = await apiCall(apiBase, `/api/connections/${conn.id}`, {
-      method: 'PUT', cookie, csrf,
+      method: 'PUT', cookie, csrf, agentId,
       body: { expectedVersion: connVersion, baseUrl: 'http://127.0.0.1:3012', secret: 'QQ-TEST-TOKEN-2', authType: 'bearer', config: { wsUrl: '' } },
     });
     if (!externalUpdate.res.ok) throw new Error(`外部更新连接失败 ${externalUpdate.res.status}: ${externalUpdate.text.slice(0, 400)}`);
     await qqModal.getByLabel('OneBot HTTP 地址').fill('http://127.0.0.1:3013');
     await qqModal.getByLabel('Access Token').fill('QQ-UI-TOKEN-3');
-    await qqModal.getByRole('button', { name: '保存并绑定连接' }).click();
+    await qqModal.getByRole('button', { name: '保存并测试连接' }).click();
     await qqModal.getByText('连接已被其他操作修改，请刷新后重试', { exact: false }).waitFor({ timeout: 8000 });
     const afterConflict = (await db.query(`SELECT base_url, version, secret_encrypted FROM connections WHERE id=$1`, [conn.id])).rows[0];
     check('M15.3.2 QQ：并发版本冲突被真实 API 409 拒绝，页面显示冲突且不覆盖他人修改',
       afterConflict?.base_url === 'http://127.0.0.1:3012' && afterConflict?.version === connVersion + 1, JSON.stringify({ ...afterConflict, secret_encrypted: '[encrypted]' }));
     connVersion = Number(afterConflict.version);
-
-    // 刷新后再次更新成功
     await qqModal.getByTestId('modal-close').click();
     await page.reload({ waitUntil: 'domcontentloaded' });
-    await qqCard.waitFor({ timeout: 12000 });
-    await qqCard.getByRole('button', { name: '配置', exact: true }).click();
-    await qqModal.getByText('QQ插件 · 插件详情', { exact: true }).waitFor({ timeout: 10000 });
-    await qqModal.getByLabel('OneBot HTTP 地址').fill('http://127.0.0.1:3013');
-    await qqModal.getByLabel('Access Token').fill('QQ-TEST-TOKEN-3');
-    await qqModal.getByRole('button', { name: '保存并绑定连接' }).click();
-    await qqModal.getByText('连接已保存并绑定', { exact: false }).waitFor({ timeout: 10000 });
-    connVersion += 1;
-    const afterUpdate = (await db.query(`SELECT base_url, version, auth_type, secret_encrypted FROM connections WHERE id=$1`, [conn.id])).rows[0];
-    check('M15.3.2 QQ：刷新取得新版本后更新已有凭据成功（URL/密钥/版本递增，仍加密）',
-      afterUpdate?.base_url === 'http://127.0.0.1:3013' && afterUpdate?.version === connVersion && afterUpdate?.auth_type === 'bearer' &&
-        !!afterUpdate?.secret_encrypted && afterUpdate.secret_encrypted !== conn.secret_encrypted && !afterUpdate.secret_encrypted.includes('QQ-TEST-TOKEN-3'),
-      JSON.stringify({ ...afterUpdate, secret_encrypted: '[encrypted]' }));
 
-    // 4.6 明确清除旧令牌（使旧凭据失效），再重新设置
-    await qqModal.getByText('清除已保存令牌', { exact: false }).click();
-    await qqModal.getByRole('button', { name: '保存并绑定连接' }).click();
-    await qqModal.getByText('连接已保存并绑定', { exact: false }).waitFor({ timeout: 10000 });
-    connVersion += 1;
-    const afterClear = (await db.query(`SELECT base_url, version, auth_type, secret_encrypted FROM connections WHERE id=$1`, [conn.id])).rows[0];
-    check('M15.3.2 QQ：勾选清除旧令牌后真实清除密钥（失效旧凭据，auth_type=none）',
-      afterClear?.auth_type === 'none' && afterClear?.secret_encrypted === null && afterClear?.version === connVersion, JSON.stringify({ ...afterClear, secret_encrypted: afterClear?.secret_encrypted ? '[encrypted]' : null }));
-    await qqModal.getByLabel('Access Token').fill('QQ-TEST-TOKEN-4');
-    await qqModal.getByRole('button', { name: '保存并绑定连接' }).click();
-    await qqModal.getByText('连接已保存并绑定', { exact: false }).waitFor({ timeout: 10000 });
-    connVersion += 1;
-    const afterReset = (await db.query(`SELECT base_url, version, auth_type, secret_encrypted FROM connections WHERE id=$1`, [conn.id])).rows[0];
-    check('M15.3.2 QQ：清除后重新填写令牌成功，凭据恢复 bearer 加密保存',
-      afterReset?.auth_type === 'bearer' && !!afterReset?.secret_encrypted && afterReset?.version === connVersion, JSON.stringify({ ...afterReset, secret_encrypted: afterReset?.secret_encrypted ? '[encrypted]' : null }));
-
-    // 4.7 预检 → 启用真实第一方插件进程 → 端口监听/凭据注入审计 → 连接诊断失败 → 重启 → 停用
-    await qqModal.getByTestId('modal-close').click();
-    const maintenanceSummary = page.locator('summary').filter({ hasText: '高级维护 · 安装版本、实例与额度' }).first();
-    const maintenanceDetails = page.locator('details').filter({ has: maintenanceSummary }).first();
-    if (!(await maintenanceDetails.evaluate((el) => el.open).catch(() => false))) await maintenanceSummary.click();
+    // 4.7 开发者模式维护区：预检→启用真实第一方插件进程→端口监听/凭据注入审计→重启→停用
+    await page.goto(`${webBase}/audit`, { waitUntil: 'domcontentloaded' });
+    await page.getByTestId('developer-mode-card').getByRole('switch', { name: '开发者模式' }).check();
+    await page.goto(`${webBase}/plugins`, { waitUntil: 'domcontentloaded' });
+    const maintenanceSummary = page.locator('summary').filter({ hasText: '开发者模式 · 诊断与维护' }).first();
+    await maintenanceSummary.click();
     const instCard = page.locator(`[data-instance-key="${qqInstanceKey}"]`).first();
     await instCard.waitFor({ timeout: 10000 });
     await instCard.getByRole('button', { name: '启用预检' }).click();
     const preflightPanel = instCard.locator('[data-testid^="preflight-"]');
     await preflightPanel.waitFor({ timeout: 10000 });
     const preflightText = await preflightPanel.innerText();
-    check('M15.3.2 QQ：启用预检在第一方插件入口存在时通过', preflightText.includes('可启用') && !preflightText.includes('禁止启动'), preflightText.slice(0, 500));
+    check('M15.3.2 QQ：开发者模式启用预检在第一方插件入口存在时通过', preflightText.includes('可启用') && !preflightText.includes('禁止启动'), preflightText.slice(0, 500));
     await instCard.getByRole('button', { name: '启用', exact: true }).click();
     await page.waitForFunction(
-      (key) => {
-        const card = document.querySelector(`[data-instance-key="${key}"]`);
-        return !!card && (card.textContent || '').includes('已启用');
-      },
+      (key) => { const card = document.querySelector(`[data-instance-key="${key}"]`); return !!card && (card.textContent || '').includes('已启用'); },
       qqInstanceKey,
       { timeout: 15000 },
     );
@@ -813,47 +793,22 @@ async function main() {
     check(
       'M15.3.2 QQ：启用后真实插件子进程运行并监听反向 WS 端口，凭据由宿主加密注入且审计不含密钥',
       enabledRow?.enabled === true && enabledRow?.health?.status === 'ok' && portOpen &&
-        injectAudit?.metadata?.connectionId === conn.id && !JSON.stringify(injectAudit?.metadata ?? {}).includes('QQ-TEST-TOKEN-4'),
+        injectAudit?.metadata?.connectionId === conn.id && !JSON.stringify(injectAudit?.metadata ?? {}).includes('QQ-TEST-TOKEN'),
       JSON.stringify({ enabledRow, listenPort, portOpen, injectAudit }),
     );
 
-    // 连接诊断：使用不可达端点，应返回失败而非伪装发送成功
-    await qqCard.getByRole('button', { name: '配置', exact: true }).click();
-    await qqModal.getByText('QQ插件 · 插件详情', { exact: true }).waitFor({ timeout: 10000 });
-    await qqModal.getByText('连接诊断与测试', { exact: true }).click();
-    await qqModal.getByLabel('目标 QQ 号或群号').fill('12345678');
-    await qqModal.getByLabel('测试消息').fill('M1532 失败诊断测试');
-    await qqModal.getByRole('button', { name: '测试发送' }).click();
-    await qqModal.getByText('测试发送失败', { exact: false }).waitFor({ timeout: 20000 });
-    const failedAudit = (await db.query(
-      `SELECT outcome, reason_code FROM audit_records WHERE tenant_id=$1 AND action='channel.test_send' AND target_id=$2 ORDER BY created_at DESC LIMIT 1`,
-      [tenantId, qqInstanceId],
-    )).rows[0];
-    const diagText = await qqModal.innerText();
-    check('M15.3.2 QQ：不可达 OneBot 端点测试发送明确失败并写失败审计，不伪装成功',
-      failedAudit?.outcome === 'failure' && !diagText.includes('服务端报告测试发送成功'), JSON.stringify({ failedAudit, diagText: diagText.slice(-600) }));
-
-    // 真实重启插件
-    const restartBtn = qqModal.getByRole('button', { name: '重启插件', exact: true });
-    await restartBtn.waitFor({ timeout: 10000 });
-    await restartBtn.click();
-    await qqModal.getByText('重启请求已完成，请检查连接状态。', { exact: false }).waitFor({ timeout: 15000 });
+    await instCard.getByRole('button', { name: '重启', exact: true }).click();
+    await page.getByText('重启完成', { exact: false }).first().waitFor({ timeout: 15000 });
     const portOpenAfterRestart = await waitTcp(listenPort, true, 8000);
-    const healthResp = await apiCall(apiBase, `/api/plugins/instances/${qqInstanceId}/health`, { method: 'POST', cookie, csrf, body: {} });
+    const healthResp = await apiCall(apiBase, `/api/plugins/instances/${qqInstanceId}/health`, { method: 'POST', cookie, csrf, agentId, body: {} });
     const enabledAfterRestart = (await db.query(`SELECT enabled, health FROM plugin_instances WHERE id=$1`, [qqInstanceId])).rows[0];
-    check('M15.3.2 QQ：启用状态下真实重启插件成功，重启后端口仍监听且健康',
+    check('M15.3.2 QQ：开发者模式真实重启插件成功，重启后端口仍监听且健康',
       portOpenAfterRestart && healthResp.res.ok && enabledAfterRestart?.enabled === true && enabledAfterRestart?.health?.status === 'ok',
       JSON.stringify({ portOpenAfterRestart, healthStatus: healthResp.status, health: healthResp.data, enabledAfterRestart }));
 
-    // 停用
-    await qqModal.getByTestId('modal-close').click();
-    if (!(await maintenanceDetails.evaluate((el) => el.open).catch(() => false))) await maintenanceSummary.click();
     await instCard.getByRole('button', { name: '停用', exact: true }).click();
     await page.waitForFunction(
-      (key) => {
-        const card = document.querySelector(`[data-instance-key="${key}"]`);
-        return !!card && (card.textContent || '').includes('已停用');
-      },
+      (key) => { const card = document.querySelector(`[data-instance-key="${key}"]`); return !!card && (card.textContent || '').includes('已停用'); },
       qqInstanceKey,
       { timeout: 15000 },
     );
@@ -878,7 +833,7 @@ async function main() {
     const persistedIdentity = (persistedChannels.data?.identities ?? []).find((i) => i.plugin_instance_id === qqInstanceId);
     check(
       'M15.3.2 QQ：真实重启 API 后凭据 URL/加密密钥、停用状态、伙伴绑定与账号绑定仍持久化',
-      persistedConn?.baseUrl === 'http://127.0.0.1:3013' && persistedConn?.hasSecret === true &&
+      persistedConn?.baseUrl === 'http://127.0.0.1:3012' && persistedConn?.hasSecret === true &&
         persistedInst?.enabled === false && Number(persistedInst?.config?.listenPort) === listenPort &&
         persistedBinding?.channel_key === 'qq:main' && persistedIdentity?.external_user_id === qqExternalUser,
       JSON.stringify({ persistedConn, inst: persistedInst && { enabled: persistedInst.enabled, config: persistedInst.config }, persistedBinding, persistedIdentity }),

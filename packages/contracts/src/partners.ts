@@ -76,6 +76,15 @@ export const rollbackPersonaCardSchema = z.object({
   expectedVersion: z.number().int().min(1).optional(),
 });
 
+export const archivePersonaVersionSchema = z.object({
+  archived: z.boolean(),
+  expectedVersion: z.number().int().min(1).optional(),
+});
+
+export const deletePersonaVersionQuerySchema = z.object({
+  expectedVersion: z.coerce.number().int().min(1).optional(),
+});
+
 export const createMemoryCardEntrySchema = z.object({
   section: z.enum(memoryCardSections),
   content: z.string().trim().min(1, '记忆内容不能为空').max(2000),
@@ -140,6 +149,9 @@ export interface PersonaCardDTO {
   invariants: string[];
   updatedAt: string;
   createdAt?: string;
+  archivedAt?: string | null;
+  isCurrent?: boolean;
+  changeSummary?: string;
 }
 
 export interface AgentDetailDTO extends AgentSummaryDTO {

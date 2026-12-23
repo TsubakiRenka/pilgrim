@@ -4,6 +4,8 @@ import {
   updateAgentSchema,
   updatePersonaCardSchema,
   rollbackPersonaCardSchema,
+  archivePersonaVersionSchema,
+  deletePersonaVersionQuerySchema,
   createMemoryCardEntrySchema,
   updateMemoryCardEntrySchema,
   deleteAgentQuerySchema,
@@ -30,6 +32,8 @@ import {
   listPersonaVersions,
   updatePersonaCard,
   rollbackPersonaCard,
+  archivePersonaVersion,
+  deletePersonaVersion,
 } from '../domain/persona-service.js';
 import {
   listMemoryCard,
@@ -195,6 +199,41 @@ export default async function partnerRoutes(app: FastifyInstance): Promise<void>
       a.userId,
       body.toVersion,
       body.expectedVersion,
+      req.correlationId,
+    );
+  });
+
+  app.patch('/agents/:id/persona-card/versions/:version/archive', async (req) => {
+    const a = req.auth!;
+    requireOwner(req);
+    const params = req.params as { version?: string };
+    const version = Number(params.version);
+    if (!Number.isInteger(version) || version < 1) throw AppError.validation('版本号无效');
+    const body = parse(archivePersonaVersionSchema, req.body ?? {});
+    return archivePersonaVersion(
+      a.tenantId,
+      agentIdParam(req),
+      a.userId,
+      version,
+      body.archived,
+      body.expectedVersion,
+      req.correlationId,
+    );
+  });
+
+  app.delete('/agents/:id/persona-card/versions/:version', async (req) => {
+    const a = req.auth!;
+    requireOwner(req);
+    const params = req.params as { version?: string };
+    const version = Number(params.version);
+    if (!Number.isInteger(version) || version < 1) throw AppError.validation('版本号无效');
+    const query = parse(deletePersonaVersionQuerySchema, req.query ?? {});
+    return deletePersonaVersion(
+      a.tenantId,
+      agentIdParam(req),
+      a.userId,
+      version,
+      query.expectedVersion,
       req.correlationId,
     );
   });

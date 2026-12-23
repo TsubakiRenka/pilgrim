@@ -302,6 +302,8 @@ function PersonaTab({
   );
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [versionError, setVersionError] = useState<unknown>(null);
+  const [expandedVersion, setExpandedVersion] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const qc = useQueryClient();
 
@@ -392,6 +394,39 @@ function PersonaTab({
       await refreshAll();
     } catch (err) {
       setError(err);
+    }
+  };
+
+  const archiveVersion = async (version: number, archived: boolean) => {
+    if (readOnly) return;
+    setVersionError(null);
+    setNotice(null);
+    try {
+      await api.patch(`/agents/${detail.id}/persona-card/versions/${version}/archive`, {
+        archived,
+        expectedVersion: persona.version,
+      });
+      setNotice(archived ? `已归档 v${version}；历史仍可追溯，不会影响当前人格、记忆与成长记录` : `已恢复 v${version}`);
+      await refreshAll();
+    } catch (err) {
+      setVersionError(err);
+    }
+  };
+
+  const deleteVersion = async (version: number) => {
+    if (readOnly) return;
+    const ok = window.confirm(
+      `确认删除人设卡历史版本 v${version}？\n\n影响范围：仅移除该历史版本快照；当前使用版本、记忆、关系、兴趣、目标、成长记录与历史对话不会改变。\n是否可恢复：否（版本列表中将不再显示）。\n若该版本仍被历史上下文、成长记录或反思引用，服务端会拒绝删除，届时请改为归档。`,
+    );
+    if (!ok) return;
+    setVersionError(null);
+    setNotice(null);
+    try {
+      await api.del(`/agents/${detail.id}/persona-card/versions/${version}?expectedVersion=${persona.version}`);
+      setNotice(`已删除历史版本 v${version}`);
+      await refreshAll();
+    } catch (err) {
+      setVersionError(err);
     }
   };
 
@@ -500,32 +535,86 @@ function PersonaTab({
         </Button>
       </div>
 
-      <div className="rounded-xl border border-slate-200 p-3">
-        <div className="mb-2 text-sm font-medium text-slate-700">版本历史</div>
+      <div className="rounded-xl border border-slate-200 p-3" data-testid="persona-version-history">
+        <div className="mb-1 text-sm font-medium text-slate-700">版本历史</div>
+        <p className="mb-2 text-xs text-slate-500">
+          切换基础人设不会回滚记忆、兴趣、目标、关系、成长或历史对话；当前使用版本不可归档或删除。
+        </p>
+        <ErrorText error={versionError} />
         {versions.isLoading ? (
           <Spinner />
         ) : versions.data?.items?.length ? (
           <div className="space-y-2">
-            {versions.data.items.map((v) => (
-              <div
-                key={v.version}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-100 px-3 py-2 text-xs"
-              >
-                <div>
-                  <span className="font-medium text-slate-700">v{v.version}</span>
-                  <span className="ml-2 text-slate-600">{formatDate(v.updatedAt)}</span>
-                  <span className="ml-2 text-slate-600">
-                    {v.name}
-                    {v.tagline ? ` · ${v.tagline}` : ''}
-                  </span>
+            {versions.data.items.map((v, index) => {
+              const newer = versions.data.items[index - 1];
+              const previous = versions.data.items[index + 1];
+              const isCurrent = v.version === persona.version;
+              const archived = Boolean(v.archivedAt);
+              return (
+                <div
+                  key={v.version}
+                  data-testid={`persona-version-${v.version}`}
+                  className="rounded-lg border border-slate-100 px-3 py-2 text-xs"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-sm font-medium text-slate-800">v{v.version} · {v.name || '未命名版本'}</span>
+                        {isCurrent && <Badge tone="green">当前使用</Badge>}
+                        {archived && <Badge tone="amber">已归档</Badge>}
+                        {!isCurrent && !archived && <Badge tone="gray">历史版本</Badge>}
+                      </div>
+                      <div className="text-slate-600">{formatDate(v.updatedAt)}</div>
+                      <div className="text-slate-600">{v.changeSummary || '初始版本'}</div>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      <Button
+                        variant="secondary"
+                        onClick={() => setExpandedVersion((cur) => (cur === v.version ? null : v.version))}
+                      >
+                        {expandedVersion === v.version ? '收起详情' : '查看详情'}
+                      </Button>
+                      {!isCurrent && !archived && (
+                        <>
+                          <Button variant="secondary" onClick={() => rollback(v.version)} disabled={readOnly}>
+                            切换到此版本
+                          </Button>
+                          <Button variant="secondary" onClick={() => archiveVersion(v.version, true)} disabled={readOnly}>
+                            归档
+                          </Button>
+                        </>
+                      )}
+                      {archived && (
+                        <Button variant="secondary" onClick={() => archiveVersion(v.version, false)} disabled={readOnly}>
+                          恢复归档
+                        </Button>
+                      )}
+                      {!isCurrent && (
+                        <Button variant="secondary" onClick={() => deleteVersion(v.version)} disabled={readOnly}>
+                          删除
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  {expandedVersion === v.version && (
+                    <div className="mt-2 space-y-1 rounded-lg bg-slate-50 p-2.5 text-slate-700">
+                      <div><span className="text-slate-500">名称：</span>{v.name}</div>
+                      <div><span className="text-slate-500">一句话签名：</span>{v.tagline || '（空）'}</div>
+                      <div><span className="text-slate-500">角色背景：</span>{v.background || '（空）'}</div>
+                      <div><span className="text-slate-500">核心价值观：</span>{v.coreValues.join('、') || '（空）'}</div>
+                      <div><span className="text-slate-500">性格特征：</span>{v.personalityTraits.join('、') || '（空）'}</div>
+                      <div><span className="text-slate-500">自我概念：</span>{v.selfConcept.join('、') || '（空）'}</div>
+                      <div><span className="text-slate-500">边界与雷区：</span>{v.boundaries.join('、') || '（空）'}</div>
+                      <div className="text-slate-500">
+                        差异摘要：{v.changeSummary || '初始版本'}
+                        {newer ? `；之后创建了 v${newer.version}` : '；当前为最新保留版本'}
+                        {previous ? `；可与此前 v${previous.version} 对照` : ''}
+                      </div>
+                    </div>
+                  )}
                 </div>
-                {v.version !== persona.version && (
-                  <Button variant="secondary" onClick={() => rollback(v.version)} disabled={readOnly}>
-                    回滚到此版本
-                  </Button>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         ) : (
           <div className="text-xs text-slate-600">暂无历史版本</div>

@@ -1,0 +1,80 @@
+{
+  "generatedAt": "2026-12-23T06:54:34.553Z",
+  "head": "6c099433a9357ae6e75d982851179ae851589b0d1f6315abb5115ac746fae3cb",
+  "scopeNote": "真实 PostgreSQL 16 + 本地受控 OneBot HTTP 网关；验证鉴权、目录、错误映射、幂等默认实例。不代表真实 QQ/OneBot 网关、真实 QQ 账号或真实 B站账号端到端。",
+  "total": 14,
+  "passed": 14,
+  "failed": 0,
+  "checks": [
+    {
+      "name": "ensureDefaultInstance 首次创建默认实例且不复制 writeOnly 默认值",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "ensureDefaultInstance 再次调用幂等复用同一实例",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "ensureDefaultInstance 多账号时拒绝默认串用并明确要求选择",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "OneBot 已认证连接测试读取真实 get_login_info 并校验机器人账号",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "OneBot 请求携带 Bearer 令牌且不向结果泄漏令牌",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "OneBot get_friend_list 返回清洗排序后的真实列表",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "OneBot get_group_list 返回真实群名与人数",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "OneBot 401 映射为 auth_failed，不伪造成功",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "OneBot 返回机器人 QQ 与配置不一致时明确告警",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "OneBot 5xx 映射为 unreachable 且列表为空",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "OneBot retcode 非 0 映射为 failed 且不返回伪造列表",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "QQ status 提供实际反向 WS 候选地址、TLS 说明与令牌已配置状态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "QQ status 汇总已绑定主人与伙伴，且保留真实未验证边界",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "未绑定 OneBot 连接时明确返回 not_configured",
+      "ok": true,
+      "detail": ""
+    }
+  ]
+}

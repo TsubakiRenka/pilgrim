@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-23T04:00:35.812Z",
-  "head": "df7c114e5f5db87a1cb384c8574bb2232c6049bc180793d46e9acf1447edf71f",
+  "generatedAt": "2026-12-23T07:02:06.581Z",
+  "head": "6c099433a9357ae6e75d982851179ae851589b0d1f6315abb5115ac746fae3cb",
   "database": "isolated PostgreSQL 16 + pgvector (VM)",
   "scopeNote": "真实 Chromium/Playwright 点击 + 真实 API/Worker + 真实 PostgreSQL；不含真实 QQ OneBot 网关、真实 QQ/B站账号、真实模型/TTS 或第三方容器沙箱。",
   "total": 9,

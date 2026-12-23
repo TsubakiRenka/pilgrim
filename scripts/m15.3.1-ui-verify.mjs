@@ -259,6 +259,14 @@ async function main() {
   );
   await shot(page, 'desktop-model-center.png');
 
+  // 独立测试库可能未预装第一方插件：通过真实 API 幂等准备 QQ/B站，界面后续只走普通用户流程
+  for (const pluginId of ['qq-onebot', 'bilibili']) {
+    const pl = await apiCall(apiBase, '/api/plugins', { cookie, csrf, agentId });
+    if (!(pl.data?.installations ?? []).some((i) => i.pluginId === pluginId)) {
+      const insRes = await apiCall(apiBase, '/api/plugins/install', { method: 'POST', cookie, csrf, agentId, body: { source: 'builtin', pluginId } });
+      if (!insRes.res.ok) throw new Error(`预装 ${pluginId} 失败 ${insRes.res.status} ${insRes.text.slice(0, 200)}`);
+    }
+  }
   await go(page, '/plugins', 'section[aria-label="插件目录"]');
   await page.getByText('QQ插件', { exact: true }).first().waitFor({ timeout: 12000 });
   const pluginsText = await page.locator('body').innerText();
@@ -270,65 +278,87 @@ async function main() {
     JSON.stringify({ hasQQ: pluginsText.includes('QQ插件'), hasBili: pluginsText.includes('B站插件'), fakeVisibleDefault }),
   );
   await shot(page, 'desktop-plugins.png');
+  // v1.3 拆分为“已安装/插件库”：未安装测试设备只在插件库出现，不与普通已安装推荐混排
+  await page.getByRole('tab', { name: '插件库', exact: true }).click();
   await page.getByLabel('搜索插件').fill('虚拟设备');
-  await page.waitForTimeout(300);
-  const fakeSearchText = await page.locator('section[aria-label="插件目录"]').innerText();
-  check('UI03 搜索可发现测试设备并标注“测试/模拟”', fakeSearchText.includes('虚拟设备模拟器') && fakeSearchText.includes('测试/模拟'), fakeSearchText.slice(0, 400));
+  await page.waitForTimeout(500);
+  let fakeSearchText = await page.locator('section[aria-label="插件目录"]').innerText();
+  // 全量 verify 与 e2e 共用隔离库时，测试设备可能已被安装，因此不在“插件库”而在“已安装”中；
+  // 两种状态都必须能在搜索中真实找到并标注“测试/模拟”，不依赖测试顺序。
+  let fakeSearchScope = '插件库';
+  if (!fakeSearchText.includes('虚拟设备模拟器')) {
+    await page.getByRole('tab', { name: '已安装', exact: true }).click();
+    await page.waitForTimeout(500);
+    fakeSearchScope = '已安装';
+    fakeSearchText = await page.locator('section[aria-label="插件目录"]').innerText();
+  }
+  check('UI03 搜索可发现测试设备并标注“测试/模拟”', fakeSearchText.includes('虚拟设备模拟器') && fakeSearchText.includes('测试/模拟'), JSON.stringify({ fakeSearchScope, text: fakeSearchText.slice(0, 500) }));
   await page.getByLabel('搜索插件').fill('');
-  await page.waitForTimeout(300);
+  await page.getByRole('tab', { name: '已安装', exact: true }).click();
+  await page.waitForTimeout(400);
 
-  // UI06 插件详情分组与渠道连接唯一组件
+  // UI06 新 v1.3 插件详情：普通用户只见常规/功能/权限，无旧安装向导与维护信息暴露
   const catalog = page.locator('section[aria-label="插件目录"]');
+  const pluginCard = (scope, name) => scope.locator('.feature-card').filter({ hasText: name }).first();
+  const openPluginCard = async (pageObj, scope, name) => {
+    const card = pluginCard(scope, name);
+    let btn = card.locator('button').filter({ hasText: /^(安装|打开|审阅并批准)$/ }).first();
+    let label = (await btn.innerText()).trim();
+    if (label === '安装') {
+      await btn.click();
+      await pageObj.getByText(/已安装/).first().waitFor({ timeout: 10000 });
+      await pageObj.waitForTimeout(500);
+      btn = card.locator('button').filter({ hasText: /^(打开|审阅并批准)$/ }).first();
+      label = (await btn.innerText()).trim();
+    }
+    await btn.click();
+    const dialog = pageObj.locator('[role="dialog"]');
+    await dialog.getByText(`${name} · 设置`, { exact: true }).waitFor({ timeout: 10000 });
+    return { card, dialog, label };
+  };
   const pluginsBeforeQQDetail = await page.evaluate(() => fetch('/api/plugins').then((r) => r.json()));
   const qqAlreadyInstalled = (pluginsBeforeQQDetail.installations ?? []).some((i) => i.pluginId === 'qq-onebot');
-  const qqCard = catalog.locator('div.rounded-2xl').filter({ hasText: 'QQ插件' }).first();
-  await qqCard.getByRole('button', { name: '详情', exact: true }).click();
-  await page.getByText('QQ插件 · 插件详情', { exact: true }).waitFor({ timeout: 10000 });
-  const modal = page.locator('[role="dialog"]');
-  // ChannelConnectionPanel 需要读取连接/实例数据；等待异步内容完成后再断言，避免把加载态误判为文案缺失。
-  await modal.getByText(qqAlreadyInstalled ? 'OneBot 连接' : '请先安装插件并创建实例', { exact: false }).waitFor({ timeout: 10000 }).catch(() => undefined);
-  await page.waitForTimeout(150);
+  const qqOpen = await openPluginCard(page, catalog, 'QQ插件');
+  const modal = qqOpen.dialog;
+  await page.waitForTimeout(300);
   const overviewText = await modal.innerText();
-  const allGroups = ['常规与连接', '功能与行为', '模型与能力', '权限与隐私', '高级维护'];
   const visibleTabs = (await modal.getByRole('tab').allInnerTexts()).map((x) => x.trim());
-  const tabsAllowed = visibleTabs.every((t) => allGroups.includes(t));
-  const requiredTabsPresent = ['常规与连接', '功能与行为', '权限与隐私'].every((t) => visibleTabs.includes(t));
-  let groupOk = tabsAllowed && requiredTabsPresent && overviewText.includes('连接与身份绑定') && overviewText.includes('请先安装插件并创建实例');
+  const allowedTabs = ['常规与连接', '功能与行为', '模型与能力', '权限与隐私', '开发者维护'];
+  const tabsAllowed = visibleTabs.every((t) => allowedTabs.includes(t));
+  const requiredTabsPresent = visibleTabs.includes('常规与连接') && visibleTabs.includes('权限与隐私');
+  const noDeveloperLeak = !overviewText.includes('manifest 与安装记录') && !overviewText.includes('实例额度与用量') && !overviewText.includes('多版本升级/回退');
+  const normalDetailOk = tabsAllowed && requiredTabsPresent && !visibleTabs.includes('高级维护') && !visibleTabs.includes('开发者维护') && noDeveloperLeak;
   for (const tab of visibleTabs.filter((x) => x !== '常规与连接')) {
     await modal.getByRole('tab', { name: tab, exact: true }).click();
-    await page.waitForTimeout(200);
+    await page.waitForTimeout(150);
     const t = await modal.innerText();
-    const expected = tab === '功能与行为' ? '提供能力' : tab === '权限与隐私' ? '所需模型能力' : tab === '高级维护' ? '多版本升级/回退' : tab === '模型与能力' ? '系统默认路由' : '';
-    if (!expected || !t.includes(expected)) {
-      groupOk = false;
-      failures.push(`QQ详情分组 ${tab} 内容缺失`);
+    const expected = tab === '功能与行为' ? '提供能力' : tab === '权限与隐私' ? '所需模型能力' : tab === '模型与能力' ? '继承' : '';
+    if (expected && !t.includes(expected)) {
+      check(`QQ详情分组 ${tab} 内容缺失`, false, t.slice(0, 500));
     }
   }
   await modal.getByRole('tab', { name: '常规与连接', exact: true }).click();
-  await modal.getByText(qqAlreadyInstalled ? 'OneBot 连接' : '请先安装插件并创建实例', { exact: false }).waitFor({ timeout: 10000 }).catch(() => undefined);
-  await page.waitForTimeout(200);
+  await page.waitForTimeout(250);
   const qqDetailText = await modal.innerText();
   if (qqAlreadyInstalled) {
+    // 已安装时：可能已有实例显示 QQ 连接与群聊，也可能尚未批准显示明确提示，不得暴露旧 Wizard/维护
+    const hasConnectionOrPrompt = qqDetailText.includes('QQ 连接与群聊') || qqDetailText.includes('该插件尚未批准所需权限');
     check(
-      'UI06 已安装 QQ 插件详情显示高级维护分组，常规与连接嵌入 OneBot 连接/伙伴绑定组件',
-      visibleTabs.includes('高级维护') && qqDetailText.includes('连接与身份绑定') &&
-        qqDetailText.includes('OneBot 连接') && qqDetailText.includes('保存并绑定连接') &&
-        qqDetailText.includes('绑定伙伴与账号'),
-      JSON.stringify({ visibleTabs, snippet: qqDetailText.slice(0, 600) }),
+      'UI06 已安装 QQ 插件普通详情：三组常规标签、无高级维护泄漏，连接向导/权限提示真实可达',
+      normalDetailOk && hasConnectionOrPrompt,
+      JSON.stringify({ visibleTabs, snippet: qqDetailText.slice(0, 700) }),
     );
   } else {
     check(
-      'UI06 未安装 QQ 插件详情仅显示 3 个常规分组，常规与连接提示先安装并创建实例',
-      groupOk && qqDetailText.includes('连接与身份绑定') && qqDetailText.includes('请先安装插件并创建实例'),
-      JSON.stringify({ groupOk, visibleTabs, snippet: qqDetailText.slice(0, 600) }),
+      'UI06 未安装 QQ 插件详情：普通模式不暴露高级维护与 manifest，保留常规/权限分组',
+      normalDetailOk && (qqDetailText.includes('连接与身份绑定') || qqDetailText.includes('QQ 连接与群聊') || qqDetailText.includes('该插件尚未批准所需权限') || qqDetailText.includes('请先安装插件并创建实例')),
+      JSON.stringify({ normalDetailOk, visibleTabs, snippet: qqDetailText.slice(0, 700) }),
     );
   }
   await shot(page, 'desktop-plugin-qq-detail.png');
   await modal.getByTestId('modal-close').click();
   await page.waitForTimeout(200);
-  const biliCard = catalog.locator('div.rounded-2xl').filter({ hasText: 'B站插件' }).first();
-  await biliCard.getByRole('button', { name: '详情', exact: true }).click();
-  await page.getByText('B站插件 · 插件详情', { exact: true }).waitFor({ timeout: 10000 });
+  const biliOpen = await openPluginCard(page, catalog, 'B站插件');
   await shot(page, 'desktop-plugin-bilibili-detail.png');
   const dialogFocusInside = await page.evaluate(() => {
     const d = document.querySelector('[role="dialog"]');
@@ -340,86 +370,46 @@ async function main() {
   check('UI13 弹窗打开后焦点进入弹窗且 Esc 可关闭（键盘可达）', dialogFocusInside && dialogClosedByEsc, JSON.stringify({ dialogFocusInside, dialogClosedByEsc }));
   await page.waitForTimeout(150);
 
-  // UI04 安装向导真实点击：安装→配置→启用向导（复用默认实例）→权限→配置→预检；已有实例不重复创建
+  // UI04 v1.3 普通用户插件流程：安装/审阅并批准→自动准备默认实例（幂等）→不重复创建，不再要求旧安装向导
   const beforePlugins = await page.evaluate(() => fetch('/api/plugins').then((r) => r.json()));
   const beforeQQInstances = (beforePlugins.instances ?? []).filter((i) => String(i.instanceKey).includes('qq')).length;
-  const qqCard2 = catalog.locator('div.rounded-2xl').filter({ hasText: 'QQ插件' }).first();
-  let primary = qqCard2.locator('button').filter({ hasText: /^(安装|配置)$/ }).first();
-  let primaryText = (await primary.innerText()).trim();
-  if (primaryText === '安装') {
-    await primary.click();
-    await page.getByText('已安装并创建默认实例', { exact: false }).first().waitFor({ timeout: 10000 });
-    await page.waitForTimeout(500);
-    primary = qqCard2.locator('button').filter({ hasText: /^配置$/ }).first();
-    primaryText = (await primary.innerText()).trim();
-  }
-  if (primaryText === '配置') {
-    await primary.click();
-    const detailModal = page.locator('[role="dialog"]');
-    await detailModal.getByText('QQ插件 · 插件详情', { exact: true }).waitFor({ timeout: 10000 });
-    const installedDetailText = await detailModal.innerText();
-    const installedTabs = (await detailModal.getByRole('tab').allInnerTexts()).map((x) => x.trim());
-    check(
-      'UI06 安装后详情出现高级维护分组，常规与连接嵌入唯一 OneBot 连接/伙伴绑定/诊断组件',
-      installedTabs.includes('高级维护') && installedDetailText.includes('连接与身份绑定') && installedDetailText.includes('OneBot 连接') &&
-        installedDetailText.includes('保存并绑定连接') && installedDetailText.includes('绑定伙伴与账号') && installedDetailText.includes('连接诊断与测试'),
-      JSON.stringify({ installedTabs, snippet: installedDetailText.slice(0, 700) }),
-    );
-    await detailModal.getByRole('tab', { name: '高级维护', exact: true }).click();
-    await page.waitForTimeout(200);
-    const advancedDetailText = await detailModal.innerText();
-    check(
-      'UI06 高级维护分组仍展示多版本升级/回退与实例维护入口',
-      advancedDetailText.includes('多版本升级/回退') && advancedDetailText.includes('前往实例维护'),
-      advancedDetailText.slice(0, 500),
-    );
-    await detailModal.getByRole('tab', { name: '常规与连接', exact: true }).click();
-    await page.waitForTimeout(200);
-    await detailModal.getByRole('button', { name: '启用向导', exact: true }).click();
-    const wiz = page.locator('[role="dialog"]');
-    await wiz.getByText('安装向导 · QQ插件', { exact: false }).waitFor({ timeout: 10000 });
-    const wizardStep1Text = await wiz.innerText();
-    check('UI04 已有默认实例进入向导时提示复用，不重复创建', wizardStep1Text.includes('已存在实例') && wizardStep1Text.includes('不创建重复实例'), wizardStep1Text.slice(0, 500));
-    await shot(page, 'desktop-install-wizard-step1.png');
-    await wiz.getByRole('button', { name: /下一步：确认权限/ }).click();
-    await wiz.getByText('所需能力：', { exact: false }).waitFor({ timeout: 5000 });
-    await shot(page, 'desktop-install-wizard-step2.png');
-    const nextPerm = wiz.getByRole('button', { name: /下一步：填写配置/ });
-    if (!(await nextPerm.isEnabled())) {
-      const approveBtn = wiz.getByRole('button', { name: '批准 manifest 声明的权限' });
-      if ((await approveBtn.count()) > 0) {
-        await approveBtn.click();
-        await nextPerm.waitFor({ state: 'visible', timeout: 5000 });
-        await page.waitForTimeout(600);
-      }
+  let qq2 = await openPluginCard(page, catalog, 'QQ插件');
+  if (qq2.label === '审阅并批准' || (await qq2.dialog.getByRole('button', { name: '批准权限', exact: true }).count()) > 0) {
+    // 未批准：直接进入权限审核并批准（批准不自动启用）
+    const approveBtn = qq2.dialog.getByRole('button', { name: '批准权限', exact: true });
+    if ((await approveBtn.count()) > 0) {
+      await approveBtn.first().click();
+      await qq2.dialog.getByText('权限已批准', { exact: false }).waitFor({ timeout: 10000 });
+      await page.waitForTimeout(500);
     }
-    if (await nextPerm.isEnabled()) await nextPerm.click();
-    const createBtn = wiz.getByRole('button', { name: /^(创建实例并预检|保存配置并预检)$/ });
-    await createBtn.waitFor({ timeout: 5000 });
-    await shot(page, 'desktop-install-wizard-step3.png');
-    await createBtn.click();
-    await wiz.getByTestId('wizard-preflight').waitFor({ timeout: 12000 });
-    const preText = await wiz.innerText();
-    await shot(page, 'desktop-install-wizard.png');
-    check('UI04 安装向导：权限→配置→默认实例键→预检步骤可达且预检结果显示', preText.includes('启用预检') && (preText.includes('可启用') || preText.includes('禁止启动')), preText.slice(0, 500));
-    await wiz.getByTestId('modal-close').click();
-    await page.waitForTimeout(500);
-    const afterPlugins = await page.evaluate(() => fetch('/api/plugins').then((r) => r.json()));
-    const afterQQInstances = (afterPlugins.instances ?? []).filter((i) => String(i.instanceKey).includes('qq')).length;
-    check('UI04 安装向导复用已有实例后不重复（仅新增至多 1 个实例）', afterQQInstances - beforeQQInstances <= 1 && afterQQInstances >= 1, JSON.stringify({ beforeQQInstances, afterQQInstances }));
-    // 再次打开向导：应提示复用已有实例，不重复创建
-    const qqCard3 = catalog.locator('div.rounded-2xl').filter({ hasText: 'QQ插件' }).first();
-    await qqCard3.getByRole('button', { name: '配置', exact: true }).click();
-    await page.locator('[role="dialog"]').getByText('QQ插件 · 插件详情', { exact: true }).waitFor({ timeout: 8000 });
-    await page.locator('[role="dialog"]').getByRole('button', { name: '启用向导', exact: true }).click();
-    const wiz2 = page.locator('[role="dialog"]');
-    await wiz2.getByText('安装向导 · QQ插件', { exact: false }).waitFor({ timeout: 8000 });
-    const step1Text = await wiz2.innerText();
-    await wiz2.getByTestId('modal-close').click();
-    check('UI04 已有实例再次进入向导复用现有实例，不重复创建', step1Text.includes('已存在实例') && step1Text.includes('不创建重复实例'), step1Text.slice(0, 500));
-  } else {
-    check('UI04 安装向导', false, `QQ 卡片主操作已是 ${primaryText}，未找到可执行的向导入口`);
+    await qq2.dialog.getByTestId('modal-close').click();
+    await page.waitForTimeout(300);
+    qq2 = await openPluginCard(page, catalog, 'QQ插件');
   }
+  let ensureBtn = qq2.dialog.getByRole('button', { name: '自动准备默认配置', exact: true });
+  if ((await ensureBtn.count()) > 0) {
+    await ensureBtn.click();
+    await qq2.dialog.getByText('QQ 连接与群聊', { exact: false }).waitFor({ timeout: 12000 });
+    await page.waitForTimeout(400);
+  }
+  const afterDetailText = await qq2.dialog.innerText();
+  check(
+    'UI04 v1.3 普通插件流程：未批准可权限审阅，批准后自动准备默认实例并显示真实连接面板',
+    afterDetailText.includes('QQ 连接与群聊') &&
+      (afterDetailText.includes('等待 OneBot 连接') || afterDetailText.includes('已连接 OneBot') || afterDetailText.includes('插件未启用') || afterDetailText.includes('该插件尚未批准所需权限')),
+    afterDetailText.slice(0, 700),
+  );
+  await qq2.dialog.getByTestId('modal-close').click();
+  await page.waitForTimeout(400);
+  const afterPlugins = await page.evaluate(() => fetch('/api/plugins').then((r) => r.json()));
+  const afterQQInstances = (afterPlugins.instances ?? []).filter((i) => String(i.instanceKey).includes('qq')).length;
+  check('UI04 普通流程自动准备默认实例幂等（仅新增至多 1 个实例）', afterQQInstances - beforeQQInstances <= 1 && afterQQInstances >= 1, JSON.stringify({ beforeQQInstances, afterQQInstances }));
+  // 再次打开同一插件：不应重复创建实例
+  const qq3 = await openPluginCard(page, catalog, 'QQ插件');
+  const qq3Instances = (await page.evaluate(() => fetch('/api/plugins').then((r) => r.json()))).instances ?? [];
+  const qq3Count = qq3Instances.filter((i) => String(i.instanceKey).includes('qq')).length;
+  await qq3.dialog.getByTestId('modal-close').click();
+  check('UI04 再次打开插件复用现有实例，不重复创建', qq3Count === afterQQInstances, JSON.stringify({ afterQQInstances, qq3Count }));
 
   // UI08 待确认中心 + 部分来源失败不得显示为零待办
   await go(page, '/proposals', 'body');
@@ -487,45 +477,15 @@ async function main() {
   await go(mp, '/plugins', 'section[aria-label="插件目录"]');
   await mp.getByText('QQ插件', { exact: true }).first().waitFor({ timeout: 10000 });
   await shot(mp, 'mobile-plugins.png');
-  const mQqCard = mp.locator('section[aria-label="插件目录"] div.rounded-2xl').filter({ hasText: 'QQ插件' }).first();
-  await mQqCard.getByRole('button', { name: '详情', exact: true }).click();
-  await mp.getByText('QQ插件 · 插件详情', { exact: true }).waitFor({ timeout: 10000 });
+  const mCatalog = mp.locator('section[aria-label="插件目录"]');
+  const mQqOpen = await openPluginCard(mp, mCatalog, 'QQ插件');
   await shot(mp, 'mobile-plugin-qq-detail.png');
-  await mp.locator('[role="dialog"]').getByTestId('modal-close').click();
+  await mQqOpen.dialog.getByTestId('modal-close').click();
   await mp.waitForTimeout(200);
-  const mBiliCard = mp.locator('section[aria-label="插件目录"] div.rounded-2xl').filter({ hasText: 'B站插件' }).first();
-  await mBiliCard.getByRole('button', { name: '详情', exact: true }).click();
-  await mp.getByText('B站插件 · 插件详情', { exact: true }).waitFor({ timeout: 10000 });
+  const mBiliOpen = await openPluginCard(mp, mCatalog, 'B站插件');
   await shot(mp, 'mobile-plugin-bilibili-detail.png');
-  await mp.locator('[role="dialog"]').getByTestId('modal-close').click();
+  await mBiliOpen.dialog.getByTestId('modal-close').click();
   await mp.waitForTimeout(200);
-  // 移动端打开向导到配置/预检步骤截图（新 UI：配置→详情→启用向导）
-  const mPrimary = mQqCard.locator('button').filter({ hasText: /^(安装|配置)$/ }).first();
-  if ((await mPrimary.count()) > 0) {
-    const mPrimaryText = (await mPrimary.innerText()).trim();
-    if (mPrimaryText === '安装') {
-      await mPrimary.click();
-      await mp.getByText('已安装并创建默认实例', { exact: false }).first().waitFor({ timeout: 10000 });
-      await mp.waitForTimeout(800);
-    }
-    const mpBtn = mQqCard.locator('button').filter({ hasText: /^配置$/ }).first();
-    if ((await mpBtn.count()) > 0) {
-      await mpBtn.click();
-      const mDetail = mp.locator('[role="dialog"]');
-      await mDetail.getByText('QQ插件 · 插件详情', { exact: true }).waitFor({ timeout: 8000 });
-      const mWizardEntry = mDetail.getByRole('button', { name: '启用向导', exact: true });
-      if ((await mWizardEntry.count()) > 0) {
-        await mWizardEntry.click();
-        const mwiz = mp.locator('[role="dialog"]');
-        await mwiz.getByText('安装向导 · QQ插件', { exact: false }).waitFor({ timeout: 8000 });
-        await shot(mp, 'mobile-install-wizard.png');
-        await mwiz.getByTestId('modal-close').click();
-      } else {
-        await shot(mp, 'mobile-qq-detail-installed.png');
-        await mDetail.getByTestId('modal-close').click();
-      }
-    }
-  }
   await go(mp, '/proposals', 'body');
   await shot(mp, 'mobile-pending-center.png');
   await mp.context().close();

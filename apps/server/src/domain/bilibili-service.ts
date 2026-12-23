@@ -337,6 +337,40 @@ async function bindCookieToInstance(
 }
 
 /** 生成 B站扫码登录二维码；二维码只在设置页展示，登录凭据永不回传前端/模型/日志。 */
+const qrPollLocks = new Map<string, Promise<void>>();
+
+async function withQrPollLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = qrPollLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const tail = previous.then(() => gate);
+  qrPollLocks.set(key, tail);
+  try {
+    await previous;
+    return await fn();
+  } finally {
+    release();
+    if (qrPollLocks.get(key) === tail) qrPollLocks.delete(key);
+  }
+}
+
+async function expirePendingQrIfCurrent(
+  inst: BilibiliInstance,
+  generation: number,
+  qrKey: string,
+  patch: { loginState: 'expired' | 'verification_required'; errorCode: string | null },
+): Promise<boolean> {
+  const res = await query(
+    `UPDATE bilibili_account_sessions
+     SET login_state=$5, qr_key=NULL, qr_url=NULL, qr_expires_at=NULL, error_code=$6, updated_at=now()
+     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND account_key=$3
+       AND generation=$4 AND qr_key=$7 AND login_state='qr_pending'
+     RETURNING id`,
+    [inst.tenantId, inst.id, inst.config.accountKey, generation, patch.loginState, patch.errorCode, qrKey],
+  );
+  return Boolean(res.rows[0]);
+}
+
 export async function generateBilibiliQr(tenantId: string, instanceId: string, actor: { userId: string; correlationId?: string | null }) {
   const inst = await getBilibiliInstance(tenantId, instanceId);
   if (!inst.enabled) throw new AppError('POLICY_DENIED', '请先启用 B站插件');
@@ -356,7 +390,7 @@ export async function generateBilibiliQr(tenantId: string, instanceId: string, a
   if (!qrUrl.startsWith('https://')) return { status: 'failed', errorCode: 'QR_URL_INVALID', qrUrl: null, expiresAt: null };
   const expiresAt = new Date(Date.now() + 180_000);
   await upsertAccountSession(inst, {
-    loginState: 'qr_pending', qrKey, qrUrl, qrExpiresAt: expiresAt, errorCode: null,
+    loginState: 'qr_pending', qrKey, qrUrl, qrExpiresAt: expiresAt, errorCode: null, bumpGeneration: true,
   });
   await writeAudit(getPool(), {
     tenantId, actorType: 'user', actorId: actor.userId, action: 'bilibili.login.qr_generate',
@@ -367,46 +401,92 @@ export async function generateBilibiliQr(tenantId: string, instanceId: string, a
 }
 
 export async function pollBilibiliQr(tenantId: string, instanceId: string, actor: { userId: string; correlationId?: string | null }) {
-  const inst = await getBilibiliInstance(tenantId, instanceId);
-  const session = await query<{ login_state: string; qr_key: string | null; qr_expires_at: string | null }>(
-    `SELECT login_state, qr_key, qr_expires_at FROM bilibili_account_sessions
-     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND account_key=$3`,
-    [tenantId, instanceId, inst.config.accountKey],
-  );
-  const s = session.rows[0];
-  if (!s || s.login_state !== 'qr_pending' || !s.qr_key) return { status: 'idle', errorCode: 'NO_PENDING_QR' };
-  if (s.qr_expires_at && new Date(s.qr_expires_at).getTime() < Date.now()) {
-    await upsertAccountSession(inst, { loginState: 'expired', qrKey: null, qrUrl: null, errorCode: 'QR_EXPIRED' });
-    return { status: 'expired', errorCode: 'QR_EXPIRED' };
-  }
-  const res = await safeFetch(`https://${PASSPORT_HOST}/x/passport-login/web/qrcode/poll?qrcode_key=${encodeURIComponent(s.qr_key)}`, {
-    headers: { 'User-Agent': 'Mozilla/5.0 (compatible; PilgrimBilibiliAdapter/1.0)', Referer: 'https://www.bilibili.com/' },
-    timeoutMs: 10_000, maxBytes: 512 * 1024, maxRedirects: 0, allowedHosts: [PASSPORT_HOST],
+  return withQrPollLock(`${tenantId}:${instanceId}`, async () => {
+    const inst = await getBilibiliInstance(tenantId, instanceId);
+    const session = await query<{ login_state: string; qr_key: string | null; qr_expires_at: string | null; generation: number }>(
+      `SELECT login_state, qr_key, qr_expires_at, generation FROM bilibili_account_sessions
+       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND account_key=$3`,
+      [tenantId, instanceId, inst.config.accountKey],
+    );
+    const s = session.rows[0];
+    if (!s || s.login_state !== 'qr_pending' || !s.qr_key) {
+      return { status: inst.loginState === 'valid' ? 'already_logged_in' : 'idle', errorCode: 'NO_PENDING_QR' };
+    }
+    const expectedGeneration = Number(s.generation ?? 1);
+    const expectedQrKey = s.qr_key;
+    if (s.qr_expires_at && new Date(s.qr_expires_at).getTime() < Date.now()) {
+      const updated = await expirePendingQrIfCurrent(inst, expectedGeneration, expectedQrKey, { loginState: 'expired', errorCode: 'QR_EXPIRED' });
+      return updated ? { status: 'expired', errorCode: 'QR_EXPIRED' } : { status: 'superseded', errorCode: 'QR_SUPERSEDED' };
+    }
+    const res = await safeFetch(`https://${PASSPORT_HOST}/x/passport-login/web/qrcode/poll?qrcode_key=${encodeURIComponent(expectedQrKey)}`, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; PilgrimBilibiliAdapter/1.0)', Referer: 'https://www.bilibili.com/' },
+      timeoutMs: 10_000, maxBytes: 512 * 1024, maxRedirects: 0, allowedHosts: [PASSPORT_HOST],
+    });
+    const json = await res.json().catch(() => null) as Record<string, unknown> | null;
+    if (Number(json?.code ?? -1) !== 0) {
+      const mapped = mapBiliError(Number(json?.code ?? -1), json?.message);
+      const updated = await expirePendingQrIfCurrent(inst, expectedGeneration, expectedQrKey, {
+        loginState: mapped.status === 'expired' ? 'expired' : 'verification_required',
+        errorCode: mapped.errorCode,
+      });
+      return updated ? { status: mapped.status, errorCode: mapped.errorCode } : { status: 'superseded', errorCode: 'QR_SUPERSEDED' };
+    }
+    const data = (json?.data ?? {}) as Record<string, unknown>;
+    const qrCode = Number(data.code ?? -1);
+    if (qrCode === 86101 || qrCode === 86090) {
+      const current = await query<{ login_state: string; qr_key: string | null; generation: number }>(
+        `SELECT login_state, qr_key, generation FROM bilibili_account_sessions
+         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND account_key=$3`,
+        [tenantId, instanceId, inst.config.accountKey],
+      );
+      const latest = current.rows[0];
+      if (!latest || latest.login_state !== 'qr_pending' || latest.qr_key !== expectedQrKey || Number(latest.generation) !== expectedGeneration) {
+        return { status: 'superseded', errorCode: 'QR_SUPERSEDED' };
+      }
+      return qrCode === 86101
+        ? { status: 'qr_pending', errorCode: null, generation: expectedGeneration }
+        : { status: 'qr_scanned', errorCode: null, generation: expectedGeneration };
+    }
+    if (qrCode === 86038) {
+      const updated = await expirePendingQrIfCurrent(inst, expectedGeneration, expectedQrKey, { loginState: 'expired', errorCode: 'QR_EXPIRED' });
+      return updated ? { status: 'expired', errorCode: 'QR_EXPIRED' } : { status: 'superseded', errorCode: 'QR_SUPERSEDED' };
+    }
+    if (qrCode !== 0) return { status: 'failed', errorCode: `QR_POLL_${qrCode}` };
+    const cookie = extractCookieString(res.headers);
+    if (!cookie) return { status: 'failed', errorCode: 'LOGIN_COOKIE_MISSING' };
+    // 登录流程期间可能被取消、重新生成二维码或退出登录；仅当世代与二维码键都未变化时才允许绑定凭据。
+    const current = await query<{ login_state: string; qr_key: string | null; generation: number }>(
+      `SELECT login_state, qr_key, generation FROM bilibili_account_sessions
+       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND account_key=$3`,
+      [tenantId, instanceId, inst.config.accountKey],
+    );
+    const latest = current.rows[0];
+    if (!latest || latest.login_state !== 'qr_pending' || latest.qr_key !== expectedQrKey || Number(latest.generation) !== expectedGeneration) {
+      return { status: 'superseded', errorCode: 'QR_SUPERSEDED' };
+    }
+    const verified = await verifyCookieAndUid(cookie);
+    if (!verified.ok) {
+      const updated = await expirePendingQrIfCurrent(inst, expectedGeneration, expectedQrKey, {
+        loginState: verified.status === 'expired' ? 'expired' : 'verification_required',
+        errorCode: verified.errorCode ?? 'LOGIN_VERIFY_FAILED',
+      });
+      return updated
+        ? { status: 'verification_required', errorCode: verified.errorCode ?? 'LOGIN_VERIFY_FAILED' }
+        : { status: 'superseded', errorCode: 'QR_SUPERSEDED' };
+    }
+    // 验证网络请求期间也可能发生取消/切换账号，绑定前再核对一次世代。
+    const beforeBind = await query<{ login_state: string; qr_key: string | null; generation: number }>(
+      `SELECT login_state, qr_key, generation FROM bilibili_account_sessions
+       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND account_key=$3`,
+      [tenantId, instanceId, inst.config.accountKey],
+    );
+    const bindLatest = beforeBind.rows[0];
+    if (!bindLatest || bindLatest.login_state !== 'qr_pending' || bindLatest.qr_key !== expectedQrKey || Number(bindLatest.generation) !== expectedGeneration) {
+      return { status: 'superseded', errorCode: 'QR_SUPERSEDED' };
+    }
+    const bound = await bindCookieToInstance(inst, cookie, verified.uid!, verified.uname ?? '', actor);
+    return { status: 'valid', uid: verified.uid, uname: verified.uname ?? '', connectionId: bound.connectionId, errorCode: null };
   });
-  const json = await res.json().catch(() => null) as Record<string, unknown> | null;
-  if (Number(json?.code ?? -1) !== 0) {
-    const mapped = mapBiliError(Number(json?.code ?? -1), json?.message);
-    await upsertAccountSession(inst, { loginState: mapped.status === 'expired' ? 'expired' : 'verification_required', errorCode: mapped.errorCode });
-    return { status: mapped.status, errorCode: mapped.errorCode };
-  }
-  const data = (json?.data ?? {}) as Record<string, unknown>;
-  const qrCode = Number(data.code ?? -1);
-  if (qrCode === 86101) return { status: 'qr_pending', errorCode: null };
-  if (qrCode === 86090) return { status: 'qr_scanned', errorCode: null };
-  if (qrCode === 86038) {
-    await upsertAccountSession(inst, { loginState: 'expired', qrKey: null, qrUrl: null, errorCode: 'QR_EXPIRED' });
-    return { status: 'expired', errorCode: 'QR_EXPIRED' };
-  }
-  if (qrCode !== 0) return { status: 'failed', errorCode: `QR_POLL_${qrCode}` };
-  const cookie = extractCookieString(res.headers);
-  if (!cookie) return { status: 'failed', errorCode: 'LOGIN_COOKIE_MISSING' };
-  const verified = await verifyCookieAndUid(cookie);
-  if (!verified.ok) {
-    await upsertAccountSession(inst, { loginState: verified.status === 'expired' ? 'expired' : 'verification_required', errorCode: verified.errorCode ?? 'LOGIN_VERIFY_FAILED' });
-    return { status: 'verification_required', errorCode: verified.errorCode ?? 'LOGIN_VERIFY_FAILED' };
-  }
-  const bound = await bindCookieToInstance(inst, cookie, verified.uid!, verified.uname ?? '', actor);
-  return { status: 'valid', uid: verified.uid, uname: verified.uname ?? '', connectionId: bound.connectionId, errorCode: null };
 }
 
 /** 可选手工导入 Cookie：校验成功后才原子保存密文；不接受任意 URL/跨账号引用。 */
@@ -432,8 +512,12 @@ export async function importBilibiliCookie(
 
 export async function cancelBilibiliQr(tenantId: string, instanceId: string) {
   const inst = await getBilibiliInstance(tenantId, instanceId);
-  await upsertAccountSession(inst, { loginState: inst.loginState === 'valid' ? 'valid' : 'anonymous', qrKey: null, qrUrl: null, qrExpiresAt: null, errorCode: null });
-  return { status: 'cancelled' };
+  const wasPending = inst.loginState === 'qr_pending';
+  await upsertAccountSession(inst, {
+    loginState: inst.loginState === 'valid' ? 'valid' : 'anonymous', qrKey: null, qrUrl: null, qrExpiresAt: null,
+    errorCode: null, bumpGeneration: wasPending,
+  });
+  return { status: 'cancelled', generationBumped: wasPending };
 }
 
 export async function logoutBilibili(tenantId: string, instanceId: string, actor: { userId: string; correlationId?: string | null }) {
@@ -465,8 +549,8 @@ export async function logoutBilibili(tenantId: string, instanceId: string, actor
 
 export async function getBilibiliAccountStatus(tenantId: string, instanceId: string) {
   const inst = await getBilibiliInstance(tenantId, instanceId);
-  const session = await query<{ login_state: string; uid: string | null; uname: string | null; last_verified_at: string | null; error_code: string | null; generation: number; qr_expires_at: string | null }>(
-    `SELECT login_state, uid, uname, last_verified_at, error_code, generation, qr_expires_at
+  const session = await query<{ login_state: string; uid: string | null; uname: string | null; last_verified_at: string | null; error_code: string | null; generation: number; qr_expires_at: string | null; qr_url: string | null }>(
+    `SELECT login_state, uid, uname, last_verified_at, error_code, generation, qr_expires_at, qr_url
      FROM bilibili_account_sessions WHERE tenant_id=$1 AND plugin_instance_id=$2 AND account_key=$3`,
     [tenantId, instanceId, inst.config.accountKey],
   );
@@ -474,6 +558,7 @@ export async function getBilibiliAccountStatus(tenantId: string, instanceId: str
   const state = s?.login_state === 'qr_pending' && s.qr_expires_at && new Date(s.qr_expires_at).getTime() < Date.now()
     ? 'expired'
     : s?.login_state ?? 'anonymous';
+  const pendingQrUrl = state === 'qr_pending' && typeof s?.qr_url === 'string' && s.qr_url.startsWith('https://') ? s.qr_url : null;
   return {
     instanceId,
     pluginId: 'bilibili',
@@ -481,6 +566,8 @@ export async function getBilibiliAccountStatus(tenantId: string, instanceId: str
     loginState: state,
     uid: s?.uid ?? null,
     uname: s?.uname ?? null,
+    pendingQrUrl,
+    pendingQrExpiresAt: pendingQrUrl ? s?.qr_expires_at ?? null : null,
     credentialBound: Boolean(inst.connectionId && inst.cookie),
     credentialSecretExposed: false,
     lastVerifiedAt: s?.last_verified_at ?? null,

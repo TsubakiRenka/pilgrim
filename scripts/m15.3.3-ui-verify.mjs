@@ -651,8 +651,16 @@ async function main() {
 
     await page.goto(`${webBase}/plugins`, { waitUntil: 'domcontentloaded' });
     await page.locator('section[aria-label="插件目录"]').waitFor({ timeout: 15000 });
+    await page.getByRole('tab', { name: '插件库' }).click();
+    await page.waitForTimeout(400);
+    // 全量 verify 共享隔离库时，前面的 e2e/UI 用例可能已安装全部目录插件，“插件库”为空；此时回到“已安装”验证同一功能卡布局。
+    if ((await page.locator('section[aria-label="插件目录"] .feature-card').count()) === 0) {
+      await page.getByRole('tab', { name: '已安装' }).click();
+      await page.waitForTimeout(400);
+    }
+    await page.locator('section[aria-label="插件目录"] .feature-card').first().waitFor({ timeout: 15000 });
     const pluginText = await page.locator('main').innerText();
-    const pluginCardStyle = await page.locator('section[aria-label="插件目录"] div.rounded-2xl').first().evaluate((el) => {
+    const pluginCardStyle = await page.locator('section[aria-label="插件目录"] .feature-card').first().evaluate((el) => {
       const p = el.querySelector('p');
       return { pMinHeight: p ? getComputedStyle(p).minHeight : null, pHeight: p?.getBoundingClientRect().height, cardWidth: el.getBoundingClientRect().width };
     });

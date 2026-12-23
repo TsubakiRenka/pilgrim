@@ -1908,8 +1908,10 @@ async function run() {
       const expectErr = async (fn) => {
         try { await fn(); return null; } catch (e) { return e; }
       };
+      await page.goto(`${webBase}/audit`, { waitUntil: 'domcontentloaded' });
+      await page.getByTestId('developer-mode-card').getByRole('switch', { name: '开发者模式' }).check();
       await page.goto(`${webBase}/plugins`, { waitUntil: 'domcontentloaded' });
-      await page.locator('summary').filter({ hasText: '高级维护 · 安装版本、实例与额度' }).first().click();
+      await page.locator('summary').filter({ hasText: '开发者模式 · 诊断与维护' }).first().click();
       await page.getByText('A4 E2E 待确认实例', { exact: false }).first().waitFor({ timeout: 15_000 });
       const card = page.locator('div.rounded-xl').filter({ hasText: 'A4 E2E 待确认实例' }).last();
       await card.waitFor({ timeout: 10_000 });
@@ -1961,8 +1963,11 @@ async function run() {
       await callPlugin();
       const afterFixedLatest = (await dbA4.query(`SELECT model FROM usage_records WHERE tenant_id=$1 ORDER BY created_at DESC LIMIT 1`, [T])).rows[0]?.model ?? null;
       check('A4 浏览器：点击 fixed+指定路由保存后展示指定路由解析结果，并实际走指定路由', fixedResolved && (await countUsage()) === beforeFixed + 1 && afterFixedLatest === 'fake-llm-alt', JSON.stringify({ fixedResolved, fixedText: fixedText.slice(0, 700), latest: afterFixedLatest }));
+      await page.goto(`${webBase}/audit`, { waitUntil: 'domcontentloaded' });
+      await page.getByTestId('developer-mode-card').getByRole('switch', { name: '开发者模式' }).uncheck();
       return { ok: true, detail: '三态真实点击、解析展示、待确认提示、零模型请求零预留均通过' };
     } finally {
+      await page.goto(`${webBase}/audit`, { waitUntil: 'domcontentloaded' }).then(() => page.getByTestId('developer-mode-card').getByRole('switch', { name: '开发者模式' }).uncheck()).catch(() => undefined);
       await dbA4.end().catch(() => undefined);
     }
   });
@@ -2031,7 +2036,10 @@ async function run() {
         configSchema: { type: 'object', properties: {} },
       };
       const zipBuf = makeStoredZip({ 'plugin.json': JSON.stringify(manifest), 'index.js': '// e2e fixture\n' });
+      await page.goto(`${webBase}/audit`, { waitUntil: 'domcontentloaded' });
+      await page.getByTestId('developer-mode-card').getByRole('switch', { name: '开发者模式' }).check();
       await page.goto(`${webBase}/plugins`, { waitUntil: 'domcontentloaded' });
+      await page.locator('summary').filter({ hasText: '开发者模式 · 诊断与维护' }).first().click();
       const uploadInput = page.locator('input[type="file"][accept=".zip,application/zip"]').first();
       await uploadInput.setInputFiles({ name: 'a3-e2e.zip', mimeType: 'application/zip', buffer: zipBuf });
       const preview = page.locator('[data-testid="plugin-zip-preview"]');
@@ -2110,6 +2118,7 @@ async function run() {
       check('A3 浏览器：取消删除后实例仍存在', stillExists === 1, JSON.stringify({ stillExists }));
       return { ok: true, detail: 'ZIP 预览/安装/重复定位/审批/创建实例/预检阻止/额度/删除依赖预览均通过' };
     } finally {
+      await page.goto(`${webBase}/audit`, { waitUntil: 'domcontentloaded' }).then(() => page.getByTestId('developer-mode-card').getByRole('switch', { name: '开发者模式' }).uncheck()).catch(() => undefined);
       if (T) {
         await dbA3.query(`DELETE FROM plugin_instances WHERE tenant_id=$1 AND instance_key=$2`, [T, instanceKey]).catch(() => undefined);
         await dbA3.query(`DELETE FROM plugin_installations WHERE tenant_id=$1 AND plugin_id=$2`, [T, pluginId]).catch(() => undefined);

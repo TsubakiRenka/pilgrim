@@ -54,6 +54,11 @@ import {
   writeBilibiliComment,
 } from '../domain/bilibili-service.js';
 import { getQqGroupSetting } from '../domain/qq-group-service.js';
+import {
+  listQqOneBotFriends,
+  listQqOneBotGroups,
+  testQqOneBotConnection,
+} from '../domain/qq-onebot-directory.js';
 
 function agentOf(req: { auth?: { agentId?: string | null } }): string {
   const agentId = req.auth?.agentId;
@@ -322,6 +327,28 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
     const a = req.auth!;
     const { id } = req.params as { id: string };
     return { items: await listQqGroupSettings(a.tenantId, id) };
+  });
+
+  // M15.4.1 QQ 首次连接向导：仅所有者可通过已绑定 OneBot 读取登录账号、好友与群列表（只读动作）。
+  app.post('/plugins/instances/:id/qq/onebot/test', async (req) => {
+    if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可测试 OneBot 连接');
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return testQqOneBotConnection(a.tenantId, id, { userId: a.userId, correlationId: req.correlationId ?? null });
+  });
+
+  app.get('/plugins/instances/:id/qq/onebot/friends', async (req) => {
+    if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可读取 OneBot 好友列表');
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return listQqOneBotFriends(a.tenantId, id);
+  });
+
+  app.get('/plugins/instances/:id/qq/onebot/groups', async (req) => {
+    if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可读取 OneBot 群列表');
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return listQqOneBotGroups(a.tenantId, id);
   });
 
   app.put('/plugins/instances/:id/qq/groups/:groupId', async (req) => {
