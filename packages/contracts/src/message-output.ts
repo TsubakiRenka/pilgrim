@@ -75,6 +75,19 @@ function headerCandidateInner(inner: string): boolean {
   return false;
 }
 
+/** 流式探测期间判断前缀是否仍可能构成已知内部头，避免过早吐出 '[来源...' 的字符造成瞬时泄漏。 */
+function isPossibleHeaderPrefix(rawProbe: string): boolean {
+  const token = rawProbe.replace(/^[ \t]+/, '');
+  if (!token || (token[0] !== '[' && token[0] !== '【')) return false;
+  const compact = compactHeaderText(token.slice(1));
+  if (!compact) return true;
+  if (compact.startsWith('内部上下文')) return true;
+  if ('内部上下文'.startsWith(compact)) return true;
+  if ('来源'.startsWith(compact)) return true;
+  if (!compact.startsWith('来源')) return false;
+  return headerCandidateInner(compact);
+}
+
 function parseHeaderToken(rawToken: string): HeaderParseResult {
   const token = rawToken.replace(/^[ \t]+/, '');
   const open = token[0];
@@ -167,6 +180,8 @@ type NormalizerState =
   | 'lineBody'
   | 'headerProbe'
   | 'afterHeader'
+  | 'inlineProbe'
+  | 'afterInlineHeader'
   | 'malformedHeaderLine'
   | 'fenceProbe'
   | 'codeLineStart'
@@ -189,6 +204,13 @@ export class AssistantOutputNormalizer {
   private headerProbe = '';
   private fenceProbe = '';
   private codeLineProbe = '';
+  private inlineProbe = '';
+  private inBlockquoteLine = false;
+  private inlineQuoteDepth = 0;
+  private inlineCodeTicks = 0;
+  private inlineTickRun = 0;
+  private skipInlineSpace = false;
+  private lastEmittedChar = '';
   private inCode = false;
   private fenceChar = '`';
   private fenceLen = 3;
@@ -245,6 +267,23 @@ export class AssistantOutputNormalizer {
         this.state = 'lineStart';
         break;
       }
+      case 'inlineProbe': {
+        if (this.inlineProbe) {
+          if (looksLikeInternalHeaderPrefix(this.inlineProbe)) {
+            this.recordHeader({ kind: 'malformed_header', malformed: true });
+          } else {
+            this.emit(this.inlineProbe);
+          }
+          this.inlineProbe = '';
+        }
+        this.state = 'lineBody';
+        break;
+      }
+      case 'afterInlineHeader': {
+        this.skipInlineSpace = false;
+        this.state = 'lineBody';
+        break;
+      }
       case 'fenceProbe': {
         if (this.fenceProbe) this.handleFenceLine(false);
         this.state = 'lineBody';
@@ -298,6 +337,8 @@ export class AssistantOutputNormalizer {
     if (!text) return;
     this.outParts.push(text);
     this.emitted.push(text);
+    const last = text[text.length - 1];
+    if (last) this.lastEmittedChar = last;
     if (/[^\r\n]/.test(text)) this.hasOutput = true;
   }
 
@@ -313,6 +354,15 @@ export class AssistantOutputNormalizer {
     this.headers.push(info);
   }
 
+  private resetLineLocalState(): void {
+    this.inBlockquoteLine = false;
+    this.inlineQuoteDepth = 0;
+    this.inlineCodeTicks = 0;
+    this.inlineTickRun = 0;
+    this.inlineProbe = '';
+    this.skipInlineSpace = false;
+  }
+
   private processNewline(): void {
     switch (this.state) {
       case 'lineStart':
@@ -322,6 +372,28 @@ export class AssistantOutputNormalizer {
       case 'lineBody':
         this.pendingNewlines += 1;
         this.lineProbe = '';
+        this.resetLineLocalState();
+        this.state = 'lineStart';
+        return;
+      case 'inlineProbe': {
+        if (this.inlineProbe) {
+          if (looksLikeInternalHeaderPrefix(this.inlineProbe)) {
+            this.recordHeader({ kind: 'malformed_header', malformed: true });
+          } else {
+            this.emit(this.inlineProbe);
+          }
+          this.inlineProbe = '';
+        }
+        this.pendingNewlines += 1;
+        this.lineProbe = '';
+        this.resetLineLocalState();
+        this.state = 'lineStart';
+        return;
+      }
+      case 'afterInlineHeader':
+        this.pendingNewlines += 1;
+        this.lineProbe = '';
+        this.resetLineLocalState();
         this.state = 'lineStart';
         return;
       case 'headerProbe': {
@@ -369,7 +441,35 @@ export class AssistantOutputNormalizer {
         this.processLineStartChar(ch);
         return;
       case 'lineBody':
-        this.emit(ch);
+        this.processLineBodyChar(ch);
+        return;
+      case 'inlineProbe':
+        this.inlineProbe += ch;
+        if (ch === ']' || ch === '】') {
+          this.finishInlineProbe();
+          return;
+        }
+        if (!isPossibleHeaderPrefix(this.inlineProbe)) {
+          const probe = this.inlineProbe;
+          this.inlineProbe = '';
+          this.emit(probe);
+          this.state = 'lineBody';
+          return;
+        }
+        if (this.inlineProbe.length > MAX_INTERNAL_HEADER_LENGTH) {
+          this.recordHeader({ kind: 'malformed_header', malformed: true });
+          this.inlineProbe = '';
+          this.state = 'malformedHeaderLine';
+        }
+        return;
+      case 'afterInlineHeader':
+        if (this.skipInlineSpace && (ch === ' ' || ch === '	')) {
+          this.skipInlineSpace = false;
+          return;
+        }
+        this.skipInlineSpace = false;
+        this.state = 'lineBody';
+        this.processLineBodyChar(ch);
         return;
       case 'headerProbe':
         this.headerProbe += ch;
@@ -399,13 +499,34 @@ export class AssistantOutputNormalizer {
           return;
         }
         this.beginLine();
-        this.emit(ch);
         this.state = 'lineBody';
+        this.processLineBodyChar(ch);
         return;
       case 'malformedHeaderLine':
         return;
-      case 'fenceProbe':
+      case 'fenceProbe': {
         this.fenceProbe += ch;
+        // 行首单个/两个反引号不是围栏，而是行内代码起点：立即交给行内保护状态，
+        // 避免把同一行的行内代码内容当作普通正文清理。
+        const lead = /^[ \t]*/.exec(this.fenceProbe)?.[0] ?? '';
+        const afterLead = this.fenceProbe.slice(lead.length);
+        const runChar = afterLead[0];
+        if ((runChar === '`' || runChar === '~') && afterLead.length > 1) {
+          let run = 0;
+          while (run < afterLead.length && afterLead[run] === runChar) run += 1;
+          const nonFence = run < 3 && afterLead.length > run;
+          const tooIndented = lead.length > 3;
+          if (nonFence || tooIndented) {
+            const buffered = this.fenceProbe;
+            this.fenceProbe = '';
+            this.beginLine();
+            if (lead) this.emit(lead);
+            this.state = 'lineBody';
+            for (const c of afterLead) this.processLineBodyChar(c);
+            void buffered;
+            return;
+          }
+        }
         if (this.fenceProbe.length > MAX_FENCE_LINE_LENGTH) {
           const probe = this.fenceProbe;
           this.fenceProbe = '';
@@ -414,6 +535,7 @@ export class AssistantOutputNormalizer {
           this.state = 'lineBody';
         }
         return;
+      }
       case 'codeLineStart':
         this.codeLineProbe += ch;
         if (this.codeLineProbe.length > MAX_FENCE_LINE_LENGTH) {
@@ -448,8 +570,81 @@ export class AssistantOutputNormalizer {
     }
     const prefix = this.lineProbe;
     this.lineProbe = '';
+    const isQuoteLine = prefix.trim() === '' && ch === '>';
     this.beginLine();
-    this.emit(prefix + ch);
+    if (prefix) this.emit(prefix);
+    this.state = 'lineBody';
+    if (isQuoteLine && !this.inBlockquoteLine) {
+      // 行首引用块（> ...）保持原文，不清理其中引用的内部标记。
+      this.inBlockquoteLine = true;
+      this.emit(ch);
+      return;
+    }
+    this.processLineBodyChar(ch);
+  }
+
+  private processLineBodyChar(ch: string): void {
+    if (this.inBlockquoteLine) {
+      this.emit(ch);
+      return;
+    }
+    if (this.inlineCodeTicks > 0) {
+      this.emit(ch);
+      if (ch === '`') {
+        this.inlineTickRun += 1;
+      } else {
+        if (this.inlineTickRun === this.inlineCodeTicks) this.inlineCodeTicks = 0;
+        this.inlineTickRun = 0;
+      }
+      return;
+    }
+    if (this.inlineTickRun > 0) {
+      if (ch === '`') {
+        this.emit(ch);
+        this.inlineTickRun += 1;
+        return;
+      }
+      this.inlineCodeTicks = this.inlineTickRun;
+      this.inlineTickRun = 0;
+      this.emit(ch);
+      return;
+    }
+    if (ch === '`') {
+      this.emit(ch);
+      this.inlineTickRun = 1;
+      return;
+    }
+    if (ch === '“' || ch === '「' || ch === '（') {
+      this.inlineQuoteDepth += 1;
+      this.emit(ch);
+      return;
+    }
+    if (ch === '”' || ch === '」' || ch === '）') {
+      if (this.inlineQuoteDepth > 0) this.inlineQuoteDepth -= 1;
+      this.emit(ch);
+      return;
+    }
+    if ((ch === '[' || ch === '【') && this.inlineQuoteDepth === 0) {
+      this.inlineProbe = ch;
+      this.state = 'inlineProbe';
+      return;
+    }
+    this.emit(ch);
+  }
+
+  private finishInlineProbe(): void {
+    const probe = this.inlineProbe;
+    this.inlineProbe = '';
+    const parsed = parseHeaderToken(probe);
+    if (parsed.matched || parsed.candidate) {
+      if (parsed.info) this.recordHeader(parsed.info);
+      else this.recordHeader({ kind: 'malformed_header', malformed: true });
+      const prev = this.lastEmittedChar;
+      this.skipInlineSpace = !prev || /[\s：:，,。.!?！？；;（(【\[]/.test(prev);
+      this.state = 'afterInlineHeader';
+      return;
+    }
+    this.emit(probe);
     this.state = 'lineBody';
   }
 
@@ -538,8 +733,8 @@ function insideCurlyQuote(text: string, index: number): boolean {
   let depth = 0;
   for (let i = 0; i < index; i += 1) {
     const ch = text[i];
-    if (ch === '“' || ch === '「') depth += 1;
-    else if ((ch === '”' || ch === '」') && depth > 0) depth -= 1;
+    if (ch === '“' || ch === '「' || ch === '（') depth += 1;
+    else if ((ch === '”' || ch === '」' || ch === '）') && depth > 0) depth -= 1;
   }
   return depth > 0;
 }

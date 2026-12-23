@@ -10,6 +10,7 @@ import { writeAudit } from '../lib/audit.js';
 import { appendEvent } from '../events/outbox.js';
 import { assertJsonSchemaInput } from '../lib/json-schema.js';
 import { safeFetch } from '../lib/safe-http.js';
+import { buildLocalNetworkPolicy } from '../policy/local-network.js';
 import {
   buildConnectionAuthRequest,
   decryptConnectionSecret,
@@ -586,6 +587,10 @@ export async function callOperationCapability(
       const headers: Record<string, string> = { ...built.headers, ...authed.headers };
       const dp = (conn.data_policy ?? {}) as Record<string, unknown>;
       const localOnly = dp.processingLocation === 'local_only' && dp.allowPrivateNetwork === true;
+      // 已配置操作若显式 local_only 允许私网，也只绑定当前操作实际 URL 的 origin+精确路径；不扩散布尔放行。
+      const localPolicy = localOnly
+        ? buildLocalNetworkPolicy(authed.url, { allowedPaths: [new URL(authed.url).pathname], allowQuery: true })
+        : undefined;
       const constraints = (route.constraints ?? {}) as Record<string, unknown>;
       const timeoutMs = Math.min(
         typeof constraints.timeoutMs === 'number' ? constraints.timeoutMs : 15_000,
@@ -597,8 +602,7 @@ export async function callOperationCapability(
         ...(built.body !== undefined ? { body: built.body } : {}),
         timeoutMs,
         maxBytes: MAX_RESPONSE_BYTES,
-        allowPrivateNetwork: localOnly,
-        allowHttp: localOnly,
+        ...(localPolicy ? { localNetworkPolicy: localPolicy, maxRedirects: 0 } : {}),
         allowAuthorization: true,
         allowedHosts: op.allowedHosts,
       });

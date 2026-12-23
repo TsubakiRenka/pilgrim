@@ -113,16 +113,20 @@ export async function uploadFormData<T = unknown>(
   return body as T;
 }
 
+export interface ApiRequestOpts {
+  signal?: AbortSignal;
+}
+
 export const api = {
-  get: <T = unknown>(path: string) => request<T>(path),
-  post: <T = unknown>(path: string, body?: unknown, extraHeaders?: Record<string, string>) =>
-    request<T>(path, { method: 'POST', body: body ?? {}, headers: extraHeaders }),
-  put: <T = unknown>(path: string, body?: unknown) =>
-    request<T>(path, { method: 'PUT', body: body ?? {} }),
-  patch: <T = unknown>(path: string, body?: unknown) =>
-    request<T>(path, { method: 'PATCH', body: body ?? {} }),
-  del: <T = unknown>(path: string, body?: unknown) =>
-    request<T>(path, { method: 'DELETE', body }),
+  get: <T = unknown>(path: string, opts?: ApiRequestOpts) => request<T>(path, { signal: opts?.signal }),
+  post: <T = unknown>(path: string, body?: unknown, extraHeaders?: Record<string, string>, opts?: ApiRequestOpts) =>
+    request<T>(path, { method: 'POST', body: body ?? {}, headers: extraHeaders, signal: opts?.signal }),
+  put: <T = unknown>(path: string, body?: unknown, opts?: ApiRequestOpts) =>
+    request<T>(path, { method: 'PUT', body: body ?? {}, signal: opts?.signal }),
+  patch: <T = unknown>(path: string, body?: unknown, opts?: ApiRequestOpts) =>
+    request<T>(path, { method: 'PATCH', body: body ?? {}, signal: opts?.signal }),
+  del: <T = unknown>(path: string, body?: unknown, opts?: ApiRequestOpts) =>
+    request<T>(path, { method: 'DELETE', body, signal: opts?.signal }),
 };
 
 export interface SseHandlers {

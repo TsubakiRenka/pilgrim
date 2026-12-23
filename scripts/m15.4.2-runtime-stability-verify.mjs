@@ -185,7 +185,8 @@ async function main() {
     const retryReq = await api('POST', '/reflections/generate', { trigger: 'manual', conversationId: convId });
     assert(retryReq.status === 202, `入队反射失败 ${retryReq.status} ${JSON.stringify(retryReq.data)}`);
     const retryJobId = retryReq.data.jobId;
-    await poll(() => q(`SELECT status, attempts, available_at, last_error_code FROM jobs WHERE id=$1`, [retryJobId]), (r) => (r.rows[0]?.attempts ?? 0) >= 1, 'retry job first attempt');
+    // 等待首次失败已提交为 pending 退避，而不是 attempts 刚递增仍处于 running 的中间态
+    await poll(() => q(`SELECT status, attempts, available_at, last_error_code FROM jobs WHERE id=$1`, [retryJobId]), (r) => (r.rows[0]?.attempts ?? 0) >= 1 && r.rows[0]?.status === 'pending' && Boolean(r.rows[0]?.last_error_code), 'retry job first failure persisted as pending backoff');
     const retryJob = (await q(`SELECT status, attempts, max_attempts, available_at, last_error_code, last_error_detail FROM jobs WHERE id=$1`, [retryJobId])).rows[0];
     // 停止该测试任务继续重试，避免占用后续步骤
     await q(`UPDATE jobs SET status='cancelled', locked_by=NULL, locked_until=NULL, updated_at=now() WHERE id=$1 AND status IN ('pending','running')`, [retryJobId]);

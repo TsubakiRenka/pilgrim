@@ -1,17 +1,22 @@
 import http from 'node:http';
 import https from 'node:https';
-import dns from 'node:dns/promises';
 import net from 'node:net';
 import { PassThrough, Readable } from 'node:stream';
 import { AppError } from './errors.js';
 import { classifyBlockedIp, validateFetchUrl, type ValidatedUrl } from '../policy/ssrf.js';
-import { parseIpv4ToBigInt, parseIpv6ToBigInt } from '../policy/ssrf.js';
+import {
+  assertLocalNetworkTarget,
+  isExplicitLocalPrivateIp,
+  resolveLocalAuthorizedAddresses,
+  type LocalNetworkPolicy,
+} from '../policy/local-network.js';
 
 /**
  * R-03：统一安全出站 HTTP（禁止业务代码裸 fetch）。
- * - 默认仅 https 公网地址；仅显式 allowPrivateNetwork+allowHttp（local_only）允许私网/HTTP。
- * - DNS 全量 A/AAAA 校验后把验证过的 IP 作为 lookup 结果绑定到本次连接（防 DNS Rebinding）。
- * - 逐跳重定向重新校验；http.request 不读取 HTTP_PROXY 环境变量（禁代理环境变量）。
+ * - 默认仅 https 公网地址并执行 SSRF 校验；私网/HTTP 只能通过显式的
+ *   `localNetworkPolicy`（绑定协议/主机/端口/精确 API 路径）放行，不再提供布尔放行开关。
+ * - 携带 `localNetworkPolicy` 时拒绝任何 3xx 重定向，且每跳绑定已校验 IP 防 DNS Rebinding。
+ * - 云连接继续执行原 SSRF 策略；逐跳重定向重新校验，跨域绝不转发 Authorization/Cookie。
  * - 禁止 Cookie / Proxy-Authorization；Authorization 仅 allowAuthorization=true 时可显式传入。
  * - 总超时 + AbortSignal + 响应体大小上限。
  */
@@ -23,8 +28,8 @@ export interface SafeFetchInit {
   timeoutMs?: number;
   maxBytes?: number;
   maxRedirects?: number;
-  allowPrivateNetwork?: boolean;
-  allowHttp?: boolean;
+  /** 仅管理员显式配置的本地/私网连接可构造；精确绑定 origin 与 API 路径。 */
+  localNetworkPolicy?: LocalNetworkPolicy;
   allowAuthorization?: boolean;
   /** 仅受信第一方平台适配器：配合非空 allowedHosts 发送平台 Cookie；默认禁止。禁止随跨域重定向转发。 */
   allowPlatformCookie?: boolean;
@@ -32,28 +37,8 @@ export interface SafeFetchInit {
   allowedHosts?: string[];
 }
 
-/**
- * local_only 显式模式（allowPrivateNetwork+allowHttp，仅管理员配置的本地连接）放行：
- * RFC1918、IPv4/IPv6 环回、IPv6 ULA；链路本地/元数据(169.254/fe80)/CGNAT/组播等仍拒绝。
- */
-export function isExplicitLocalPrivateIp(ip: string): boolean {
-  const v4 = parseIpv4ToBigInt(ip);
-  if (v4 !== null) {
-    const inNet = (netNum: bigint, prefix: number) => (v4 >> BigInt(32 - prefix)) === (netNum >> BigInt(32 - prefix));
-    return (
-      inNet(0x0a000000n, 8) ||
-      inNet(0xac100000n, 12) ||
-      inNet(0xc0a80000n, 16) ||
-      inNet(0x7f000000n, 8)
-    );
-  }
-  const v6 = parseIpv6ToBigInt(ip);
-  if (v6 !== null) {
-    // fc00::/7（ULA）与 ::1（本机回环）。其余 IPv6 链路本地/映射地址一律拒绝。
-    return (v6 >> 121n) === 0x7en || v6 === 1n;
-  }
-  return false;
-}
+/** 历史导出：保留给既有安全单测/调用方检查显式本机私网网段。 */
+export { isExplicitLocalPrivateIp };
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
@@ -82,36 +67,17 @@ function sanitizeHeaders(input: Record<string, string> | undefined, allowAuthori
 }
 
 async function validateOutbound(rawUrl: string, init: SafeFetchInit): Promise<ValidatedUrl & { skipPrivateCheck: boolean }> {
-  const allowPrivate = init.allowPrivateNetwork === true && init.allowHttp === true;
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
     throw AppError.validation('URL 格式不正确');
   }
-  if (allowPrivate) {
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new AppError('POLICY_DENIED', '仅允许 http/https 协议', { details: { reasonCode: 'BLOCKED_PROTOCOL' } });
-    }
-    if (parsed.username || parsed.password) {
-      throw new AppError('POLICY_DENIED', 'URL 不允许包含凭据', { details: { reasonCode: 'URL_CREDENTIALS' } });
-    }
+  if (init.localNetworkPolicy) {
+    assertLocalNetworkTarget(parsed, init.localNetworkPolicy);
     parsed.hash = '';
-    const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
-    let addresses: string[] = [];
-    if (net.isIP(hostname)) addresses = [hostname];
-    else {
-      const [v4, v6] = await Promise.all([dns.resolve4(hostname).catch(() => []), dns.resolve6(hostname).catch(() => [])]);
-      addresses = [...v4, ...v6];
-    }
-    if (addresses.length === 0) {
-      throw new AppError('PROVIDER_UNAVAILABLE', '域名解析失败', { details: { reasonCode: 'DNS_FAILED', hostname } });
-    }
-    if (!addresses.every((ip) => isExplicitLocalPrivateIp(ip))) {
-      throw new AppError('POLICY_DENIED', 'local_only 出站仅允许解析到显式私网/本机环回地址，已拦截链路本地/元数据/CGNAT 等地址', {
-        details: { reasonCode: 'BLOCKED_IP' },
-      });
-    }
+    const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    const addresses = await resolveLocalAuthorizedAddresses(hostname);
     return { url: parsed, addresses, chosenIp: addresses[0]!, skipPrivateCheck: false };
   }
   if (parsed.protocol !== 'https:') {
@@ -263,6 +229,12 @@ export async function safeFetch(rawUrl: string, init: SafeFetchInit = {}): Promi
       if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
         const loc = res.headers.location;
         res.resume();
+        if (init.localNetworkPolicy) {
+          // 已授权的本地模型/操作端点不允许任何重定向（即使同源其他路径），避免跨授权端点或凭据外送。
+          throw new AppError('POLICY_DENIED', '已授权的本地端点禁止重定向', {
+            details: { reasonCode: 'LOCAL_REDIRECT_NOT_ALLOWED' },
+          });
+        }
         if (!loc) throw new AppError('PROVIDER_UNAVAILABLE', '重定向响应缺少 Location');
         if (hop === maxRedirects) throw AppError.validation('重定向次数过多');
         const nextUrl = new URL(loc, validated.url);

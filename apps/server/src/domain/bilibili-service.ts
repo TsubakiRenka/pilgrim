@@ -216,8 +216,8 @@ async function upsertAccountSession(
     loginState: string; uid?: string | null; uname?: string | null; credentialConnectionId?: string | null;
     qrKey?: string | null; qrUrl?: string | null; qrExpiresAt?: Date | null; errorCode?: string | null; bumpGeneration?: boolean;
   },
-): Promise<void> {
-  await query(
+): Promise<number> {
+  const res = await query<{ generation: number }>(
     `INSERT INTO bilibili_account_sessions(
        id, tenant_id, plugin_instance_id, account_key, login_state, uid, uname, credential_connection_id,
        qr_key, qr_url, qr_expires_at, last_verified_at, error_code, generation
@@ -231,7 +231,8 @@ async function upsertAccountSession(
        last_verified_at=CASE WHEN EXCLUDED.login_state='valid' THEN now() ELSE bilibili_account_sessions.last_verified_at END,
        error_code=EXCLUDED.error_code,
        generation=bilibili_account_sessions.generation + CASE WHEN $13::boolean THEN 1 ELSE 0 END,
-       updated_at=now()`,
+       updated_at=now()
+     RETURNING generation`,
     [
       newId(), inst.tenantId, inst.id, inst.config.accountKey, patch.loginState,
       patch.uid ?? null, patch.uname ?? null, patch.credentialConnectionId ?? null,
@@ -239,6 +240,7 @@ async function upsertAccountSession(
       patch.bumpGeneration === true,
     ],
   );
+  return Number(res.rows[0]?.generation ?? 1);
 }
 
 async function verifyCookieAndUid(cookie: string): Promise<{ ok: boolean; uid?: string; uname?: string; errorCode?: string; status?: string }> {
@@ -389,7 +391,7 @@ export async function generateBilibiliQr(tenantId: string, instanceId: string, a
   if (!qrUrl || !qrKey) return { status: 'failed', errorCode: 'QR_GENERATION_INVALID', qrUrl: null, expiresAt: null };
   if (!qrUrl.startsWith('https://')) return { status: 'failed', errorCode: 'QR_URL_INVALID', qrUrl: null, expiresAt: null };
   const expiresAt = new Date(Date.now() + 180_000);
-  await upsertAccountSession(inst, {
+  const generation = await upsertAccountSession(inst, {
     loginState: 'qr_pending', qrKey, qrUrl, qrExpiresAt: expiresAt, errorCode: null, bumpGeneration: true,
   });
   await writeAudit(getPool(), {
@@ -397,7 +399,7 @@ export async function generateBilibiliQr(tenantId: string, instanceId: string, a
     targetType: 'plugin_instance', targetId: instanceId, outcome: 'success',
     correlationId: actor.correlationId ?? null, metadata: { expiresAt: expiresAt.toISOString() },
   });
-  return { status: 'qr_pending', qrUrl, expiresAt: expiresAt.toISOString(), errorCode: null };
+  return { status: 'qr_pending', qrUrl, expiresAt: expiresAt.toISOString(), generation, errorCode: null };
 }
 
 export async function pollBilibiliQr(tenantId: string, instanceId: string, actor: { userId: string; correlationId?: string | null }) {
@@ -510,41 +512,119 @@ export async function importBilibiliCookie(
   return { status: 'valid', uid: verified.uid, uname: verified.uname ?? '', connectionId: bound.connectionId };
 }
 
-export async function cancelBilibiliQr(tenantId: string, instanceId: string) {
+export async function cancelBilibiliQr(tenantId: string, instanceId: string, expectedGeneration?: number | null) {
   const inst = await getBilibiliInstance(tenantId, instanceId);
+  if (typeof expectedGeneration === 'number' && Number.isInteger(expectedGeneration)) {
+    // 条件取消：仅当服务端当前世代仍为发起取消时的世代才取消；新二维码/登录已推进世代时返回 superseded，不覆盖新流程。
+    return withTransaction(async (client) => {
+      const cur = await client.query<{ login_state: string; generation: number }>(
+        `SELECT login_state, generation FROM bilibili_account_sessions
+         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND account_key=$3 FOR UPDATE`,
+        [tenantId, instanceId, inst.config.accountKey],
+      );
+      const row = cur.rows[0];
+      if (!row || Number(row.generation) !== expectedGeneration) {
+        return { status: 'superseded', generationBumped: false, generation: Number(row?.generation ?? 0) };
+      }
+      const wasPending = row.login_state === 'qr_pending';
+      const nextState = row.login_state === 'valid' ? 'valid' : 'anonymous';
+      const upd = await client.query<{ generation: number }>(
+        `UPDATE bilibili_account_sessions
+         SET login_state=$4, qr_key=NULL, qr_url=NULL, qr_expires_at=NULL, error_code=NULL,
+             generation=generation + CASE WHEN $5::boolean THEN 1 ELSE 0 END, updated_at=now()
+         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND account_key=$3
+         RETURNING generation`,
+        [tenantId, instanceId, inst.config.accountKey, nextState, wasPending],
+      );
+      return { status: 'cancelled', generationBumped: wasPending, generation: Number(upd.rows[0]?.generation ?? row.generation) };
+    });
+  }
   const wasPending = inst.loginState === 'qr_pending';
-  await upsertAccountSession(inst, {
+  const generation = await upsertAccountSession(inst, {
     loginState: inst.loginState === 'valid' ? 'valid' : 'anonymous', qrKey: null, qrUrl: null, qrExpiresAt: null,
     errorCode: null, bumpGeneration: wasPending,
   });
-  return { status: 'cancelled', generationBumped: wasPending };
+  return { status: 'cancelled', generationBumped: wasPending, generation };
 }
 
-export async function logoutBilibili(tenantId: string, instanceId: string, actor: { userId: string; correlationId?: string | null }) {
-  const inst = await getBilibiliInstance(tenantId, instanceId);
-  if (inst.connectionId) {
-    const conn = await getConnectionRow(tenantId, inst.connectionId);
-    if (conn && !conn.deleted_at) {
-      await updateConnection(tenantId, inst.connectionId, {
-        expectedVersion: Number(conn.version), clearSecret: true, enabled: false, authType: 'none',
-      }, { userId: actor.userId, correlationId: actor.correlationId ?? undefined }).catch(() => undefined);
-    }
+async function deactivateBilibiliCredential(
+  tenantId: string,
+  inst: Awaited<ReturnType<typeof getBilibiliInstance>>,
+  actor: { userId: string; correlationId?: string | null },
+) {
+  if (!inst.connectionId) return;
+  const conn = await getConnectionRow(tenantId, inst.connectionId);
+  if (conn && !conn.deleted_at) {
+    await updateConnection(tenantId, inst.connectionId, {
+      expectedVersion: Number(conn.version), clearSecret: true, enabled: false, authType: 'none',
+    }, { userId: actor.userId, correlationId: actor.correlationId ?? undefined }).catch(() => undefined);
   }
-  await query(`UPDATE plugin_instances SET platform_binding=$3::jsonb, updated_at=now() WHERE tenant_id=$1 AND id=$2`, [
-    tenantId, instanceId, JSON.stringify({ ...inst.platformBinding, connectionId: null }),
-  ]);
-  await upsertAccountSession(inst, { loginState: 'revoked', uid: null, uname: null, credentialConnectionId: null, qrKey: null, qrUrl: null, errorCode: null, bumpGeneration: true });
-  await query(
-    `UPDATE bilibili_write_operations SET status='failed', error_code='account_revoked', updated_at=now()
-     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND status='pending'`,
-    [tenantId, instanceId],
-  ).catch(() => undefined);
+}
+
+export async function logoutBilibili(
+  tenantId: string,
+  instanceId: string,
+  actor: { userId: string; correlationId?: string | null },
+  expectedGeneration?: number | null,
+) {
+  const inst = await getBilibiliInstance(tenantId, instanceId);
+  let result: { status: 'superseded' | 'revoked'; generation?: number };
+  if (typeof expectedGeneration === 'number' && Number.isInteger(expectedGeneration)) {
+    // 条件退出：锁定账号会话行后再核对世代，确保旧退出请求不会清除并发产生的新二维码/凭据。
+    result = await withTransaction(async (client) => {
+      const cur = await client.query<{ login_state: string; generation: number }>(
+        `SELECT login_state, generation FROM bilibili_account_sessions
+         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND account_key=$3 FOR UPDATE`,
+        [tenantId, instanceId, inst.config.accountKey],
+      );
+      const row = cur.rows[0];
+      if (!row || Number(row.generation) !== expectedGeneration) {
+        return { status: 'superseded' as const, generation: Number(row?.generation ?? 0) };
+      }
+      await deactivateBilibiliCredential(tenantId, inst, actor);
+      await client.query(`UPDATE plugin_instances SET platform_binding=$3::jsonb, updated_at=now() WHERE tenant_id=$1 AND id=$2`, [
+        tenantId, instanceId, JSON.stringify({ ...inst.platformBinding, connectionId: null }),
+      ]);
+      const upd = await client.query<{ generation: number }>(
+        `UPDATE bilibili_account_sessions
+         SET login_state='revoked', uid=NULL, uname=NULL, credential_connection_id=NULL,
+             qr_key=NULL, qr_url=NULL, qr_expires_at=NULL, error_code=NULL,
+             generation=generation + 1, updated_at=now()
+         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND account_key=$3
+           AND generation=$4 AND login_state=$5
+         RETURNING generation`,
+        [tenantId, instanceId, inst.config.accountKey, Number(row.generation), row.login_state],
+      );
+      if (!upd.rows[0]) return { status: 'superseded' as const, generation: Number(row.generation) };
+      await client.query(
+        `UPDATE bilibili_write_operations SET status='failed', error_code='account_revoked', updated_at=now()
+         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND status='pending'`,
+        [tenantId, instanceId],
+      ).catch(() => undefined);
+      return { status: 'revoked' as const, generation: Number(upd.rows[0].generation) };
+    });
+  } else {
+    await deactivateBilibiliCredential(tenantId, inst, actor);
+    await query(`UPDATE plugin_instances SET platform_binding=$3::jsonb, updated_at=now() WHERE tenant_id=$1 AND id=$2`, [
+      tenantId, instanceId, JSON.stringify({ ...inst.platformBinding, connectionId: null }),
+    ]);
+    const generation = await upsertAccountSession(inst, {
+      loginState: 'revoked', uid: null, uname: null, credentialConnectionId: null, qrKey: null, qrUrl: null, errorCode: null, bumpGeneration: true,
+    });
+    await query(
+      `UPDATE bilibili_write_operations SET status='failed', error_code='account_revoked', updated_at=now()
+       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND status='pending'`,
+      [tenantId, instanceId],
+    ).catch(() => undefined);
+    result = { status: 'revoked' as const, generation };
+  }
+  if (result.status === 'superseded') return result;
   await writeAudit(getPool(), {
     tenantId, actorType: 'user', actorId: actor.userId, action: 'bilibili.logout',
     targetType: 'plugin_instance', targetId: instanceId, outcome: 'success',
     correlationId: actor.correlationId ?? null, metadata: {},
   });
-  return { status: 'revoked' };
+  return result;
 }
 
 export async function getBilibiliAccountStatus(tenantId: string, instanceId: string) {

@@ -1,0 +1,63 @@
+{
+  "generatedAt": "2026-12-23T14:20:55.150Z",
+  "scope": "real PostgreSQL 16 + API/Worker + controlled local mock provider; no real cloud model/TTS/Tencent/Bilibili traffic; no 24h/7d/30d soak observation",
+  "total": 7,
+  "passed": 7,
+  "failed": 0,
+  "checks": [
+    {
+      "name": "R4-A 租约过期 running Job 被崩溃恢复、attempts 递增并成功收敛（不重复写审计）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R4-B 可重试失败任务记录错误码/尝试次数并回到 pending 退避（未永久丢失）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R4-C 不可重试错误直接进入 dead 状态并写入死信表（不再重试）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R4-D 相同 clientMessageId 重复请求幂等返回同一助手消息且只调用模型一次",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R4-E 6 路并发对话全部成功返回且落库助手消息数完全增加 6（无丢失/无 500）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R4-F 消息事件 Outbox 发布与 event.process 消费追平，无 pending 积压（仅保留 1 条测试死信）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R4-G cloud.llm 撤权后待执行任务被门禁跳过、未调用模型、未记用量（撤权即时生效）",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "evidence": {
+    "backlog": {
+      "pending_outbox": 0,
+      "pending_jobs": 0,
+      "dead_letters": 1,
+      "events": 44
+    },
+    "llmRequestCount": 9,
+    "soakObservations": {
+      "h24": "not_run",
+      "d7": "not_run",
+      "d30": "not_run"
+    },
+    "concurrency": {
+      "requests": 6,
+      "totalLatencyMs": 710,
+      "averageLatencyMs": 118
+    }
+  }
+}

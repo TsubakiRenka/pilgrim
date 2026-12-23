@@ -1,0 +1,52 @@
+{
+  "generatedAt": "2026-12-23T13:59:56.560Z",
+  "environment": "real PostgreSQL + real API/Worker + controlled local loopback servers (no real external sensitive endpoints probed)",
+  "secretsRedacted": true,
+  "checks": [
+    {
+      "id": "SEC01",
+      "name": "授权 local_only+allowPrivateNetwork 本地模型真实请求成功并携带管理员配置凭据",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "SEC02",
+      "name": "缺 local_only 或 allowPrivateNetwork 任一授权条件均拒绝私网模型访问",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "SEC03",
+      "name": "云连接访问私网被配置校验与默认 SSRF 策略拒绝",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "SEC04",
+      "name": "跨源与同源重定向均被 POLICY_DENIED 拒绝，重定向目标零命中且不泄漏认证头",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "SEC05",
+      "name": "元数据/链路本地/CGNAT/IPv4映射地址、主机/端口/路径/查询串变体均不可绕过",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "SEC06",
+      "name": "插件/普通工具无法继承本地放行：默认 safeFetch 拒绝私网，通用连接不能访问私网，未认证请求被拒绝",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "SEC07",
+      "name": "密钥轮换后旧密钥不再使用；停用撤权后旧授权立即失效；日志/审计/响应不泄漏密钥",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "passed": 7,
+  "total": 7,
+  "failed": []
+}

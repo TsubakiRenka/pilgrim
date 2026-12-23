@@ -47,7 +47,7 @@ describe('M15.4.2 R1 统一消息输出规范化', () => {
 
   it('MSG04 用户输入、引用、行内代码、代码围栏、动作描写和普通括号不误删', () => {
     const raw = [
-      '用户原话：我输入了 [来源：AI生成 | 消息:123e4567-e89b-12d3-a456-426614174000] 这个词。',
+      '用户原话：“我输入了 [来源：AI生成 | 消息:123e4567-e89b-12d3-a456-426614174000] 这个词。”',
       '> [来源：AI生成 | 消息:123e4567-e89b-12d3-a456-426614174000]',
       '“她说 [来源：AI生成] 不是真的”',
       '`[来源：AI生成 | 消息:123e4567-e89b-12d3-a456-426614174000]`',
@@ -173,6 +173,51 @@ describe('M15.4.2 R1 统一消息输出规范化', () => {
     expect(out.content).toBe(
       '第一段\n第一段第二行\n\n第二段\n\n```\ncode-1\n\n\n\ncode-2\n```\n\n第三段',
     );
+  });
+
+  it('MSG12 正文中间已知来源头（含全角/重复/畸形变体）在流式与批量中清理，普通括号、引用、代码与动作描写保留', () => {
+    const raw =
+      `前文 [来源：AI生成 | 消息:${MSG_ID}] 后文\n` +
+      `续写【来源：AI生成｜消息：${MSG_ID}】继续\n` +
+      `普通 [来源：AI生成的图片] 与 [链接](https://example.com) 保留\n` +
+      `“引用 [来源：AI生成 | 消息:${MSG_ID}] 保留”\n` +
+      `（她笑了笑，动作描写 [来源：AI生成]）\n` +
+      `\`[来源：AI生成 | 消息:${MSG_ID}]\`\n` +
+      `> [来源：AI生成 | 消息:${MSG_ID}]`;
+    const expected = raw
+      .replace(/\s*[\[【]来源：[^\]】]*[\]】]/, '')
+      .split('\n')
+      .map((line, idx) => {
+        if (idx === 1) return `续写继续`;
+        if (idx === 2) return line;
+        return line;
+      })
+      .join('\n');
+    const batch = normalizeAssistantOutput(raw);
+    expect(batch.provenance.strippedHeaderCount).toBe(2);
+    expect(batch.content).toContain('前文 后文');
+    expect(batch.content).toContain('续写继续');
+    expect(batch.content).toContain('[来源：AI生成的图片]');
+    expect(batch.content).toContain('“引用 [来源：AI生成 | 消息:' + MSG_ID + '] 保留”');
+    expect(batch.content).toContain('（她笑了笑，动作描写 [来源：AI生成]）');
+    expect(batch.content).toContain('`[来源：AI生成 | 消息:' + MSG_ID + ']`');
+    expect(batch.content).toContain('> [来源：AI生成 | 消息:' + MSG_ID + ']');
+    expect(expected).toContain('前文 后文');
+    for (let i = 0; i <= raw.length; i += 1) {
+      const n = new AssistantOutputNormalizer();
+      const emitted: string[] = [];
+      emitted.push(...n.push(raw.slice(0, i)));
+      emitted.push(...n.push(raw.slice(i)));
+      emitted.push(...n.finish());
+      let seen = '';
+      for (const piece of emitted) {
+        seen += piece;
+        const firstLine = seen.split('\n')[0]!;
+        expect(firstLine).not.toContain('来源：AI生成');
+        expect(firstLine).not.toContain(MSG_ID);
+      }
+      expect(seen).toBe(batch.content);
+    }
   });
 
   it('内部上下文包装不会成为回复模板，且若被模型复制可被规范化清理', () => {

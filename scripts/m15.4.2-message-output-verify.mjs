@@ -267,6 +267,41 @@ async function main() {
         JSON.stringify({ legacyFixture: true })],
     );
 
+    // ---- 1b. F3 closeout：正文中间/未知格式内部标记（真实服务栈 + 可控模型分片） ----
+    const inlineMsgId = 'cccccccc-dddd-eeee-ffff-aaaaaaaaaaaa';
+    const wrapperMsgId = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+    const inlineRaw = [
+      `开头 [来源：AI生成 | 消息:${inlineMsgId}] 中间`,
+      `续行 [内部上下文记录 | 非回复模板，禁止复制本标记、来源或消息ID | 角色=user | 来源=web | 消息ID=${wrapperMsgId}] 结束`,
+      `未知 [未知内部标记：普通括号内容] 保留`,
+      `普通 [来源：AI生成的图片] 保留`,
+      `“引用 [来源：AI生成] 保留”`,
+      `（动作 [来源：模型生成] 保留）`,
+      '`[来源：AI生成]` 行内代码保留',
+    ].join('\n');
+    const contractsMod = await import(path.join(root, 'packages/contracts/dist/index.js'));
+    const inlineExpected = contractsMod.normalizeAssistantOutput(inlineRaw).content;
+    streamQueue.push({ text: inlineRaw });
+    const inlineChat = await sendChat(convId, '请回复包含中间内部标记的正文', `m1542-msg12-inline-${Date.now()}`);
+    const inlineDeltas = inlineChat.events.filter((e) => e.event === 'delta').map((e) => e.data?.delta ?? e.data?.text ?? '').join('');
+    const inlineDone = inlineChat.events.find((e) => e.event === 'done')?.data;
+    const inlineDb = (await q(`SELECT content, meta FROM messages WHERE id=$1`, [inlineDone?.assistantMessageId])).rows[0];
+    check('F3 正文中间来源头/内部上下文包装在真实服务流式输出与持久化中被清理，SSE 无瞬时泄漏',
+      inlineChat.res.ok && inlineDeltas === inlineExpected && inlineDb?.content === inlineExpected &&
+        !inlineChat.text.includes(inlineMsgId) && !inlineChat.text.includes(wrapperMsgId) &&
+        !inlineChat.text.includes('非回复模板，禁止复制本标记') && !inlineChat.text.includes('来源：AI生成 | 消息') &&
+        Number(inlineDb?.meta?.outputProvenance?.strippedHeaderCount ?? 0) >= 2,
+      JSON.stringify({ inlineExpected, inlineDeltas, inlineDone, inlineDb, raw: inlineChat.text.slice(-500) }));
+    check('F3 未知格式/普通括号/引用/动作描写/行内代码不被全局误删，规范结果与批处理一致',
+      inlineDb?.content === inlineExpected &&
+        inlineExpected.includes('[未知内部标记：普通括号内容] 保留') &&
+        inlineExpected.includes('[来源：AI生成的图片] 保留') &&
+        inlineExpected.includes('“引用 [来源：AI生成] 保留”') &&
+        inlineExpected.includes('（动作 [来源：模型生成] 保留）') &&
+        inlineExpected.includes('`[来源：AI生成]` 行内代码保留') &&
+        inlineExpected.includes('开头 中间') && inlineExpected.includes('续行 结束'),
+      JSON.stringify({ inlineExpected, content: inlineDb?.content }));
+
     // ---- 2. MSG08 内部上下文包装与系统提示 ----
     const llmBefore = llmLog.length;
     streamQueue.push({ text: '上下文检查回复' });
@@ -282,8 +317,8 @@ async function main() {
     check('MSG08 当前输入采用内部上下文包装且带禁止复制声明',
       user2.includes('[内部上下文记录') && user2.includes('非回复模板') && user2.includes('上下文检查当前输入'),
       user2.slice(0, 600));
-    check('MSG08/11 历史助手消息进入提示词前只读规范化（不出现旧 [来源：AI生成] 头）',
-      !req2Text.includes('来源：AI生成') && req2Text.includes('旧历史正文'),
+    check('MSG08/11 历史助手消息进入提示词前只读规范化（不出现旧完整来源头）',
+      !req2Text.includes('来源：AI生成 | 消息') && !req2Text.includes('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee') && req2Text.includes('旧历史正文'),
       req2Text.slice(0, 1200));
     const dbHist = (await q(`SELECT content FROM messages WHERE id=$1`, [histId])).rows[0];
     check('MSG08 历史数据库 content 不被改写', dbHist?.content.includes('来源：AI生成') && dbHist.content.includes('旧历史正文'), dbHist?.content);
@@ -489,8 +524,8 @@ rl.on('line', (line) => {
     await sleep(1000);
     const nonStreamLogs = llmLog.filter((x) => x.body?.stream !== true);
     const nonStreamText = JSON.stringify(nonStreamLogs.map((x) => x.body?.messages ?? []));
-    check('MSG11 后台记忆提取等非流式模型请求不携带旧来源头（若已触发）',
-      !nonStreamText.includes('来源：AI生成'),
+    check('MSG11 后台记忆提取等非流式模型请求不携带旧完整来源头（若已触发）',
+      !nonStreamText.includes('来源：AI生成 | 消息') && !nonStreamText.includes('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'),
       nonStreamText.slice(0, 800));
 
     const failed = checks.filter((c) => !c.ok);

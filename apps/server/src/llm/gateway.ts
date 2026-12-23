@@ -1,6 +1,7 @@
 import type { ResolvedProvider } from '../settings/provider-service.js';
 import { AppError } from '../lib/errors.js';
 import { safeFetch } from '../lib/safe-http.js';
+import { localNetworkPolicyForUrl, modelEndpointUrl } from '../connections/model-network-policy.js';
 
 export type ChatRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool';
 export interface ChatMessage {
@@ -80,6 +81,7 @@ export function classifyHttpError(status: number): AppError {
 /** FIX-27：网络层错误分类：区分用户取消、超时、连接失败。 */
 export function classifyNetworkError(err: unknown, externalAborted: boolean): AppError {
   if (externalAborted) return new AppError('EXPIRED', '生成已取消', { retryable: false });
+  if (err instanceof AppError) return err;
   const name = err instanceof Error ? err.name : '';
   const msg = err instanceof Error ? err.message : '';
   const code = (err as { code?: string } | null)?.code;
@@ -346,10 +348,12 @@ class OpenAiCompatibleLlm implements LlmPort {
   constructor(private readonly provider: ResolvedProvider) {}
 
   private endpoint(suffix: string): string {
-    const base = (this.provider.baseUrl ?? '').replace(/\/+$/, '');
-    if (!base) throw new AppError('PROVIDER_UNAVAILABLE', '未配置 Base URL');
-    if (base.endsWith(suffix)) return base;
-    return `${base}${suffix}`;
+    try {
+      return modelEndpointUrl(this.provider.baseUrl ?? '', suffix);
+    } catch (err) {
+      if (err instanceof AppError) throw new AppError('PROVIDER_UNAVAILABLE', '未配置 Base URL', { cause: err });
+      throw err;
+    }
   }
 
   private headers(): Record<string, string> {
@@ -359,12 +363,14 @@ class OpenAiCompatibleLlm implements LlmPort {
     };
   }
 
-  /** 仅当连接显式声明 local_only + allowPrivateNetwork 时，放行管理员配置的本机/私网模型端点。 */
-  private privateNetworkOptions(): { allowPrivateNetwork?: boolean; allowHttp?: boolean } {
-    const dp = this.provider.dataPolicy;
-    return dp?.processingLocation === 'local_only' && dp?.allowPrivateNetwork === true
-      ? { allowPrivateNetwork: true, allowHttp: true }
-      : {};
+  /**
+   * 仅当连接显式声明 local_only + allowPrivateNetwork 时，为“本次实际端点 URL”构造
+   * 绑定协议/主机/端口/精确路径的本地网络策略；不再返回可扩散的布尔放行开关。
+   */
+  private localNetworkOptions(suffix: string): { localNetworkPolicy?: NonNullable<ReturnType<typeof localNetworkPolicyForUrl>>; maxRedirects?: number } {
+    const url = this.endpoint(suffix);
+    const policy = localNetworkPolicyForUrl(url, this.provider.dataPolicy);
+    return policy ? { localNetworkPolicy: policy, maxRedirects: 0 } : {};
   }
 
   /** 返回 signal 与清理函数；调用结束必须 cancel 以清除定时器。 */
@@ -398,7 +404,7 @@ class OpenAiCompatibleLlm implements LlmPort {
         timeoutMs,
         maxBytes: 50 * 1024 * 1024,
         allowAuthorization: true,
-        ...this.privateNetworkOptions(),
+        ...this.localNetworkOptions('/chat/completions'),
         body: JSON.stringify({
           model: this.provider.chatModel ?? 'default',
           messages: args.messages,
@@ -497,7 +503,7 @@ class OpenAiCompatibleLlm implements LlmPort {
         signal,
         timeoutMs,
         allowAuthorization: true,
-        ...this.privateNetworkOptions(),
+        ...this.localNetworkOptions('/chat/completions'),
         body: JSON.stringify({
           model: this.provider.chatModel ?? 'default',
           messages: args.messages,
@@ -567,7 +573,7 @@ class OpenAiCompatibleLlm implements LlmPort {
           signal,
           timeoutMs: 30_000,
           allowAuthorization: true,
-          ...this.privateNetworkOptions(),
+          ...this.localNetworkOptions('/embeddings'),
           body: JSON.stringify({ model, input }),
         });
       } catch (err) {

@@ -430,7 +430,11 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
     if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可取消 B站登录');
     const a = req.auth!;
     const { id } = req.params as { id: string };
-    return cancelBilibiliQr(a.tenantId, id);
+    const body = asRecord(req.body);
+    const expectedGeneration = typeof body.expectedGeneration === 'number' && Number.isInteger(body.expectedGeneration)
+      ? body.expectedGeneration
+      : undefined;
+    return cancelBilibiliQr(a.tenantId, id, expectedGeneration);
   });
 
   app.post('/plugins/instances/:id/bilibili/login/cookie', async (req) => {
@@ -445,7 +449,11 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
     if (req.auth!.role !== 'owner') throw AppError.forbidden('仅所有者可退出 B站账号');
     const a = req.auth!;
     const { id } = req.params as { id: string };
-    return logoutBilibili(a.tenantId, id, { userId: a.userId, correlationId: req.correlationId ?? null });
+    const body = asRecord(req.body);
+    const expectedGeneration = typeof body.expectedGeneration === 'number' && Number.isInteger(body.expectedGeneration)
+      ? body.expectedGeneration
+      : undefined;
+    return logoutBilibili(a.tenantId, id, { userId: a.userId, correlationId: req.correlationId ?? null }, expectedGeneration);
   });
 
   app.get('/plugins/instances/:id/bilibili/discover', async (req) => {

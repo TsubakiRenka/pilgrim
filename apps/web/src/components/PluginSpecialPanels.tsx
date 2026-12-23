@@ -602,6 +602,10 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
   );
 }
 
+function isAbortError(e: unknown): boolean {
+  return e instanceof Error && e.name === 'AbortError';
+}
+
 export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceLike; onSaved?: () => Promise<unknown> }) {
   const [status, setStatus] = useState<Record<string, unknown> | null>(null);
   const [qr, setQr] = useState<Record<string, unknown> | null>(null);
@@ -613,41 +617,88 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
   const [notice, setNotice] = useState('');
   const [form, setForm] = useState<Record<string, unknown>>(() => ({ ...(instance.config ?? {}) }));
   const [formDirty, setFormDirty] = useState(false);
+  const [pollingQr, setPollingQr] = useState(false);
   const pollTimer = useRef<number | null>(null);
-  const polling = useRef(false);
+  const flowGenRef = useRef(0);
+  const activeInstanceRef = useRef(instance.id);
+  const flowAbortRef = useRef<AbortController | null>(null);
+  const pollingFlowRef = useRef<number | null>(null);
+  const statusSeqRef = useRef(0);
+  const actionSeqRef = useRef(0);
+  const formDirtyRef = useRef(false);
+  const mountedRef = useRef(true);
 
   const stopPolling = () => {
     if (pollTimer.current) { window.clearInterval(pollTimer.current); pollTimer.current = null; }
   };
-  useEffect(() => () => { stopPolling(); }, []);
+
+  const isFlowCurrent = (instanceIdAtCall: string, flowGen: number) =>
+    mountedRef.current && activeInstanceRef.current === instanceIdAtCall && flowGenRef.current === flowGen;
+
+  /** 使旧请求世代失效：中止在途请求、清空轮询，返回新的世代令牌。 */
+  const beginNewFlow = () => {
+    const old = flowAbortRef.current;
+    const controller = new AbortController();
+    flowAbortRef.current = controller;
+    flowGenRef.current += 1;
+    if (old && !old.signal.aborted) old.abort();
+    stopPolling();
+    pollingFlowRef.current = null;
+    setPollingQr(false);
+    return { gen: flowGenRef.current, signal: controller.signal };
+  };
+
+  useEffect(() => () => {
+    mountedRef.current = false;
+    flowGenRef.current += 1;
+    flowAbortRef.current?.abort();
+    stopPolling();
+  }, []);
 
   const applyFormPatch = (patch: Record<string, unknown>) => {
     setForm((prev) => ({ ...prev, ...patch }));
     setFormDirty(true);
+    formDirtyRef.current = true;
   };
 
-  const loadStatus = async () => {
-    const s = await api.get<Record<string, unknown>>(`/plugins/instances/${instance.id}/bilibili/status`);
+  const loadStatus = async (opts: { flowGen?: number; signal?: AbortSignal } = {}) => {
+    const instanceIdAtCall = instance.id;
+    const gen = opts.flowGen ?? flowGenRef.current;
+    const seq = ++statusSeqRef.current;
+    const signal = opts.signal ?? flowAbortRef.current?.signal;
+    const s = await api.get<Record<string, unknown>>(`/plugins/instances/${instance.id}/bilibili/status`, { signal });
+    if (!isFlowCurrent(instanceIdAtCall, gen) || seq !== statusSeqRef.current) return;
     setStatus(s);
     const settings = (s.settings as Record<string, unknown> | undefined) ?? {};
     setForm((prev) => {
-      if (formDirty) return prev;
+      if (formDirtyRef.current) return prev;
       return { ...prev, ...settings };
     });
     if (s.loginState === 'qr_pending' && typeof s.pendingQrUrl === 'string' && s.pendingQrUrl) {
-      setQr((prev) => prev ?? { status: 'qr_pending', qrUrl: s.pendingQrUrl, expiresAt: s.pendingQrExpiresAt ?? null });
-      beginPolling();
+      setQr((prev) => {
+        if (prev && prev.qrUrl) return { ...prev, generation: prev.generation ?? s.generation ?? 1 };
+        return { status: 'qr_pending', qrUrl: s.pendingQrUrl, expiresAt: s.pendingQrExpiresAt ?? null, generation: s.generation ?? 1 };
+      });
+      beginPolling(gen);
     }
   };
 
-  const pollQr = async () => {
-    if (polling.current) return;
-    polling.current = true;
+  const pollQr = async (explicitGen?: number) => {
+    const instanceIdAtCall = instance.id;
+    const gen = explicitGen ?? flowGenRef.current;
+    if (!isFlowCurrent(instanceIdAtCall, gen) || pollingFlowRef.current === gen) return;
+    pollingFlowRef.current = gen;
+    setPollingQr(true);
     try {
-      const res = await api.post<Record<string, unknown>>(`/plugins/instances/${instance.id}/bilibili/login/qr/poll`);
-      // 取消登录/退出/重新生成会清理定时器；在途轮询回来时如果轮询已停止，丢弃旧响应，避免把二维码重新显示出来。
-      if (!pollTimer.current) return;
-      setQr((prev) => ({ ...(prev ?? {}), ...res }));
+      const res = await api.post<Record<string, unknown>>(
+        `/plugins/instances/${instance.id}/bilibili/login/qr/poll`,
+        {},
+        undefined,
+        { signal: flowAbortRef.current?.signal },
+      );
+      // 取消/退出/重新生成/切换实例都会推进 flowGen 并 abort；迟到响应一律丢弃，不能重新显示二维码或写入状态。
+      if (!isFlowCurrent(instanceIdAtCall, gen)) return;
+      setQr((prev) => (prev ? { ...prev, ...res, generation: res.generation ?? prev.generation ?? 1 } : prev));
       if (res.status === 'qr_scanned') {
         setNotice('已扫码，请在手机上的哔哩哔哩 App 确认登录。');
       } else if (res.status === 'qr_pending') {
@@ -656,13 +707,13 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
         stopPolling();
         setQr(null);
         setNotice(res.status === 'valid' ? 'B站账号登录并校验成功；凭据已加密保存，不在页面显示。' : 'B站账号已处于登录状态。');
-        await loadStatus();
-        await onSaved?.();
+        await loadStatus({ flowGen: gen, signal: flowAbortRef.current?.signal });
+        if (isFlowCurrent(instanceIdAtCall, gen)) await onSaved?.();
       } else if (res.status === 'expired') {
         stopPolling();
         setQr(null);
         setErr('登录二维码已过期，请重新生成二维码。');
-        await loadStatus();
+        await loadStatus({ flowGen: gen, signal: flowAbortRef.current?.signal });
       } else if (res.status === 'superseded') {
         stopPolling();
         setQr(null);
@@ -671,68 +722,146 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
         stopPolling();
         setQr(null);
         setErr(`登录未完成：${String(res.errorCode ?? res.status ?? '未知错误')}。网络失败或风控验证不会自动绕过。`);
-        await loadStatus();
+        await loadStatus({ flowGen: gen, signal: flowAbortRef.current?.signal });
       }
     } catch (e) {
+      if (isAbortError(e) || !isFlowCurrent(instanceIdAtCall, gen)) return;
       stopPolling();
       setErr(errText(e));
     } finally {
-      polling.current = false;
+      if (pollingFlowRef.current === gen) {
+        pollingFlowRef.current = null;
+        if (mountedRef.current) setPollingQr(false);
+      }
     }
   };
 
-  const beginPolling = () => {
+  const beginPolling = (gen: number) => {
+    if (!isFlowCurrent(instance.id, gen)) return;
     if (pollTimer.current) return;
-    pollTimer.current = window.setInterval(() => { void pollQr(); }, 3000);
+    pollTimer.current = window.setInterval(() => {
+      if (!isFlowCurrent(instance.id, gen)) { stopPolling(); return; }
+      void pollQr(gen);
+    }, 3000);
   };
 
   useEffect(() => {
+    activeInstanceRef.current = instance.id;
+    mountedRef.current = true;
+    formDirtyRef.current = false;
     setFormDirty(false);
-    void loadStatus().catch((e) => setErr(errText(e)));
+    setStatus(null);
+    setQr(null);
+    setErr(null);
+    setNotice('');
+    const { gen, signal } = beginNewFlow();
+    void loadStatus({ flowGen: gen, signal }).catch((e) => {
+      if (!isAbortError(e) && isFlowCurrent(instance.id, gen)) setErr(errText(e));
+    });
+    return () => {
+      if (activeInstanceRef.current === instance.id) {
+        flowGenRef.current += 1;
+        flowAbortRef.current?.abort();
+        stopPolling();
+        pollingFlowRef.current = null;
+      }
+    };
     /* eslint-disable-next-line react-hooks/exhaustive-deps */
   }, [instance.id]);
 
   const run = async (key: string, fn: () => Promise<void>) => {
+    const seq = ++actionSeqRef.current;
     setBusy(key); setErr(null); setNotice('');
-    try { await fn(); } catch (e) { setErr(errText(e)); } finally { setBusy(''); }
+    try { await fn(); }
+    catch (e) {
+      if (isAbortError(e)) return;
+      if (mountedRef.current && activeInstanceRef.current === instance.id) setErr(errText(e));
+    } finally {
+      if (actionSeqRef.current === seq && mountedRef.current) setBusy('');
+    }
   };
 
   const startQr = () => run('qr', async () => {
-    if (polling.current) throw new Error('正在检查登录状态，请稍后重试');
-    stopPolling();
+    const { gen, signal } = beginNewFlow();
     setQr(null);
-    const res = await api.post<Record<string, unknown>>(`/plugins/instances/${instance.id}/bilibili/login/qr`);
+    const res = await api.post<Record<string, unknown>>(
+      `/plugins/instances/${instance.id}/bilibili/login/qr`,
+      {},
+      undefined,
+      { signal },
+    );
+    if (!isFlowCurrent(instance.id, gen)) return;
     if (res.status !== 'qr_pending' || typeof res.qrUrl !== 'string' || !res.qrUrl) {
       setErr(`无法生成登录二维码：${String(res.errorCode ?? res.status ?? '未知错误')}`);
       return;
     }
-    setQr(res);
+    setQr({ ...res, generation: res.generation ?? 1 });
     setNotice('二维码已由本地生成；请使用手机上的哔哩哔哩 App 扫码并确认。');
-    await loadStatus();
-    beginPolling();
+    beginPolling(gen);
+    await loadStatus({ flowGen: gen, signal });
   });
 
   const cancelQr = () => run('cancel', async () => {
-    stopPolling();
+    const expectedGeneration = typeof qr?.generation === 'number'
+      ? qr.generation
+      : typeof status?.generation === 'number' ? status.generation : undefined;
+    const { gen, signal } = beginNewFlow();
     setQr(null);
-    await api.post(`/plugins/instances/${instance.id}/bilibili/login/qr/cancel`);
-    await loadStatus();
+    const res = await api.post<Record<string, unknown>>(
+      `/plugins/instances/${instance.id}/bilibili/login/qr/cancel`,
+      expectedGeneration !== undefined ? { expectedGeneration } : {},
+      undefined,
+      { signal },
+    );
+    if (!isFlowCurrent(instance.id, gen)) return;
+    if (res?.status === 'superseded') {
+      setNotice('登录状态已更新，本次取消未覆盖新的登录流程。');
+      await loadStatus({ flowGen: gen, signal });
+      return;
+    }
+    await loadStatus({ flowGen: gen, signal });
+    if (!isFlowCurrent(instance.id, gen)) return;
     setNotice('已取消本次扫码登录。');
   });
 
   const logout = () => run('logout', async () => {
-    stopPolling();
+    const expectedGeneration = typeof status?.generation === 'number' ? status.generation : undefined;
+    const { gen, signal } = beginNewFlow();
     setQr(null);
-    await api.post(`/plugins/instances/${instance.id}/bilibili/logout`);
+    const res = await api.post<Record<string, unknown>>(
+      `/plugins/instances/${instance.id}/bilibili/logout`,
+      expectedGeneration !== undefined ? { expectedGeneration } : {},
+      undefined,
+      { signal },
+    );
+    if (!isFlowCurrent(instance.id, gen)) return;
+    if (res?.status === 'superseded') {
+      setNotice('登录状态已更新，本次退出未覆盖新的登录流程。');
+      await loadStatus({ flowGen: gen, signal });
+      return;
+    }
     setCookie('');
     setNotice('已退出 B站账号，本地加密凭据已清除。');
-    await loadStatus();
-    await onSaved?.();
+    await loadStatus({ flowGen: gen, signal });
+    if (isFlowCurrent(instance.id, gen)) await onSaved?.();
   });
 
   const saveSettings = () => run('settings', async () => {
+    // 写能力一律以显式布尔值落库，避免首次打开时尚未完成的 status 加载导致默认关闭项缺失。
     const next = {
       ...(instance.config ?? {}),
+      allowSubtitles: (instance.config?.allowSubtitles as boolean | undefined) ?? true,
+      allowVision: (instance.config?.allowVision as boolean | undefined) ?? false,
+      allowAudio: (instance.config?.allowAudio as boolean | undefined) ?? false,
+      allowDanmaku: (instance.config?.allowDanmaku as boolean | undefined) ?? false,
+      allowComment: (instance.config?.allowComment as boolean | undefined) ?? false,
+      allowDm: (instance.config?.allowDm as boolean | undefined) ?? false,
+      allowLike: (instance.config?.allowLike as boolean | undefined) ?? false,
+      allowFavorite: (instance.config?.allowFavorite as boolean | undefined) ?? false,
+      allowFollow: (instance.config?.allowFollow as boolean | undefined) ?? false,
+      allowDynamic: (instance.config?.allowDynamic as boolean | undefined) ?? false,
+      allowHistorySync: (instance.config?.allowHistorySync as boolean | undefined) ?? false,
+      allowQqShare: (instance.config?.allowQqShare as boolean | undefined) ?? false,
       ...form,
       interestTerms: Array.isArray(form.interestTerms)
         ? form.interestTerms
@@ -741,6 +870,7 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
     };
     await api.put(`/plugins/instances/${instance.id}`, { expectedVersion: instance.version, config: next });
     setFormDirty(false);
+    formDirtyRef.current = false;
     setNotice('B站设置已保存。所有写能力默认关闭，开启后仍需逐稿审批。');
     await loadStatus();
     await onSaved?.();
@@ -792,10 +922,10 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
       <div className="rounded-lg border border-slate-200 p-2.5">
         <div className="text-xs font-semibold text-slate-800">账号连接</div>
         <div className="mt-2 flex flex-wrap gap-2">
-          <Button loading={busy === 'qr'} onClick={() => void startQr()}>扫码登录</Button>
-          {qrActive && <Button variant="secondary" loading={polling.current} onClick={() => void pollQr()}>检查扫码结果</Button>}
+          <Button loading={busy === 'qr'} disabled={busy === 'logout'} onClick={() => void startQr()}>扫码登录</Button>
+          {qrActive && <Button variant="secondary" loading={pollingQr} onClick={() => void pollQr()}>检查扫码结果</Button>}
           {qrActive && <Button variant="secondary" loading={busy === 'cancel'} onClick={() => void cancelQr()}>取消登录</Button>}
-          <Button variant="secondary" loading={busy === 'logout'} onClick={() => void logout()}>退出登录</Button>
+          <Button variant="secondary" loading={busy === 'logout'} disabled={busy === 'logout'} onClick={() => void logout()}>退出登录</Button>
         </div>
         {qrActive && qr?.qrUrl ? (
           <div className="space-y-3 py-4 text-center" data-testid="bilibili-login-qr">
@@ -858,6 +988,7 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
           <Button loading={busy === 'settings'} onClick={() => void saveSettings()}>保存 B站设置</Button>
           <Button variant="secondary" loading={busy === 'reload-settings'} onClick={() => void run('reload-settings', async () => {
             setFormDirty(false);
+            formDirtyRef.current = false;
             await loadStatus();
             setNotice('已重新读取服务端保存的设置；未保存的本地修改已丢弃。');
           })}>重新读取设置</Button>

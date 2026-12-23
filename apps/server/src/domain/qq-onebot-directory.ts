@@ -3,6 +3,7 @@ import { query } from '../db/pool.js';
 import { getPool } from '../db/pool.js';
 import { buildConnectionAuthRequest, decryptConnectionSecret, getConnectionRow } from '../connections/connection-service.js';
 import { safeFetch } from '../lib/safe-http.js';
+import { buildLocalNetworkPolicy } from '../policy/local-network.js';
 import { AppError } from '../lib/errors.js';
 import { writeAudit } from '../lib/audit.js';
 
@@ -129,7 +130,9 @@ export async function callQqOneBot(
   const { url, headers } = buildConnectionAuthRequest(conn, secret, target);
   const dp = (conn.data_policy ?? {}) as Record<string, unknown>;
   const allowPrivate = dp.allowPrivateNetwork === true && dp.processingLocation === 'local_only';
-  const allowHttp = allowPrivate && /^http:\/\//i.test(base);
+  const localPolicy = allowPrivate
+    ? buildLocalNetworkPolicy(url, { allowedPaths: [new URL(url).pathname], allowQuery: new URL(url).search.length > 0 })
+    : undefined;
   try {
     const res = await safeFetch(url, {
       method: 'POST',
@@ -138,8 +141,7 @@ export async function callQqOneBot(
       timeoutMs: 8000,
       maxBytes: 2 * 1024 * 1024,
       maxRedirects: 0,
-      allowPrivateNetwork: allowPrivate,
-      allowHttp,
+      ...(localPolicy ? { localNetworkPolicy: localPolicy } : {}),
       allowAuthorization: true,
     });
     if (res.status === 401 || res.status === 403) {

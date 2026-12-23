@@ -24,6 +24,7 @@ import {
 export { budgetExempt, estimateBudgetReserve } from './budget-ledger.js';
 import { getLlm, type ChatMessage, type StreamChunk } from '../llm/gateway.js';
 import type { ResolvedProvider } from '../settings/provider-service.js';
+import { localNetworkPolicyForUrl } from '../connections/model-network-policy.js';
 import { getCapabilityRouteRow, type CapabilityRouteRecord } from '../capability-routes/route-service.js';
 import { callOperationCapability } from '../operations/operation-service.js';
 
@@ -196,7 +197,7 @@ function toResolvedProvider(conn: ConnectionRecord, capabilityKey: string, model
     embeddingModel: capabilityKey === 'embedding' ? model || null : null,
     apiKey: secret,
     config: conn.config ?? {},
-    dataPolicy: (conn.data_policy ?? {}) as { processingLocation?: string; allowPrivateNetwork?: boolean },
+    dataPolicy: (conn.data_policy ?? {}) as Record<string, unknown>,
   };
 }
 
@@ -317,6 +318,13 @@ async function checkCandidate(
   return conn;
 }
 
+
+/** 仅管理员显式配置的 local_only + allowPrivateNetwork 连接可为本机/私网端点构造精确授权。 */
+function localNetworkOptionsForConnection(conn: ConnectionRecord, url: string): { localNetworkPolicy?: NonNullable<ReturnType<typeof localNetworkPolicyForUrl>>; maxRedirects?: number } {
+  const policy = localNetworkPolicyForUrl(url, (conn.data_policy ?? {}) as Record<string, unknown>);
+  return policy ? { localNetworkPolicy: policy, maxRedirects: 0 } : {};
+}
+
 /* ---------- adapter 调用 ---------- */
 
 async function callOpenAiVision(
@@ -338,6 +346,7 @@ async function callOpenAiVision(
       signal: controller.signal,
       timeoutMs,
       allowAuthorization: true,
+      ...localNetworkOptionsForConnection(conn, url),
       body: JSON.stringify({
         model,
         max_tokens: input.maxOutputTokens,
@@ -416,6 +425,7 @@ async function callOpenAiTranscribe(
       signal: controller.signal,
       timeoutMs,
       allowAuthorization: true,
+      ...localNetworkOptionsForConnection(conn, url),
     });
     if (!res.ok) {
       void res.body?.cancel().catch(() => undefined);
@@ -460,6 +470,7 @@ async function callOpenAiSynthesize(
       signal: controller.signal,
       timeoutMs,
       allowAuthorization: true,
+      ...localNetworkOptionsForConnection(conn, url),
       body: JSON.stringify({
         model,
         input: input.text,

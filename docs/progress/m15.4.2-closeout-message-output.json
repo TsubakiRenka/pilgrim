@@ -1,0 +1,164 @@
+{
+  "generatedAt": "2026-12-23T14:16:21.893Z",
+  "scope": "real PostgreSQL + API/Worker + controlled OpenAI-compatible mock provider + fixture channel plugin",
+  "total": 21,
+  "passed": 21,
+  "failed": 0,
+  "llmRequests": [
+    {
+      "model": "mock-m15.4.2",
+      "stream": true,
+      "messageCount": 2,
+      "hasSourceHeader": false
+    },
+    {
+      "model": "mock-m15.4.2",
+      "stream": true,
+      "messageCount": 5,
+      "hasSourceHeader": false
+    },
+    {
+      "model": "mock-m15.4.2",
+      "stream": true,
+      "messageCount": 7,
+      "hasSourceHeader": true
+    },
+    {
+      "model": "mock-m15.4.2",
+      "stream": true,
+      "messageCount": 9,
+      "hasSourceHeader": true
+    },
+    {
+      "model": "mock-m15.4.2",
+      "stream": true,
+      "messageCount": 10,
+      "hasSourceHeader": true
+    },
+    {
+      "model": "mock-m15.4.2",
+      "stream": false,
+      "messageCount": 11,
+      "hasSourceHeader": true
+    },
+    {
+      "model": "mock-m15.4.2",
+      "stream": false,
+      "messageCount": 2,
+      "hasSourceHeader": true
+    },
+    {
+      "model": "mock-m15.4.2",
+      "stream": false,
+      "messageCount": 14,
+      "hasSourceHeader": true
+    }
+  ],
+  "checks": [
+    {
+      "name": "MSG07/01 SSE 逐步输出中不出现来源头/UUID 前缀",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG01/02/03 SSE 拼接正文与批处理规范结果一致（空行折叠、代码空行保留）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG01/07 持久化仅保存规范正文且 meta.outputProvenance 记录剔除来源",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG01 发生剔除时写入受限审计（rawSha256/rawStored:false，不存原正文）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "F3 正文中间来源头/内部上下文包装在真实服务流式输出与持久化中被清理，SSE 无瞬时泄漏",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "F3 未知格式/普通括号/引用/动作描写/行内代码不被全局误删，规范结果与批处理一致",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG08/10 系统策略显式禁止复制内部来源标签/消息 ID",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG08 当前输入采用内部上下文包装且带禁止复制声明",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG08/11 历史助手消息进入提示词前只读规范化（不出现旧完整来源头）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG08 历史数据库 content 不被改写",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R3 真实对话产生统一上下文包（unified、task_type 与预算/选中引用可见）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG06 纯来源头/空输出返回 CAPABILITY_OUTPUT_INVALID 且不落库助手消息",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG06 上游流中断时返回可理解错误且不落库半截助手消息",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG07/09 QQ 渠道回复与 Web 使用同一规范正文且不重复/分叉",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG07 QQ 渠道最终投递夹具收到的文本就是规范正文（无来源头、无消息 ID、无重复段）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG09 历史遗留含头消息实际投递前再次规范化，不向外部发送来源头",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG06/09 渠道模型仅输出来源头时沉默抑制、不落库、不入队投递并写审计",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG09 投递前纯头消息被标记 suppressed 且夹具插件未被调用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG07 主动消息解析输出与 Web/QQ 使用同一规范正文且来源摘要一致",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG06 主动消息规范后为空返回 null，不伪造空消息",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "MSG11 后台记忆提取等非流式模型请求不携带旧完整来源头（若已触发）",
+      "ok": true,
+      "detail": ""
+    }
+  ]
+}

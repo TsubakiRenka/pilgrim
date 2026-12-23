@@ -1,0 +1,896 @@
+==> npm run build
+
+> pilgrim@0.1.0 build
+> npm run build:contracts && npm run build:server && npm run build:web
+
+
+> pilgrim@0.1.0 build:contracts
+> npm run build -w @pilgrim/contracts
+
+
+> @pilgrim/contracts@0.1.0 build
+> tsc -p tsconfig.json
+
+
+> pilgrim@0.1.0 build:server
+> npm run build -w @pilgrim/server
+
+
+> @pilgrim/server@0.1.0 build
+> tsc -p tsconfig.json
+
+
+> pilgrim@0.1.0 build:web
+> npm run build -w @pilgrim/web
+
+
+> @pilgrim/web@0.1.0 build
+> tsc --noEmit && vite build
+
+vite v5.4.21 building for production...
+transforming...
+✓ 157 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                   0.62 kB │ gzip:   0.35 kB
+dist/assets/index-B_XyEAG7.css   45.20 kB │ gzip:   9.11 kB
+dist/assets/index-8U9nYX99.js   788.26 kB │ gzip: 242.13 kB
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 7.43s
+==> npm test
+
+> pilgrim@0.1.0 test
+> vitest run
+
+
+ RUN  v2.1.9 /home/user/pilgrim-m1532
+
+ ✓ apps/server/test/unit/m82.test.ts (26 tests) 63ms
+ ✓ apps/server/test/unit/m9.test.ts (18 tests) 74ms
+ ✓ apps/server/test/unit/m11.test.ts (9 tests) 118ms
+ ✓ apps/server/test/unit/m14.test.ts (9 tests) 116ms
+ ✓ apps/server/test/unit/m15.test.ts (23 tests) 50ms
+ ✓ apps/server/test/unit/m13.test.ts (8 tests) 341ms
+ ✓ apps/server/test/unit/m75.test.ts (15 tests) 67ms
+ ✓ apps/server/test/unit/m74.test.ts (15 tests) 51ms
+ ✓ apps/server/test/unit/m12.test.ts (10 tests) 332ms
+ ✓ apps/server/test/unit/m10.test.ts (11 tests) 55ms
+ ✓ apps/server/test/unit/m76.test.ts (9 tests) 91ms
+ ✓ apps/server/test/unit/m73.test.ts (9 tests) 228ms
+ ✓ apps/server/test/unit/m6.test.ts (22 tests) 49ms
+ ✓ apps/server/test/unit/m15-3-daily.test.ts (8 tests) 428ms
+   ✓ M15.3 日常体验与社交插件 > P04 一万条群事件：先去重再点名/引用/兴趣匹配，未选中媒体零下载 390ms
+ ✓ apps/server/test/unit/logic.test.ts (18 tests) 36ms
+ ✓ apps/server/test/unit/m15_1.test.ts (12 tests) 65ms
+ ✓ apps/server/test/unit/m7.test.ts (12 tests) 30ms
+ ✓ apps/server/test/unit/m8.test.ts (17 tests) 71ms
+ ✓ apps/server/test/unit/m15.4.2-message-output.test.ts (12 tests) 1616ms
+   ✓ M15.4.2 R1 统一消息输出规范化 > MSG12 正文中间已知来源头（含全角/重复/畸形变体）在流式与批量中清理，普通括号、引用、代码与动作描写保留 1428ms
+ ✓ apps/server/test/unit/pilgrim-repair.test.ts (24 tests) 54ms
+ ✓ apps/server/test/unit/m56.test.ts (16 tests) 15ms
+ ✓ apps/server/test/unit/m71.test.ts (8 tests) 296ms
+ ✓ apps/server/test/unit/m152-route-binding.test.ts (9 tests) 20ms
+ ✓ apps/server/test/unit/m15-4-plugin-special.test.ts (10 tests) 26ms
+ ✓ apps/server/test/unit/m77.test.ts (6 tests) 68ms
+ ✓ apps/server/test/unit/m72.test.ts (6 tests) 17ms
+ ✓ apps/server/test/unit/m152-context-media-cost.test.ts (6 tests) 18ms
+ ✓ apps/server/test/unit/mainline.test.ts (8 tests) 14ms
+ ✓ apps/server/test/unit/m15-3-repairs.test.ts (7 tests) 32ms
+ ✓ apps/server/test/unit/contracts.test.ts (10 tests) 15ms
+ ✓ apps/server/test/unit/m152-cost-accounting.test.ts (5 tests) 15ms
+ ✓ apps/server/test/unit/embed-job.test.ts (4 tests) 13ms
+ ✓ apps/server/test/unit/m152-goal-planning.test.ts (6 tests) 13ms
+ ✓ apps/server/src/policy/ssrf.test.ts (9 tests) 20ms
+ ✓ apps/server/test/unit/retention-reconcile.test.ts (6 tests) 10ms
+ ✓ apps/server/test/unit/m15-4.1-plugin-ux.test.ts (3 tests) 14ms
+ ✓ apps/server/test/unit/m15-3-turn.test.ts (4 tests) 9ms
+ ✓ apps/server/src/lib/crypto.test.ts (7 tests) 273ms
+ ✓ apps/server/src/auth/rate-limit.test.ts (4 tests) 6ms
+ ✓ apps/server/test/unit/m15-3-frame-fingerprint.test.ts (1 test) 35ms
+ ✓ apps/server/src/jobs/backoff.test.ts (1 test) 4ms
+
+ Test Files  41 passed (41)
+      Tests  423 passed (423)
+   Start at  23:36:32
+   Duration  54.09s (transform 3.63s, setup 0ms, collect 16.21s, tests 4.87s, environment 15ms, prepare 15.89s)
+
+==> npm run replay（FakeClock 逻辑回放，无 DB/外网）
+
+> pilgrim@0.1.0 replay
+> node scripts/replay.mjs
+
+{
+  "replay": "v03-phase6",
+  "fakeClock": "2026-01-01T00:05:15.000Z",
+  "passed": 5,
+  "results": [
+    {
+      "id": "GS-001-identity-memory-goal",
+      "ok": true,
+      "clock": "2026-01-01T00:01:07.000Z"
+    },
+    {
+      "id": "GS-014-relationship-invariants",
+      "ok": true,
+      "clock": "2026-01-01T00:02:07.000Z"
+    },
+    {
+      "id": "GS-018-020-channel-and-cost",
+      "ok": true,
+      "clock": "2026-01-01T00:03:13.000Z"
+    },
+    {
+      "id": "GS-021-operation-r2-and-ssrf",
+      "ok": true,
+      "clock": "2026-01-01T00:04:13.000Z"
+    },
+    {
+      "id": "GS-022-deletion-retention",
+      "ok": true,
+      "clock": "2026-01-01T00:05:15.000Z"
+    }
+  ]
+}
+==> M15.2 B6 费用与效果对照（合成夹具，非真实模型/账单）
+==> M15.3 社交规则离线回放（一万条群事件夹具，无 DB/无外网/不调用模型）
+==> plugin syntax
+==> M15.2 C 插件 SDK v1 模板/示例：验证器、独立打包与模拟宿主（非真实容器）
+{
+  "ok": true,
+  "out": "/home/user/pilgrim-m1532/plugins/dist/input-processor.zip",
+  "entries": 7,
+  "bytes": 17828,
+  "files": [
+    "index.js",
+    "package.json",
+    "plugin.json",
+    "sdk/bin/pack.mjs",
+    "sdk/index.d.ts",
+    "sdk/index.js",
+    "sdk/lib/zip-util.mjs"
+  ]
+}
+通过：template-input-processor@1.0.0 (input_processor)
+{
+  "ok": true,
+  "out": "/home/user/pilgrim-m1532/plugins/dist/output-executor.zip",
+  "entries": 7,
+  "bytes": 17448,
+  "files": [
+    "index.js",
+    "package.json",
+    "plugin.json",
+    "sdk/bin/pack.mjs",
+    "sdk/index.d.ts",
+    "sdk/index.js",
+    "sdk/lib/zip-util.mjs"
+  ]
+}
+通过：template-output-executor@1.0.0 (output_executor)
+{
+  "ok": true,
+  "out": "/home/user/pilgrim-m1532/plugins/dist/tool.zip",
+  "entries": 7,
+  "bytes": 17619,
+  "files": [
+    "index.js",
+    "package.json",
+    "plugin.json",
+    "sdk/bin/pack.mjs",
+    "sdk/index.d.ts",
+    "sdk/index.js",
+    "sdk/lib/zip-util.mjs"
+  ]
+}
+通过：template-tool@1.0.0 (tool)
+{
+  "ok": true,
+  "out": "/home/user/pilgrim-m1532/plugins/dist/input-channel.zip",
+  "entries": 7,
+  "bytes": 17613,
+  "files": [
+    "index.js",
+    "package.json",
+    "plugin.json",
+    "sdk/bin/pack.mjs",
+    "sdk/index.d.ts",
+    "sdk/index.js",
+    "sdk/lib/zip-util.mjs"
+  ]
+}
+通过：template-input-channel@1.0.0 (input_channel)
+{
+  "ok": true,
+  "out": "/home/user/pilgrim-m1532/plugins/dist/photo-note-demo.zip",
+  "entries": 11,
+  "bytes": 24736,
+  "files": [
+    "README.md",
+    "TEST_REPORT.md",
+    "index.js",
+    "lib/handler.js",
+    "package.json",
+    "plugin.json",
+    "sdk/bin/pack.mjs",
+    "sdk/index.d.ts",
+    "sdk/index.js",
+    "sdk/lib/zip-util.mjs",
+    "test/handler.test.mjs"
+  ]
+}
+通过：photo-note-demo@1.0.0 (input_processor)
+TAP version 13
+# Subtest: 获准图片：读取媒体一次，调用视觉能力一次，返回推断来源中文观察
+ok 1 - 获准图片：读取媒体一次，调用视觉能力一次，返回推断来源中文观察
+  ---
+  duration_ms: 1.58173
+  type: 'test'
+  ...
+# Subtest: 缺授权：明确返回 CONSENT_REQUIRED 且不产生观察
+ok 2 - 缺授权：明确返回 CONSENT_REQUIRED 且不产生观察
+  ---
+  duration_ms: 0.418822
+  type: 'test'
+  ...
+# Subtest: 媒体失效：明确返回 MEDIA_UNAVAILABLE
+ok 3 - 媒体失效：明确返回 MEDIA_UNAVAILABLE
+  ---
+  duration_ms: 0.409268
+  type: 'test'
+  ...
+# Subtest: 额度不足与超时：明确错误，不返回半截观察
+ok 4 - 额度不足与超时：明确错误，不返回半截观察
+  ---
+  duration_ms: 3.176279
+  type: 'test'
+  ...
+1..4
+# tests 4
+# suites 0
+# pass 4
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 16.799399
+==> M15.2 D 角色形象包：合成示例/错误资源验证（不执行包内容）
+通过：static-demo@1.0.0
+- 警告 [expressions.calm] 缺少可选差分，将按 fallback/base/avatar 回退
+- 警告 [expressions.happy] 缺少可选差分，将按 fallback/base/avatar 回退
+- 警告 [expressions.smile] 缺少可选差分，将按 fallback/base/avatar 回退
+- 警告 [expressions.thinking] 缺少可选差分，将按 fallback/base/avatar 回退
+- 警告 [expressions.surprised] 缺少可选差分，将按 fallback/base/avatar 回退
+- 警告 [expressions.sad] 缺少可选差分，将按 fallback/base/avatar 回退
+- 警告 [expressions.apologetic] 缺少可选差分，将按 fallback/base/avatar 回退
+- 警告 [expressions.excited] 缺少可选差分，将按 fallback/base/avatar 回退
+通过：sprite-demo@1.0.0
+通过：missing-option-demo@1.0.0
+- 警告 [expressions.calm] 缺少可选差分，将按 fallback/base/avatar 回退
+- 警告 [expressions.happy] 缺少可选差分，将按 fallback/base/avatar 回退
+- 警告 [expressions.smile] 缺少可选差分，将按 fallback/base/avatar 回退
+- 警告 [expressions.thinking] 缺少可选差分，将按 fallback/base/avatar 回退
+- 警告 [expressions.surprised] 缺少可选差分，将按 fallback/base/avatar 回退
+- 警告 [expressions.sad] 缺少可选差分，将按 fallback/base/avatar 回退
+- 警告 [expressions.apologetic] 缺少可选差分，将按 fallback/base/avatar 回退
+- 警告 [expressions.excited] 缺少可选差分，将按 fallback/base/avatar 回退
+==> M15.1/M15.2/M15.3 迁移升级兼容测试（fresh / legacy 0040 / preflight / 0042 路由三态 / 0043 目标规划时机 / 0044 插件生命周期额度 / 0045 调用归属与预算 / 0046 上下文与感知 / 0047 形象包及部分回退恢复演练 / 0048–0050 社交增长与作用域兼容）
+{
+  "ok": true,
+  "migrationsApplied": 40,
+  "fresh": {
+    "database": "pilgrim_upgrade_fresh_37a0b254",
+    "processedBound": true,
+    "settled": 3,
+    "quarantine": 1
+  },
+  "legacy0040": {
+    "database": "pilgrim_upgrade_legacy0040_124894b5",
+    "processedBound": true,
+    "settled": 3,
+    "quarantine": 1,
+    "legacyLedgerMissingBefore": true
+  },
+  "preflight": {
+    "database": "pilgrim_upgrade_preflight_bca1e30c",
+    "processedBound": true,
+    "settled": 3,
+    "quarantine": 1,
+    "dryRunSettledSessions": 1,
+    "dryRunSettledTurns": 3,
+    "preflightSettledSessions": 1,
+    "preflightSettledTurns": 3,
+    "legacyNullReasonRows": 3
+  },
+  "checks": [
+    "fresh 0001-0039 -> 0040 -> 0041",
+    "legacy applied 0040 -> 0041 compatible tables/columns/settlement",
+    "real preflight --dry-run/--apply -> 0041",
+    "failed + reason_code IS NULL + interrupted_at IS NOT NULL -> upgrade_interrupted by 0041",
+    "processed chunks all bound / uncovered quarantined (all cases)",
+    "pending + preflight-settled turns reason_code=upgrade_interrupted",
+    "active session expired/upgrade_stop",
+    "request ledger unique + budget reservation table + next_review_at"
+  ]
+}
+{
+  "ok": true,
+  "migrationsApplied": 41,
+  "migration": "0042_m15_2_route_binding_modes.sql",
+  "legacyFixedRows": 1,
+  "pendingConfirmationRows": 1,
+  "defaultRows": 1,
+  "constraintsVerified": {
+    "fixedNullRejected": true,
+    "denyWithRouteRejected": true
+  }
+}
+{
+  "ok": true,
+  "migrationsApplied": 42,
+  "migration": "0043_m15_2_goal_planning_modes.sql",
+  "legacyRows": 2,
+  "preservedDueAt": true,
+  "preservedNextPlanAt": true,
+  "indexVerified": true,
+  "constraintsVerified": {
+    "invalidPlanningModeRejected": true
+  },
+  "idempotentReapply": true
+}
+{
+  "ok": true,
+  "migrationsApplied": 43,
+  "migration": "0044_m15_2_plugin_lifecycle_quota.sql",
+  "legacyInstancePreserved": true,
+  "legacyUsagePreserved": true,
+  "indexVerified": true,
+  "constraintsVerified": {
+    "negativeQuotaRejected": true
+  },
+  "idempotentReapply": true
+}
+{"ok":true,"migrationsApplied":43,"migration":"0045_m15_2_cost_accounting_budget.sql","legacyUsagePreserved":true,"legacyReservationPreserved":true,"legacyJobBackfilled":true,"columnsVerified":8,"indexesVerified":true,"constraintsVerified":{"negativeLimitRejected":true,"duplicateAttemptRejected":true,"pendingReconcileAccepted":true},"idempotentReapply":true}
+{"ok":true,"migration":"0046_m15_2_context_incremental_media_cost.sql","tables":["context_reuse_cache","memory_extraction_progress","memory_extraction_runs"],"columnsVerified":7,"idempotentReapply":true,"duplicateProgressRejected":true}
+{"ok":true,"migration":"0047_m15_2_character_packs.sql","tables":["agent_appearance_bindings","character_pack_assets","character_packs","user_character_display_prefs"],"idempotentReapply":true,"duplicatePackVersionRejected":true,"crossTenantBindingRejected":true}
+{
+  "ok": true,
+  "legacyBaseline": {
+    "migrations": 40,
+    "oldBindings": 1,
+    "oldAvatarPreserved": true,
+    "goalWithoutTimePreserved": true,
+    "oldUsageRows": 2,
+    "oldPendingJob": true
+  },
+  "upgraded": {
+    "ledger": 46,
+    "goal": {
+      "planning_mode": "legacy",
+      "plan_version": 1,
+      "plan_attempt": 0,
+      "first_plan_at": null,
+      "last_plan_at": null,
+      "last_plan_status": null,
+      "due_at": null,
+      "next_plan_at": null
+    },
+    "bindings": {
+      "fixed": "fixed",
+      "pendingThirdParty": "pending_confirmation",
+      "missingFirstParty": "default"
+    },
+    "usage": {
+      "unknown": "estimated",
+      "provider": "provider"
+    },
+    "reservation": {
+      "status": "reserved",
+      "periodBackfilled": true
+    },
+    "safety": {
+      "invalidPlanningModeRejected": true,
+      "fixedNullRejected": true,
+      "denyWithRouteRejected": true,
+      "invalidGoalStateCheck": true,
+      "negativeBudgetLimitRejected": true,
+      "negativeQuotaRejected": true,
+      "duplicateAttemptRejected": true
+    },
+    "unfinished": {
+      "pendingGoalWithoutTime": 1,
+      "pendingConfirmationBindings": 1,
+      "unresolvedReservations": 1,
+      "pendingJobs": 1,
+      "unknownOldUsage": 1
+    },
+    "idempotentReapply": true,
+    "oldDataUnchanged": true,
+    "noHistorySideEffects": true
+  },
+  "partialRollback": {
+    "rolledBackMigrations": [
+      "0047_m15_2_character_packs.sql",
+      "0046_m15_2_context_incremental_media_cost.sql"
+    ],
+    "keptMigrations": [
+      "0042",
+      "0043",
+      "0044",
+      "0045"
+    ],
+    "oldDataUnchanged": true,
+    "safetyConstraintsRetained": {
+      "invalidPlanningModeRejected": true,
+      "fixedNullRejected": true,
+      "denyWithRouteRejected": true,
+      "invalidGoalStateCheck": true,
+      "negativeBudgetLimitRejected": true,
+      "negativeQuotaRejected": true,
+      "duplicateAttemptRejected": true
+    },
+    "unfinishedQueryable": {
+      "pendingGoalWithoutTime": 1,
+      "pendingConfirmationBindings": 1,
+      "unresolvedReservations": 1,
+      "pendingJobs": 1,
+      "unknownOldUsage": 1
+    }
+  },
+  "recovery": {
+    "reappliedMigrations": [
+      "0046_m15_2_context_incremental_media_cost.sql",
+      "0047_m15_2_character_packs.sql"
+    ],
+    "tablesRestored": 7,
+    "oldDataUnchanged": true,
+    "noHistorySideEffects": true,
+    "safetyConstraintsRetained": {
+      "invalidPlanningModeRejected": true,
+      "fixedNullRejected": true,
+      "denyWithRouteRejected": true,
+      "invalidGoalStateCheck": true,
+      "negativeBudgetLimitRejected": true,
+      "negativeQuotaRejected": true,
+      "duplicateAttemptRejected": true
+    },
+    "unfinishedQueryable": {
+      "pendingGoalWithoutTime": 1,
+      "pendingConfirmationBindings": 1,
+      "unresolvedReservations": 1,
+      "pendingJobs": 1,
+      "unknownOldUsage": 1
+    }
+  }
+}
+{"ok":true,"migration":"0048_m15_3_repair_ledgers.sql","columns":[{"table_name":"usage_records","column_name":"budget_category"},{"table_name":"usage_budget_reservations","column_name":"budget_category"}],"idempotentReapply":true}
+{"ok":true,"migration":"0049_m15_3_social_growth.sql","tables":["external_participants","growth_activities","growth_day_journal_settings","growth_day_journals","plugin_social_policies","social_drafts","social_inbound_events"],"idempotentReapply":true,"socialDedupeRejected":true}
+{"ok":true,"migration":"0049_m15_3_social_growth.sql","downgradeScript":"scripts/rollback-0049.sql","tablesDropped":["external_participants","social_inbound_events","plugin_social_policies","growth_activities","growth_day_journals","growth_day_journal_settings","social_drafts"],"indexDropped":true,"existingDataPreserved":true,"reapplyAfterRollback":true}
+{"ok":true,"migration":"0050_m15_3_scope_compat.sql","legacyConflictBeforeUpgrade":true,"crossAccountSameExternalIdAccepted":true,"sameScopeDuplicateRejected":true,"legacyAccountBackfilled":true,"taskPurposeUnique":true,"partialRollbackAndReupgrade":true,"idempotentReapply":true}
+{"ok":true,"migration":"0051_m15_4_plugin_special.sql","downgradeScript":"scripts/rollback-0051.sql","tables":["social_group_settings","social_group_states","social_group_context","social_user_blocks","social_delivery_receipts","bilibili_account_sessions","bilibili_evidence","bilibili_sync_state","bilibili_write_operations"],"legacyConfigPreserved":true,"uniqueAndCheck":true,"reapplyAfterRollback":true}
+{"ok":true,"migration":"0052_m15_4_qq_batch_activity.sql","downgradeScript":"scripts/rollback-0052.sql","columns":5,"table":"bilibili_autonomy_runs","legacyDataPreserved":true,"reapplyAfterRollback":true}
+{"ok":true,"migration":"0053_m15_4_1_persona_version_archive.sql","downgradeScript":"scripts/rollback-0053.sql","column":"identity_snapshots.archived_at","legacyDataPreserved":true,"reapplyAfterRollback":true}
+==> npm run test:integration（目标库：已设置 DATABASE_URL，请确保是隔离测试库）
+
+> pilgrim@0.1.0 test:integration
+> node scripts/run-integration.mjs
+
+[integration] 执行前置构建 npm run build ...
+
+> pilgrim@0.1.0 build
+> npm run build:contracts && npm run build:server && npm run build:web
+
+
+> pilgrim@0.1.0 build:contracts
+> npm run build -w @pilgrim/contracts
+
+
+> @pilgrim/contracts@0.1.0 build
+> tsc -p tsconfig.json
+
+
+> pilgrim@0.1.0 build:server
+> npm run build -w @pilgrim/server
+
+
+> @pilgrim/server@0.1.0 build
+> tsc -p tsconfig.json
+
+
+> pilgrim@0.1.0 build:web
+> npm run build -w @pilgrim/web
+
+
+> @pilgrim/web@0.1.0 build
+> tsc --noEmit && vite build
+
+vite v5.4.21 building for production...
+transforming...
+✓ 157 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                   0.62 kB │ gzip:   0.35 kB
+dist/assets/index-B_XyEAG7.css   45.20 kB │ gzip:   9.11 kB
+dist/assets/index-8U9nYX99.js   788.26 kB │ gzip: 242.13 kB
+
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 7.65s
+{"time":"2026-12-23T15:40:47.732Z","level":"error","msg":"媒体物理清理失败","tenantId":"01a2a38f-91ef-7dd7-822a-fad4f31d222d","mediaId":"a6d29929-78ff-497a-aff8-1ffdb8c1603c","code":"EISDIR","error":"EISDIR: illegal operation on a directory, unlink '/tmp/companion-test-AvKbIB/media/retention-fixture/a6d29929-78ff-497a-aff8-1ffdb8c1603c.bin'"}
+{"time":"2026-12-23T15:40:49.624Z","level":"warn","msg":"internal-state 跳过事件","eventId":"ec919775-15ca-4c71-8e6c-3c4daadfc4b3","eventType":"chat.user_message","reason":"unmapped_visibility","visibilityScope":"shared"}
+{"time":"2026-12-23T15:40:49.626Z","level":"warn","msg":"internal-state 跳过事件","eventId":"eae04831-a84d-4295-b4fb-ffe09058d9af","eventType":"goal.activated","reason":"goal_without_user_scope"}
+{"time":"2026-12-23T15:40:49.628Z","level":"warn","msg":"internal-state 跳过事件","eventId":"ef9c97ab-c7ce-4992-8bdd-81264b67fd26","eventType":"goal.completed","reason":"goal_user_mismatch"}
+(node:3129) DeprecationWarning: Calling client.query() when the client is already executing a query is deprecated and will be removed in pg@9.0. Use async/await or an external async flow control mechanism instead.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+{"time":"2026-12-23T15:44:12.071Z","level":"warn","msg":"研究复审重开/入队失败，事务已回滚，等待下一轮登记重试","tenantId":"75304a7f-0424-4849-8ea6-38409bb38fe5","questionId":"eb7ff78e-7280-4a99-a7a3-24421f0c5a57","idempotencyKey":"research.review:eb7ff78e-7280-4a99-a7a3-24421f0c5a57:1797853500000","error":"research review job idempotency conflict: research.review:eb7ff78e-7280-4a99-a7a3-24421f0c5a57:1797853500000"}
+[integration] 通过：setup/login、SSE 与幂等、行动提案→同意→执行/幂等/冲突、Worker outbox/Job、M5.6 反馈闭环（记忆候选+Goal evidence+重复消费幂等）与反思生成（proposed/去重/非法输出进死信+审计）、M6 受控自主性（主动设置/默认预算/调度状态、主动消息门控与幂等、goal.plan 提案与预算阻断、interest.review 提案与无效输出审计）、M7 能力中心（连接/路由/能力状态、fake 连接迁移、同步能力调用、连接 CRUD/版本冲突/引用 409、私有网络策略、用量 connection_id/capability_key）、M8 伙伴系统（多伙伴创建/重名 409、人设卡版本/冲突/回滚、记忆卡新增/幂等/修订/置顶/每日衰减、单对话与记忆召回注入、切换/归档/恢复/异步删除传播）、导出下载、删除传播与回执。
+==> M15.3 S2/S5/S6/H2/H3/H5 服务级真实 PG 流程验证（不替代 HTTP/浏览器/真实平台）
+==> M15.4 QQ/B站专项服务级真实 PG 流程验证（群授权/指向/隔离/证据/开关；非真实 QQ/B站平台 E2E）
+==> M15.4.1 幂等默认实例与 QQ OneBot 已认证只读目录服务验证（真实 PG + 受控本地 OneBot 网关）
+==> M15.4.1 人设卡版本归档/删除/服务端引用检查/并发校验（真实 PG）
+==> M15.4.2 R1 统一消息输出验证（隔离真实 PG + API/Worker + 受控本地 mock provider + 夹具渠道；非真实外部平台）
+==> M15.4.2 R3 核心认知运行时审计（隔离真实 PG + API/Worker + 受控本地 mock provider；目标/兴趣/记忆/回退/失败/反思调用链）
+==> M15.4.2 R4 运行稳定性验证（隔离真实 PG：崩溃恢复/退避/死信/幂等/并发/outbox 追平/撤权门禁）
+==> M15.4.2 R4 成本/运行基线（同输入同回环 mock 配置；工程基线，非真实模型计费/非 24h/7d/30d 观察）
+==> M15.4.2 closeout F1 安全边界验证 SEC01–SEC07（隔离真实 PG + API/Worker + 本机环回受控端点；不探测敏感地址）
+==> M15.4.1 B站真实 passport 接口二维码生命周期验证（不含真实账号扫码）
+==> M15.3 R05 插件额度真实 PG 20 并发争用（每日/后台每小时额度各 1 名额）
+(node:4075) DeprecationWarning: Calling client.query() when the client is already executing a query is deprecated and will be removed in pg@9.0. Use async/await or an external async flow control mechanism instead.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+==> M15.3 R12 费用与效果对照（真实 PG 账本 + 确定性模拟供应商，非真实模型质量）
+{
+  "simulatedProvider": true,
+  "realModelQualityVerified": false,
+  "billingPath": "openai_compatible + approved_cloud + explicit pricing + real PostgreSQL budget/usage ledger",
+  "baseline": {
+    "calls": 6,
+    "factsHit": 3,
+    "factsTotal": 3,
+    "quality": 1,
+    "costUsd": 0.002853
+  },
+  "current": {
+    "calls": 3,
+    "factsHit": 3,
+    "factsTotal": 3,
+    "quality": 1,
+    "costUsd": 0.001427
+  },
+  "comparison": {
+    "callReduction": "6 -> 3",
+    "outboundCaptured": 18,
+    "currentMaxOutputTokens": [
+      1024
+    ],
+    "usageRecords": 18,
+    "totalTokens": 785,
+    "inputTokens": 714,
+    "outputTokens": 71,
+    "costUsd": 0.00856,
+    "unknownCostRows": 0,
+    "reservations": [
+      {
+        "status": "settled",
+        "n": 18
+      }
+    ]
+  },
+  "degradationGuards": {
+    "droppedFactQualityDrop": true,
+    "extraCallDetected": true
+  },
+  "note": "确定性模拟供应商仅验证请求出站包、计量账本、预算预留/结算与对照脚本退化检测；不代表真实模型效果或真实厂商账单。"
+}
+==> 备份/恢复演练（隔离库 drill）
+==> 1. 备份源库（逻辑 dump）
+==> 2. 创建隔离恢复库 companion_restore_drill
+NOTICE:  database "companion_restore_drill" does not exist, skipping
+==> 3. 恢复到隔离库
+drill.dump: OK
+恢复完成：companion_restore_drill（请运行 node scripts/run-integration.mjs 做完整性校验）
+==> 4. 关键表计数校验（源库 vs 恢复库，至少覆盖核心表）
+  tenants: source=31 restored=31
+  users: source=61 restored=61
+  agents: source=52 restored=52
+  conversations: source=37 restored=37
+  messages: source=104 restored=104
+  memory_records: source=103 restored=103
+  goals: source=167 restored=167
+  relationship_states: source=39 restored=39
+  outbox: source=1380 restored=1380
+  jobs: source=2164 restored=2164
+==> 5. 迁移台账校验
+  恢复库 public 表数量：113
+备份恢复演练通过（隔离库 companion_restore_drill；已清理）。
+==> npm run test:e2e（Playwright + Chromium：PWA/导航/聊天/375px/axe）
+
+> pilgrim@0.1.0 test:e2e
+> node scripts/e2e-browser.mjs
+
+[e2e] PASS API /healthz 就绪
+[e2e] PASS 登录页显示 pilgrim
+[e2e] PASS UI 登录进入应用
+[e2e] PASS 网页标题和导航显示 pilgrim
+[e2e] PASS PWA manifest 与图标可用
+[e2e] PASS Service Worker 已就绪并接管页面
+[e2e] PASS 缓存仅包含应用壳/静态资源且无 /api/*
+[e2e] PASS 四区主导航为 陪伴/她的世界/共同回忆/设置 且顺序正确
+[e2e] PASS 全部四区与旧地址深链路由正常渲染且 pathname 保持预期
+[e2e] PASS axe 桌面扫描 21 个路由 0 违规
+[e2e] PASS 聊天真实发送成功并收到回复
+[e2e] PASS /chat/:id 保持路径并通过会话消息接口发送成功
+[e2e] PASS 待办角标按真实 proposed 状态查询（不再查询不存在的 pending/pending_approval）
+[e2e] PASS 移动端显示伙伴切换与四区底栏
+[e2e] PASS 导航链接保持≥44px 且正文/引用内联链接不撑高行距
+[e2e] PASS 375px 移动端无横向溢出且输入框在视口内
+[e2e] PASS axe 375px 聊天页 0 违规
+[e2e] PASS U1-A 移动端不再悬浮“退出登录”遮挡输入区
+[e2e] PASS U1-A 375×667/375×812/390×844/430×932/768×1024/1366×768/1440×900 输入区与发送按钮不被遮挡且触控≥44px、页面无横向溢出
+[e2e] PASS U1-A 真实触控发送只发出 1 次请求、未触发 logout、会话仍有效且移动账户菜单在视口内可操作，点击外部可关闭
+[e2e] PASS 离线导航返回已缓存应用壳
+[e2e] PASS M15 浏览器：摄像头/麦克风权限拒绝明确提示且文件上传/文字聊天仍可用
+[e2e] PASS M15 浏览器：单次采集预览后取消不产生任何上传请求
+[e2e] PASS M15 浏览器：媒体上传失败后文字消息仍可发送
+[e2e] PASS U1 浏览器：单次采集面板与实时会话面板互斥
+[e2e] PASS M15 浏览器：会话暂停/恢复/结束/断线/重连控件行为与停止采集不再发送新分片
+[e2e] PASS M15 浏览器：TTS 播放保持现有表情不强制 happy/calm（暂停/打断/结束立即停播）
+[e2e] PASS M15 浏览器：删除媒体的影响预览与确认传播
+[e2e] PASS M15 浏览器：TTS 播放中撤销媒体同意立即停播
+[e2e] PASS T03 浏览器：235 条同时间戳消息分页、上翻保位、新消息缺口桥接与自动滚动
+[e2e] PASS U1-U7 浏览器：成员角色 owner-only 页面/入口被隐藏或拒绝，授权与知识库只读
+[e2e] PASS U1-U7 浏览器：无伙伴成员登录落到 /system 而非 owner-only /partners
+[e2e] PASS A4 浏览器：待确认提示可见，未确认前调用被拒且零模型请求零预留
+[e2e] PASS A4 浏览器：点击 deny 保存后展示不可用原因，调用零模型请求零预留
+[e2e] PASS A4 浏览器：点击 default 保存后展示解析到的路由/连接/模型/处理地点/价格，并实际走默认路由
+[e2e] PASS A4 浏览器：点击 fixed+指定路由保存后展示指定路由解析结果，并实际走指定路由
+[e2e] PASS A4 浏览器：真实点击 deny/default/fixed 三态、指定路由解析展示、待确认提示、零模型请求/零预留
+[e2e] PASS A3 浏览器：上传 ZIP 后先展示预览（包名/版本/作者/来源/校验/能力），预览阶段不创建安装记录
+[e2e] PASS A3 浏览器：确认安装后创建上传记录且仍待审批（未自动批准/启用）
+[e2e] PASS A3 浏览器：重复版本预览提示并定位已有安装，不创建重复记录
+[e2e] PASS A3 浏览器：点击批准后权限落库且未创建/启用实例
+[e2e] PASS A3 浏览器：创建实例后页面定位到实例卡片，默认停用
+[e2e] PASS A3 浏览器：缺容器运行环境时预检禁止启动并展示处理建议
+[e2e] PASS A3 浏览器：点击启用被预检拦住并显示原因，实例保持停用
+[e2e] PASS A3 浏览器：额度表单保存并在数据库区分设置值与未设置
+[e2e] PASS A3 浏览器：删除前展示依赖与数据处理选项，取消后实例保留
+[e2e] PASS A3 浏览器：取消删除后实例仍存在
+[e2e] PASS A3 浏览器：ZIP 预览/审批/重复版本定位/创建实例/预检阻止/额度/删除依赖预览
+[e2e] PASS A1 无授权时未点击不请求设备权限、零媒体上传
+[e2e] PASS A1 文件选择仅本地预览、未索取设备权限零上传
+[e2e] PASS A1 缺 media.image 授权时显示处理方/用途/保留范围/到期时间/撤销入口与操作
+[e2e] PASS A1 拒绝授权零上传、保留草稿与待上传预览、不请求设备权限
+[e2e] PASS A1 界面授权 media.image（仅本地）后回到原会话并继续上传
+[e2e] PASS A1 仅在明确点击录音后请求设备权限
+[e2e] PASS A1 采集确认上传缺 media.audio 授权时保留预览并显示聊天内授权
+[e2e] PASS A1 界面授权 media.audio 后自动完成采集上传，无需重录
+[e2e] PASS A1 缺 cloud.llm 时显示云端处理方/用途/撤销入口且未发送
+[e2e] PASS A1 界面授权 cloud.llm 后回到原伙伴原草稿/附件并继续发送
+[e2e] PASS A1 撤销 cloud.llm 后再次发送被拦截并重新显示授权卡
+[e2e] PASS A1 已过期授权不被视为有效（仍要求重新授权）
+[e2e] PASS A1 授权后切换伙伴仍保留账号级有效同意
+[e2e] PASS A1 浏览器：零预置授权→上传/录音/云端聊天内授权、拒绝保留草稿、撤权重拦、无授权零采集
+[e2e] PASS D 浏览器：导入前当前伙伴显示默认头像回退
+[e2e] PASS D 浏览器：点击预览通过且仍为默认头像（不自动绑定/导入）
+[e2e] PASS D 浏览器：点击导入后数据库有形象包记录且未绑定到伙伴
+[e2e] PASS D 浏览器：点击绑定后数据库/接口/页面立绘一致且 previous_pack_id 为空
+[e2e] PASS D 浏览器：绑定外观不改人格版本/记忆数/目标数/关系版本
+[e2e] PASS D 浏览器：聊天页点击立绘开关后显示已绑定形象而非默认头像
+[e2e] PASS D 浏览器：点击恢复默认头像后绑定行删除、接口为空且页面回退默认头像
+[e2e] PASS D 浏览器：恢复默认后聊天页回退头像且人格/记忆/目标/关系仍不变
+[e2e] PASS D 浏览器：形象包预览/导入不自动绑定/点击绑定立绘/切回默认头像
+[e2e] PASS D 五视口 375×667：形象与声音面板无横向溢出、关键操作可达、触控≥44px、立绘正常
+[e2e] PASS D 五视口 390×844：形象与声音面板无横向溢出、关键操作可达、触控≥44px、立绘正常
+[e2e] PASS D 五视口 768×1024：形象与声音面板无横向溢出、关键操作可达、触控≥44px、立绘正常
+[e2e] PASS D 五视口 1366×768：形象与声音面板无横向溢出、关键操作可达、触控≥44px、立绘正常
+[e2e] PASS D 五视口 1440×900：形象与声音面板无横向溢出、关键操作可达、触控≥44px、立绘正常
+[e2e] PASS D 浏览器：形象与声音面板五视口单独重测（无横向溢出/关键操作可达/触控≥44px）
+[e2e] PASS A2 浏览器：创建表单选择只记录时提示不自行执行（即使填写截止时间）
+[e2e] PASS A2 浏览器：点击新建“只记录”目标入库且零规划任务、零 nextPlanAt、不误触发
+[e2e] PASS A2 浏览器：点击保存改期后生成 v2 规划任务与 goal.schedule.update 审计，页面刷新为现在规划一次
+[e2e] PASS A2 浏览器：点击手动重试规划生成 manualRetry 重试任务、目标 planAttempt 递增并写审计
+[e2e] PASS A2 浏览器：目标创建只记录不误触发/界面改期立即规划/手动重试
+[e2e] PASS A1 浏览器：点击侧栏伙伴菜单切到新伙伴后活跃会话切换、原草稿/附件不串、账号级授权保留并写激活审计
+[e2e] PASS A1 浏览器：点击伙伴菜单切回原伙伴后活跃会话恢复，且按伙伴隔离的草稿/附件在 A 槽位保留
+[e2e] PASS A1 浏览器：伙伴菜单真实点击切换（授权保留、草稿/附件不串伙伴）
+[e2e] PASS A1 本地失败：界面明确提示部分附件未能理解且含云端同意要求，消息未卡死
+[e2e] PASS A1 本地失败：网关先记录本地 CONNECTION_DISABLED，再对云端候选以 CONSENT_REQUIRED 拦截，零云端用量/零观测/无 cloud.vision 授权
+[e2e] PASS A1 浏览器：本地视觉不可用不静默迁云端（云端同意拦截/零云端调用/零推断）
+[e2e] PASS S1 浏览器：她的今天展示真实日程与日记入口，不在世界页重复审批按钮
+[e2e] PASS S1/S6/S7 浏览器：她的今天展开/草稿审批卡真实点击确认/仅模拟回执不标记已发送/单一入口导航
+[e2e] PASS 账户菜单退出入口可正常退出到 /login
+[e2e] PASS 无未捕获前端异常（pageerror）
+[e2e] PASS 无 API 5xx 响应
+[e2e] 完成：93 项检查，失败 0 项
+==> M15.3.1 UI 浏览器验证（真实点击 + 桌面/移动截图 + 五视口无横向溢出；非真实模型/容器）
+[ui-verify] PASS UI11 对话标准/形象模式真实点击：模式标签变化，URL 不变，草稿不丢
+[ui-verify] PASS UI09/UI01 /growth 她的今天主视图可见
+[ui-verify] PASS UI01 /system 设置首页与四区主导航可见
+[ui-verify] PASS UI07 模型中心精简为 模型服务商→模型用途，保留高级路由/诊断入口与费用链接
+[ui-verify] PASS UI07 高级路由展开后仍可管理任务覆盖/回退/默认路由（未因精简而丢失能力）
+[ui-verify] PASS UI03 动态插件目录：QQ插件/B站插件正式中文名出现，测试设备不混默认推荐
+[ui-verify] PASS UI03 搜索可发现测试设备并标注“测试/模拟”
+[ui-verify] PASS UI06 已安装 QQ 插件普通详情：三组常规标签、无高级维护泄漏，连接向导/权限提示真实可达
+[ui-verify] PASS UI13 弹窗打开后焦点进入弹窗且 Esc 可关闭（键盘可达）
+[ui-verify] PASS UI04 v1.3 普通插件流程：未批准可权限审阅，批准后自动准备默认实例并显示真实连接面板
+[ui-verify] PASS UI04 普通流程自动准备默认实例幂等（仅新增至多 1 个实例）
+[ui-verify] PASS UI04 再次打开插件复用现有实例，不重复创建
+[ui-verify] PASS UI08 待确认中心聚合来源/风险/时间/状态筛选与权限申请待接入说明
+[ui-verify] PASS UI08 部分来源读取失败时显示“部分来源读取失败”，铃铛不伪装为零待办
+[ui-verify] PASS UI11 移动端对话模式切换不新建会话不丢草稿
+[ui-verify] PASS UI02 移动端输入区与底部四区栏不重叠
+[ui-verify] PASS UI02 移动端二级导航与返回区域首页路径可用
+[ui-verify] PASS UI13 五视口（360/390/768/1024/1440）核心路由无横向溢出
+[ui-verify] PASS 无未捕获前端异常（pageerror）
+[ui-verify] PASS 无 API 5xx 响应
+[ui-verify] 完成：20 项检查，失败 0 项；截图 /home/user/pilgrim-m1532/docs/progress/m15.3.1-ui-screenshots
+==> M15.3.2 UI 模拟 API smoke（构建产物 + 模拟 API；非真实后端/平台）
+Initial page: P
+pilgrim 首页
+pilgrim
+朝圣者
+切换伙伴 久远彼方
+久
+久远彼方
+pilgrim · 本地优先陪伴
+陪伴
+她的世界
+共同回忆
+设置
+待确认
+椿
+账户与设置
+椿
+所有者
+久
+久远彼方
+可以聊天
+标准模式
+⌕
+◉
+语音/视频
+已到最早的消息
+
+今天去拍了晚霞，你想看看吗？
+
+07:10 PM
+
+当然。
+
+……上次你说过那座铁塔，我还记得。今天的风大吗？
+
+07:11 PM
+
+有点大。下次一起去吧。
+
+07:12 PM
+
+嗯。那就约好了。
+
+07:13 PM
+＋
+🎙
+发送 []
+PASS: mock chat metadata/menu, QQ credential + binding + config persistence, model default and auto-ID, desktop/mobile overflow, no page errors
+==> M15.3.2 真实栈浏览器验证（真实 PostgreSQL + API/Worker + Chromium 点击；不含真实模型/TTS/平台账号/第三方容器）
+[m1532-verify] PASS M15.3.2 聊天：来源前缀从气泡正文分离，正文两段/附件链接/引用来源完整可见
+[m1532-verify] PASS M15.3.2 聊天：消息详情仍展示消息 ID 与原始来源前缀，API/DB 持久化内容未被改写
+[m1532-verify] PASS M15.3.2 Schema：枚举/整数/布尔/数组默认值渲染，敏感字段不进入普通配置表单
+[m1532-verify] PASS M15.3.2 Schema：整数越界明确报错且不会静默保存
+[m1532-verify] PASS M15.3.2 Schema：枚举/整数/布尔/数组/对象真实点击保存落库且不含敏感字段
+[m1532-verify] PASS M15.3.2 Schema：非法对象 JSON 明确报错，不静默保存旧值
+[m1532-verify] PASS M15.3.2 Schema：不支持复杂 schema（oneOf）明确报错，停止编辑且数据库旧配置不变
+[m1532-verify] PASS M15.3.2 模型中心：新增服务商自动生成内部连接标识，密钥加密保存不回显
+[m1532-verify] PASS M15.3.2 模型中心：真实点击保存默认服务（无路由时新建，已有简单路由时切换）
+[m1532-verify] PASS M15.3.2 模型中心：简化表单拒绝覆盖旧复杂默认路由（自定义模型/回退/参数/约束完整保留）
+[m1532-verify] PASS M15.3.2 模型中心：高级路由仍可真实编辑，保存不丢自定义模型/回退/参数/约束
+[m1532-verify] PASS M15.3.2 QQ：向导保存机器人 QQ 号与监听端口，实例仍保持停用
+[m1532-verify] PASS M15.3.2 QQ：向导保存凭据生成/更新加密连接并版本化绑定实例，令牌不落普通配置
+[m1532-verify] PASS M15.3.2 QQ：页面/API 响应不泄露明文令牌
+[m1532-verify] PASS M15.3.2 QQ：伙伴绑定真实保存，channel_key 使用 qq:<accountKey>
+[m1532-verify] PASS M15.3.2 QQ：主人账号绑定真实保存且指向当前登录用户
+[m1532-verify] PASS M15.3.2 QQ：重新打开后地址/绑定/账号持久化，令牌框为空且提示留空保持
+[m1532-verify] PASS M15.3.2 QQ：非法凭据地址协议被拒绝且不写库
+[m1532-verify] PASS M15.3.2 QQ：并发版本冲突被真实 API 409 拒绝，页面显示冲突且不覆盖他人修改
+[m1532-verify] PASS M15.3.2 QQ：开发者模式启用预检在第一方插件入口存在时通过
+[m1532-verify] PASS M15.3.2 QQ：启用后真实插件子进程运行并监听反向 WS 端口，凭据由宿主加密注入且审计不含密钥
+[m1532-verify] PASS M15.3.2 QQ：开发者模式真实重启插件成功，重启后端口仍监听且健康
+[m1532-verify] PASS M15.3.2 QQ：停用后插件进程停止监听
+[m1532-verify] PASS M15.3.2 QQ：真实重启 API 后凭据 URL/加密密钥、停用状态、伙伴绑定与账号绑定仍持久化
+[m1532-verify] PASS M15.3.2 无未捕获前端异常（pageerror）
+[m1532-verify] PASS M15.3.2 无 API 5xx 响应
+[m1532-verify] 完成：26 项检查，失败 0 项
+==> M15.3.3 UI 规范 v1.2 真实栈浏览器验证（真实 PostgreSQL + API/Worker + Chromium 点击；不含真实模型/TTS/平台账号/第三方容器）
+[m1533-verify] PASS M15.3.3 中文排版：html lang=zh-CN，系统无衬线字体栈含 PingFang/微软雅黑/Noto
+[m1533-verify] PASS M15.3.3 全局导航：桌面侧栏仅四项纵向一级导航，二级入口不重复出现在侧栏
+[m1533-verify] PASS M15.3.3 她的世界：内容区顶部二级 tabs 为今天/兴趣/目标/探索/日记与成长
+[m1533-verify] PASS M15.3.3 顶部 tabs 位于侧栏之外的右侧内容区
+[m1533-verify] PASS M15.3.3 URL 深链与刷新恢复：/interests 刷新后对应 tab 保持当前态
+[m1533-verify] PASS M15.3.3 二级 tabs 键盘可达：左右方向键移动焦点，回车进入目标页
+[m1533-verify] PASS M15.3.3 侧栏折叠：折叠后导航仍可用，展开恢复
+[m1533-verify] PASS M15.3.3 单一子页不显示二级 tabs（陪伴/对话）
+[m1533-verify] PASS M15.3.3 主对话：普通回复不显示“来源：AI生成”/UUID，持久化正文未被展示层改写
+[m1533-verify] PASS M15.3.3 主对话：连续空行在展示层合并为段落间距，代码块保留原始空行
+[m1533-verify] PASS M15.3.3 消息工具栏：位于气泡外，键盘可打开菜单且菜单不撑大气泡、不越出视口
+[m1533-verify] PASS M15.3.3 移动端消息菜单：无需悬停即可发现并点击，菜单不越出 390px 视口
+[m1533-verify] PASS M15.3.3 她的世界今天：移除六卡片概览/重复入口/审批复制，不暴露开发说明或技术事件
+[m1533-verify] PASS M15.3.3 今天视图直接读取真实 /growth/day（非“展开今天”前端拼装）
+[m1533-verify] PASS M15.3.3 日期切换与空状态：调用真实日期，空记录/无当前事项文案自然
+[m1533-verify] PASS M15.3.3 日期切换可回到今天
+[m1533-verify] PASS M15.3.3 日记与成长深链可用
+[m1533-verify] PASS M15.3.3 目标新建：低频表单单次弹窗承载，默认只记录且明确不自行执行
+[m1533-verify] PASS M15.3.3 探索页：面向生活化探索，不暴露 supported 技术定义
+[m1533-verify] PASS M15.3.3 共同回忆：新增记忆通过弹窗完成并写入真实接口
+[m1533-verify] PASS M15.3.3 记忆搜索：调用真实接口并显示匹配项
+[m1533-verify] PASS M15.3.3 记忆搜索空状态与清除筛选项可用
+[m1533-verify] PASS M15.3.3 记忆筛选：常用类型快捷筛选 + 日期/状态低频筛选可收起
+[m1533-verify] PASS M15.3.3 记忆列表：正文优先/日期分组，版本/ID/来源等收进详情，菜单含详情与真实操作
+[m1533-verify] PASS M15.3.3 记忆操作语义：撤回与删除分列，仅删除使用危险红色
+[m1533-verify] PASS M15.3.3 记忆撤回/删除区分确认，删除展示后台异步清除回执而非提前宣称完成
+[m1533-verify] PASS M15.3.3 共同经历：读取真实时间线接口并按事件发生时间展示或显示真实空状态
+[m1533-verify] PASS M15.3.3 相册：读取真实媒体库，空状态不伪造照片
+[m1533-verify] PASS M15.3.3 关系与约定：不暴露英文状态枚举，展示当前状态/联系约定/历史变化
+[m1533-verify] PASS M15.3.3 入口卡片中文排版：标题在上说明在下，16px/600 与 13-14px，不横向竞争宽度
+[m1533-verify] PASS M15.3.3 全局禁止 word-break: break-all
+[m1533-verify] PASS M15.3.3 设置首页：聚焦账户与安全，不再堆叠全部入口卡片
+[m1533-verify] PASS M15.3.3 模型中心：服务商→模型用途基础分层，离线测试提供方明确标注且凭据不回显
+[m1533-verify] PASS M15.3.3 插件中心：运行环境如实标注未配置，卡片说明自然换行不固定高度
+[m1533-verify] PASS M15.3.3 待确认中心：唯一审批入口，权限申请未接入文案自然
+[m1533-verify] PASS M15.3.3 五视口（1440/1024/768/390/320）核心路由无横向溢出且移动端四区底栏可见
+[m1533-verify] PASS M15.3.3 200% 缩放等效（720px 视口）：核心页面可重排且顶部二级 tabs 可用
+[m1533-verify] PASS M15.3.3 暗色主题：跟随系统偏好生效，正文对比度 ≥ 4.5，内容可读
+[m1533-verify] PASS M15.3.3 axe 关键路由无 serious/critical 违规
+[m1533-verify] PASS M15.3.3 320px 窄屏入口卡片：宽度不超过视口且长文本自然换行
+[m1533-verify] PASS M15.3.3 无未捕获前端异常（pageerror）
+[m1533-verify] PASS M15.3.3 无 API 5xx 响应
+[m1533-verify] 完成：42 项检查，失败 0 项；截图目录 /home/user/pilgrim-m1532/docs/progress/m15.3.3-ui-screenshots
+==> M15.4 / M15.4.2 R2 QQ/B站插件专项 UI 真实栈浏览器验证（真实 PostgreSQL + API/Worker + Chromium 点击；不含真实平台账号/模型/TTS/容器）
+[m154-ui] PASS M15.4 UI：QQ 插件详情显示群授权面板与真实未验证边界
+[m154-ui] PASS M15.4 UI：浏览器真实点击授权 QQ 群并落库
+[m154-ui] PASS M15.4 UI：浏览器切换群为仅旁听并递增版本
+[m154-ui] PASS M15.4 UI：浏览器真实点击拉黑 QQ 用户并落库
+[m154-ui] PASS M15.4 UI：B站详情显示未登录/默认写关闭/真实平台未验证
+[m154-ui] PASS M15.4 UI：B站设置真实保存活动模式与兴趣词，写开关保持默认关闭
+[m154-ui] PASS M15.4 UI：390px 移动端插件详情无横向溢出
+[m154-ui] PASS M15.4 无未捕获前端异常（pageerror）
+[m154-ui] PASS M15.4 无 API 5xx 响应
+[m154-ui] 完成：9 项检查，失败 0 项
+==> M15.4.1 / M15.4.2 R2 QQ 首次连接向导/OneBot 好友群列表/开发者模式隔离/B站本地二维码 UI 验证（真实 PG+API/Worker+Chromium+受控 OneBot 网关+真实 B站二维码接口）
+[m1541-ui] PASS M15.4.1 UI：普通插件页默认隐藏开发者维护区、manifest 与实例标识
+[m1541-ui] PASS M15.4.1 UI：插件卡片仅有一个详情入口
+[m1541-ui] PASS M15.4.1 UI：插件详情 URL 深链接且首次连接向导展示可复制反向 WS 地址与 TLS/令牌说明
+[m1541-ui] PASS M15.4.1 UI：通过真实按钮保存凭据并调用已认证 OneBot 读取机器人账号
+[m1541-ui] PASS M15.4.1 UI：连接测试结果与页面不泄漏访问令牌
+[m1541-ui] PASS M15.4.1 UI：机器人 QQ 号保存且连接凭据加密落库（非明文）
+[m1541-ui] PASS M15.4.1 UI：从 OneBot 好友列表选择后填入主人 QQ
+[m1541-ui] PASS M15.4.1 UI：主人 QQ 绑定真实落库
+[m1541-ui] PASS M15.4.1 UI：从 OneBot 群列表选择后填入群号与群名
+[m1541-ui] PASS M15.4.1 UI：选择 OneBot 群后授权真实落库
+[m1541-ui] PASS M15.4.1 UI：返回后保留插件列表筛选状态
+[m1541-ui] PASS M15.4.1 UI：浏览器后退关闭插件详情并返回原列表位置
+[m1541-ui] PASS M15.4.1 UI：B站二维码本地 SVG 展示，无外链/图片/下载导航
+[m1541-ui] PASS M15.4.1 UI：B站二维码显示等待扫码与手机确认说明
+[m1541-ui] PASS M15.4.1 UI：待扫码状态刷新页面后可从服务端恢复二维码
+[m1541-ui] PASS M15.4.1 UI：取消扫码后二维码消失且回到未登录态
+[m1541-ui] PASS M15.4.1 UI：人设卡版本历史显示当前使用/历史状态与真实修改摘要
+[m1541-ui] PASS M15.4.1 UI：人设版本详情可展开查看字段与差异摘要
+[m1541-ui] PASS M15.4.1 UI：点击归档后 v1 归档状态真实落库且当前版本不变
+[m1541-ui] PASS M15.4.1 UI：点击恢复归档后 v1 恢复为可切换历史版本
+[m1541-ui] PASS M15.4.1 UI：点击切换到此版本生成 v4 并恢复 v1 内容，v3 历史仍保留
+[m1541-ui] PASS M15.4.1 UI：未引用历史版本 v2 删除经服务端确认后软删除并从列表移除
+[m1541-ui] PASS M15.4.1 UI：被历史上下文引用的版本删除时显示服务端拒绝原因并保留该版本
+[m1541-ui] PASS M15.4.1 UI：开发者模式默认关闭
+[m1541-ui] PASS M15.4.1 UI：全局开发者模式开启后维护区可见，插件卡片展示技术信息
+[m1541-ui] PASS M15.4.1 UI：开发者模式下插件详情出现“开发者维护”分组
+[m1541-ui] PASS M15.4.1 UI：390px 移动端 QQ 向导无横向溢出
+[m1541-ui] PASS M15.4.1 UI：390px 移动端 B站面板无横向溢出
+[m1541-ui] PASS M15.4.1 无未捕获前端异常（pageerror）
+[m1541-ui] PASS M15.4.1 无 API 5xx 响应
+[m1541-ui] 完成：30 项检查，失败 0 项
+==> M15.4.2 closeout F2 B站扫码竞态复验 QR01–QR05（真实 PG+API/Chromium 点击+受控延迟；真实账号扫码见 RUN_REAL_BILIBILI/单独人工验证）
+==> verify.sh 完成（未执行的项以“未验证”记录，不代表集成通过）
+VERIFY_EXIT=0

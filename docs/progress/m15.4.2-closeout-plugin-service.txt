@@ -1,0 +1,15 @@
+[PASS] ensureDefaultInstance 首次创建默认实例且不复制 writeOnly 默认值
+[PASS] ensureDefaultInstance 再次调用幂等复用同一实例
+[PASS] ensureDefaultInstance 多账号时拒绝默认串用并明确要求选择
+[PASS] OneBot 已认证连接测试读取真实 get_login_info 并校验机器人账号
+[PASS] OneBot 请求携带 Bearer 令牌且不向结果泄漏令牌
+[PASS] OneBot get_friend_list 返回清洗排序后的真实列表
+[PASS] OneBot get_group_list 返回真实群名与人数
+[PASS] OneBot 401 映射为 auth_failed，不伪造成功
+[PASS] OneBot 返回机器人 QQ 与配置不一致时明确告警
+[PASS] OneBot 5xx 映射为 unreachable 且列表为空
+[PASS] OneBot retcode 非 0 映射为 failed 且不返回伪造列表
+[PASS] QQ status 提供实际反向 WS 候选地址、TLS 说明与令牌已配置状态
+[PASS] QQ status 汇总已绑定主人与伙伴，且保留真实未验证边界
+[PASS] 未绑定 OneBot 连接时明确返回 not_configured
+[m1541-service] 14/14 通过

@@ -11,6 +11,7 @@ import {
 } from '@pilgrim/contracts';
 import { computeUsageCost } from '../../src/capabilities/pricing.js';
 import { safeFetch } from '../../src/lib/safe-http.js';
+import { buildLocalNetworkPolicy } from '../../src/policy/local-network.js';
 
 const srcDir = join(dirname(fileURLToPath(import.meta.url)), '../../src');
 
@@ -122,7 +123,7 @@ describe('M7.1 R-03 安全 HTTP 出站', () => {
     });
   });
 
-  it('仅显式 allowPrivateNetwork+allowHttp 时可访问本机测试端点', async () => {
+  it('仅显式本地授权策略可访问已授权的本机端点，且禁止重定向与 Cookie 透传', async () => {
     const server = http.createServer((req, res) => {
       if (req.url === '/redirect') {
         res.writeHead(302, { Location: '/ok' });
@@ -134,30 +135,23 @@ describe('M7.1 R-03 安全 HTTP 出站', () => {
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const port = (server.address() as { port: number }).port;
+    const policyFor = (pathname: string) =>
+      buildLocalNetworkPolicy(`http://127.0.0.1:${port}${pathname}`, { allowedPaths: [pathname] });
     try {
-      // 未显式允许私网：拒绝。
+      // 未显式授权私网：拒绝。
       await expect(safeFetch(`http://127.0.0.1:${port}/ok`)).rejects.toMatchObject({ code: 'POLICY_DENIED' });
-      // 显式私网+http：允许，且不转发 Cookie。
-      const res = await safeFetch(`http://127.0.0.1:${port}/ok`, {
-        allowPrivateNetwork: true,
-        allowHttp: true,
-        maxRedirects: 1,
-      });
+      // 显式绑定 origin+精确路径：允许，且不转发 Cookie。
+      const res = await safeFetch(`http://127.0.0.1:${port}/ok`, { localNetworkPolicy: policyFor('/ok') });
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ ok: true, cookie: null });
-      const redirected = await safeFetch(`http://127.0.0.1:${port}/redirect`, {
-        allowPrivateNetwork: true,
-        allowHttp: true,
-        maxRedirects: 1,
-      });
-      expect(redirected.status).toBe(200);
+      // 任何 3xx（即使同源其他路径）对已授权本地端点一律拒绝。
       await expect(
-        safeFetch(`http://127.0.0.1:${port}/redirect`, {
-          allowPrivateNetwork: true,
-          allowHttp: true,
-          maxRedirects: 0,
-        }),
-      ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+        safeFetch(`http://127.0.0.1:${port}/redirect`, { localNetworkPolicy: policyFor('/redirect'), maxRedirects: 1 }),
+      ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+      // 路径不在精确白名单：拒绝。
+      await expect(
+        safeFetch(`http://127.0.0.1:${port}/other`, { localNetworkPolicy: policyFor('/ok') }),
+      ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

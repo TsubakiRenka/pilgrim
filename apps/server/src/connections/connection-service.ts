@@ -7,6 +7,9 @@ import { getConfig } from '../config.js';
 import { AppError } from '../lib/errors.js';
 import { validateProviderBaseUrl } from '../settings/provider-service.js';
 import { writeAudit } from '../lib/audit.js';
+import net from 'node:net';
+import { isExplicitLocalPrivateIp, isKnownMetadataAddress, isKnownMetadataHost } from '../policy/local-network.js';
+import { localNetworkPolicyForUrl } from './model-network-policy.js';
 import { appendEvent } from '../events/outbox.js';
 import {
   capabilityKeys,
@@ -180,6 +183,20 @@ export function validateConnectionBaseUrl(
     }
     if (url.username || url.password) {
       throw AppError.validation('Base URL 不允许包含凭据');
+    }
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!host || host.endsWith('.') || host.includes('%')) {
+      throw AppError.validation('Base URL 主机名格式不合法');
+    }
+    if (isKnownMetadataHost(host) || isKnownMetadataAddress(host)) {
+      throw new AppError('POLICY_DENIED', 'Base URL 禁止指向云元数据/管理端点');
+    }
+    if (net.isIP(host) !== 0) {
+      if (!isExplicitLocalPrivateIp(host) || isKnownMetadataAddress(host)) {
+        throw new AppError('POLICY_DENIED', 'Base URL 禁止指向链路本地/元数据/CGNAT/公网 IP');
+      }
+    } else if (/^(0x[0-9a-f]+|\d+)$/i.test(host)) {
+      throw AppError.validation('Base URL 主机名不合法');
     }
     return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, '')}`;
   }
@@ -615,15 +632,14 @@ export async function testConnection(
         const timer = setTimeout(() => controller.abort(), 5000);
         try {
           const dp = (row.data_policy ?? {}) as Record<string, unknown>;
-          const allowPrivate = dp.allowPrivateNetwork === true && dp.processingLocation === 'local_only';
+          const localPolicy = localNetworkPolicyForUrl(url, dp, { allowQuery: new URL(url).search.length > 0 });
           const res = await safeFetch(url, {
             method: 'GET',
             headers,
             signal: controller.signal,
             timeoutMs: 5000,
             maxRedirects: 0,
-            allowPrivateNetwork: allowPrivate,
-            allowHttp: allowPrivate,
+            ...(localPolicy ? { localNetworkPolicy: localPolicy } : {}),
             allowAuthorization: true,
           });
           // 不读取/返回上游响应体。
@@ -640,7 +656,9 @@ export async function testConnection(
           result = {
             ok: false,
             latencyMs: Date.now() - started,
-            errorCode: aborted ? 'PROVIDER_TIMEOUT' : 'PROVIDER_UNAVAILABLE',
+            errorCode: err instanceof AppError && err.code === 'POLICY_DENIED'
+              ? 'POLICY_DENIED'
+              : aborted ? 'PROVIDER_TIMEOUT' : 'PROVIDER_UNAVAILABLE',
           };
         } finally {
           clearTimeout(timer);

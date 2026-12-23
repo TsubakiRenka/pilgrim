@@ -1,0 +1,62 @@
+{
+  "generatedAt": "2026-12-23T14:13:09.689Z",
+  "head": "f7b0c60",
+  "realNetwork": true,
+  "realAccountScan": false,
+  "scopeNote": "已对真实 B站 passport 接口执行二维码生成、轮询、取消、过期、世代并发与退出验证；未进行真实账号手机扫码确认，因此真实账号登录态仍标记为未验证/需负责人扫码。",
+  "total": 10,
+  "passed": 10,
+  "failed": 0,
+  "checks": [
+    {
+      "name": "真实 B站 passport 接口生成二维码（HTTPS B站域名）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "登录状态接口在待扫码时返回可恢复的待扫码 URL（仅认证后）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "真实 B站轮询待扫码返回 qr_pending 且并发轮询不重复绑定",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "并发待扫码不改变登录世代且仍保持待扫码",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "取消扫码登录清空二维码并递增登录世代",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "取消后轮询返回 idle，不误报已登录",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "二维码到期后轮询返回 expired 并清理二维码，不触网伪装成功",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "轮询进行中发生取消/切号时按登录世代判定 superseded，不回写登录态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "退出登录清除本地账号与凭据引用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "真实 B站接口复核生成可用（用于人工扫码验证入口）",
+      "ok": true,
+      "detail": ""
+    }
+  ]
+}

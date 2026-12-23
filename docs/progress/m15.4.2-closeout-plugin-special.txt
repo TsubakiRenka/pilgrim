@@ -1,0 +1,259 @@
+{
+  "ok": true,
+  "results": {
+    "unauthorizedGroupNoSideEffects": true,
+    "statusBeforeAuth": {
+      "instanceId": "42f96c90-ff0a-42f4-b1a1-dca2d0d7dd3d",
+      "pluginId": "qq-onebot",
+      "enabled": true,
+      "health": {},
+      "connectionBound": false,
+      "process": "not_running",
+      "account": {
+        "configuredSelfId": "99999",
+        "observedSelfId": "",
+        "state": "source_connected_only_after_receipt",
+        "companions": [
+          {
+            "agentId": "35683ebc-973f-416f-a2a5-195554a3618e",
+            "name": "M15.4 伙伴"
+          }
+        ],
+        "owners": [
+          {
+            "externalUserId": "owner-qq-1",
+            "userName": "m154_a3c2a205"
+          }
+        ]
+      },
+      "connection": {
+        "direction": "reverse_websocket",
+        "listenHost": "127.0.0.1",
+        "listenPort": 8090,
+        "wsPath": "/onebot/v11/ws",
+        "credentialBound": false,
+        "tokenConfigured": false,
+        "httpConfigured": false,
+        "httpBaseUrl": null,
+        "reverseUrl": "ws://127.0.0.1:8090/onebot/v11/ws",
+        "candidates": [
+          {
+            "label": "仅本机",
+            "url": "ws://127.0.0.1:8090/onebot/v11/ws",
+            "scope": "loopback"
+          }
+        ],
+        "publicUrl": null,
+        "tls": {
+          "direct": "none",
+          "reverseProxyWss": false,
+          "note": "插件直接监听 ws://，不自行终止 TLS；公网使用 wss:// 时必须由反向代理/隧道转发到该端口，并保留访问令牌鉴权。"
+        },
+        "tokenRequired": true,
+        "note": "由 pilgrim 提供反向 WebSocket 监听地址，在 OneBot 端填入该地址与相同 Access Token。"
+      },
+      "connectionGuide": {
+        "direction": "reverse_websocket",
+        "listenHost": "127.0.0.1",
+        "listenPort": 8090,
+        "wsPath": "/onebot/v11/ws",
+        "candidates": [
+          {
+            "label": "仅本机",
+            "url": "ws://127.0.0.1:8090/onebot/v11/ws",
+            "scope": "loopback"
+          }
+        ],
+        "publicUrl": null,
+        "tls": {
+          "direct": "none",
+          "reverseProxyWss": false,
+          "note": "插件直接监听 ws://，不自行终止 TLS；公网使用 wss:// 时必须由反向代理/隧道转发到该端口，并保留访问令牌鉴权。"
+        },
+        "tokenRequired": true,
+        "tokenConfigured": false,
+        "note": "当前仅监听本机回环地址；如果 OneBot 与 pilgrim 不在同一网络命名空间，请在高级配置改为容器内可达地址（通常 0.0.0.0）并确保端口已发布。"
+      },
+      "capability": {
+        "realSend": "requires_onebot_http_and_verified_receipt",
+        "realReceive": "requires_onebot_reverse_ws",
+        "qzone": "unsupported_or_draft_only",
+        "voiceSend": "draft_only_until_real_tts_verified"
+      },
+      "groups": [],
+      "blocks": [],
+      "groupStates": [],
+      "recentReceipts": []
+    },
+    "blockedAndVersionConflict": true,
+    "selfEchoDropped": true,
+    "directedVsTyped": true,
+    "noLegacyChannelReplyForGroup": true,
+    "replyValidationAndModes": true,
+    "qqBatchWindow": true,
+    "privatePathPreservedAndSendPreflight": true,
+    "bilibiliDefaultsFeedback": true,
+    "bilibiliEvidenceAndResume": true,
+    "bilibiliWriteBlockedWithoutLogin": true,
+    "bilibiliAutonomousRequiresMode": true,
+    "bilibiliUnsupportedExplicit": true,
+    "qqStatus": {
+      "instanceId": "42f96c90-ff0a-42f4-b1a1-dca2d0d7dd3d",
+      "pluginId": "qq-onebot",
+      "enabled": true,
+      "health": {},
+      "connectionBound": false,
+      "process": "not_running",
+      "account": {
+        "configuredSelfId": "99999",
+        "observedSelfId": "",
+        "state": "source_connected_only_after_receipt",
+        "companions": [
+          {
+            "agentId": "35683ebc-973f-416f-a2a5-195554a3618e",
+            "name": "M15.4 伙伴"
+          }
+        ],
+        "owners": [
+          {
+            "externalUserId": "owner-qq-1",
+            "userName": "m154_a3c2a205"
+          }
+        ]
+      },
+      "connection": {
+        "direction": "reverse_websocket",
+        "listenHost": "127.0.0.1",
+        "listenPort": 8090,
+        "wsPath": "/onebot/v11/ws",
+        "credentialBound": false,
+        "tokenConfigured": false,
+        "httpConfigured": false,
+        "httpBaseUrl": null,
+        "reverseUrl": "ws://127.0.0.1:8090/onebot/v11/ws",
+        "candidates": [
+          {
+            "label": "仅本机",
+            "url": "ws://127.0.0.1:8090/onebot/v11/ws",
+            "scope": "loopback"
+          }
+        ],
+        "publicUrl": null,
+        "tls": {
+          "direct": "none",
+          "reverseProxyWss": false,
+          "note": "插件直接监听 ws://，不自行终止 TLS；公网使用 wss:// 时必须由反向代理/隧道转发到该端口，并保留访问令牌鉴权。"
+        },
+        "tokenRequired": true,
+        "note": "由 pilgrim 提供反向 WebSocket 监听地址，在 OneBot 端填入该地址与相同 Access Token。"
+      },
+      "connectionGuide": {
+        "direction": "reverse_websocket",
+        "listenHost": "127.0.0.1",
+        "listenPort": 8090,
+        "wsPath": "/onebot/v11/ws",
+        "candidates": [
+          {
+            "label": "仅本机",
+            "url": "ws://127.0.0.1:8090/onebot/v11/ws",
+            "scope": "loopback"
+          }
+        ],
+        "publicUrl": null,
+        "tls": {
+          "direct": "none",
+          "reverseProxyWss": false,
+          "note": "插件直接监听 ws://，不自行终止 TLS；公网使用 wss:// 时必须由反向代理/隧道转发到该端口，并保留访问令牌鉴权。"
+        },
+        "tokenRequired": true,
+        "tokenConfigured": false,
+        "note": "当前仅监听本机回环地址；如果 OneBot 与 pilgrim 不在同一网络命名空间，请在高级配置改为容器内可达地址（通常 0.0.0.0）并确保端口已发布。"
+      },
+      "capability": {
+        "realSend": "requires_onebot_http_and_verified_receipt",
+        "realReceive": "requires_onebot_reverse_ws",
+        "qzone": "unsupported_or_draft_only",
+        "voiceSend": "draft_only_until_real_tts_verified"
+      },
+      "groups": [
+        {
+          "id": "01a2a347-a8da-7eec-aa3e-d5d640832749",
+          "groupId": "88001",
+          "displayName": "摄影群",
+          "enabled": true,
+          "mode": "listen",
+          "allowNaturalContinuation": false,
+          "allowProactiveTopic": false,
+          "allowVoice": false,
+          "version": 2,
+          "updatedAt": "2026-12-23T14:21:52.605Z"
+        },
+        {
+          "id": "01a2a347-a9e5-7eec-aa40-17fbe0189bce",
+          "groupId": "88003",
+          "displayName": "批量窗口群",
+          "enabled": true,
+          "mode": "natural",
+          "allowNaturalContinuation": true,
+          "allowProactiveTopic": false,
+          "allowVoice": false,
+          "version": 1,
+          "updatedAt": "2026-12-23T14:21:52.485Z"
+        },
+        {
+          "id": "01a2a347-a9c3-7eec-aa3f-b05950ab3976",
+          "groupId": "88002",
+          "displayName": null,
+          "enabled": true,
+          "mode": "listen",
+          "allowNaturalContinuation": false,
+          "allowProactiveTopic": false,
+          "allowVoice": false,
+          "version": 2,
+          "updatedAt": "2026-12-23T14:21:52.472Z"
+        }
+      ],
+      "blocks": [],
+      "groupStates": [
+        {
+          "group_id": "88003",
+          "account_ref": "99999",
+          "state": "observing",
+          "topic_ref": "term:摄影",
+          "last_effective_at": null,
+          "last_observed_at": "2026-12-23T14:21:52.496Z",
+          "updated_at": "2026-12-23T14:21:52.491Z"
+        },
+        {
+          "group_id": "88002",
+          "account_ref": "99999",
+          "state": "observing",
+          "topic_ref": "term:摄影",
+          "last_effective_at": null,
+          "last_observed_at": "2026-12-23T14:21:52.482Z",
+          "updated_at": "2026-12-23T14:21:52.478Z"
+        },
+        {
+          "group_id": "88001",
+          "account_ref": "99999",
+          "state": "observing",
+          "topic_ref": null,
+          "last_effective_at": null,
+          "last_observed_at": "2026-12-23T14:21:52.448Z",
+          "updated_at": "2026-12-23T14:21:52.441Z"
+        }
+      ],
+      "recentReceipts": [
+        {
+          "id": "cfcfcfc3-7f7b-4165-9ea9-558d1b143bdf",
+          "external_conversation_id": "group:88001",
+          "external_message_id": "self-msg-1",
+          "status": "sent",
+          "error_code": null,
+          "updated_at": "2026-12-23T14:21:52.401Z"
+        }
+      ]
+    },
+    "platformRealE2E": "NOT_RUN: 无真实 QQ OneBot 网关 / B站授权账号；不得以本脚本替代真实平台 E2E"
+  }
+}
