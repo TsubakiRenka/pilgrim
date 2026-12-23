@@ -135,7 +135,7 @@ pilgrim 支持私有化部署，业务数据保存在你自己的 PostgreSQL 数
 
 pilgrim 仍在积极开发中。当前已有 AI 伴侣后端、中文管理界面、流式对话、人格卡与记忆卡版本管理，以及提案审批机制。配置相应服务后，还可以使用图片理解、语音识别与语音合成。
 
-界面规范与阶段验收：[docs/design/UI_STANDARD.md](docs/design/UI_STANDARD.md) · [docs/progress/M15.3.1.md](docs/progress/M15.3.1.md)
+长期 UI 规范（v1.2，唯一基线）与阶段验收：[docs/design/UI_STANDARD.md](docs/design/UI_STANDARD.md) · [docs/progress/M15.3.3.md](docs/progress/M15.3.3.md) · [docs/progress/M15.3.2-ui.md](docs/progress/M15.3.2-ui.md)
 
 以一句「明年还去那座桥吧」为例。如何让她理解这句话与哪段回忆有关？几个月后，哪些事情还值得回看？这份约定是否应该成为一个目标？
 

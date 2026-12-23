@@ -1,0 +1,10 @@
+M15.3.3 verify.sh 实跑摘要（提交 e04972c4a5f6c765cf73ea5f33bc1c43515b76dee3cbd6796fd6778c688c3d72，隔离库 pilgrim_m1533_full2）
+ Test Files  38 passed (38)
+      Tests  398 passed (398)
+备份恢复演练通过（隔离库 companion_restore_drill；已清理）。
+[e2e] 完成：93 项检查，失败 0 项
+[ui-verify] 完成：23 项检查，失败 0 项；截图 /home/user/pilgrim-m1532/docs/progress/m15.3.1-ui-screenshots
+[m1532-verify] 完成：31 项检查，失败 0 项
+[m1533-verify] 完成：42 项检查，失败 0 项；截图目录 /home/user/pilgrim-m1532/docs/progress/m15.3.3-ui-screenshots
+VERIFY_EXIT=0
+M15.3.1/M15.3.2/M15.3.3 报告 head: e04972c4a5f6c765cf73ea5f33bc1c43515b76dee3cbd6796fd6778c688c3d72

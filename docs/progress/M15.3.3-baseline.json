@@ -1,0 +1,44 @@
+{
+  "stage": "M15.3.3",
+  "generatedAt": "2026-12-23",
+  "branch": "feat/m15.3.3",
+  "baseCommit": "074986792a8a399b63a71f18a3ca7bb76bde6585eb7d6dd759bc539fb332397e",
+  "implementationCommit": "e04972c4a5f6c765cf73ea5f33bc1c43515b76dee3cbd6796fd6778c688c3d72",
+  "implementationMessage": "feat(web): apply UI standard v1.2 for M15.3.3",
+  "specFile": "docs/design/UI_STANDARD.md",
+  "specVersion": "1.2",
+  "migrations": [],
+  "changesScope": [
+    "apps/web UI global audit and refactor per UI_STANDARD v1.2",
+    "tests/scripts: m15.3.3 UI real-stack verifier, E2E/M15.3.1/unit updates, verify.sh/CI wiring",
+    "docs/design/UI_STANDARD.md replaced with user-provided v1.2"
+  ],
+  "note": "仅记录实际执行的本地/隔离 PostgreSQL/真实 Chromium 证据；fake/local provider、确定性夹具与本地结果不等同真实模型、真实第三方容器沙箱、真实 TTS、真实 QQ/B站账号能力或 GitHub Actions。",
+  "environment": {
+    "vm": {
+      "node": "v22.24.0",
+      "npm": "10.9.9",
+      "postgres": "PostgreSQL 16.2 + pgvector @127.0.0.1:55433 (fresh isolated db pilgrim_m1533_full2)",
+      "browser": "Chromium via /usr/local/bin/chromium + Playwright",
+      "verifyCommand": "DATABASE_URL=postgres://companion:pass@127.0.0.1:55433/pilgrim_m1533_full2 ADMIN_DATABASE_URL=postgres://companion:pass@127.0.0.1:55433/postgres APP_MASTER_KEY=<redacted> PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/local/bin/chromium RUN_BROWSER_E2E=1 GIT_HEAD=e04972c4a5f6c765cf73ea5f33bc1c43515b76dee3cbd6796fd6778c688c3d72 bash scripts/verify.sh",
+      "verifyExit": 0,
+      "unitTests": "38 files / 398 tests passed",
+      "migrations": "0040, 0042-0050 upgrade/rollback scripts exit 0",
+      "integration": "npm run test:integration passed",
+      "r05Concurrency": "passed (1 success / 19 rejected per quota, release then continue)",
+      "r12CostQuality": "passed (simulatedProvider: true; not real model quality/billing)",
+      "restoreDrill": "passed (isolated companion_restore_drill)",
+      "browserE2E": "93 checks / 0 failed",
+      "m1531UiVerify": "23 checks / 0 failed",
+      "m1532UiSmoke": "passed (mock API frontend only)",
+      "m1532UiVerify": "31 checks / 0 failed",
+      "m1533UiVerify": "42 checks / 0 failed"
+    }
+  },
+  "unverifiedBoundaries": [
+    "真实模型效果/账单与真实 TTS/多模态服务: 未验证",
+    "真实 QQ/OneBot/QQ 空间/B站账号与平台写入: 未验证；未授权不开启真实外发/发帖/评论/私信",
+    "真实 Docker/Podman 第三方插件容器沙箱: 未验证/受阻，无真实容器运行时",
+    "GitHub Actions 真实运行结果: 推送后未能读取时记未能读取，不写通过"
+  ]
+}

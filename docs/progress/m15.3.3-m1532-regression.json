@@ -1,0 +1,169 @@
+{
+  "generatedAt": "2026-12-23T01:36:34.618Z",
+  "head": "e04972c4a5f6c765cf73ea5f33bc1c43515b76dee3cbd6796fd6778c688c3d72",
+  "database": "isolated PostgreSQL 16 + pgvector (VM)",
+  "scopeNote": "真实 Chromium/Playwright 点击 + 真实 API/Worker + 真实 PostgreSQL；模型为 fake/local 或 example.invalid 占位，OneBot/QQ 真实账号、真实模型/账单、真实 TTS、真实第三方容器沙箱未验证。",
+  "total": 31,
+  "passed": 31,
+  "failed": 0,
+  "failures": [],
+  "pageErrors": [],
+  "api5xx": [],
+  "results": [
+    {
+      "name": "M15.3.2 聊天：来源前缀从气泡正文分离，正文两段/附件链接/引用来源完整可见",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 聊天：消息详情仍展示消息 ID 与原始来源前缀，API/DB 持久化内容未被改写",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 Schema：枚举/整数/布尔/数组默认值渲染，敏感字段不进入普通配置表单",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 Schema：整数越界明确报错且不会静默保存",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 Schema：枚举/整数/布尔/数组/对象真实点击保存落库且不含敏感字段",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 Schema：非法对象 JSON 明确报错，不静默保存旧值",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 Schema：不支持复杂 schema（oneOf）明确报错，停止编辑且数据库旧配置不变",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 模型中心：新增服务商自动生成内部连接标识，密钥加密保存不回显",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 模型中心：真实点击保存默认服务（无路由时新建，已有简单路由时切换）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 模型中心：简化表单拒绝覆盖旧复杂默认路由（自定义模型/回退/参数/约束完整保留）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 模型中心：高级路由仍可真实编辑，保存不丢自定义模型/回退/参数/约束",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：schema 表单保存机器人 QQ 号与监听端口，实例仍保持停用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：保存凭据生成/更新加密连接并版本化绑定实例，令牌不落普通配置",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：页面/API 响应不泄露明文令牌",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：伙伴绑定真实保存，channel_key 使用 qq:<accountKey>",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：账号绑定真实保存且指向当前登录用户",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：重新打开后地址/绑定/账号持久化，令牌框为空且提示留空保持",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：修改 URL 时必须重新填写令牌或明确清除旧令牌",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：非法凭据地址协议被拒绝且不写库",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：并发版本冲突被真实 API 409 拒绝，页面显示冲突且不覆盖他人修改",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：刷新取得新版本后更新已有凭据成功（URL/密钥/版本递增，仍加密）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：勾选清除旧令牌后真实清除密钥（失效旧凭据，auth_type=none）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：清除后重新填写令牌成功，凭据恢复 bearer 加密保存",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：启用预检在第一方插件入口存在时通过",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：启用后真实插件子进程运行并监听反向 WS 端口，凭据由宿主加密注入且审计不含密钥",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：不可达 OneBot 端点测试发送明确失败并写失败审计，不伪装成功",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：启用状态下真实重启插件成功，重启后端口仍监听且健康",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：停用后插件进程停止监听",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 QQ：真实重启 API 后凭据 URL/加密密钥、停用状态、伙伴绑定与账号绑定仍持久化",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 无未捕获前端异常（pageerror）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.3.2 无 API 5xx 响应",
+      "ok": true,
+      "detail": ""
+    }
+  ]
+}

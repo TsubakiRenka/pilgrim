@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-22T14:44:04.974Z",
-  "head": null,
+  "generatedAt": "2026-12-23T01:35:58.071Z",
+  "head": "e04972c4a5f6c765cf73ea5f33bc1c43515b76dee3cbd6796fd6778c688c3d72",
   "database": "isolated PostgreSQL 16 + pgvector (VM)",
   "scopeNote": "真实 Chromium/Playwright 点击与截图；模型/视觉/TTS/平台账号使用 fake/local 测试夹具，不代表真实模型效果或真实平台外发。真实容器沙箱与第三方插件容器内运行未验证。",
   "total": 23,
