@@ -329,6 +329,8 @@ try {
   });
 
   await verify('FIX065-third-party-isolation', '第三方私聊隔离：仅在 receive 允许时落隔离事件，不写 canonical messages/observations/memory，不触发关系变化', async () => {
+    // 第三阶段：默认自主策略为 confirm_each_write；本用例显式开启低风险自动回复授权后，才允许隔离回复任务入队。
+    await setAutonomy({ actionPolicyMode: 'low_risk_auto', lowRiskCapabilities: ['qq.private.reply'] });
     const before = {
       messages: await n(`SELECT count(*)::int n FROM messages WHERE tenant_id=$1`, [T]),
       observations: await n(`SELECT count(*)::int n FROM observations WHERE tenant_id=$1`, [T]),
@@ -563,10 +565,17 @@ try {
     assert.equal(coolEv.decision.reason, 'group_cooldown_limit');
 
     await qqGroupMod.upsertQqGroupSetting(T, qqInst, '88012', { mode: 'natural', proactiveMaxPerHour: 10, proactiveMaxPerDay: 20, dailyTokenBudget: 100 }, { userId: U });
+    // FIX-059 第三阶段：预算按群独立归属（usage_records.social_group_id），同时验证其他群与实例级历史用量不会误伤本群。
     await q(
-      `INSERT INTO usage_records(id,tenant_id,plugin_instance_id,agent_id,total_tokens,created_at)
-       VALUES ($1,$2,$3,$4,500,now())`, [randomUUID(), T, qqInst, A],
+      `INSERT INTO usage_records(id,tenant_id,plugin_instance_id,agent_id,total_tokens,created_at,social_group_id)
+       VALUES ($1,$2,$3,$4,500,now(),'88012')`, [randomUUID(), T, qqInst, A],
     );
+    await q(
+      `INSERT INTO usage_records(id,tenant_id,plugin_instance_id,agent_id,total_tokens,created_at,social_group_id)
+       VALUES ($1,$2,$3,$4,900,now(),'88099')`, [randomUUID(), T, qqInst, A],
+    );
+    const otherGroupOk = await permMod.evaluatePluginPermission({ tenantId: T, pluginInstanceId: qqInst, agentId: A, capabilityKey: 'qq.group.reply', subjectType: 'group', subjectRef: 'group:88099', context: { mode: 'interactive', groupId: '88099', replyToInbound: true } });
+    assert.equal(otherGroupOk.reasonCode !== 'GROUP_TOKEN_BUDGET_EXCEEDED' || otherGroupOk.allowed === true, true, '其他群预算统计不得与 88012 混用');
     const budgetDenied = await permMod.evaluatePluginPermission({ tenantId: T, pluginInstanceId: qqInst, agentId: A, capabilityKey: 'qq.group.proactive', subjectType: 'group', subjectRef: 'group:88012', context: { mode: 'autonomous', groupId: '88012' } });
     assert.equal(budgetDenied.allowed, false);
     assert.equal(budgetDenied.reasonCode, 'GROUP_TOKEN_BUDGET_EXCEEDED');

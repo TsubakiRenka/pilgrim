@@ -894,6 +894,12 @@ export async function executeAction(
       else if (draft.expires_at && new Date(String(draft.expires_at)).getTime() < Date.now()) reason = '草稿已过期';
       else if (draft.approval_action_id && String(draft.approval_action_id) !== actionId) reason = '审批动作与草稿当前绑定不一致';
       else if (!['pending_confirmation', 'approved'].includes(String(draft.state ?? ''))) reason = `草稿当前状态 ${String(draft.state ?? '')} 不可外发`;
+      if (!reason && draft) {
+        // FIX-057 / FIX-058：复用统一权限门与审批快照/全局暂停复核，避免执行器各自实现导致漏检。
+        const { verifyDraftForDispatch } = await import('../domain/social-service.js');
+        const verdict = await verifyDraftForDispatch(tenantId, actor.userId, draftId, draftVersion, contentHash);
+        if (!verdict.ok) reason = `统一复核未通过（${verdict.reason}）`;
+      }
       if (reason) {
         if (draft) {
           await client.query(
@@ -1008,7 +1014,7 @@ export async function executeAction(
     const code = err instanceof AppError ? err.code : 'EXECUTION_ERROR';
     errorCode = code;
     retryable = err instanceof AppError ? err.retryable : false;
-    const timedOut = code === 'PROVIDER_TIMEOUT';
+    const timedOut = code === 'PROVIDER_TIMEOUT' || code === 'UNKNOWN_EXTERNAL_OUTCOME';
     // 只读工具幂等，超时可安全重试；非幂等外部动作超时进入 unknown，禁止自动重试（GS-010）。
     status =
       timedOut && tool!.impactLevel !== 'read_only'

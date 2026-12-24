@@ -44,7 +44,7 @@ const RISK_LABELS: Record<string, string> = {
   low: '低风险',
 };
 
-type SourceKey = 'proposal' | 'action' | 'draft';
+type SourceKey = 'proposal' | 'action' | 'draft' | 'journal';
 interface UnifiedItem {
   key: string;
   source: SourceKey;
@@ -100,6 +100,15 @@ export default function Proposals() {
   const [genMsg, setGenMsg] = useState<string | null>(null);
   const [draftApprovingId, setDraftApprovingId] = useState<string | null>(null);
   const [draftApprovalNote, setDraftApprovalNote] = useState<string | null>(null);
+  const [journalBusyId, setJournalBusyId] = useState<string | null>(null);
+  const [journalRejectId, setJournalRejectId] = useState<string | null>(null);
+  const [journalRejectReason, setJournalRejectReason] = useState('');
+
+  const diaryJournals = useQuery({
+    queryKey: ['diary-journals', 'pending-center-preview'],
+    queryFn: () => api.get<{ items: PendingRecord[] }>('/life/diary?limit=60&view=all'),
+    retry: false,
+  });
 
   const historyStatus = ['approved', 'applied', 'rejected'].includes(statusFilter) ? statusFilter : '';
 
@@ -210,11 +219,15 @@ export default function Proposals() {
       const res = await api.post<{
         result?: { status?: string; outputSummary?: { summary?: { delivered?: boolean; simulated?: boolean } } };
       }>(`/actions/${actionId}/execute`, {}, { 'Idempotency-Key': `social-draft-web:${actionId}` });
-      const delivered = res.result?.outputSummary?.summary?.delivered === true;
+      const output = res.result?.outputSummary as { delivered?: boolean; simulated?: boolean; unsupported?: boolean; externalMessageId?: string } | undefined;
+      const delivered = output?.delivered === true && !!output?.externalMessageId;
+      const unsupported = output?.unsupported === true;
       setDraftApprovalNote(
         delivered
-          ? '已执行并收到真实外发回执。'
-          : '已确认执行：当前版本仅返回模拟回执（未真实外发），草稿不会标记为已发送。',
+          ? `已通过真实平台派发并收到消息回执（${output?.externalMessageId}）。`
+          : unsupported
+            ? '该平台/动作在本版本尚未接入真实写入接口：未发送，不会把草稿标记为已发送。'
+            : '已确认执行，但未收到真实外发回执：草稿不会标记为已发送，请检查运行状态或平台连接。',
       );
       invalidateAll();
       qc.invalidateQueries({ queryKey: ['social-drafts'] });
@@ -223,6 +236,34 @@ export default function Proposals() {
       setDraftApprovalNote(`确认失败：${err instanceof Error ? err.message : '未知错误'}`);
     } finally {
       setDraftApprovingId(null);
+    }
+  };
+
+  const actJournal = async (item: PendingRecord, decision: 'approve' | 'reject') => {
+    setError(null);
+    setNotice(null);
+    setJournalBusyId(`${String(item.id)}-${decision}`);
+    try {
+      if (item.journalVersion === undefined || item.journalVersion === null || !item.contentHash) {
+        throw new Error('该日记审批缺少绑定的版本或内容摘要，已拒绝提交，请刷新后重新发起申请。');
+      }
+      const body: Record<string, unknown> = {
+        decision,
+        expectedJournalVersion: Number(item.journalVersion),
+        expectedContentHash: String(item.contentHash),
+      };
+      if (decision === 'reject') body.reason = journalRejectReason.trim() || undefined;
+      await api.post(`/life/publish-requests/${String(item.id)}/decision`, body);
+      setNotice(decision === 'approve' ? '日记公开申请已批准：仅当版本与内容摘要一致时生效。' : '日记公开申请已拒绝。');
+      setJournalRejectId(null);
+      setJournalRejectReason('');
+      invalidateAll();
+      qc.invalidateQueries({ queryKey: ['diary-journals'] });
+    } catch (err) {
+      setError(err);
+      invalidateAll();
+    } finally {
+      setJournalBusyId(null);
     }
   };
 
@@ -321,6 +362,16 @@ export default function Proposals() {
         raw: d,
       });
     }
+    for (const j of data.journalApprovals ?? []) {
+      list.push({
+        key: `journal-${j.id}`,
+        source: 'journal',
+        createdAt: String(j.createdAt ?? ''),
+        risk: 'high',
+        state: 'pending',
+        raw: j,
+      });
+    }
     return list.sort((a, b) => timeValue({ createdAt: b.createdAt }) - timeValue({ createdAt: a.createdAt }));
   }, [center.data]);
 
@@ -339,6 +390,7 @@ export default function Proposals() {
       if (statusFilter === 'draft' && !(item.source === 'draft' && item.state === 'draft')) return false;
       if (statusFilter === 'pending_confirmation' && !(item.source === 'draft' && item.state === 'pending_confirmation')) return false;
       if (statusFilter === 'proposed' && item.source === 'draft') return false;
+      if (statusFilter === 'pending_confirmation' && item.source === 'journal') return false;
       if (!['all', 'proposed', 'draft', 'pending_confirmation'].includes(statusFilter)) return false;
       if (riskFilter !== 'all' && item.risk !== riskFilter) return false;
       if (targetType && !(item.source === 'proposal' && String(item.raw.targetType) === targetType)) return false;
@@ -438,6 +490,7 @@ export default function Proposals() {
             <option value="proposal">成长提案</option>
             <option value="action">操作请求</option>
             <option value="draft">社交草稿</option>
+            <option value="journal">日记公开审批</option>
           </Select>
           <Select
             aria-label="按状态筛选提案"
@@ -446,7 +499,7 @@ export default function Proposals() {
             onChange={(e) => setStatusFilter(e.target.value)}
           >
             <option value="all">全部待确认状态</option>
-            <option value="proposed">待处理（提案/操作）</option>
+            <option value="proposed">待处理（提案/操作/日记）</option>
             <option value="draft">草稿</option>
             <option value="pending_confirmation">草稿待确认</option>
             <option value="approved">已批准提案（历史）</option>
@@ -544,6 +597,65 @@ export default function Proposals() {
                 </div>
               );
             }
+            if (item.source === 'journal') {
+              const j = item.raw;
+              const journal = (diaryJournals.data?.items ?? []).find((x) => String(x.id) === String(j.journalId));
+              const contentMatches = !journal || (Number(journal.version) === Number(j.journalVersion) && String(journal.id) === String(j.journalId));
+              return (
+                <Card key={item.key} data-testid={`journal-approval-${String(j.id)}`}>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="mb-1 flex flex-wrap items-center gap-2">
+                        <Badge tone="violet">日记公开审批</Badge>
+                        <Badge tone={riskTone(item.risk)}>{RISK_LABELS[item.risk]}</Badge>
+                        <StatusBadge status="pending" />
+                      </div>
+                      <p className="mb-2 text-xs text-slate-600">
+                        审批绑定日记版本 v{String(j.journalVersion)} 与内容摘要 {String(j.contentHash ?? '').slice(0, 16)}…；内容或版本变化后原审批失效，必须重新申请。
+                      </p>
+                      {journal ? (
+                        <div className="space-y-2">
+                          <div className="text-xs text-slate-600">
+                            日记日期 {String(journal.localDate ?? '—')} · 当前服务端版本 v{String(journal.version ?? '—')} · 当前可见范围 {String(journal.visibility ?? 'private')} ·
+                            {contentMatches ? ' 与审批绑定一致' : ' 已与审批绑定不一致（批准将被服务端拒绝）'}
+                          </div>
+                          <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs text-slate-700">{String(journal.content ?? '')}</pre>
+                        </div>
+                      ) : (
+                        <div className="text-xs text-amber-800">未能读取对应日记（ID {String(j.journalId).slice(0, 8)}…）；仍可由服务端独立校验后决定。</div>
+                      )}
+                      <div className="mt-2 text-xs text-slate-500">申请原因：{String(j.reason ?? '（未填写）')} · 申请人：{String(j.requestedByActor ?? '—')} · {formatDate(j.createdAt)}</div>
+                      {journalRejectId === String(j.id) && (
+                        <div className="mt-2 rounded-lg border border-rose-200 bg-rose-50 p-2.5">
+                          <Textarea aria-label="拒绝日记公开申请原因" rows={2} placeholder="可选：填写拒绝原因" value={journalRejectReason} onChange={(e) => setJournalRejectReason(e.target.value)} />
+                          <div className="mt-2 flex gap-2">
+                            <Button variant="danger" loading={journalBusyId === `${String(j.id)}-reject`} onClick={() => void actJournal(j, 'reject')}>确认拒绝</Button>
+                            <Button onClick={() => { setJournalRejectId(null); setJournalRejectReason(''); }}>取消</Button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 flex-col gap-2">
+                      <Button
+                        variant="primary"
+                        loading={journalBusyId === `${String(j.id)}-approve`}
+                        disabled={journalBusyId !== null || !j.journalVersion || !j.contentHash}
+                        onClick={() => void actJournal(j, 'approve')}
+                      >
+                        按绑定版本批准公开
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        disabled={journalBusyId !== null}
+                        onClick={() => { setJournalRejectId(String(j.id)); setJournalRejectReason(''); }}
+                      >
+                        拒绝
+                      </Button>
+                    </div>
+                  </div>
+                </Card>
+              );
+            }
             const d = item.raw;
             const state = String(d.state ?? '');
             const canEdit = ['draft', 'rejected', 'pending_confirmation'].includes(state);
@@ -567,7 +679,7 @@ export default function Proposals() {
                       <StatusBadge status={state} />
                       <Badge tone={riskTone(item.risk)}>{RISK_LABELS[item.risk]}</Badge>
                     </div>
-                    <p className="mb-2 text-xs text-slate-600">原因/用途：公开内容草稿，需逐稿审阅；第一版仅模拟投递，不代表真实外发。</p>
+                    <p className="mb-2 text-xs text-slate-600">原因/用途：公开内容草稿，需逐稿审阅；QQ 主动私聊在审批后经 OneBot 真实派发并返回回执，其余未接入平台不会外发，也不会标记为已发送。</p>
                     <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
                       {String(d.content ?? '')}
                     </pre>

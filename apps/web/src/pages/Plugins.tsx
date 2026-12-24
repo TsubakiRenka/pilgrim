@@ -29,6 +29,7 @@ import {
 } from '../components/PluginSchemaForm';
 import { ChannelConnectionPanel } from '../components/ChannelConnectionPanel';
 import { BilibiliPanel, QqGroupPanel } from '../components/PluginSpecialPanels';
+import { PluginPermissionPanel } from '../components/PluginPermissionPanel';
 import { useDeveloperMode } from '../lib/developer-mode';
 
 interface PluginManifestShape {
@@ -1973,6 +1974,9 @@ export default function Plugins() {
                                 {selectedInstance.enabled ? '停用' : '启用插件'}
                               </Button>
                             </div>
+                            {p.pluginId === 'qq-onebot' || p.pluginId === 'bilibili' ? (
+                              <PluginPermissionPanel instanceId={selectedInstance.id} pluginId={p.pluginId} />
+                            ) : null}
                             {p.pluginId === 'qq-onebot' ? (
                               <QqGroupPanel instance={selectedInstance} onSaved={refresh} />
                             ) : (

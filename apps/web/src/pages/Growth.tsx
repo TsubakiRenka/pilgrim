@@ -813,6 +813,133 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
   );
 }
 
+
+interface DiaryJournalItem {
+  id: string;
+  localDate: string;
+  version: number;
+  state: string;
+  content: string;
+  visibility: string;
+  publishedAt: string | null;
+  publishApprovalId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * M15.5.2：真实日记列表、原子版本校验的可见范围修改与公开发布申请。
+ * 修改可见范围必须携带 expectedJournalVersion，由服务端原子校验；冲突时显示明确错误并重新读取，不做前端刷新掩盖。
+ */
+function DiaryJournalPanel() {
+  const qc = useQueryClient();
+  const [busy, setBusy] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [reasonById, setReasonById] = useState<Record<string, string>>({});
+  const q = useQuery({
+    queryKey: ['diary-journals', 'all'],
+    queryFn: () => api.get<{ items: DiaryJournalItem[] }>('/life/diary?limit=30&view=all'),
+  });
+
+  const refresh = async () => {
+    await qc.invalidateQueries({ queryKey: ['diary-journals'] });
+    await qc.invalidateQueries({ queryKey: ['pending-center'] });
+  };
+
+  const setVisibility = async (j: DiaryJournalItem, visibility: 'private' | 'shared') => {
+    setBusy(`${j.id}-${visibility}`);
+    setErr(null);
+    setNotice(null);
+    try {
+      await api.patch(`/life/diary/${j.id}/visibility`, { visibility, expectedJournalVersion: j.version });
+      setNotice(visibility === 'shared' ? '已设为共享可见；公开发布仍需单独创建并批准公开申请。' : '已设为仅自己可见；原公开状态已撤销。');
+    } catch (e) {
+      const code = (e as { code?: string })?.code;
+      setErr(code === 'JOURNAL_VERSION_CHANGED'
+        ? '日记版本已在其他页面或任务中变化，本次可见范围修改被服务端原子拒绝。已重新读取最新版本，请确认后重试。'
+        : e instanceof Error ? e.message : '修改失败');
+    } finally {
+      setBusy(null);
+      await refresh().catch(() => undefined);
+    }
+  };
+
+  const requestPublish = async (j: DiaryJournalItem) => {
+    setBusy(`${j.id}-publish`);
+    setErr(null);
+    setNotice(null);
+    try {
+      await api.post(`/life/diary/${j.id}/publish-request`, {
+        expectedJournalVersion: j.version,
+        reason: reasonById[j.id]?.trim() || '所有者从日记页面申请公开',
+      });
+      setNotice('已创建公开申请并进入待确认中心；审批绑定当前版本与内容摘要，请到待确认中心确认。');
+      setReasonById((cur) => ({ ...cur, [j.id]: '' }));
+      await refresh();
+    } catch (e) {
+      const code = (e as { code?: string })?.code;
+      setErr(code === 'JOURNAL_VERSION_CHANGED' || code === 'JOURNAL_CONTENT_CHANGED'
+        ? '日记版本或内容已变化，公开申请被服务端拒绝。已重新读取最新版本，请确认后重试。'
+        : e instanceof Error ? e.message : '申请失败');
+      await refresh().catch(() => undefined);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const items = q.data?.items ?? [];
+  return (
+    <Card className="space-y-3" data-testid="diary-journal-panel">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <div className="text-sm font-semibold text-slate-900">日记原文与可见范围</div>
+          <div className="mt-0.5 text-xs text-slate-500">版本由服务端原子校验；公开（public）只能通过待确认中心的发布审批生效。不存在日记时显示为空，不生成占位内容。</div>
+        </div>
+        <Button variant="secondary" loading={q.isFetching} onClick={() => void refresh()}>刷新</Button>
+      </div>
+      {notice && <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">{notice}</div>}
+      {err && <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">{err}</div>}
+      {q.isLoading ? <Spinner text="正在读取日记…" /> : q.isError ? (
+        <div role="alert" className="text-xs text-rose-700">读取日记失败：{q.error instanceof Error ? q.error.message : '请稍后再试'}</div>
+      ) : items.length === 0 ? (
+        <Empty text="还没有写下的日记；空白是正常的，不做占位或自动补写。" />
+      ) : items.map((j) => (
+        <div key={`${j.id}-${j.version}`} className="rounded-xl border border-slate-200 p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-medium text-slate-900">{j.localDate}</span>
+            <Badge tone="blue">v{j.version}</Badge>
+            <Badge tone={j.visibility === 'public' ? 'green' : j.visibility === 'shared' ? 'amber' : 'slate'}>
+              {j.visibility === 'public' ? '已公开（审批生效）' : j.visibility === 'shared' ? '共同共享' : '仅自己可见'}
+            </Badge>
+            <span className="text-xs text-slate-500">{j.publishedAt ? `公开于 ${formatDate(j.publishedAt)}` : `更新于 ${formatDate(j.updatedAt)}`}</span>
+          </div>
+          <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs text-slate-700">{j.content}</pre>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <Button variant={j.visibility === 'shared' ? 'primary' : 'secondary'} loading={busy === `${j.id}-shared`} disabled={j.visibility === 'public' || j.visibility === 'shared'} onClick={() => void setVisibility(j, 'shared')}>设为共享</Button>
+            <Button variant={j.visibility === 'private' ? 'primary' : 'secondary'} loading={busy === `${j.id}-private`} disabled={j.visibility === 'private'} onClick={() => void setVisibility(j, 'private')}>设为仅自己可见</Button>
+            {j.visibility !== 'public' && (
+              <>
+                <input
+                  aria-label={`公开申请原因 ${j.localDate}`}
+                  className="min-w-[180px] flex-1 rounded-lg border border-slate-300 px-2 py-1 text-xs"
+                  placeholder="公开申请原因（可选）"
+                  value={reasonById[j.id] ?? ''}
+                  onChange={(e) => setReasonById((cur) => ({ ...cur, [j.id]: e.target.value }))}
+                />
+                <Button loading={busy === `${j.id}-publish`} onClick={() => void requestPublish(j)}>申请公开发布</Button>
+              </>
+            )}
+          </div>
+          {j.visibility === 'shared' && (
+            <div className="mt-1 text-xs text-slate-500">共享可见不会进入公开平台；如对方平台尚未接入发布，不会发生外部发送。</div>
+          )}
+        </div>
+      ))}
+    </Card>
+  );
+}
+
 function DiaryGrowth({ isOwner }: { isOwner: boolean }) {
   return (
     <div className="space-y-4">
@@ -823,6 +950,7 @@ function DiaryGrowth({ isOwner }: { isOwner: boolean }) {
       />
       {isOwner ? (
         <>
+          <DiaryJournalPanel />
           <TimelinePanel />
           <PreferencesPanel />
         </>

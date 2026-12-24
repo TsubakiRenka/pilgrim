@@ -116,8 +116,16 @@ export default async function m1552Routes(app: FastifyInstance): Promise<void> {
     if (visibility !== 'private' && visibility !== 'shared' && visibility !== 'public') {
       throw AppError.validation('visibility 仅支持 private/shared/public；public 必须走发布审批');
     }
+    const expectedRaw = body.expectedJournalVersion ?? body.expectedVersion;
+    let expectedJournalVersion: number | undefined;
+    if (expectedRaw !== undefined && expectedRaw !== null) {
+      const n = Number(expectedRaw);
+      if (!Number.isInteger(n) || n < 1) throw AppError.validation('expectedJournalVersion 必须为正整数');
+      expectedJournalVersion = n;
+    }
     return updateDiaryVisibility(a.tenantId, agentId, a.userId, id, {
       visibility,
+      expectedJournalVersion,
       correlationId: req.correlationId ?? null,
     });
   });
@@ -167,11 +175,15 @@ export default async function m1552Routes(app: FastifyInstance): Promise<void> {
       if (!Number.isInteger(n) || n < 1) throw AppError.validation('expectedJournalVersion 必须为正整数');
       expectedJournalVersion = n;
     }
+    const expectedContentHash = typeof body.expectedContentHash === 'string' && body.expectedContentHash.trim()
+      ? body.expectedContentHash.trim().slice(0, 200)
+      : undefined;
     return decideJournalPublish(a.tenantId, agentId, a.userId, id, {
       decision,
       reason: typeof body.reason === 'string' ? body.reason : undefined,
       correlationId: req.correlationId ?? null,
       expectedJournalVersion,
+      expectedContentHash,
     });
   });
 

@@ -164,12 +164,13 @@ export async function upsertQqFriendPermission(
   externalUserId: string,
   input: {
     displayName?: string | null;
-    receivePrivate?: boolean;
-    replyPrivate?: boolean;
-    initiatePrivate?: boolean;
-    readQzone?: boolean;
-    commentQzone?: boolean;
-    replyQzoneComment?: boolean;
+    /** undefined=保留原值；null=恢复继承；true/false=显式允许/拒绝。 */
+    receivePrivate?: boolean | null;
+    replyPrivate?: boolean | null;
+    initiatePrivate?: boolean | null;
+    readQzone?: boolean | null;
+    commentQzone?: boolean | null;
+    replyQzoneComment?: boolean | null;
     expectedVersion?: number;
   },
   actor: { userId: string; correlationId?: string | null },
@@ -177,7 +178,7 @@ export async function upsertQqFriendPermission(
   if (!(await qqInstanceExists(tenantId, pluginInstanceId))) throw new AppError('PLUGIN_NOT_FOUND', 'QQ 插件实例不存在');
   const clean = externalUserId.trim();
   if (!clean || clean.length > 80) throw AppError.validation('QQ 好友标识非法');
-  const unsupportedTried: Array<[boolean | undefined, string]> = [
+  const unsupportedTried: Array<[boolean | null | undefined, string]> = [
     [input.readQzone, 'qq.qzone.read'],
     [input.commentQzone, 'qq.qzone.comment'],
     [input.replyQzoneComment, 'qq.qzone.reply'],
@@ -194,55 +195,76 @@ export async function upsertQqFriendPermission(
      WHERE b.tenant_id=$1 AND b.plugin_instance_id=$2 AND b.external_user_id=$3 LIMIT 1`,
     [tenantId, pluginInstanceId, clean],
   );
-  const relationship = ownerRes.rows[0]?.role === 'owner' ? 'owner' : 'third_party';
-  const cur = await query<{ id: string; version: number }>(
-    `SELECT id, version FROM qq_friend_permissions WHERE tenant_id=$1 AND plugin_instance_id=$2 AND external_user_id=$3`,
-    [tenantId, pluginInstanceId, clean],
-  );
-  const row = cur.rows[0];
-  if (row && input.expectedVersion !== undefined && Number(row.version) !== input.expectedVersion) {
-    throw AppError.conflict('VERSION_CONFLICT', '好友权限已更新，请刷新后重试', { currentVersion: Number(row.version), expectedVersion: input.expectedVersion });
-  }
-  if (!row && input.expectedVersion !== undefined && input.expectedVersion !== 0) {
-    throw AppError.conflict('VERSION_CONFLICT', '好友权限尚不存在，请刷新后重试', { currentVersion: 0, expectedVersion: input.expectedVersion });
-  }
-  const res = await query<Record<string, unknown>>(
-    `INSERT INTO qq_friend_permissions(
-       id, tenant_id, plugin_instance_id, external_user_id, display_name, relationship, is_friend,
-       receive_private, reply_private, initiate_private, read_qzone, comment_qzone, reply_qzone_comment,
-       version, updated_by_user_id
-     ) VALUES ($1,$2,$3,$4,$5,$6,true,$7,$8,$9,$10,$11,$12,1,$13)
-     ON CONFLICT (tenant_id, plugin_instance_id, external_user_id) DO UPDATE SET
-       display_name=COALESCE($5, qq_friend_permissions.display_name),
-       relationship=CASE WHEN qq_friend_permissions.relationship='owner' OR EXCLUDED.relationship='owner' THEN 'owner' ELSE 'third_party' END,
-       receive_private=COALESCE($7, qq_friend_permissions.receive_private),
-       reply_private=COALESCE($8, qq_friend_permissions.reply_private),
-       initiate_private=COALESCE($9, qq_friend_permissions.initiate_private),
-       read_qzone=COALESCE($10, qq_friend_permissions.read_qzone),
-       comment_qzone=COALESCE($11, qq_friend_permissions.comment_qzone),
-       reply_qzone_comment=COALESCE($12, qq_friend_permissions.reply_qzone_comment),
-       version=qq_friend_permissions.version+1,
-       updated_by_user_id=EXCLUDED.updated_by_user_id,
-       updated_at=now()
-     RETURNING *`,
-    [
-      newId(), tenantId, pluginInstanceId, clean, input.displayName ?? null, relationship,
-      input.receivePrivate ?? null, input.replyPrivate ?? null, input.initiatePrivate ?? null,
-      input.readQzone ?? null, input.commentQzone ?? null, input.replyQzoneComment ?? null,
-      actor.userId,
-    ],
-  );
+  const boundRelationship = ownerRes.rows[0]?.role === 'owner' ? 'owner' : 'third_party';
+  const result = await withTransaction(async (client) => {
+    // 按好友维度串行化，避免并发 PUT 绕过 expectedVersion 或把显式 null 继承误写成旧值。
+    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`qq-friend-permission:${tenantId}:${pluginInstanceId}:${clean}`]);
+    const cur = await client.query<Record<string, unknown>>(
+      `SELECT * FROM qq_friend_permissions WHERE tenant_id=$1 AND plugin_instance_id=$2 AND external_user_id=$3 FOR UPDATE`,
+      [tenantId, pluginInstanceId, clean],
+    );
+    const row = cur.rows[0];
+    if (row && input.expectedVersion !== undefined && Number(row.version) !== input.expectedVersion) {
+      throw AppError.conflict('VERSION_CONFLICT', '好友权限已更新，请刷新后重试', { currentVersion: Number(row.version), expectedVersion: input.expectedVersion });
+    }
+    if (!row && input.expectedVersion !== undefined && input.expectedVersion !== 0) {
+      throw AppError.conflict('VERSION_CONFLICT', '好友权限尚不存在，请刷新后重试', { currentVersion: 0, expectedVersion: input.expectedVersion });
+    }
+    const pick = (field: string, incoming: boolean | null | undefined): boolean | null => {
+      if (incoming !== undefined) return incoming; // 显式 null 表示恢复继承；false 保持为拒绝。
+      const existing = row?.[field];
+      return typeof existing === 'boolean' ? existing : null;
+    };
+    const displayName = input.displayName !== undefined
+      ? input.displayName
+      : (typeof row?.display_name === 'string' ? row.display_name : null);
+    const relationship = row?.relationship === 'owner' || boundRelationship === 'owner' ? 'owner' : 'third_party';
+    const receivePrivate = pick('receive_private', input.receivePrivate);
+    const replyPrivate = pick('reply_private', input.replyPrivate);
+    const initiatePrivate = pick('initiate_private', input.initiatePrivate);
+    const readQzone = pick('read_qzone', input.readQzone);
+    const commentQzone = pick('comment_qzone', input.commentQzone);
+    const replyQzoneComment = pick('reply_qzone_comment', input.replyQzoneComment);
+    if (row) {
+      const upd = await client.query<Record<string, unknown>>(
+        `UPDATE qq_friend_permissions SET
+           display_name=$4, relationship=$5, is_friend=true,
+           receive_private=$6, reply_private=$7, initiate_private=$8, read_qzone=$9, comment_qzone=$10, reply_qzone_comment=$11,
+           version=version+1, updated_by_user_id=$12, updated_at=now()
+         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND external_user_id=$3
+         RETURNING *`,
+        [tenantId, pluginInstanceId, clean, displayName, relationship, receivePrivate, replyPrivate, initiatePrivate, readQzone, commentQzone, replyQzoneComment, actor.userId],
+      );
+      return upd.rows[0]!;
+    }
+    const ins = await client.query<Record<string, unknown>>(
+      `INSERT INTO qq_friend_permissions(
+         id, tenant_id, plugin_instance_id, external_user_id, display_name, relationship, is_friend,
+         receive_private, reply_private, initiate_private, read_qzone, comment_qzone, reply_qzone_comment,
+         version, updated_by_user_id
+       ) VALUES ($1,$2,$3,$4,$5,$6,true,$7,$8,$9,$10,$11,$12,1,$13)
+       RETURNING *`,
+      [newId(), tenantId, pluginInstanceId, clean, displayName, relationship, receivePrivate, replyPrivate, initiatePrivate, readQzone, commentQzone, replyQzoneComment, actor.userId],
+    );
+    await writeAudit(client, {
+      tenantId, actorType: 'user', actorId: actor.userId, action: 'qq.friend_permission.create',
+      targetType: 'qq_friend_permission', targetId: String(ins.rows[0]!.id), outcome: 'success',
+      correlationId: actor.correlationId ?? null,
+      metadata: { pluginInstanceId, externalUserId: clean, relationship, version: 1 },
+    });
+    return ins.rows[0]!;
+  });
   await writeAudit(getPool(), {
     tenantId, actorType: 'user', actorId: actor.userId, action: 'qq.friend_permission.update',
-    targetType: 'qq_friend_permission', targetId: String(res.rows[0]!.id), outcome: 'success',
+    targetType: 'qq_friend_permission', targetId: String(result.id), outcome: 'success',
     correlationId: actor.correlationId ?? null,
     metadata: {
-      pluginInstanceId, externalUserId: clean, relationship,
-      receivePrivate: res.rows[0]!.receive_private, replyPrivate: res.rows[0]!.reply_private, initiatePrivate: res.rows[0]!.initiate_private,
-      version: Number(res.rows[0]!.version),
+      pluginInstanceId, externalUserId: clean, relationship: String(result.relationship),
+      receivePrivate: result.receive_private, replyPrivate: result.reply_private, initiatePrivate: result.initiate_private,
+      version: Number(result.version),
     },
   });
-  return mapFriend(res.rows[0]!);
+  return mapFriend(result);
 }
 
 export interface QqThirdPartyPrivateEnvelope {
@@ -553,4 +575,165 @@ export async function createQqPrivateInitiateDraft(
     correlationId: input.correlationId ?? null, metadata: { pluginInstanceId, externalUserId, delivered: false },
   });
   return { status: 'draft_created', delivered: false, requiresApproval: true, draft: draft as unknown as Record<string, unknown>, message: '已生成待审批草稿；审批通过前不会发送' };
+}
+/**
+ * 审批通过后的 QQ 主动私聊真实派发闭环（FIX-058 / FIX-063）。
+ * 仅在 ActionGateway 校验确认并授权 social.publish 后调用；任何时刻都重新按库中权限/版本/内容摘要/审批快照复核。
+ * 成功必须有 OneBot 返回的真实 externalMessageId 并写入 social_delivery_receipts；失败/结果未知绝不返回 delivered=true。
+ */
+export async function dispatchQqPrivateInitiateDraft(input: {
+  tenantId: string;
+  userId: string;
+  agentId: string;
+  draftId: string;
+  version: number;
+  contentHash: string;
+  correlationId?: string | null;
+}): Promise<Record<string, unknown>> {
+  const { tenantId, userId, agentId, draftId, version, contentHash } = input;
+  if (!Number.isInteger(version) || version < 1) throw AppError.validation('草稿版本非法');
+  if (!contentHash) throw AppError.validation('缺少草稿内容摘要');
+  const cur = await query<Record<string, unknown>>(
+    `SELECT * FROM social_drafts WHERE tenant_id=$1 AND user_id=$2 AND id=$3`,
+    [tenantId, userId, draftId],
+  );
+  const row = cur.rows[0];
+  if (!row) throw AppError.notFound('草稿不存在');
+  if (String(row.agent_id) !== agentId) throw new AppError('FORBIDDEN', '草稿不属于当前 Agent');
+  if (String(row.platform) !== 'qq' || !/private\.initiate/.test(String(row.action ?? ''))) {
+    throw AppError.validation('该派发入口仅处理 QQ 主动私聊草稿');
+  }
+  const pluginInstanceId = row.plugin_instance_id ? String(row.plugin_instance_id) : '';
+  if (!pluginInstanceId) throw new AppError('POLICY_DENIED', '草稿未绑定 QQ 插件实例，不能派发');
+  const audience = (row.audience ?? {}) as Record<string, unknown>;
+  const targetRef = (row.target_ref ?? {}) as Record<string, unknown>;
+  const externalUserId = String(audience.externalUserId ?? targetRef.externalUserId ?? '').trim();
+  if (!externalUserId) throw new AppError('POLICY_DENIED', '草稿缺少私聊对象');
+
+  const { verifyDraftForDispatch } = await import('./social-service.js');
+  const verdict = await verifyDraftForDispatch(tenantId, userId, draftId, version, contentHash);
+  if (!verdict.ok) {
+    await writeAudit(getPool(), {
+      tenantId, actorType: 'system', actorId: 'qq.private.initiate', action: 'qq.private.initiate.dispatch_blocked',
+      targetType: 'social_draft', targetId: draftId, outcome: 'denied',
+      reasonCode: String(verdict.reason ?? 'DRAFT_VERIFY_FAILED').slice(0, 80), correlationId: input.correlationId ?? null,
+      metadata: { pluginInstanceId, externalUserId, version, delivered: false },
+    }).catch(() => undefined);
+    throw new AppError('POLICY_DENIED', `主动私聊派发前复核未通过：${verdict.reason}`, {
+      details: { reasonCode: 'DRAFT_DISPATCH_BLOCKED', reason: verdict.reason, delivered: false },
+    });
+  }
+  const fresh = await evaluatePluginPermission({
+    tenantId, pluginInstanceId, agentId, capabilityKey: 'qq.private.initiate',
+    subjectType: 'friend', subjectRef: externalUserId,
+    context: { mode: 'autonomous', isOwner: false, userId, approvalConfirmed: true, sensitive: true, agentId },
+  });
+  if (!fresh.allowed) {
+    await writeAudit(getPool(), {
+      tenantId, actorType: 'system', actorId: 'qq.private.initiate', action: 'qq.private.initiate.dispatch_denied',
+      targetType: 'social_draft', targetId: draftId, outcome: 'denied',
+      reasonCode: fresh.reasonCode ?? 'PERMISSION_DENIED', correlationId: input.correlationId ?? null,
+      metadata: { pluginInstanceId, externalUserId, version, delivered: false },
+    }).catch(() => undefined);
+    throw new AppError('POLICY_DENIED', `主动私聊权限复核未通过：${fresh.reason ?? fresh.reasonCode ?? '未授权'}`, {
+      details: { reasonCode: fresh.reasonCode ?? 'PERMISSION_DENIED', delivered: false },
+    });
+  }
+
+  const idem = `qq-private-initiate:${draftId}:v${version}`;
+  const conversationRef = `private:${externalUserId}`;
+  const claim = await withTransaction(async (client) => {
+    const id = newId();
+    const ins = await client.query<{ id: string; status: string }>(
+      `INSERT INTO social_delivery_receipts(
+         id, tenant_id, plugin_instance_id, agent_id, event_id, idempotency_key, account_ref,
+         external_conversation_id, action, content_hash, status, attempts
+       ) VALUES ($1,$2,$3,$4,NULL,$5,'',$6,'private_initiate',$7,'in_progress',1)
+       ON CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING id, status`,
+      [id, tenantId, pluginInstanceId, agentId, idem, conversationRef, contentHash],
+    );
+    if (ins.rows[0]) return { kind: 'claimed' as const, receiptId: ins.rows[0].id };
+    const prior = await client.query<{ id: string; status: string; external_message_id: string | null }>(
+      `SELECT id, status, external_message_id FROM social_delivery_receipts
+       WHERE tenant_id=$1 AND idempotency_key=$2 FOR UPDATE`,
+      [tenantId, idem],
+    );
+    const r = prior.rows[0];
+    if (!r) return { kind: 'conflict' as const };
+    if (r.status === 'sent') {
+      return { kind: 'replay_sent' as const, externalMessageId: r.external_message_id ?? '' };
+    }
+    if (r.status === 'unknown') return { kind: 'unknown' as const };
+    if (r.status === 'in_progress') return { kind: 'in_progress' as const };
+    // pending/failed 允许在再次确认后重试（同一草稿版本/内容摘要）。
+    const retake = await client.query<{ id: string }>(
+      `UPDATE social_delivery_receipts SET status='in_progress', error_code=NULL, attempts=attempts+1, updated_at=now()
+       WHERE id=$1 AND tenant_id=$2 AND status IN ('pending','failed') RETURNING id`,
+      [r.id, tenantId],
+    );
+    if (!retake.rows[0]) return { kind: 'in_progress' as const };
+    return { kind: 'claimed' as const, receiptId: r.id };
+  });
+  if (claim.kind === 'replay_sent') {
+    return {
+      simulated: false, delivered: true, platform: 'qq', action: 'private.initiate', draftId, version, contentHash,
+      status: 'sent', externalMessageId: claim.externalMessageId, idempotentReplay: true,
+    };
+  }
+  if (claim.kind === 'unknown') throw new AppError('UNKNOWN_EXTERNAL_OUTCOME', '该草稿上次派发结果未知，需人工对账，禁止自动重发');
+  if (claim.kind === 'in_progress') throw AppError.conflict('VERSION_CONFLICT', '该草稿正在派发中，请勿重复提交');
+  if (claim.kind === 'conflict') throw AppError.conflict('VERSION_CONFLICT', '草稿派发回执状态冲突，请刷新后重试');
+
+  const markFailed = async (status: 'failed' | 'unknown', code: string) => {
+    await query(
+      `UPDATE social_delivery_receipts SET status=$3, error_code=$4, updated_at=now() WHERE id=$1 AND tenant_id=$2`,
+      [claim.receiptId, tenantId, status, code.slice(0, 80)],
+    ).catch(() => undefined);
+    await writeAudit(getPool(), {
+      tenantId, actorType: 'system', actorId: 'qq.private.initiate', action: 'qq.private.initiate.dispatch_failed',
+      targetType: 'social_draft', targetId: draftId, outcome: 'failure', reasonCode: code.slice(0, 80),
+      correlationId: input.correlationId ?? null,
+      metadata: { pluginInstanceId, externalUserId, version, status, delivered: false },
+    }).catch(() => undefined);
+  };
+
+  let raw: Record<string, unknown>;
+  try {
+    raw = await deliverViaPluginInstance(tenantId, pluginInstanceId, {
+      externalConversationId: conversationRef,
+      conversationType: 'private',
+      text: String(row.content ?? ''),
+      idempotencyKey: idem,
+    });
+  } catch (err) {
+    const code = err instanceof AppError ? err.code : 'DELIVERY_FAILED';
+    const message = err instanceof Error ? err.message : '';
+    const unknownOutcome = code === 'PROVIDER_TIMEOUT' || code === 'UNKNOWN_EXTERNAL_OUTCOME' || /timeout|超时/i.test(message);
+    await markFailed(unknownOutcome ? 'unknown' : 'failed', code);
+    if (unknownOutcome) throw new AppError('UNKNOWN_EXTERNAL_OUTCOME', `QQ 主动私聊派发结果未知：${code}`, { details: { delivered: false } });
+    if (err instanceof AppError) throw err;
+    throw new AppError('PROVIDER_UNAVAILABLE', `QQ 主动私聊派发失败：${code}`, { details: { delivered: false } });
+  }
+  const ok = raw.ok === true && Boolean(String(raw.externalMessageId ?? '').trim());
+  const unknownOutcome = raw.unknownOutcome === true || raw.errorCode === 'unknown_external_outcome';
+  if (!ok) {
+    const code = String(raw.errorCode ?? 'DELIVERY_FAILED').slice(0, 80);
+    await markFailed(unknownOutcome ? 'unknown' : 'failed', code);
+    if (unknownOutcome) throw new AppError('UNKNOWN_EXTERNAL_OUTCOME', `QQ 主动私聊派发结果未知：${code}`, { details: { delivered: false } });
+    throw new AppError('PROVIDER_UNAVAILABLE', `QQ 主动私聊派发失败：${code}`, { details: { delivered: false, errorCode: code } });
+  }
+  const externalMessageId = String(raw.externalMessageId).trim();
+  await query(
+    `UPDATE social_delivery_receipts SET status='sent', external_message_id=$3, error_code=NULL, updated_at=now() WHERE id=$1 AND tenant_id=$2`,
+    [claim.receiptId, tenantId, externalMessageId],
+  );
+  await writeAudit(getPool(), {
+    tenantId, actorType: 'system', actorId: 'qq.private.initiate', action: 'qq.private.initiate.dispatched',
+    targetType: 'social_draft', targetId: draftId, outcome: 'success', correlationId: input.correlationId ?? null,
+    metadata: { pluginInstanceId, externalUserId, version, externalMessageId, delivered: true },
+  });
+  return {
+    simulated: false, delivered: true, platform: 'qq', action: 'private.initiate', draftId, version, contentHash,
+    status: 'sent', externalMessageId,
+  };
 }

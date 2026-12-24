@@ -111,6 +111,12 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
     ADMIN_DATABASE_URL="${ADMIN_DATABASE_URL:-$DATABASE_URL}" node scripts/test-migration-0055-upgrade.mjs
     echo "==> M15.5.1 迁移 0056 升级/幂等/历史数据治理/回滚/重升级（真实隔离 PostgreSQL）"
     ADMIN_DATABASE_URL="${ADMIN_DATABASE_URL:-$DATABASE_URL}" node scripts/test-migration-0056-upgrade.mjs
+    echo "==> M15.5.2 迁移 0057–0061 升级/幂等/回滚/重升级（真实隔离 PostgreSQL）"
+    ADMIN_DATABASE_URL="${ADMIN_DATABASE_URL:-$DATABASE_URL}" node scripts/test-migration-0057-upgrade.mjs
+    ADMIN_DATABASE_URL="${ADMIN_DATABASE_URL:-$DATABASE_URL}" node scripts/test-migration-0058-memory-quality.mjs
+    ADMIN_DATABASE_URL="${ADMIN_DATABASE_URL:-$DATABASE_URL}" node scripts/test-migration-0059-closeout.mjs
+    ADMIN_DATABASE_URL="${ADMIN_DATABASE_URL:-$DATABASE_URL}" node scripts/test-migration-0060-plugin-permissions.mjs
+    ADMIN_DATABASE_URL="${ADMIN_DATABASE_URL:-$DATABASE_URL}" node scripts/test-migration-0061-group-budget.mjs
   else
     echo "==> 迁移升级兼容测试已由调用方步骤单独执行（跳过重复执行）"
   fi
@@ -148,6 +154,12 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
   COMPOSITE_REPORT=/tmp/M15.5_COMPOSITE_REPLAY.json COMPOSITE_LOG_DIR=/tmp/m155-composite-logs node scripts/m15.5-composite-replay.mjs > /tmp/m15.5-composite-replay.out
   echo "==> M15.5.1 自主行动闭环与外部感知验收（隔离真实 PG + API/Worker + 受控模型 + 受控B站上游/媒体夹具；非真实B站/云模型）"
   M1551_REPORT=/tmp/M15.5.1_VERIFY_REPORT.json M1551_LOG_DIR=/tmp/m1551-verify-logs DATABASE_URL="$DATABASE_URL" node scripts/m15.5.1-verify.mjs > /tmp/m15.5.1-verify.out
+  echo "==> M15.5.2 插件权限与社交治理 FIX-057～065（隔离真实 PG + API/Worker + 受控模型/OneBot 契约；非真实平台）"
+  M1552_VERIFY_REPORT_PATH=/tmp/m15.5.2-plugin-permissions-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5.2-plugin-permissions-verify.mjs > /tmp/m15.5.2-plugin-permissions.out
+  echo "==> M15.5.2 第三阶段遗留修复与真实失败路径（隔离真实 PG + API/Worker：策略版本/好友继承/日记原子版本/主动私聊派发失败/旧默认不扩权）"
+  M1552_STAGE3_REPORT=/tmp/m15.5.2-stage3-integration-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5.2-stage3-integration-verify.mjs > /tmp/m15.5.2-stage3-integration.out
+  echo "==> M15.5.2 第三阶段正式工程页面截图与冒烟（隔离真实 PG + API/Worker + Chromium + 构建后的正式 Web；受控夹具）"
+  M1552_STAGE3_UI_REPORT=/tmp/m15.5.2-stage3-ui.json M1552_STAGE3_SCREENSHOT_DIR=/tmp/m15.5.2-stage3-shots node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5.2-stage3-ui-screenshots.mjs > /tmp/m15.5.2-stage3-ui.out
   echo "==> M15.5 本地受控代理路由/失败关闭/凭据隔离/重定向策略验证（隔离真实 PG + 本机环回受控端点；非真实外部网络）"
   M155_PROXY_REPORT_PATH=/tmp/m15.5-proxy-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5-proxy-verify.mjs > /tmp/m15.5-proxy-verify.out
   echo "==> M15.3 R05 插件额度真实 PG 20 并发争用（每日/后台每小时额度各 1 名额）"

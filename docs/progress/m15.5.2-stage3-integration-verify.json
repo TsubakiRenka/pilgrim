@@ -1,0 +1,39 @@
+{
+  "ok": true,
+  "passed": 5,
+  "total": 5,
+  "checks": [
+    {
+      "id": "S3-policy-read-and-config-preserve",
+      "name": "精确策略读取接口、版本/配置回显、未提供 config 时保留配置字段",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "S3-friend-restore-inherit",
+      "name": "QQ 逐好友权限 null 恢复继承：false ≠ 继承，局部允许/拒绝均带版本冲突",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "S3-autonomy-legacy-no-expand",
+      "name": "旧存储自治策略缺字段不扩大授权：回退 confirm_each_write 且低风险清单为空",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "S3-diary-visibility-atomic-version",
+      "name": "日记可见范围修改原子版本校验、冲突 409，并使绑定旧版本的待审批失效",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "S3-qq-private-dispatch-closure",
+      "name": "QQ 主动私聊审批后派发闭环：权限撤销阻断；未配置 OneBot 真实失败且绝不标记已发送",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "logsTail": "3,\"hostname\":\"vefaas-6amxroga-misf9u9i9p-dcmmf283i2s6urlbr830-sandbox\",\"reqId\":\"req-12\",\"res\":{\"statusCode\":200},\"responseTime\":8.62238400010392,\"msg\":\"request completed\"}\n{\"level\":30,\"time\":1798139693994,\"pid\":4373,\"hostname\":\"vefaas-6amxroga-misf9u9i9p-dcmmf283i2s6urlbr830-sandbox\",\"reqId\":\"req-13\",\"req\":{\"method\":\"POST\",\"url\":\"/api/actions/01a2a97a-4b74-733b-a813-e1d3c242041f/execute\",\"hostname\":\"127.0.0.1:37013\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":48026},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798139694016,\"pid\":4373,\"hostname\":\"vefaas-6amxroga-misf9u9i9p-dcmmf283i2s6urlbr830-sandbox\",\"reqId\":\"req-13\",\"res\":{\"statusCode\":403},\"responseTime\":21.150714999996126,\"msg\":\"request completed\"}\n{\"level\":30,\"time\":1798139694021,\"pid\":4373,\"hostname\":\"vefaas-6amxroga-misf9u9i9p-dcmmf283i2s6urlbr830-sandbox\",\"reqId\":\"req-14\",\"req\":{\"method\":\"GET\",\"url\":\"/api/plugins/instances/b4d70024-fc11-4f57-baf2-4396696a6809/qq/friends\",\"hostname\":\"127.0.0.1:37013\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":48026},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798139694037,\"pid\":4373,\"hostname\":\"vefaas-6amxroga-misf9u9i9p-dcmmf283i2s6urlbr830-sandbox\",\"reqId\":\"req-14\",\"res\":{\"statusCode\":200},\"responseTime\":16.262263000011444,\"msg\":\"request completed\"}\n{\"level\":30,\"time\":1798139694038,\"pid\":4373,\"hostname\":\"vefaas-6amxroga-misf9u9i9p-dcmmf283i2s6urlbr830-sandbox\",\"reqId\":\"req-15\",\"req\":{\"method\":\"PUT\",\"url\":\"/api/plugins/instances/b4d70024-fc11-4f57-baf2-4396696a6809/qq/friends/20001\",\"hostname\":\"127.0.0.1:37013\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":48040},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798139694048,\"pid\":4373,\"hostname\":\"vefaas-6amxroga-misf9u9i9p-dcmmf283i2s6urlbr830-sandbox\",\"reqId\":\"req-15\",\"res\":{\"statusCode\":200},\"responseTime\":10.060885999817401,\"msg\":\"request completed\"}\n{\"level\":30,\"time\":1798139694049,\"pid\":4373,\"hostname\":\"vefaas-6amxroga-misf9u9i9p-dcmmf283i2s6urlbr830-sandbox\",\"reqId\":\"req-16\",\"req\":{\"method\":\"POST\",\"url\":\"/api/plugins/instances/b4d70024-fc11-4f57-baf2-4396696a6809/qq/friends/20001/initiate\",\"hostname\":\"127.0.0.1:37013\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":48026},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798139694062,\"pid\":4373,\"hostname\":\"vefaas-6amxroga-misf9u9i9p-dcmmf283i2s6urlbr830-sandbox\",\"reqId\":\"req-16\",\"res\":{\"statusCode\":200},\"responseTime\":12.293481000233442,\"msg\":\"request completed\"}\n{\"level\":30,\"time\":1798139694063,\"pid\":4373,\"hostname\":\"vefaas-6amxroga-misf9u9i9p-dcmmf283i2s6urlbr830-sandbox\",\"reqId\":\"req-17\",\"req\":{\"method\":\"POST\",\"url\":\"/api/social/drafts/01a2a97a-4be9-733b-a814-48f12e320f6b/submit\",\"hostname\":\"127.0.0.1:37013\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":48040},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798139694071,\"pid\":4373,\"hostname\":\"vefaas-6amxroga-misf9u9i9p-dcmmf283i2s6urlbr830-sandbox\",\"reqId\":\"req-17\",\"res\":{\"statusCode\":200},\"responseTime\":7.505249000154436,\"msg\":\"request completed\"}\n{\"level\":30,\"time\":1798139694073,\"pid\":4373,\"hostname\":\"vefaas-6amxroga-misf9u9i9p-dcmmf283i2s6urlbr830-sandbox\",\"reqId\":\"req-18\",\"req\":{\"method\":\"POST\",\"url\":\"/api/actions/01a2a97a-4bf2-733b-a814-58d0f80e2edd/confirm\",\"hostname\":\"127.0.0.1:37013\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":48026},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798139694092,\"pid\":4373,\"hostname\":\"vefaas-6amxroga-misf9u9i9p-dcmmf283i2s6urlbr830-sandbox\",\"reqId\":\"req-18\",\"res\":{\"statusCode\":200},\"responseTime\":18.912190000060946,\"msg\":\"request completed\"}\n{\"level\":30,\"time\":1798139694093,\"pid\":4373,\"hostname\":\"vefaas-6amxroga-misf9u9i9p-dcmmf283i2s6urlbr830-sandbox\",\"reqId\":\"req-19\",\"req\":{\"method\":\"POST\",\"url\":\"/api/actions/01a2a97a-4bf2-733b-a814-58d0f80e2edd/execute\",\"hostname\":\"127.0.0.1:37013\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":48026},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798139694212,\"pid\":4373,\"hostname\":\"vefaas-6amxroga-misf9u9i9p-dcmmf283i2s6urlbr830-sandbox\",\"reqId\":\"req-19\",\"res\":{\"statusCode\":200},\"responseTime\":118.13316399976611,\"msg\":\"request completed\"}\n",
+  "generatedAt": "2026-12-24T19:14:54.214Z"
+}

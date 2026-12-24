@@ -181,20 +181,38 @@ export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
   'social.publish': {
     name: 'social.publish',
     impactLevel: 'external_irreversible',
-    description: '公开草稿逐稿审批后的受控外发；第一版仅模拟投递并绑定版本/内容摘要，不连接真实平台',
+    description: '公开草稿逐稿审批后的受控外发；QQ 主动私聊在审批后经 OneBot 真实派发并写回执，其他未接入平台保持不发送',
     parameters: socialPublishArgsSchema,
-    execute: async (args) => {
+    execute: async (args, ctx) => {
       const parsed = socialPublishArgsSchema.parse(args);
+      // FIX-058 / FIX-063：QQ 主动私聊走真实派发闭环；只在 ActionGateway 已完成审批/授权校验后执行。
+      if (parsed.platform === 'qq' && /private\.initiate/.test(parsed.action)) {
+        if (!ctx?.tenantId || !ctx.userId || !ctx.agentId) {
+          throw new Error('缺少执行主体上下文，无法派发 QQ 主动私聊');
+        }
+        const { dispatchQqPrivateInitiateDraft } = await import('../domain/qq-friend-service.js');
+        return dispatchQqPrivateInitiateDraft({
+          tenantId: ctx.tenantId,
+          userId: ctx.userId,
+          agentId: ctx.agentId,
+          draftId: parsed.draftId,
+          version: parsed.version,
+          contentHash: parsed.contentHash,
+          correlationId: ctx.correlationId ?? null,
+        });
+      }
+      // 本版本未接入 OneBot 空间、B站私信/动态/投币等真实写入：明确返回未发送，不伪造成功。
       return {
         outputSummary: {
-          simulated: true,
+          simulated: false,
           delivered: false,
+          unsupported: true,
           platform: parsed.platform,
           action: parsed.action,
           draftId: parsed.draftId,
           version: parsed.version,
           contentHash: parsed.contentHash,
-          note: '第一版未接入真实平台写入接口；仅返回模拟回执，不宣称已发送。',
+          note: '该平台/动作在本版本尚未接入真实写入接口；未发送，不宣称成功。',
         },
       };
     },

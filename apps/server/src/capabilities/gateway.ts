@@ -43,6 +43,8 @@ export interface CapabilityCallContext {
   source?: string;
   goalId?: string | null;
   pluginInstanceId?: string | null;
+  /** QQ 逐群 Token 预算：仅当本次模型调用由某一群上下文触发时写入 usage_records.social_group_id。 */
+  socialGroupId?: string | null;
   mediaSessionId?: string | null;
   routeId?: string | null;
   signal?: AbortSignal;
@@ -757,9 +759,9 @@ async function recordCapabilityUsage(args: {
          cost, cost_currency, price_version, cost_known, correlation_id, budget_reservation_id, plugin_instance_id,
          call_id, attempt_id, goal_id, media_session_id, route_id, source,
          cache_input_tokens, image_count, audio_seconds, tts_characters, measurement_source, result_status,
-         cognitive_tier, task_purpose, trace_id, task_id, reason_code
+         cognitive_tier, task_purpose, trace_id, task_id, reason_code, social_group_id
        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,
-                 $22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39)
+                 $22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40)
        ON CONFLICT (tenant_id, attempt_id) WHERE attempt_id IS NOT NULL DO NOTHING
        RETURNING id`;
   const values = [
@@ -802,6 +804,7 @@ async function recordCapabilityUsage(args: {
     ctx.traceId ?? null,
     ctx.taskId ?? null,
     ctx.reasonCode ?? null,
+    ctx.socialGroupId ?? null,
   ];
   try {
     await withTransaction(async (client) => {

@@ -1,0 +1,294 @@
+/* Pilgrim UI v2 — scoped, no legacy overrides */
+.pui {
+  --bg: #f4f5f8;
+  --surface: #fff;
+  --text: #202938;
+  --muted: #626e80;
+  --line: #dce1e9;
+  --accent: #365fd5;
+  --soft: #eaf0ff;
+  --danger: #b42336;
+  --success: #24745b;
+  --r: 12px;
+  --s: 8px;
+  color: var(--text);
+  background: var(--bg);
+  font:
+    15px/1.6 system-ui,
+    'Microsoft YaHei',
+    sans-serif;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color-scheme: light;
+}
+.pui[data-theme='dark'] {
+  --bg: #101722;
+  --surface: #1b2533;
+  --text: #e8edf5;
+  --muted: #aab7ca;
+  --line: #39475a;
+  --accent: #9bb5ff;
+  --soft: #263759;
+  --danger: #ff9fae;
+  --success: #8ed8b8;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: dark) {
+  .pui:not([data-theme='light']) {
+    --bg: #101722;
+    --surface: #1b2533;
+    --text: #e8edf5;
+    --muted: #aab7ca;
+    --line: #39475a;
+    --accent: #9bb5ff;
+    --soft: #263759;
+    --danger: #ff9fae;
+    --success: #8ed8b8;
+    color-scheme: dark;
+  }
+}
+.pui * {
+  box-sizing: border-box;
+}
+.pui h1,
+.pui h2,
+.pui p {
+  margin: 0;
+}
+.pui h1 {
+  font-size: 24px;
+  line-height: 1.35;
+  font-weight: 650;
+}
+.pui h2 {
+  font-size: 16px;
+  font-weight: 650;
+}
+.pui .muted {
+  color: var(--muted);
+  font-size: 13px;
+}
+.pui .stack {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.pui .row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.pui .grow {
+  flex: 1;
+  min-width: 0;
+}
+.pui .panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  padding: 20px;
+  min-width: 0;
+}
+.pui .tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 16px;
+}
+.pui button,
+.pui input,
+.pui select,
+.pui textarea {
+  font: inherit;
+}
+.pui button {
+  cursor: pointer;
+}
+.pui .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 550;
+}
+.pui .btn.primary {
+  background: #365fd5;
+  border-color: #365fd5;
+  color: white;
+}
+.pui .btn.danger {
+  color: var(--danger);
+}
+.pui .btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.pui :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.pui .field {
+  display: grid;
+  gap: 6px;
+}
+.pui .field input,
+.pui .field select,
+.pui .field textarea {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+}
+.pui .status {
+  font-size: 13px;
+  white-space: nowrap;
+  color: var(--muted);
+}
+.pui .status.ok {
+  color: var(--success);
+}
+.pui .status.error {
+  color: var(--danger);
+}
+.pui .empty {
+  text-align: center;
+  padding: 32px 12px;
+  color: var(--muted);
+}
+.pui .tabs {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--line);
+}
+.pui .tabs button {
+  white-space: nowrap;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--muted);
+  padding: 10px 14px;
+}
+.pui .tabs button[aria-selected='true'] {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 650;
+}
+.pui .shell {
+  display: grid;
+  grid-template-columns: 208px minmax(0, 1fr);
+  min-height: 100dvh;
+}
+.pui .rail {
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+  padding: 24px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.pui .rail button {
+  width: 100%;
+  justify-content: flex-start;
+  border-color: transparent;
+}
+.pui .rail button[aria-current='page'] {
+  background: var(--soft);
+  color: var(--accent);
+}
+.pui .content {
+  padding: 28px 32px;
+  max-width: 1440px;
+  width: 100%;
+  margin: auto;
+  align-self: start;
+  min-width: 0;
+}
+.pui .plugin {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+}
+.pui .plugin .footer {
+  margin-top: auto;
+}
+.pui .alert {
+  border-left: 3px solid var(--danger);
+  padding: 10px 14px;
+  background: var(--surface);
+  color: var(--danger);
+}
+.pui dialog {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  padding: 24px;
+  max-width: min(480px, calc(100% - 32px));
+}
+.pui dialog::backdrop {
+  background: #10172299;
+}
+@media (max-width: 767px) {
+  .pui .shell {
+    display: block;
+    padding-bottom: calc(76px + env(safe-area-inset-bottom));
+  }
+  .pui .rail {
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    z-index: 10;
+    padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
+    border-right: 0;
+    border-top: 1px solid var(--line);
+  }
+  .pui .rail .brand {
+    display: none;
+  }
+  .pui .rail nav {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 2px;
+  }
+  .pui .rail button {
+    justify-content: center;
+    padding: 6px 2px;
+    font-size: 12px;
+  }
+  .pui .content {
+    padding: 16px 12px;
+  }
+  .pui .panel {
+    padding: 16px;
+  }
+  .pui .btn,
+  .pui .tabs button,
+  .pui .field input,
+  .pui .field select {
+    min-height: 44px;
+  }
+}
+@media (pointer: coarse) {
+  .pui .btn,
+  .pui .tabs button {
+    min-height: 44px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pui * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

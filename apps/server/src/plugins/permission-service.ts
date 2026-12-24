@@ -41,6 +41,10 @@ export interface PluginCapabilityDefinition {
   /** B站实例配置开关名（若有）；QQ 使用结构化好友/群设置。 */
   configSwitch?: string;
   requiresLogin?: boolean;
+  /** 声明式能力配置字段（第三方 manifest 或内置开关的通用描述）；仅元数据，不含密钥值。 */
+  configFields?: Array<Record<string, unknown>>;
+  uiTemplate?: string;
+  uiComponent?: string;
 }
 
 export interface PermissionRequest {
@@ -106,12 +110,21 @@ function cap(d: PluginCapabilityDefinition): PluginCapabilityDefinition {
 
 const REAL_UNVERIFIED = '本地受控夹具验证；真实平台账号/网络尚未验收';
 
+/** B站旧的“只读默认开启、写入默认关闭”兼容开关；升级不扩大既有授权，写类一律默认关闭。 */
+const BILIBILI_DEFAULT_ON_SWITCHES = ['allowBrowse', 'allowSearch', 'allowRecommend', 'allowPopular', 'allowFollowing', 'allowFeedRead', 'allowCommentRead', 'allowSubtitles'];
+const BILIBILI_SWITCH_LABELS: Record<string, string> = {
+  allowBrowse: '浏览视频详情', allowSearch: '搜索视频', allowRecommend: '推荐视频流', allowPopular: '热门视频', allowFollowing: '关注动态视频',
+  allowFeedRead: '阅读动态', allowCommentRead: '阅读评论区', allowSubtitles: '字幕感知', allowVision: '图片/关键帧视觉感知', allowAudio: '视频音频感知',
+  allowComment: '评论/回复评论', allowLike: '点赞', allowFavorite: '收藏', allowFollow: '关注', allowDynamic: '发布动态',
+  allowCoin: '投币（资源消耗）', allowDmReceive: '阅读 B站私信', allowDmReply: '回复 B站私信', allowDmInitiate: '主动发起 B站私信', allowDm: '旧版私信开关',
+};
+
 /** 内置第一方能力目录（qq-onebot / bilibili）；第三方清单声明在运行时合并。 */
 export const BUILTIN_CAPABILITY_CATALOG: PluginCapabilityDefinition[] = [
   // ---------------- QQ 逐好友（FIX-058） ----------------
   cap({ pluginId: 'qq-onebot', key: 'qq.private.receive', title: '接收并理解好友私聊', description: '接收授权好友的 QQ 私聊并进入隔离社交事件区；不写入主人 canonical 会话/记忆。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny' }),
   cap({ pluginId: 'qq-onebot', key: 'qq.private.reply', title: '回复好友私聊', description: '对授权好友私聊生成并发送隔离回复（OneBot send_private_msg）。', accessType: 'write', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny' }),
-  cap({ pluginId: 'qq-onebot', key: 'qq.private.initiate', title: '主动发起好友私聊', description: '主动联系指定好友；需独立权限并逐次审批生成草稿，不自动外发。', accessType: 'write', implementationStatus: 'partial', verificationStatus: 'unverified', verificationNote: '仅生成待审批草稿；真实发送未在本阶段接入自动派发', supportsObjectPermission: true, supportsAutonomous: true, approvalRequirement: 'confirm_each_time', defaultPermission: 'deny' }),
+  cap({ pluginId: 'qq-onebot', key: 'qq.private.initiate', title: '主动发起好友私聊', description: '主动联系指定好友；需独立权限并逐次审批，审批通过后经 OneBot send_private_msg 真实派发，失败如实回报。', accessType: 'write', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: '已接入审批后 OneBot 派发与回执；真实 QQ 环境尚未验收', supportsObjectPermission: true, supportsAutonomous: true, approvalRequirement: 'confirm_each_time', defaultPermission: 'deny' }),
   cap({ pluginId: 'qq-onebot', key: 'qq.qzone.read', title: '阅读好友 QQ 空间动态', description: 'OneBot v11 标准未提供空间接口；平台不支持。', accessType: 'read', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'OneBot v11 标准接口不支持读取 QQ 空间动态', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny' }),
   cap({ pluginId: 'qq-onebot', key: 'qq.qzone.read_comments', title: '阅读 QQ 空间评论', description: 'OneBot v11 标准未提供空间评论接口；平台不支持。', accessType: 'read', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'OneBot v11 标准接口不支持读取 QQ 空间评论', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny' }),
   cap({ pluginId: 'qq-onebot', key: 'qq.qzone.publish', title: '发布 QQ 空间动态', description: 'OneBot v11 标准未提供空间发布接口；平台不支持。', accessType: 'write', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'OneBot v11 标准接口不支持发布 QQ 空间动态', supportsObjectPermission: true, supportsAutonomous: true, approvalRequirement: 'confirm_each_time', defaultPermission: 'deny' }),
@@ -234,6 +247,11 @@ export function resolveCapabilityDefinition(inst: InstanceContext, capabilityKey
         : (declared.approvalRequirement === 'confirm_each_time' ? 'confirm_each_time' : 'policy'),
       defaultPermission: accessType === 'read' && declared.defaultPermission === 'allow' && inst.trustLevel === 'first_party'
         ? 'allow' : (declared.defaultPermission === 'confirm' ? 'confirm' : 'deny'),
+      configFields: Array.isArray(declared.configFields)
+        ? (declared.configFields as unknown[]).filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object' && !Array.isArray(f))).slice(0, 40)
+        : undefined,
+      uiTemplate: typeof declared.uiTemplate === 'string' ? declared.uiTemplate : undefined,
+      uiComponent: typeof declared.uiComponent === 'string' ? declared.uiComponent : undefined,
     };
   }
   // 旧第一方工具/动作兼容：仅限 manifest.provides.actions / provides.tools 已声明项。
@@ -491,13 +509,15 @@ async function loadGroupSetting(tenantId: string, instanceId: string, groupId: s
   return res.rows[0] ?? null;
 }
 
-/** 群每日 token 预算检查（usage_records 真实累计，按 UTC 自然日；无预算配置则不限制）。 */
-async function groupTokenBudgetExceeded(tenantId: string, instanceId: string, budget: number | null): Promise<{ exceeded: boolean; used: number }> {
+/** 群每日 token 预算检查（usage_records 真实累计，按 QQ 群独立归属；无预算配置则不限制）。
+ * 仅统计带 social_group_id 的群触发模型调用，避免同一插件实例下多个群共享一份总额。 */
+async function groupTokenBudgetExceeded(tenantId: string, instanceId: string, groupId: string, budget: number | null): Promise<{ exceeded: boolean; used: number }> {
   if (budget === null || budget === undefined) return { exceeded: false, used: 0 };
+  const gid = groupId.replace(/^group:/, '');
   const res = await query<{ used: number }>(
     `SELECT COALESCE(SUM(total_tokens), 0)::bigint AS used FROM usage_records
-     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND created_at >= date_trunc('day', now())`,
-    [tenantId, instanceId],
+     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND social_group_id=$3 AND created_at >= date_trunc('day', now())`,
+    [tenantId, instanceId, gid],
   );
   const used = Number(res.rows[0]?.used ?? 0);
   return { exceeded: used >= budget, used };
@@ -654,9 +674,9 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
       if (setting.mode === 'mention' && ctx.replyToInbound !== true) {
         return { ...deny('GROUP_MENTION_ONLY', '该群仅回应提及模式，不得自主插话', def), instanceStatus };
       }
-      const budget = await groupTokenBudgetExceeded(req.tenantId, inst.id, setting.daily_token_budget);
+      const budget = await groupTokenBudgetExceeded(req.tenantId, inst.id, groupId, setting.daily_token_budget);
       if (budget.exceeded) return { ...deny('GROUP_TOKEN_BUDGET_EXCEEDED', `该群每日 Token 预算已用尽（已用 ${budget.used}）`, def), instanceStatus };
-      add('group_token_budget', true, `used=${budget.used}`);
+      add('group_token_budget', true, `group=${groupId},used=${budget.used}`);
       effectiveAllowed = true; effectiveSource = 'config';
     } else if (def.key === 'qq.group.proactive') {
       if (setting.mode === 'listen') return { ...deny('GROUP_LISTEN_ONLY', '该群为仅观察（潜水）模式，不得对外发言', def), instanceStatus };
@@ -664,9 +684,9 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
       const naturalOk = setting.mode === 'natural' && setting.allow_natural_continuation;
       const activeOk = setting.mode === 'active';
       if (!naturalOk && !activeOk) return { ...deny('GROUP_PROACTIVE_DISABLED', '该群未允许自然接续/主动参与', def), instanceStatus };
-      const budget = await groupTokenBudgetExceeded(req.tenantId, inst.id, setting.daily_token_budget);
+      const budget = await groupTokenBudgetExceeded(req.tenantId, inst.id, groupId, setting.daily_token_budget);
       if (budget.exceeded) return { ...deny('GROUP_TOKEN_BUDGET_EXCEEDED', `该群每日 Token 预算已用尽（已用 ${budget.used}）`, def), instanceStatus };
-      add('group_token_budget', true, `used=${budget.used}`);
+      add('group_token_budget', true, `group=${groupId},used=${budget.used}`);
       effectiveAllowed = true; effectiveSource = 'config';
     }
   } else if (family === 'qq-onebot' && (def.key.startsWith('qq.private.') || def.key.startsWith('qq.qzone.'))) {
@@ -770,6 +790,7 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
   } else if (def.accessType === 'write' && mode !== 'interactive') {
     const p = autonomy;
     if (p?.actionPolicyMode === 'confirm_each_write') {
+      // 默认/逐次确认模式下，任何对外写入（包含私聊/群回复）都必须逐次审批。
       if (!ctx.approvalConfirmed) requiresApproval = true;
     } else {
       const lowRisk = p?.lowRiskCapabilities?.includes(def.key) ?? false;
@@ -848,9 +869,22 @@ export interface EffectiveCapabilityView {
   reasonCode: string | null;
   reason: string | null;
   checks: PermissionCheck[];
+  /** 实际实例配置开关与值（B站）；未配置显式值时 configuredValue=null，effectiveConfigValue 为按兼容默认生效值。 */
+  configSwitch: string | null;
+  configuredValue: boolean | null;
+  effectiveConfigValue: boolean | null;
+  /** 配置字段元数据（声明式能力字段或内置开关描述）；不含敏感值。 */
+  configFields: Array<Record<string, unknown>>;
+  uiTemplate: string | null;
+  uiComponent: string | null;
+  /** 精确 subject/action 策略行（无行时 version=0、policyMode=null）；用于前端回显与乐观锁。 */
+  hasPolicy: boolean;
+  policyMode: string | null;
+  policyConfig: Record<string, unknown>;
+  policyVersion: number;
 }
 
-function definitionToView(def: PluginCapabilityDefinition): Omit<EffectiveCapabilityView, 'userConfigured' | 'effectiveAllowed' | 'requiresApproval' | 'effectiveSource' | 'reasonCode' | 'reason' | 'checks'> {
+function definitionToView(def: PluginCapabilityDefinition): Omit<EffectiveCapabilityView, 'userConfigured' | 'effectiveAllowed' | 'requiresApproval' | 'effectiveSource' | 'reasonCode' | 'reason' | 'checks' | 'configSwitch' | 'configuredValue' | 'effectiveConfigValue' | 'configFields' | 'uiTemplate' | 'uiComponent' | 'hasPolicy' | 'policyMode' | 'policyConfig' | 'policyVersion'> {
   return {
     key: def.key,
     title: def.title,
@@ -867,6 +901,16 @@ function definitionToView(def: PluginCapabilityDefinition): Omit<EffectiveCapabi
   };
 }
 
+function normalizePolicySubject(filter?: { subjectType?: PermissionSubjectType; subjectRef?: string; groupId?: string }): { subjectType: string; subjectRef: string } {
+  const rawType = filter?.subjectType;
+  if (!rawType) return { subjectType: 'global', subjectRef: '*' };
+  const type = rawType === 'friend' || rawType === 'owner' ? 'contact' : rawType;
+  let ref = String(filter?.subjectRef ?? '').trim();
+  if (type === 'global') return { subjectType: 'global', subjectRef: ref || '*' };
+  if (!ref && type === 'group' && filter?.groupId) ref = `group:${String(filter.groupId).replace(/^group:/, '')}`;
+  return { subjectType: type, subjectRef: ref };
+}
+
 /**
  * 有效权限查询：区分用户配置权限（effectiveSource/config）、实际有效权限（effectiveAllowed/requiresApproval）、
  * 平台实现能力（implementationStatus/platformSupported）与真实环境验证状态（verificationStatus/verificationNote）。
@@ -876,7 +920,7 @@ export async function getInstanceCapabilities(
   instanceId: string,
   filter?: { subjectType?: PermissionSubjectType; subjectRef?: string; groupId?: string },
 ): Promise<{
-  instanceId: string; pluginId: string; trustLevel: string; enabled: boolean; accountStatus: string;
+  instanceId: string; pluginId: string; trustLevel: string; enabled: boolean; installApproved: boolean; accountStatus: string;
   subject: { type: string; ref: string | null };
   capabilities: EffectiveCapabilityView[];
   denialReasons: Array<{ capabilityKey: string; reasonCode: string; reason: string }>;
@@ -902,8 +946,35 @@ export async function getInstanceCapabilities(
   }
   const subjectType = filter?.subjectType;
   const subjectRef = filter?.subjectRef ?? null;
+  const policySubject = normalizePolicySubject(filter);
+  const allPolicyRes = await query<PolicyRow & { updated_at: string | Date }>(
+    `SELECT subject_type, subject_ref, action, mode, config, version, updated_at
+     FROM plugin_social_policies WHERE tenant_id=$1 AND plugin_instance_id=$2`,
+    [tenantId, instanceId],
+  );
+  const policyRows = allPolicyRes.rows;
   const capabilities: EffectiveCapabilityView[] = [];
   for (const def of defs) {
+    const base = definitionToView(def);
+    const configSwitch = def.configSwitch ?? null;
+    const rawCfg = configSwitch ? inst.config[configSwitch] : undefined;
+    const configuredValue = configSwitch && Object.prototype.hasOwnProperty.call(inst.config, configSwitch)
+      ? Boolean(rawCfg)
+      : null;
+    const defaultOn = configSwitch ? BILIBILI_DEFAULT_ON_SWITCHES.includes(configSwitch) : false;
+    const effectiveConfigValue = configSwitch ? (rawCfg === true || (rawCfg === undefined && defaultOn)) : null;
+    const configFields = def.configFields && def.configFields.length
+      ? def.configFields.map((f) => ({ ...f }))
+      : configSwitch
+        ? [{ key: configSwitch, label: BILIBILI_SWITCH_LABELS[configSwitch] ?? def.title, type: 'boolean', defaultValue: defaultOn, configuredValue, effectiveValue: effectiveConfigValue }]
+        : [];
+    const exactPolicy = policyRows.find((r) => r.subject_type === policySubject.subjectType && r.subject_ref === policySubject.subjectRef && r.action === def.key) ?? null;
+    const policyView = {
+      hasPolicy: Boolean(exactPolicy),
+      policyMode: exactPolicy ? String(exactPolicy.mode) : null,
+      policyConfig: exactPolicy && exactPolicy.config && typeof exactPolicy.config === 'object' ? exactPolicy.config : {},
+      policyVersion: exactPolicy ? Number(exactPolicy.version) : 0,
+    };
     // 好友能力仅在 subjectType=friend/owner 或传入 subjectRef 时逐项判定；否则用占位目标展示默认状态。
     const req: PermissionRequest = {
       tenantId,
@@ -915,10 +986,10 @@ export async function getInstanceCapabilities(
     };
     if (def.key.startsWith('qq.private.') || def.key.startsWith('qq.qzone.')) {
       if (!subjectRef) {
-        const base = definitionToView(def);
         capabilities.push({
-          ...base,
-          userConfigured: false,
+          ...base, configSwitch, configuredValue, effectiveConfigValue, configFields,
+          uiTemplate: def.uiTemplate ?? null, uiComponent: def.uiComponent ?? null, ...policyView,
+          userConfigured: policyView.hasPolicy,
           effectiveAllowed: false,
           requiresApproval: false,
           effectiveSource: 'none',
@@ -931,21 +1002,24 @@ export async function getInstanceCapabilities(
     }
     if (def.key.startsWith('qq.group.')) {
       if (!filter?.groupId && !subjectRef) {
-        const base = definitionToView(def);
-        capabilities.push({ ...base, userConfigured: false, effectiveAllowed: false, requiresApproval: false, effectiveSource: 'none', reasonCode: 'GROUP_REQUIRED', reason: '需指定群对象后查询有效权限', checks: [{ code: 'GROUP_REQUIRED', ok: false }] });
+        capabilities.push({
+          ...base, configSwitch, configuredValue, effectiveConfigValue, configFields,
+          uiTemplate: def.uiTemplate ?? null, uiComponent: def.uiComponent ?? null, ...policyView,
+          userConfigured: policyView.hasPolicy, effectiveAllowed: false, requiresApproval: false, effectiveSource: 'none',
+          reasonCode: 'GROUP_REQUIRED', reason: '需指定群对象后查询有效权限', checks: [{ code: 'GROUP_REQUIRED', ok: false }],
+        });
         continue;
       }
     }
     const decision = await evaluatePluginPermission(req);
-    const base = definitionToView(def);
-    // 用户配置来源：结构化 config/source 或显式策略行。
-    const rows = await loadPolicyRows(tenantId, instanceId, def.key);
-    const hasObjectPolicy = rows.some((r) => r.subject_type !== 'global' && (!subjectRef || r.subject_ref === subjectRef || r.subject_ref === ''));
-    const hasGlobalPolicy = rows.some((r) => r.subject_type === 'global');
+    // 用户配置来源：结构化 config/source 或显式策略行。仅表示“存在配置”，不能据此反推权限允许。
+    const hasObjectPolicy = policyRows.some((r) => r.action === def.key && r.subject_type !== 'global' && (!subjectRef || r.subject_ref === subjectRef || r.subject_ref === ''));
+    const hasGlobalPolicy = policyRows.some((r) => r.action === def.key && r.subject_type === 'global');
     const source = decision.effectiveSource;
     const userConfigured = source === 'config' || source === 'object_override' || hasObjectPolicy || hasGlobalPolicy;
     capabilities.push({
-      ...base,
+      ...base, configSwitch, configuredValue, effectiveConfigValue, configFields,
+      uiTemplate: def.uiTemplate ?? null, uiComponent: def.uiComponent ?? null, ...policyView,
       userConfigured,
       effectiveAllowed: decision.allowed,
       requiresApproval: decision.requiresApproval,
@@ -961,8 +1035,9 @@ export async function getInstanceCapabilities(
     pluginId: inst.pluginId,
     trustLevel: inst.trustLevel,
     enabled: inst.enabled,
+    installApproved: isApproved(inst),
     accountStatus: first,
-    subject: { type: subjectType ?? 'global', ref: subjectRef },
+    subject: { type: policySubject.subjectType === 'global' ? (subjectType ?? 'global') : policySubject.subjectType, ref: subjectRef },
     capabilities,
     denialReasons: capabilities.filter((c) => !c.effectiveAllowed).map((c) => ({ capabilityKey: c.key, reasonCode: c.reasonCode ?? 'PERMISSION_DENIED', reason: c.reason ?? '未授权' })),
   };

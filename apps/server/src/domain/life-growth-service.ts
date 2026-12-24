@@ -162,24 +162,55 @@ export async function updateDiaryVisibility(
   agentId: string,
   userId: string,
   journalId: string,
-  input: { visibility: 'private' | 'shared' | 'public'; correlationId?: string | null },
+  input: {
+    visibility: 'private' | 'shared' | 'public';
+    correlationId?: string | null;
+    /** 客户端已看到的日记版本（乐观锁）。提供时执行原子校验；UI 始终提供。 */
+    expectedJournalVersion?: number;
+  },
 ) {
   if (!['private', 'shared', 'public'].includes(input.visibility)) throw AppError.validation('visibility 仅支持 private/shared/public');
   if (input.visibility === 'public') {
     // 不允许直接改成 public；必须通过发布审批接口，由真实审批动作写入 published_at/approval_id。
     throw new AppError('APPROVAL_REQUIRED', '公开发布必须创建发布审批并由所有者确认，不能直接修改可见性');
   }
+  if (input.expectedJournalVersion !== undefined && (!Number.isInteger(input.expectedJournalVersion) || input.expectedJournalVersion < 1)) {
+    throw AppError.validation('expectedJournalVersion 必须为正整数');
+  }
   return withTransaction(async (client) => {
     const row = await loadOwnedJournal(client, tenantId, agentId, userId, journalId);
     if (String(row.state) === 'deleted') throw AppError.conflict('JOURNAL_DELETED', '已删除日记不能修改可见性');
+    // 锁住同一 local_date 的最新行：并发写入新版本后，旧版本或旧 expectedVersion 必须被拒绝。
+    const latest = await loadLatestJournalForDate(client, tenantId, agentId, userId, row.local_date as string | Date);
+    if (!latest) throw AppError.conflict('JOURNAL_VERSION_CHANGED', '日记最新版本不存在或已删除');
+    const actualVersion = Number(latest.version);
+    const latestId = String(latest.id);
+    const actualContentHash = journalContentHash(latest);
+    if (latestId !== journalId || (input.expectedJournalVersion !== undefined && input.expectedJournalVersion !== actualVersion)) {
+      throw AppError.conflict('JOURNAL_VERSION_CHANGED', '日记版本已变化，请刷新到最新版本后重试', {
+        expectedJournalVersion: input.expectedJournalVersion ?? null,
+        actualJournalVersion: actualVersion,
+        latestJournalId: latestId,
+        actualContentHash,
+      });
+    }
+    const nextVersion = actualVersion + 1;
     const updated = await client.query(
       `UPDATE growth_day_journals
        SET visibility=$5, shared_at=CASE WHEN $5='shared' THEN COALESCE(shared_at, now()) ELSE shared_at END,
            published_at=CASE WHEN $5='private' THEN NULL ELSE published_at END,
-           updated_at=now()
-       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4
+           version=$6, updated_at=now()
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4 AND version=$7
        RETURNING id, visibility, shared_at, published_at, version`,
-      [journalId, tenantId, agentId, userId, input.visibility],
+      [journalId, tenantId, agentId, userId, input.visibility, nextVersion, actualVersion],
+    );
+    if (!updated.rows[0]) throw AppError.conflict('JOURNAL_VERSION_CHANGED', '日记版本在提交时发生变化，请刷新后重试');
+    // 版本变化后，绑定旧版本/旧内容的待处理或已批准公开申请一律失效，不能继续被批准或维持公开。
+    await client.query(
+      `UPDATE growth_day_journal_publish_approvals SET status='revoked', decided_at=now(), updated_at=now()
+       WHERE tenant_id=$1 AND journal_id=$2 AND status IN ('pending','approved')
+         AND (journal_version <> $3 OR COALESCE(content_hash, '') <> $4)`,
+      [tenantId, journalId, nextVersion, actualContentHash],
     );
     if (input.visibility === 'private' && row.visibility === 'public') {
       await client.query(
@@ -191,9 +222,12 @@ export async function updateDiaryVisibility(
     await writeAudit(client, {
       tenantId, actorType: 'user', actorId: userId, action: 'growth.journal.visibility.update',
       targetType: 'growth_day_journal', targetId: journalId, outcome: 'success', correlationId: input.correlationId ?? null,
-      metadata: { from: String(row.visibility ?? 'private'), to: input.visibility, version: Number(row.version) },
+      metadata: { from: String(row.visibility ?? 'private'), to: input.visibility, fromVersion: actualVersion, version: nextVersion },
     });
-    return { id: journalId, visibility: String(updated.rows[0]?.visibility), publishedAt: updated.rows[0]?.published_at ?? null };
+    return {
+      id: journalId, visibility: String(updated.rows[0]?.visibility), version: Number(updated.rows[0]?.version ?? nextVersion),
+      publishedAt: updated.rows[0]?.published_at ?? null,
+    };
   });
 }
 
@@ -290,7 +324,7 @@ export async function decideJournalPublish(
   agentId: string,
   userId: string,
   approvalId: string,
-  input: { decision: 'approve' | 'reject' | 'revoke'; reason?: string; correlationId?: string | null; expectedJournalVersion?: number },
+  input: { decision: 'approve' | 'reject' | 'revoke'; reason?: string; correlationId?: string | null; expectedJournalVersion?: number; expectedContentHash?: string },
 ) {
   if (!['approve', 'reject', 'revoke'].includes(input.decision)) throw AppError.validation('decision 非法');
   return withTransaction(async (client) => {
@@ -325,8 +359,8 @@ export async function decideJournalPublish(
       }
       const approvalHash = row.content_hash ? String(row.content_hash) : journalContentHash(journal);
       const latestHash = journalContentHash(latest);
-      if (approvalHash !== latestHash) {
-        throw AppError.conflict('JOURNAL_CONTENT_CHANGED', '日记内容已变化，原审批不再匹配，请重新申请', conflictBase);
+      if (approvalHash !== latestHash || (input.expectedContentHash !== undefined && input.expectedContentHash !== approvalHash)) {
+        throw AppError.conflict('JOURNAL_CONTENT_CHANGED', '日记内容或审批绑定内容已变化，原审批不再匹配，请重新申请', conflictBase);
       }
       if (String(latest.state) !== 'generated' || !String(latest.content ?? '').trim()) {
         throw AppError.conflict('JOURNAL_NOT_AVAILABLE', '日记不可公开');

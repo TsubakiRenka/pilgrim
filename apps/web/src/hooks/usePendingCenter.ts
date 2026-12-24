@@ -8,6 +8,8 @@ export interface PendingCenterData {
   proposals: PendingRecord[];
   actions: PendingRecord[];
   drafts: PendingRecord[];
+  /** 日记公开发布审批（绑定 journalVersion 与 contentHash，待确认后由真实审批动作决定）。 */
+  journalApprovals: PendingRecord[];
   /** 请求失败的来源名称；失败时不得把对应来源当成 0 条待办。 */
   errors: string[];
   /** 是否存在部分来源读取失败。 */
@@ -44,26 +46,30 @@ export function usePendingCenter(options: { refetchInterval?: number } = {}) {
     retry: false,
     refetchInterval: options.refetchInterval,
     queryFn: async () => {
-      const [p, a, d] = await Promise.allSettled([
+      const [p, a, d, j] = await Promise.allSettled([
         api.get<{ items: PendingRecord[] }>('/proposals?state=proposed'),
         api.get<{ items: PendingRecord[] }>('/actions?state=proposed'),
         api.get<{ items: PendingRecord[] }>('/social/drafts'),
+        api.get<{ items: PendingRecord[] }>('/life/publish-requests?status=pending'),
       ]);
       const errors: string[] = [];
       if (p.status === 'rejected') errors.push('成长提案');
       if (a.status === 'rejected') errors.push('操作请求');
       if (d.status === 'rejected') errors.push('社交草稿');
-      if (p.status === 'rejected' && a.status === 'rejected' && d.status === 'rejected') {
+      if (j.status === 'rejected') errors.push('日记发布审批');
+      if (p.status === 'rejected' && a.status === 'rejected' && d.status === 'rejected' && j.status === 'rejected') {
         throw new Error(`未能读取待确认事项（${errors.join('、')}）`);
       }
       const proposals = p.status === 'fulfilled' ? itemsOf(p.value).filter((x) => pendingState(x) === 'proposed') : [];
       const actions = a.status === 'fulfilled' ? itemsOf(a.value).filter((x) => pendingState(x) === 'proposed') : [];
       const drafts = d.status === 'fulfilled' ? itemsOf(d.value) : [];
+      const journalApprovals = j.status === 'fulfilled' ? itemsOf(j.value).filter((x) => pendingState(x) === 'pending') : [];
       const pendingDrafts = drafts.filter((x) => pendingState(x) === 'pending_confirmation');
       const total =
         proposals.length +
+        journalApprovals.length +
         (a.status === 'fulfilled' ? actions.length : pendingDrafts.length);
-      return { proposals, actions, drafts, errors, partial: errors.length > 0, total };
+      return { proposals, actions, drafts, journalApprovals, errors, partial: errors.length > 0, total };
     },
   });
   return query;

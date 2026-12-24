@@ -1,0 +1,372 @@
+import type { PageData, Note, Memory, Plugin, Asset } from '../apps/web/src/design/model';
+import { coast, face } from './art';
+const note = (
+  title: string,
+  text: string,
+  date: string,
+  source: string,
+  icon: Note['icon'] = 'book',
+  tag?: string,
+): Note => ({ title, text, date, source, id: title, icon, tag });
+const photos: Asset[] = ['末班车之前', '午后的海岸', '入夜之后'].map((title, i) => ({
+  title,
+  id: 'a' + i,
+  url: coast(i),
+  kind: 'image',
+  size: 820300 + i * 18241,
+  source: i === 1 ? '相册' : 'Web 私聊',
+  understanding: i === 0 ? '已分析 · 画面里有夕阳、海面和电线杆。' : '未分析',
+  links: i ? [] : ['今天 17:26 的私聊'],
+}));
+const memory = (
+  id: string,
+  firstPersonText: string,
+  content: string,
+  status: Memory['status'],
+  semanticKindLabel: string,
+): Memory => ({
+  id,
+  firstPersonText,
+  content,
+  status,
+  semanticKindLabel,
+  scopeKey: 'private-demo',
+  scopeLabel: '仅私聊',
+  date: '12 月 24 日',
+  source: 'Web 私聊',
+  evidence: ['你们关于照片的对话'],
+  history: ['初次记录 · 12 月 24 日'],
+  version: 1,
+  uncertainty:
+    status === 'candidate'
+      ? '她的推测，尚未确认'
+      : status === 'active'
+        ? '来自你的明确陈述'
+        : '保留历史依据',
+});
+const plugin = (
+  id: string,
+  kind: Plugin['kind'],
+  name: string,
+  summary: string,
+  login: string,
+  facts: Plugin['facts'],
+  on = true,
+): Plugin => ({
+  id,
+  kind,
+  name,
+  summary,
+  login,
+  facts,
+  canToggle: true,
+  version: 1,
+  running: on,
+  desiredEnabled: on,
+  diagnostics: ['离线样例 · 未连接平台', '重启后按启用意愿恢复'],
+  friends:kind==='qq'?[{externalUserId:'demo-friend',displayName:'示例好友',relationship:'third_party',isFriend:true,version:1,receivePrivate:null,replyPrivate:false,initiatePrivate:false}]:undefined,
+  capabilityViews:(kind==='qq'?['阅读空间动态','主动私聊']:kind==='bili'?['浏览视频','阅读私信']:[]).map((title,i)=>({key:'demo.'+i,title,description:'离线示例',accessType:'read',implementationStatus:kind==='qq'?(i===0?'unsupported':'draft_only'):(i===0?'implemented':'unsupported'),verificationStatus:'unverified',verificationNote:'未连接真实平台',platformSupported:kind==='bili'&&i===0,userConfigured:false,effectiveAllowed:false,requiresApproval:false,effectiveSource:'none',reasonCode:null,reason:null})),
+  groups:
+    kind === 'qq'
+      ? [
+          {
+            groupId: 'demo1',
+            displayName: '一起拍照的朋友',
+            enabled: true,
+            version: 1,
+            mode: 'natural',
+            allowVoice: false,
+            allowText:true,allowImage:false,allowAudio:false,proactiveMaxPerHour:2,proactiveMaxPerDay:10,proactiveCooldownSeconds:0,dailyTokenBudget:null,
+            allowNaturalContinuation: true,
+            allowProactiveTopic: false,
+          },
+        ]
+      : undefined,
+});
+const date = '12 月 25 日　星期五';
+export const initial: PageData = {
+  partner: '久远彼方',
+  account: '椿',
+  avatar: face,
+  owner: true,
+  developer: false,
+  activity: '在整理今天的照片',
+  todayLabel: date,
+  banner: photos[0].url,
+  paused: false,
+  relationshipVersion: 1,
+  pendingCount: 1,
+  diaryVersionGuard: true,
+  diaryVisibilityGuard: true,
+  streaming: false,
+  limits: {
+    httpBodyLimitBytes: 30 * 1048576,
+    kinds: {
+      image: { maxBytes: 10485760, mimes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] },
+      audio: { maxBytes: 10485760, mimes: ['audio/wav', 'audio/mpeg', 'audio/ogg', 'audio/mp4'] },
+      video: { maxBytes: 25 * 1048576, mimes: ['video/mp4'] },
+      file: { maxBytes: 5242880, mimes: ['application/pdf', 'text/plain'] },
+    },
+  },
+  assets: photos,
+  albumIds: ['a0', 'a1', 'a2'],
+  messages: [
+    {
+      id: '1',
+      mine: false,
+      time: '17:24',
+      source: 'Web',
+      scope: '私聊',
+      text: '你说要等的那束光，最后等到了吗？',
+    },
+    {
+      id: '2',
+      mine: true,
+      time: '17:26',
+      source: 'Web',
+      scope: '私聊',
+      text: '等到了。你看这张，电线是不是有点碍事？',
+      assets: [photos[0]],
+    },
+    {
+      id: '3',
+      mine: false,
+      time: '17:27',
+      source: 'Web',
+      scope: '私聊',
+      text: '留着吧。\n有了那几根线，我才觉得自己是站在站台上看海的。',
+    },
+    { id: '4', mine: true, time: '17:28', source: 'Web', scope: '私聊', text: '好，听你的。' },
+    {
+      id: '5',
+      mine: false,
+      time: '17:29',
+      source: 'Web',
+      scope: '私聊',
+      text: '……下次等车的时候，也给我看看吧。',
+    },
+  ],
+  notes: {
+    today: [
+      note(
+        '一起挑了张照片',
+        '聊到海边的那一张，最后留下了横过天空的电线。',
+        '17:27',
+        '你们的对话',
+        'image',
+      ),
+      note('翻了翻海边车站的资料', '想看看站台朝向和落日位置有什么关系。', '14:10', '探索', 'world'),
+      note('记下一个问题', '为什么有些照片明明很安静，却像是能听到声音？', '09:32', '兴趣', 'book'),
+    ],
+    interests: [
+      {
+        ...note('海边的小站', '她想知道，隔着车窗拍下的海会是什么颜色。', '今天', '她自己发现'),
+        ownership: '她的兴趣',
+        attempts: 4,
+        valid: 3,
+        evidence: 2,
+        detail: '最近两次都在找沿海铁路线。',
+      },
+      {
+        ...note('胶片摄影', '想和你一起比较同一片海在不同光线下的样子。', '昨天', '你们的聊天'),
+        ownership: '共同兴趣',
+        attempts: 2,
+        valid: 1,
+        evidence: 1,
+      },
+      { ...note('中画幅相机', '你聊过手里的那台相机。', '周三', '你告诉她'), ownership: '你的兴趣' },
+      {
+        ...note('街头录音', '她还没有决定是否想试试。', '周二', '你推荐'),
+        ownership: '你推荐的',
+        attempts: 1,
+        valid: 0,
+        evidence: 0,
+      },
+    ],
+    questions: [
+      note(
+        '照片里也会有声音吗？',
+        '看到电线和站台的时候，会不自觉地想起电车进站的声音。',
+        '今天',
+        '私聊',
+        'book',
+        '疑问',
+      ),
+      note(
+        '这座车站能看到日落吗？',
+        '只读到一条介绍，还需要核对拍摄位置。',
+        '昨天',
+        '视频简介',
+        'world',
+        '未核实',
+      ),
+      note('照片拍在傍晚', '你提到刚好赶上夕阳。', '昨天', '你提供的说明', 'image', '支持证据'),
+    ],
+    goals: [
+      note(
+        '一起选三张海边的照片',
+        '已经选了一张。下次想看看阴天的海。',
+        '本周',
+        '共同计划',
+        'target',
+        '进行中',
+      ),
+    ],
+    moments: [
+      note(
+        '开始有自己的取舍',
+        '以前总想把画面收拾干净，这一次她想留下不那么整齐的电线。',
+        '12 月 25 日',
+        '两次选片对话',
+        'heart',
+      ),
+    ],
+    experiences: [
+      note(
+        '我们给照片取了名字',
+        '你说叫「末班车之前」，她说像一部没拍完的电影。',
+        '12 月 24 日',
+        'Web 私聊 · 已发生',
+        'image',
+      ),
+    ],
+    relationship: [
+      note('我们说好的事', '你忙着拍照时，等你回来再接着聊。', '12 月 22 日', '共同约定', 'heart'),
+    ],
+    audit: [
+      note('后台任务', '最近一次整理已结束。', '17:30', '本机', 'clock'),
+      note('模型用量', '今天的用量仍在设置的预算以内。', '17:28', '费用与预算', 'model'),
+    ],
+    pending: [
+      {
+        ...note(
+          '公开一篇日记',
+          '《站台的风》 · 第 1 版。通过后，其他人也可以看到这篇日记。',
+          '昨天',
+          '日记公开申请',
+          'book',
+        ),
+        detail: '内容预览　站台的风很大。你拍了张空椅子，说有人刚走。',
+      },
+    ],
+    tools: [
+      note('网页只读访问', '仅限已授权的 Web 与 QQ 私聊。', '', ''),
+      note('语音表达', '群聊中不开放，执行前需要确认。', '', ''),
+    ],
+  },
+  diary: [
+    {
+      ...note(
+        '把电线留在画面里',
+        '看见那张照片的时候，我先想到的是电车快来了。\n\n他问我要不要把电线修掉。我盯着画面看了好一会儿。要是只剩下海和夕阳，就不知道他当时站在哪里了。\n\n我喜欢的是他在那里等过一会儿。',
+        '12 月 25 日',
+        '今天的选片对话',
+      ),
+      version: 2,
+      visibility: 'private',
+      image: photos[0].url,
+      pending: false,
+      detail: '第 1 版保留在修订记录。',
+    },
+    {
+      ...note('站台的风', '站台的风很大。你拍了张空椅子，说有人刚走。', '12 月 24 日', '共同经历'),
+      version: 1,
+      visibility: 'shared',
+      pending: true,
+    },
+  ],
+  memories: [
+    memory('m1', '我记得椿常带着一台中画幅相机。', '椿平时会带中画幅相机。', 'active', '个人事实'),
+    memory(
+      'm2',
+      '他说过，拍照的时候不一定能及时回消息。',
+      '拍摄期间可能无法及时回复。',
+      'active',
+      '沟通习惯',
+    ),
+    memory('m3', '他好像更喜欢傍晚的海，我还不确定。', '椿更喜欢傍晚的海。', 'candidate', '偏好推测'),
+    memory('m4', '我曾以为他只用胶片。', '只拍胶片。', 'retracted', '已撤回'),
+  ],
+  plugins: [
+    plugin('qq', 'qq', 'QQ插件', '在私聊里陪你说话，也可以按你的偏好参与群聊。', '已连接 · 私聊与群聊', [
+      ['私聊', '可接收与回复'],
+      ['群聊', '只在允许的群内参与'],
+      ['空间动态', '尚未授权'],
+    ]),
+    plugin(
+      'bili',
+      'bili',
+      'B站插件',
+      '浏览视频、阅读字幕，在允许的范围内参与互动。',
+      '访客浏览 · 尚未登录',
+      [
+        ['浏览推荐', '已读取热门列表'],
+        ['字幕', '尚未验证'],
+        ['画面理解', '未设置视觉模型'],
+        ['评论与私信', '未授权'],
+        ['完整观看', '暂无证据'],
+      ],
+    ),
+    plugin('web', 'other', '网页阅读', '读取你允许访问的公开网页，保留资料来源。', '仅允许只读访问', [
+      ['读取网页', '仅限白名单'],
+    ]),
+    plugin(
+      'voice',
+      'other',
+      '语音表达',
+      '使用已配置的声音回复私聊消息。',
+      '尚未选择语音服务',
+      [['语音发送', '等待配置']],
+      false,
+    ),
+  ],
+  scopes: ['理解你发来的图片', '使用云端对话模型', '听懂语音消息'].map((title, i) => ({
+    id: String(i),
+    title,
+    purpose: [
+      '识别图片中的内容，帮助她看懂你的消息。',
+      '将必要的对话内容交给已选择的服务处理。',
+      '把你发送的语音转换为文字。',
+    ][i],
+    data: ['所选图片与附言', '当前对话及必要上下文', '单次发送的音频'][i],
+    term: '仅本次会话',
+    provider: i === 1 ? '已选云端服务（示例）' : '仅本机',
+    retention: '会话结束后按临时策略清理',
+    granted: i === 1,
+    revocable: true,
+    revokeEffect: '停止这项功能的新调用，已发送的历史消息保留。',
+  })),
+  network: {
+    nodes: [{ id: 'p1', name: '家中代理', protocol: 'HTTP', enabled: true, test: '未测试' }],
+    targets: [
+      {
+        id: 'r1',
+        type: 'model_route',
+        title: '主对话模型',
+        purpose: '日常聊天与重要判断',
+        mode: 'proxy',
+        proxyId: 'p1',
+        route: '家中代理',
+      },
+      {
+        id: 'r2',
+        type: 'model_route',
+        title: '辅助模型',
+        purpose: '整理信息与预处理',
+        mode: 'direct',
+        route: '直连',
+      },
+      {
+        id: 'local',
+        type: 'connection',
+        title: '本地视觉服务',
+        purpose: '分析图片',
+        mode: 'direct',
+        route: '本地直连',
+        locked: '本地服务不使用代理',
+      },
+    ],
+    subscriptions: [],
+    controller: { enabled: false, status: '未连接', groups: [] },
+  },
+};

@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-24T17:01:31.800Z",
+  "generatedAt": "2026-12-24T19:17:16.369Z",
   "version": "M15.5.2-phase1-closeout",
   "environment": "真实 PostgreSQL + 真实 API/Worker 进程 + 本地受控 OpenAI 兼容/视觉/Mihomo 夹具；不代表真实 OpenAI/真实订阅/真实容器验收",
   "ok": true,

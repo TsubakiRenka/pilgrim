@@ -20,6 +20,8 @@ import Plugins from './pages/Plugins';
 import KnowledgeBase from './pages/KnowledgeBase';
 import Channels from './pages/Channels';
 import Growth from './pages/Growth';
+import GrowthMoments from './pages/GrowthMoments';
+import NetworkSettings from './pages/NetworkSettings';
 import SystemHub from './pages/SystemHub';
 
 function Shell({ children }: { children: React.ReactNode }) {
@@ -71,6 +73,14 @@ export default function App() {
           }
         />
         <Route
+          path="/growth/moments"
+          element={
+            <Shell>
+              <GrowthMoments />
+            </Shell>
+          }
+        />
+        <Route
           path="/memories/experiences"
           element={
             <Shell>
@@ -91,6 +101,14 @@ export default function App() {
           element={
             <OwnerShell>
               <SettingsMedia />
+            </OwnerShell>
+          }
+        />
+        <Route
+          path="/settings/network"
+          element={
+            <OwnerShell>
+              <NetworkSettings />
             </OwnerShell>
           }
         />

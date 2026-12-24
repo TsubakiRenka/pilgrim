@@ -60,8 +60,9 @@ export const DEFAULT_AUTONOMY_POLICY: AutonomyPolicy = {
   allowProactiveShare: true,
   explorationPreference: 'balanced',
   sleepMode: false,
-  actionPolicyMode: 'low_risk_auto',
-  lowRiskCapabilities: ['bilibili.like', 'bilibili.favorite', 'bilibili.follow', 'qq.group.reply', 'qq.group.proactive'],
+  actionPolicyMode: 'confirm_each_write',
+  // 默认不授予任何低风险自动外发；必须由所有者在策略中逐项显式加入。升级不会因默认清单扩大既有授权。
+  lowRiskCapabilities: [],
   quietHoursEnabled: false,
   quietHoursStart: '23:00',
   quietHoursEnd: '07:00',
@@ -143,10 +144,11 @@ export function normalizeAutonomyPolicy(raw: unknown): AutonomyPolicy {
     allowProactiveShare: o.allowProactiveShare !== false,
     explorationPreference: pref === 'cautious' || pref === 'exploratory' ? pref : 'balanced',
     sleepMode: o.sleepMode === true,
-    actionPolicyMode: o.actionPolicyMode === 'read_only' || o.actionPolicyMode === 'confirm_each_write' ? o.actionPolicyMode : 'low_risk_auto',
+    // 旧存储缺少字段时回退到更保守的“对外写入逐次确认”，不得因新默认清单自动获得低风险外发授权。
+    actionPolicyMode: o.actionPolicyMode === 'read_only' || o.actionPolicyMode === 'low_risk_auto' ? o.actionPolicyMode : 'confirm_each_write',
     lowRiskCapabilities: Array.isArray(o.lowRiskCapabilities)
       ? [...new Set(o.lowRiskCapabilities.map((s) => String(s).trim()).filter((s) => /^[a-z][a-z0-9_.-]{2,120}$/.test(s)))].slice(0, 40)
-      : [...DEFAULT_AUTONOMY_POLICY.lowRiskCapabilities],
+      : [],
     quietHoursEnabled: o.quietHoursEnabled === true,
     quietHoursStart: normalizeClock(o.quietHoursStart, DEFAULT_AUTONOMY_POLICY.quietHoursStart),
     quietHoursEnd: normalizeClock(o.quietHoursEnd, DEFAULT_AUTONOMY_POLICY.quietHoursEnd),

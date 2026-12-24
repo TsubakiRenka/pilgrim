@@ -1,0 +1,73 @@
+{
+  "ok": true,
+  "passed": 9,
+  "total": 9,
+  "checks": [
+    {
+      "id": "UI-S3-01",
+      "name": "正式 Plugins 页渲染 QQ 真实逐好友权限、逐群策略与五维能力状态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "UI-S3-02",
+      "name": "390px 移动端/深色主题下 QQ 权限面板无横向溢出",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "UI-S3-03",
+      "name": "正式 Plugins 页渲染 B站探索/社交能力、有效权限与运行状态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "UI-S3-04",
+      "name": "正式 GrowthMoments 页展示真实成长瞬间及来源/可见范围",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "UI-S3-05",
+      "name": "正式 Growth 页展示真实日记及服务端原子版本可见范围控制",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "UI-S3-06",
+      "name": "正式 Proposals 待确认中心展示日记公开审批及绑定版本/摘要",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "UI-S3-07",
+      "name": "正式 NetworkSettings 页展示代理/订阅/Mihomo/迁移真实配置与状态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "UI-S3-08",
+      "name": "390px 移动端/深色主题下网络与代理页无横向溢出",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "UI-S3-09",
+      "name": "正式工程页面无未捕获脚本错误",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "screenshots": [
+    "/home/user/pilgrim-m1532/docs/screenshots/m15.5.2-stage3/01-plugins-qq-permissions-desktop.png",
+    "/home/user/pilgrim-m1532/docs/screenshots/m15.5.2-stage3/02-plugins-qq-permissions-mobile-dark.png",
+    "/home/user/pilgrim-m1532/docs/screenshots/m15.5.2-stage3/03-plugins-bilibili-permissions-desktop.png",
+    "/home/user/pilgrim-m1532/docs/screenshots/m15.5.2-stage3/04-growth-moments-desktop.png",
+    "/home/user/pilgrim-m1532/docs/screenshots/m15.5.2-stage3/05-growth-diary-desktop.png",
+    "/home/user/pilgrim-m1532/docs/screenshots/m15.5.2-stage3/06-proposals-journal-approval-desktop.png",
+    "/home/user/pilgrim-m1532/docs/screenshots/m15.5.2-stage3/07-network-settings-desktop.png",
+    "/home/user/pilgrim-m1532/docs/screenshots/m15.5.2-stage3/08-network-settings-mobile-dark.png"
+  ],
+  "pageErrors": [],
+  "generatedAt": "2026-12-24T19:24:47.890Z"
+}

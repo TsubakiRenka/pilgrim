@@ -441,12 +441,13 @@ async function groupRateAllowed(
   const lastHour = Number(res.rows[0]?.last_hour ?? 0);
   const lastDay = Number(res.rows[0]?.last_day ?? 0);
   const newest = res.rows[0]?.newest ? new Date(String(res.rows[0]!.newest)).getTime() : null;
-  // 群每日 Token 预算（按插件实例自然日累计；无预算则不限制）。
+  // 群每日 Token 预算（按当前 QQ 群独立归属统计；无预算则不限制）。
   if (setting && setting.dailyTokenBudget !== null) {
+    const groupIdForBudget = conversationRef.startsWith('group:') ? conversationRef.slice('group:'.length) : conversationRef;
     const used = await client.query<{ used: number }>(
       `SELECT COALESCE(SUM(total_tokens), 0)::bigint AS used FROM usage_records
-       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND created_at >= date_trunc('day', now())`,
-      [tenantId, pluginInstanceId],
+       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND social_group_id=$3 AND created_at >= date_trunc('day', now())`,
+      [tenantId, pluginInstanceId, groupIdForBudget],
     );
     if (Number(used.rows[0]?.used ?? 0) >= setting.dailyTokenBudget) {
       return { ok: false, reason: 'group_token_budget_exceeded' };
@@ -1027,7 +1028,7 @@ export async function handleSocialBatchJob(payload: Record<string, unknown>): Pr
   try {
     const result = await completeChat(
       tenantId,
-      { userId: ownerId, agentId, pluginInstanceId, taskType: 'conversation', source: 'channel', priorityClass: 'background', cognitiveTier: 'L2', taskPurpose: 'conversation', reasonCode: 'qq_group_background_decision' },
+      { userId: ownerId, agentId, pluginInstanceId, socialGroupId: groupId, taskType: 'conversation', source: 'channel', priorityClass: 'background', cognitiveTier: 'L2', taskPurpose: 'conversation', reasonCode: 'qq_group_background_decision' },
       {
         taskType: 'conversation',
         messages: groupDecisionMessages(groupId, lines, {
@@ -1215,7 +1216,7 @@ export async function handleSocialReplyJob(payload: Record<string, unknown>): Pr
     } else {
       const result = await completeChat(
         tenantId,
-        { userId: ownerId, agentId, pluginInstanceId, taskType: 'conversation', source: 'channel', priorityClass: 'background', cognitiveTier: 'L2', taskPurpose: 'conversation', reasonCode: 'qq_group_background_decision' },
+        { userId: ownerId, agentId, pluginInstanceId, socialGroupId: groupId, taskType: 'conversation', source: 'channel', priorityClass: 'background', cognitiveTier: 'L2', taskPurpose: 'conversation', reasonCode: 'qq_group_background_decision' },
         {
           taskType: 'conversation',
           messages: groupDecisionMessages(groupId, lines, {

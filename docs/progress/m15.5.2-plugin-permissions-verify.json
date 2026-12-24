@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-24T18:19:53.017Z",
+  "generatedAt": "2026-12-24T19:17:36.766Z",
   "version": "M15.5.2-plugin-permissions",
   "environment": "真实 PostgreSQL + 真实 API 进程 + 本地受控服务调用；不代表真实 QQ/B站/模型平台验收",
   "ok": true,
@@ -126,9 +126,9 @@
     }
   ],
   "fixtureIds": {
-    "T": "01a2a947-e35f-7883-adff-e6f3115688b0",
-    "U": "01a2a947-e35f-7883-adff-e89ec050518c",
-    "A": "01a2a947-e416-7883-ae00-247823f3ebb1"
+    "T": "01a2a97c-bf77-7330-a406-226e5cbafa1a",
+    "U": "01a2a97c-bf77-7330-a406-2e2464aa55bc",
+    "A": "01a2a97c-c001-7330-a406-6276872fa629"
   },
   "blocked": [
     {

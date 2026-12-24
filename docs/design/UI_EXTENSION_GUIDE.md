@@ -1,0 +1,34 @@
+# 后续功能如何复用这套 UI
+
+## 加一个独立插件
+
+1. 先确定服务需要哪些权限和在哪里使用。只需要一个按钮的插件使用 PluginCard。需要账号、可恢复状态或分项能力时由 Plugins 展示，使用 kind 为 other 的数据，不增加顶层导航。
+2. 把服务端结果投影为 model.ts 中的视图类型。未知、停用、等待恢复、运行中必须分开。scope、provider、group 等 ID 只用于请求，不给普通用户展示。设置页表单复用 Field、Button、Modal，密钥只写。
+3. 对账号连接注入 extras('connect', id)，配置用 extras('plugin', id)，低频技术项用 extras('pluginAdvanced', id)。变更扩展 Change 联合类型，处理成功后重新读取真实状态。失败让 Promise 拒绝，界面保留草稿。不能用定时器模拟成功。
+4. 仅在有全新独立任务时增加二级路由。同时修改 navigation.ts、路由守卫和对应菜单，保留旧地址。注册真实路由后移除 Pilgrim.tabs 对相同新增项的过渡补充，避免重复。
+5. 用天气插件检验是否能独立扩展。样例位于 ui-preview/main.tsx 的 Guide。生产接入时从服务端读城市与能力状态，未连接时显示配置入口，不请求设备定位。
+
+```tsx
+import { PluginCard } from './kit'
+export function WeatherEntry({ connected, open }: { connected: boolean, open: () => void }) {
+  return <PluginCard name="天气插件" description="按指定城市查看天气"
+    status={connected ? '可使用' : '等待配置'}
+    tone={connected ? 'ok' : 'neutral'} onManage={open} />
+}
+```
+
+## 每次提交
+
+- 按 INTEGRATION.md 的构建顺序运行单独的样板构建、接口断言与截图比较。新增路由补进 verify.cjs 的 routes 和交互测试。核对手机键盘、焦点、滚动、长中文、无权限、禁用、无数据、重试及深浅配色。
+- 对真实应用另跑鉴权、路由、平台与数据回归。离线页面通过不抵扣这部分。禁止自动覆盖截图。确需视觉变更，附两版截图、原因、状态及范围，评审后再用 --write 冻结。
+- 不允许为第三方插件新增内核专属入口。个人工作台桥接保留为可选插件。
+
+## 插件扩展
+能力目录驱动通用权限页，配置授权、有效权限、实现及实测状态分开。对象管理和策略使用宿主组件。缺失接口禁用，不允许前端绕过服务端权限。
+
+## M15.5.2 第三阶段正式宿主约定
+
+- 正式工程已在 `apps/web/src/design/` 落地公共组件与令牌（`.pui` 作用域），新功能页与 `components/PluginPermissionPanel.tsx`、`pages/GrowthMoments.tsx`、`pages/NetworkSettings.tsx` 均复用该体系；既有业务页保留原控制器与样式，不得以“统一 UI”为由删除功能或重写业务状态机。
+- 新增入口必须在 `navigation.ts` 登记并在 `App.tsx` 注册受守卫路由（owner 页使用 `OwnerShell`）；保留旧地址。`ui-preview` 的 fixtures/演示行为仅用于离线验证，禁止接入正式路由或作为生产数据回退。
+- 能力/权限界面严格区分实现、平台支持、用户配置、当前有效、真实环境验证五维状态；未实现能力禁用不可开启；写入必须带服务端版本（策略/好友/群/日记/审批）并在成功后重新读取真实状态，409 冲突显式提示并重读。
+- 具体宿主映射、真实接口清单、截图与验收证据见 `docs/m15.5.2-stage3/10-ui-design-spec-and-component-guide.md` 及同目录报告。
