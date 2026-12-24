@@ -1,0 +1,286 @@
+{
+  "generatedAt": "2026-12-24T15:46:49.389Z",
+  "version": "M15.5.2-phase1",
+  "environment": "真实 PostgreSQL + 真实 API/Worker 进程 + 本地受控模型/视觉/Mihomo 夹具；不代表真实外部平台/订阅/容器验收",
+  "ok": true,
+  "exitCode": 0,
+  "checks": [
+    {
+      "id": "P0-AUTH",
+      "name": "真实 API 完成初始化、owner 登录并创建伙伴",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-001-install",
+      "name": "通过正式 API 安装第一方 fake-device / web-expression 插件",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-001-create-enabled",
+      "name": "创建 enabled=true 实例后持久化 desired_enabled 并启动",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-001-enable-expr",
+      "name": "启用 web-expression 实例成功并返回健康状态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-001-list-visible",
+      "name": "插件列表可见实例与 desiredEnabled 状态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-001-disable",
+      "name": "停用实例先落库 desired_enabled=false",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-001-restart-disabled",
+      "name": "API 重启后已停用实例保持 disabled，不因启动对账而复活",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-001-restart-enabled",
+      "name": "API 重启后 enabled 期望态实例自动恢复启动",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-001-reenable",
+      "name": "停用实例可再次启用并回到健康状态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "MODEL-CONN",
+      "name": "创建本地受控 OpenAI 兼容连接（仅测试夹具）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "MODEL-ROUTES",
+      "name": "默认 llm.chat 与 vision.analyze 路由指向受控连接",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "DIARY-SEED-CHAT",
+      "name": "正常对话经 Web 生产入口完成（用户消息与助手回复入库）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-011-web-expression",
+      "name": "Web 聊天确定性命令触发 expression.play，真实调用插件并落 tool_result/tool 消息",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-011-web-device-plugin",
+      "name": "Web 聊天设备状态意图经统一插件动作网关调用 fake-device 并记录 plugin_call_logs",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-011-catalog",
+      "name": "主体工具目录包含白名单工具及可用状态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-011-qq-group-denied",
+      "name": "QQ 群聊可见域调用主体工具被明确拒绝（VISIBILITY_SCOPE_DENIED）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-029-scan",
+      "name": "污染扫描只读识别错误码/failed voice 技术文本与 tool 来源记忆，不误伤正常经历",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-029-guards",
+      "name": "无 confirm 或夹带未命中 ID 时整体拒绝隔离，不静默扩大",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-029-quarantine",
+      "name": "显式确认仅隔离点名记忆：retracted/删向量/保留 backup，不触碰其他记忆",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "DIARY-gen",
+      "name": "日记生成默认 L0 零模型，包含当天正常对话且不把 tool 技术消息写成个人经历",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "DIARY-list",
+      "name": "日记契约列表默认返回 private 可见性且记录类型为 diary",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "DIARY-visibility",
+      "name": "private→shared 可修改；直接 public 被 APPROVAL_REQUIRED 拒绝",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "DIARY-publish-request",
+      "name": "创建公开审批申请并出现在待审批列表",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "DIARY-publish-approve",
+      "name": "owner 审批通过后日记公开可见且带版本化审批关联",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "DIARY-publish-revoke",
+      "name": "撤回公开审批后公开视图不再暴露该日记",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "LIFE-shared-growth",
+      "name": "共同经历与成长瞬间创建/查询契约可用，默认来源明确为用户记录",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "EXPLORATION-findings",
+      "name": "探索发现接口区分问题/未验证主张/支持证据/冲突证据/已核实事实分类",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "MEDIA-ffmpeg",
+      "name": "测试夹具视频生成（ffmpeg 可用）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "MEDIA-upload-video",
+      "name": "通过正式上传接口保存视频媒体并识别为 video",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "MEDIA-meta-description",
+      "name": "媒体元数据与用户说明可读可改",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-012-video-understanding",
+      "name": "非实时视频理解复用关键帧+视觉能力，明确限制“仅关键帧、未分析音频/连续动作”，不等同完整观看",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-012-media-delete",
+      "name": "删除媒体需 confirm+fingerprint；确认后删除成功",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "MEDIA-upload-consent-contract",
+      "name": "上传能力与中文授权范围目录接口可用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-032-proxy-create",
+      "name": "创建代理返回脱敏视图，不回传密码/凭据密文",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-032-proxy-crud",
+      "name": "代理列表/更新/停用契约可用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-033-local-policy",
+      "name": "local_only+allowPrivateNetwork 的本地模型连接禁止分配代理（不被绕过）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-034-assignment",
+      "name": "连接代理分配支持 proxy/direct/移除并持久化",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-034-legacy-migrate",
+      "name": "旧连接代理预览→确认迁移为独立代理+分配；旧列保留以支持回滚",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-034-legacy-rollback",
+      "name": "旧代理迁移回滚移除新分配并保留旧配置，可重复回滚幂等",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-036-subscription-url-guard",
+      "name": "订阅 URL 拒绝 http/私网地址",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-037-subscription-parser",
+      "name": "兼容订阅解析支持 clash_yaml/vmess_base64/nodes_json；仅 HTTP/SOCKS5 可导入，拒绝私网/元数据，vmess/ss/trojan 仅摘要",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-039-mihomo-guard",
+      "name": "Mihomo 默认关闭，控制器地址仅允许本机/内网，拒绝公网地址",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-039-mihomo-enable",
+      "name": "控制器探测 /version 成功后启用，响应不回传 secret 明文",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-040-mihomo-select",
+      "name": "仅允许在 allowedGroups 内且节点位于候选集合时切换",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-039-mihomo-disable",
+      "name": "可显式停用并清除 secret",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "FIX-018-interest-schedule",
+      "name": "兴趣复审区分有证据产出(7d)/零证据产出(14d)/无产出退避(14→28→30d 封顶)",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "error": null
+}

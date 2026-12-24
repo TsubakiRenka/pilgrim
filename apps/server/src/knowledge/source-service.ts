@@ -553,8 +553,8 @@ export async function collectSourceForJob(
            id, tenant_id, agent_id, user_id, memory_type, status, content, normalized_claims,
            provenance_type, source_refs, evidence_refs, derived_from, relation_refs, confidence,
            importance, retention_class, privacy_scope, created_at, updated_at,
-           provenance_source, provenance_processing, epistemic_status, visibility_scope, owner_user_id
-         ) VALUES ($1,$2,$3,$4,'episodic','active',$5,'[]'::jsonb,'external_source',$6,$7,'[]'::jsonb,'[]'::jsonb,0.6,0.4,$8,$9,now(),now(),$10,'["parsed","summarized"]'::jsonb,'extracted',$11,$4)`,
+           provenance_source, provenance_processing, epistemic_status, visibility_scope, owner_user_id, semantic_kind
+         ) VALUES ($1,$2,$3,$4,'episodic','active',$5,'[]'::jsonb,'external_source',$6,$7,'[]'::jsonb,'[]'::jsonb,0.6,0.4,$8,$9,now(),now(),$10,'["parsed","summarized"]'::jsonb,'extracted',$11,$4,'agent_experience')`,
         [
           memoryId,
           tenantId,

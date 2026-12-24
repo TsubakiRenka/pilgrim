@@ -3,6 +3,7 @@ import { query } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';
 import { createHash } from 'node:crypto';
+import { completeChat, preflightCapability } from '../capabilities/gateway.js';
 
 /** 业务日期必须是 YYYY-MM-DD；按所选时区生成 UTC 半开区间 [start,end)。 */
 export function parseLocalDate(date: string): { y: number; m: number; d: number } {
@@ -90,9 +91,27 @@ export interface GrowthDayResult {
     actionVersion?: number | null;
     expiresAt?: string | null;
   }>;
-  diary: { state: string; version: number; content: string; facts: unknown[]; feelings: unknown[]; speculation: unknown[]; evidenceRefs: unknown[] } | null;
+  diary: {
+    id: string;
+    state: string;
+    version: number;
+    content: string;
+    facts: unknown[];
+    feelings: unknown[];
+    speculation: unknown[];
+    evidenceRefs: unknown[];
+    tier: string;
+    generationStatus: string;
+    degradedReason: string | null;
+    emptyReason: string | null;
+    modelCalls: number;
+    visibility: 'private' | 'shared' | 'public';
+    publishedAt: string | null;
+    publishApprovalId: string | null;
+    contentKind: string;
+  } | null;
   diaryStatus: 'available' | 'not_generated' | 'paused';
-  modelCalls: 0;
+  modelCalls: number;
 }
 
 /** S1：按本地日期聚合“她的今天”；客观时间线不调用模型，不用首页前三条冒充整天。 */
@@ -197,7 +216,9 @@ export async function getGrowthDay(tenantId: string, agentId: string, userId: st
   let diaryStatus: GrowthDayResult['diaryStatus'] = 'not_generated';
   if (await tableExists('growth_day_journals')) {
     const d = await query(
-      `SELECT state, version, content, facts, feelings, speculation, evidence_refs
+      `SELECT id, state, version, content, facts, feelings, speculation, evidence_refs,
+              tier, generation_status, degraded_reason, empty_reason, model_calls,
+              visibility, published_at, publish_approval_id, content_kind
        FROM growth_day_journals
        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND local_date=$4
        ORDER BY version DESC LIMIT 1`,
@@ -206,6 +227,7 @@ export async function getGrowthDay(tenantId: string, agentId: string, userId: st
     if (d.rows[0]) {
       const r = d.rows[0];
       diary = {
+        id: String(r.id),
         state: String(r.state),
         version: Number(r.version),
         content: String(r.content ?? ''),
@@ -213,10 +235,20 @@ export async function getGrowthDay(tenantId: string, agentId: string, userId: st
         feelings: Array.isArray(r.feelings) ? r.feelings : [],
         speculation: Array.isArray(r.speculation) ? r.speculation : [],
         evidenceRefs: Array.isArray(r.evidence_refs) ? r.evidence_refs : [],
+        tier: String(r.tier ?? 'L0'),
+        generationStatus: String(r.generation_status ?? 'generated'),
+        degradedReason: r.degraded_reason ? String(r.degraded_reason) : null,
+        emptyReason: r.empty_reason ? String(r.empty_reason) : null,
+        modelCalls: Number(r.model_calls ?? 0),
+        visibility: (['private','shared','public'].includes(String(r.visibility)) ? String(r.visibility) : 'private') as 'private' | 'shared' | 'public',
+        publishedAt: r.published_at ? new Date(String(r.published_at)).toISOString() : null,
+        publishApprovalId: r.publish_approval_id ? String(r.publish_approval_id) : null,
+        contentKind: String(r.content_kind ?? 'diary'),
       };
       diaryStatus = diary.state === 'paused' ? 'paused' : 'available';
     }
   }
+  const callSummary = diary ? { modelCalls: diary.modelCalls } : { modelCalls: 0 };
   return {
     date,
     timeZone: timeZone || 'Asia/Shanghai',
@@ -226,63 +258,343 @@ export async function getGrowthDay(tenantId: string, agentId: string, userId: st
     pendingDecisions,
     diary,
     diaryStatus,
-    modelCalls: 0,
+    modelCalls: callSummary.modelCalls,
   };
 }
 
-/** S1：生成/更新日记投影；无素材保持空白，事实与感受/推测分开，同一事实集不重复产生版本。 */
+interface DiaryCandidate {
+  id: string;
+  kind: 'conversation' | 'activity' | 'goal' | 'shared_experience' | 'knowledge' | 'moment';
+  text: string;
+  occurredAt: string;
+  refs: unknown[];
+}
+
+function technicalDiaryText(raw: string): string {
+  // 技术协议/工具结果/动作提案不是个人经历；先剥离再判断是否仍有真实交流内容。
+  return raw
+    .replace(/```action-proposal[\s\S]*?```/gi, ' ')
+    .replace(/<action_proposal>[\s\S]*?<\/action_proposal>/gi, ' ')
+    .replace(/```(?:json)?\s*[\s\S]*?```/gi, (m) => (m.length > 400 ? ' ' : m))
+    .replace(/\[(?:工具结果|tool_result|action_result)[^\]]*\]/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isTechnicalDiaryPhrase(text: string): boolean {
+  const t = text.trim();
+  if (!t) return true;
+  if (/^(?:\/|\{|\[|错误|error|failed|denied|success|ok\b)/i.test(t)) return true;
+  if (/(?:action-proposal|tool_result|plugin_call|voice\.speak|插件调用|执行动作|状态机|生命周期|heartbeat|健康检查)/i.test(t)) return true;
+  return false;
+}
+
+/**
+ * S1/M15.5.2：只收集“真实生活事件”作为日记素材；
+ * 请求、失败、删除、状态机/生命周期进度、工具结果与技术日志一律不进入候选。
+ */
+async function collectDiaryCandidates(tenantId: string, agentId: string, userId: string, range: { start: Date; end: Date }): Promise<DiaryCandidate[]> {
+  const out: DiaryCandidate[] = [];
+  // 1) 真实对话：排除工具/系统消息、纯技术内容、动作提案和工具结果。
+  if (await tableExists('messages')) {
+    const msgs = await query(
+      `SELECT m.id, m.role, m.content, m.created_at, m.conversation_id, m.meta
+       FROM messages m
+       JOIN conversations c ON c.id = m.conversation_id
+       WHERE m.tenant_id=$1 AND m.created_at >= $2 AND m.created_at < $3
+         AND c.agent_id=$4 AND c.user_id=$5 AND m.deleted_at IS NULL
+         AND c.deleted_at IS NULL
+         AND m.role IN ('user','assistant')
+         AND COALESCE((m.meta->>'technicalOnly')::boolean, false) = false
+       ORDER BY m.created_at ASC, m.id ASC LIMIT 200`,
+      [tenantId, range.start, range.end, agentId, userId],
+    );
+    for (const r of msgs.rows) {
+      const meta = (r.meta ?? {}) as Record<string, unknown>;
+      if (meta.skipDiary === true || meta.skipMemoryExtract === true) continue;
+      let text = String(r.content ?? '');
+      if (String(r.role) === 'assistant') {
+        try { text = normalizeAssistantOutput(text).content; } catch { /* keep */ }
+      }
+      text = technicalDiaryText(text);
+      if (text.length < 4 || text.length > 300) {
+        if (text.length < 4) continue;
+        text = `${text.slice(0, 300)}…`;
+      }
+      if (isTechnicalDiaryPhrase(text)) continue;
+      out.push({
+        id: `message:${r.id}`,
+        kind: 'conversation',
+        text: text.slice(0, 160),
+        occurredAt: new Date(String(r.created_at)).toISOString(),
+        refs: [{ type: 'message', id: r.id }, { type: 'conversation', id: r.conversation_id }],
+      });
+    }
+  }
+  // 2) 成长活动：仅 completed 或“有真实证据/产出的进行中活动”；失败/取消/状态切换不计入。
+  if (await tableExists('growth_activities')) {
+    const acts = await query(
+      `SELECT id, kind, title, state, step, progress, evidence_refs, updated_at, completed_at
+       FROM growth_activities
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
+         AND COALESCE(completed_at, updated_at) >= $4 AND COALESCE(completed_at, updated_at) < $5
+         AND state IN ('completed','active','watching')
+       ORDER BY COALESCE(completed_at, updated_at) ASC, id ASC LIMIT 80`,
+      [tenantId, agentId, userId, range.start, range.end],
+    );
+    for (const r of acts.rows) {
+      const title = String(r.title ?? '').replace(/\s+/g, ' ').trim();
+      if (!title || isTechnicalDiaryPhrase(title)) continue;
+      const state = String(r.state);
+      const progress = (r.progress ?? {}) as Record<string, unknown>;
+      const evidenceCount = Array.isArray(r.evidence_refs) ? r.evidence_refs.length : 0;
+      // 未完成且没有证据的活动只是进行中的状态机，不算当天成长事件。
+      if (state !== 'completed' && evidenceCount === 0 && !progress.watchedClaim && !progress.summary) continue;
+      if (progress.failed === true || progress.error || progress.cancelled === true) continue;
+      const when = new Date(String(r.completed_at ?? r.updated_at)).toISOString();
+      const text = state === 'completed' ? `完成了「${title}」` : `认真探索了「${title}」`;
+      out.push({
+        id: `activity:${r.id}`,
+        kind: 'activity',
+        text,
+        occurredAt: when,
+        refs: [{ type: 'growth_activity', id: r.id }],
+      });
+    }
+  }
+  // 3) 已完成的 Goal（非状态变更/失败/取消）。
+  if (await tableExists('goals')) {
+    const goals = await query(
+      `SELECT id, title, state, updated_at FROM goals
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL
+         AND state='completed' AND updated_at >= $4 AND updated_at < $5
+       ORDER BY updated_at ASC LIMIT 40`,
+      [tenantId, agentId, userId, range.start, range.end],
+    );
+    for (const r of goals.rows) {
+      const title = String(r.title ?? '').trim();
+      if (!title || isTechnicalDiaryPhrase(title)) continue;
+      out.push({ id: `goal:${r.id}`, kind: 'goal', text: `完成了心愿「${title}」`, occurredAt: new Date(String(r.updated_at)).toISOString(), refs: [{ type: 'goal', id: r.id }] });
+    }
+  }
+  // 4) 共同经历（仅 active；dismissed/retracted 不参与）。
+  if (await tableExists('shared_experiences')) {
+    const shared = await query(
+      `SELECT id, title, summary, occurred_at FROM shared_experiences
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND status='active'
+         AND occurred_at >= $4 AND occurred_at < $5
+       ORDER BY occurred_at ASC LIMIT 40`,
+      [tenantId, agentId, userId, range.start, range.end],
+    );
+    for (const r of shared.rows) {
+      const title = String(r.title ?? '').trim();
+      if (!title || isTechnicalDiaryPhrase(title)) continue;
+      out.push({
+        id: `shared:${r.id}`, kind: 'shared_experience',
+        text: `和你一起经历了「${title}」`,
+        occurredAt: new Date(String(r.occurred_at)).toISOString(),
+        refs: [{ type: 'shared_experience', id: r.id }],
+      });
+    }
+  }
+  // 5) 已验证/有支持的探索知识（candidate 未验证内容不写成成就）。
+  if (await tableExists('knowledge_items')) {
+    const know = await query(
+      `SELECT id, statement, summary, created_at FROM knowledge_items
+       WHERE tenant_id=$1 AND agent_id=$2 AND owner_user_id=$3 AND deleted_at IS NULL
+         AND epistemic_status IN ('validated','supported')
+         AND created_at >= $4 AND created_at < $5
+       ORDER BY created_at ASC LIMIT 20`,
+      [tenantId, agentId, userId, range.start, range.end],
+    );
+    for (const r of know.rows) {
+      const statement = String(r.summary ?? r.statement ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      if (!statement || isTechnicalDiaryPhrase(statement)) continue;
+      out.push({ id: `knowledge:${r.id}`, kind: 'knowledge', text: `弄明白了一件新事：${statement}`, occurredAt: new Date(String(r.created_at)).toISOString(), refs: [{ type: 'knowledge', id: r.id }] });
+    }
+  }
+  // 6) 显式成长瞬间。
+  if (await tableExists('growth_moments')) {
+    const moments = await query(
+      `SELECT id, title, occurred_at FROM growth_moments
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND status='active'
+         AND occurred_at >= $4 AND occurred_at < $5 ORDER BY occurred_at ASC LIMIT 40`,
+      [tenantId, agentId, userId, range.start, range.end],
+    );
+    for (const r of moments.rows) {
+      const title = String(r.title ?? '').trim();
+      if (!title || isTechnicalDiaryPhrase(title)) continue;
+      out.push({ id: `moment:${r.id}`, kind: 'moment', text: `记住了「${title}」这个片刻`, occurredAt: new Date(String(r.occurred_at)).toISOString(), refs: [{ type: 'growth_moment', id: r.id }] });
+    }
+  }
+  // 去重：同文本或同引用只保留最早一条；按时间排序，限制素材量。
+  const seen = new Set<string>();
+  const deduped: DiaryCandidate[] = [];
+  for (const c of out.sort((a, b) => a.occurredAt.localeCompare(b.occurredAt))) {
+    const key = `${c.kind}:${c.text}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(c);
+  }
+  return deduped.slice(0, 24);
+}
+
+function buildL0Diary(candidates: DiaryCandidate[]): { content: string; facts: Array<{ text: string; occurredAt: string; refs: unknown[]; kind: string }> } {
+  const facts = candidates.slice(0, 8).map((c) => ({ text: c.text, occurredAt: c.occurredAt, refs: c.refs, kind: c.kind }));
+  if (candidates.length === 0) return { content: '', facts: [] };
+  // L0 不是流水账：用一到两个有温度的片刻写第一人称短句，结构化事实单独保留供核对。
+  const first = candidates[0]!;
+  const second = candidates[1];
+  const openers: Record<DiaryCandidate['kind'], string> = {
+    conversation: '今天和你聊起一些心里话',
+    activity: '今天记录了自己认真做的一件事',
+    goal: '今天完成了一件惦记很久的小事',
+    shared_experience: '今天和你一起留下了一个片段',
+    knowledge: '今天弄明白了一点新东西',
+    moment: '今天有个片刻我想好好记住',
+  };
+  const detail = first.text.replace(/^完成了?|^认真探索了?|^和你一起经历了?|^弄明白了一件新事：|^记住了?/g, '').replace(/^「|」$/g, '').trim();
+  let content = `${openers[first.kind]}${detail ? `——${detail}` : ''}。`;
+  if (second) {
+    const detail2 = second.text.replace(/^完成了?|^认真探索了?|^和你一起经历了?|^弄明白了一件新事：|^记住了?/g, '').replace(/^「|」$/g, '').trim();
+    content += `也记得${second.kind === 'shared_experience' ? '和你一起的' : ''}${detail2 ? `「${detail2}」` : '那个小小的片刻'}，这些细碎的瞬间让今天很踏实。`;
+  }
+  return { content: content.slice(0, 600), facts };
+}
+
+function parseDiaryModelOutput(text: string, allowedRefs: Set<string>): {
+  content: string; facts: Array<{ text: string; occurredAt?: string; refs: unknown[] }>; feelings: unknown[]; speculation: unknown[];
+} | null {
+  let t = text.trim();
+  const fence = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(t);
+  if (fence) t = fence[1]!.trim();
+  let json: unknown;
+  try { json = JSON.parse(t); } catch { return null; }
+  if (!json || typeof json !== 'object') return null;
+  const obj = json as Record<string, unknown>;
+  const content = typeof obj.content === 'string' ? obj.content.trim() : '';
+  if (!content || content.length > 1200) return null;
+  const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+  const factsRaw = arr(obj.facts);
+  const facts: Array<{ text: string; occurredAt?: string; refs: unknown[] }> = [];
+  for (const f of factsRaw.slice(0, 8)) {
+    if (!f || typeof f !== 'object') continue;
+    const item = f as Record<string, unknown>;
+    const ft = typeof item.text === 'string' ? item.text.trim() : '';
+    if (!ft) continue;
+    // 模型总结的事实必须带真实候选引用；任何未知引用都拒绝整份输出，避免日记编造。
+    const refs = Array.isArray(item.refs) ? item.refs : [];
+    if (refs.length === 0 || refs.some((r) => typeof r !== 'string' || !allowedRefs.has(r))) return null;
+    facts.push({ text: ft, ...(item.occurredAt ? { occurredAt: String(item.occurredAt) } : {}), refs });
+  }
+  return { content, facts, feelings: arr(obj.feelings).slice(0, 8), speculation: arr(obj.speculation).slice(0, 8) };
+}
+
+/**
+ * S1/M15.5.2 日记生成：
+ * - 仅基于真实生活事件；无有效事件时生成空日记（不凑数、不把技术日志当经历）；
+ * - L0 规则可独立运行；显式允许时才调用一次 L1/L2 模型精修，失败降级为 L0 并保留 degraded_reason；
+ * - 每次生成按 source_hash 幂等，保留历史版本；隐私默认 private，公开发布必须走审批。
+ */
 export async function generateGrowthDayDiary(
   tenantId: string,
   agentId: string,
   userId: string,
   date: string,
   timeZone: string,
+  opts: { now?: Date; useModel?: boolean; force?: boolean; modelTier?: 'L1' | 'L2' } = {},
 ) {
-  const day = await getGrowthDay(tenantId, agentId, userId, date, timeZone);
-  const facts = day.today.map((t) => ({ text: t.title, occurredAt: t.occurredAt, refs: t.refs }));
-  const sourceHash = createHash('sha256').update(JSON.stringify(facts)).digest('hex');
-  if (day.diary) {
-    const existing = await query(
-      `SELECT source_hash, version FROM growth_day_journals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND local_date=$4 ORDER BY version DESC LIMIT 1`,
-      [tenantId, agentId, userId, date],
-    );
-    if (String(existing.rows[0]?.source_hash ?? '') === sourceHash) return { ...day, diaryStatus: 'available' as const };
+  const tz = timeZone || 'Asia/Shanghai';
+  const day = await getGrowthDay(tenantId, agentId, userId, date, tz);
+  const pinned = await query(
+    `SELECT paused FROM growth_day_journal_settings WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`,
+    [tenantId, agentId, userId],
+  ).catch(() => ({ rows: [] as Record<string, unknown>[] }));
+  if (pinned.rows[0]?.paused) return { ...day, diaryStatus: 'paused' as const };
+  const range = localDateRangeUtc(date, tz);
+  const candidates = await collectDiaryCandidates(tenantId, agentId, userId, range);
+  const allowedRefIds = new Set<string>();
+  const refObjectById = new Map<string, unknown>();
+  for (const c of candidates) for (const r of c.refs) {
+    if (r && typeof r === 'object' && typeof (r as Record<string, unknown>).id === 'string') {
+      const rid = String((r as Record<string, unknown>).id);
+      allowedRefIds.add(rid);
+      if (!refObjectById.has(rid)) refObjectById.set(rid, r);
+    }
+  }
+  const l0 = buildL0Diary(candidates);
+  let content = l0.content;
+  let facts: unknown[] = l0.facts;
+  let feelings: unknown[] = [];
+  let speculation: unknown[] = [];
+  let tier: 'L0' | 'L1' | 'L2' = 'L0';
+  let generationStatus: 'generated' | 'degraded' = 'generated';
+  let degradedReason: string | null = null;
+  let modelCalls = 0;
+  const emptyReason = candidates.length === 0 ? 'no_meaningful_events' : null;
+
+  if (opts.useModel === true && candidates.length > 0) {
+    const requestedTier = opts.modelTier ?? 'L2';
+    try {
+      await preflightCapability(tenantId, { agentId, userId, taskType: 'planning', source: 'diary.generate', priorityClass: 'background' }, 'llm.chat');
+      const prompt = [
+        { role: 'system' as const, content: '你是她的日记书写者。只能依据给定素材，用第一人称写 1-3 句自然、克制、有温度的日记；不要列清单、不要编造未给出的经历、不要提及工具/模型/状态机。只输出 JSON：{"content":"...","facts":[{"text":"...","occurredAt":"...","refs":["候选引用id"]}],"feelings":["..."],"speculation":["..."]}。' },
+        { role: 'user' as const, content: JSON.stringify({ date, timeZone: tz, candidates: candidates.map((c) => ({ kind: c.kind, text: c.text, occurredAt: c.occurredAt, refs: c.refs.filter((r) => r && typeof r === 'object' && (r as Record<string, unknown>).id).map((r) => String((r as Record<string, unknown>).id)) })) }) },
+      ];
+      const res = await completeChat(tenantId, { agentId, userId, taskType: 'planning', source: 'diary.generate', priorityClass: 'background' }, { messages: prompt, taskType: 'planning', timeoutMs: 45000, maxOutputTokens: 1200 });
+      modelCalls = 1;
+      const parsed = parseDiaryModelOutput(res.text, allowedRefIds);
+      if (!parsed) {
+        generationStatus = 'degraded';
+        degradedReason = 'MODEL_OUTPUT_INVALID_OR_UNGROUNDED';
+      } else {
+        content = parsed.content;
+        facts = parsed.facts.map((f) => ({ ...f, refs: f.refs.map((rid) => refObjectById.get(String(rid))).filter(Boolean) }));
+        feelings = parsed.feelings;
+        speculation = parsed.speculation;
+        tier = requestedTier;
+      }
+    } catch (err) {
+      modelCalls = 1;
+      generationStatus = 'degraded';
+      degradedReason = (err as { code?: string } | null)?.code ?? 'MODEL_UNAVAILABLE';
+    }
+  }
+
+  const evidenceRefs = candidates.flatMap((c) => c.refs);
+  const sourceHash = createHash('sha256').update(JSON.stringify({ version: 'diary-v2', date, tz, candidates, content, facts, feelings, speculation, tier, generationStatus, degradedReason })).digest('hex');
+  const latest = await query(
+    `SELECT id, source_hash, version, state FROM growth_day_journals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND local_date=$4 ORDER BY version DESC LIMIT 1`,
+    [tenantId, agentId, userId, date],
+  );
+  if (
+    !opts.force &&
+    latest.rows[0] &&
+    String(latest.rows[0].source_hash ?? '') === sourceHash &&
+    String(latest.rows[0].state ?? '') === 'generated'
+  ) {
+    return getGrowthDay(tenantId, agentId, userId, date, tz);
   }
   const current = await query(
     `SELECT COALESCE(MAX(version),0)::int AS v FROM growth_day_journals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND local_date=$4`,
     [tenantId, agentId, userId, date],
   );
   const version = Number(current.rows[0]?.v ?? 0) + 1;
-  const content = facts.length
-    ? `今天记录了 ${facts.length} 件小事：${facts.slice(0, 4).map((f) => f.text).join('；')}${facts.length > 4 ? ' 等' : ''}。`
-    : '';
-  const pinned = await query(
-    `SELECT paused FROM growth_day_journal_settings WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3`,
-    [tenantId, agentId, userId],
-  ).catch(() => ({ rows: [] as Record<string, unknown>[] }));
-  if (pinned.rows[0]?.paused) return { ...day, diaryStatus: 'paused' as const };
   const id = newId();
   await query(
     `INSERT INTO growth_day_journals(
        id, tenant_id, agent_id, user_id, local_date, time_zone, version, state, content,
-       facts, feelings, speculation, evidence_refs, source_hash
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,'generated',$8,$9::jsonb,'[]'::jsonb,'[]'::jsonb,$10::jsonb,$11)`,
+       facts, feelings, speculation, evidence_refs, source_hash,
+       tier, generation_status, degraded_reason, model_calls, empty_reason, visibility, content_kind
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,'generated',$8,$9::jsonb,$10::jsonb,$11::jsonb,$12::jsonb,$13,
+               $14,$15,$16,$17,$18,'private','diary')`,
     [
-      id,
-      tenantId,
-      agentId,
-      userId,
-      date,
-      day.timeZone,
-      version,
-      content,
-      JSON.stringify(facts),
-      JSON.stringify(facts.flatMap((f) => f.refs)),
-      sourceHash,
+      id, tenantId, agentId, userId, date, tz, version, content,
+      JSON.stringify(facts), JSON.stringify(feelings), JSON.stringify(speculation),
+      JSON.stringify(evidenceRefs), sourceHash, tier, generationStatus, degradedReason, modelCalls, emptyReason,
     ],
   );
-  const after = await getGrowthDay(tenantId, agentId, userId, date, timeZone);
-  return after;
+  return getGrowthDay(tenantId, agentId, userId, date, tz);
 }
 
 export async function setGrowthDiaryPaused(tenantId: string, agentId: string, userId: string, paused: boolean) {

@@ -23,7 +23,9 @@ import {
   requestMemoryEmbedding,
   createUserMemory,
   transitionMemory,
+  mergeMemories,
 } from '../domain/memory-service.js';
+import { auditMemoryQualityHistory } from '../domain/memory-quality-service.js';
 import {
   listGoals,
   createUserGoal,
@@ -88,7 +90,9 @@ export default async function cognitionRoutes(app: FastifyInstance): Promise<voi
       from?: string;
       to?: string;
       tz?: string;
+      view?: string;
     };
+    const view = ['confirmed', 'candidate', 'historical', 'all'].includes(String(q.view ?? '')) ? (q.view as 'confirmed' | 'candidate' | 'historical' | 'all') : undefined;
     return listMemories(a.tenantId, agentOf(req), a.userId, {
       query: q.query,
       type: q.type,
@@ -98,6 +102,31 @@ export default async function cognitionRoutes(app: FastifyInstance): Promise<voi
       dateFrom: q.from,
       dateTo: q.to,
       timeZone: q.tz,
+      view,
+    });
+  });
+
+  // FIX-050~055：只读历史记忆质量审计（dry-run；不修改、不删除任何历史数据）。
+  app.get('/memories/quality/audit', async (req) => {
+    const a = req.auth!;
+    const q = (req.query ?? {}) as { limit?: string };
+    const limit = q.limit ? Number(q.limit) : undefined;
+    return auditMemoryQualityHistory(a.tenantId, agentOf(req), a.userId, {
+      limit: Number.isFinite(limit) && limit! > 0 ? limit : undefined,
+    });
+  });
+
+  // FIX-051：显式合并（owner confirm=true；仅允许同可见域；保留来源/版本/删除级联）。
+  app.post('/memories/:id/merge', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    const body = parse(z.object({
+      sourceMemoryIds: z.array(z.string().uuid()).min(1).max(20),
+      confirm: z.literal(true),
+    }), req.body);
+    return mergeMemories(a.tenantId, agentOf(req), a.userId, id, body.sourceMemoryIds, {
+      confirm: body.confirm,
+      correlationId: req.correlationId,
     });
   });
 

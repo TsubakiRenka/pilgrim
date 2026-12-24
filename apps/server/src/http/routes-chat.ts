@@ -38,6 +38,13 @@ import {
 } from '../domain/conversation-turn-service.js';
 import { expressionIntentForTurn, attachDecisionToContextPackage } from '../domain/cognitive-orchestrator.js';
 import {
+  matchDeterministicSubjectToolIntent,
+  invokeSubjectToolForConversation,
+  buildSubjectToolPrompt,
+  discoverSubjectTools,
+  recordSubjectToolMessage,
+} from '../domain/subject-tool-service.js';
+import {
   planCognitiveRun,
   beginCognitiveTrace,
   finishCognitiveTrace,
@@ -596,6 +603,70 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
         degradedReason: plan?.degradedReason ?? null,
       });
     }
+    // M15.5.2 FIX-011：确定性主体工具路由（零模型调用、真实执行插件/内置工具、结果回注 role=tool）。
+    if (turn && !existingReply) {
+      const matched = matchDeterministicSubjectToolIntent(turnText, 'web', 'private');
+      if (matched) {
+        const inv = await invokeSubjectToolForConversation({
+          tenantId: auth.tenantId, agentId, userId: auth.userId,
+          conversationId, triggerMessageId: turn.triggerMessageId,
+          channel: 'web', visibilityScope: 'private',
+          toolName: matched.toolName, args: matched.args,
+          source: 'deterministic', correlationId: req.correlationId ?? null,
+        });
+        const replyText = inv.result.userMessage;
+        const zeroUsage: Usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimated: true };
+        const saved = await recordAssistantMessage({
+          tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId,
+          replyToMessageId: turn.triggerMessageId,
+          content: replyText,
+          contextPackageId: context?.contextPackageId ?? null,
+          provider: 'local-rule', capabilityKey: 'subject.tool', model: 'local-rule',
+          usage: zeroUsage, finishReason: 'stop', correlationId: req.correlationId,
+          skipMemoryExtract: true,
+          extraMeta: {
+            turnId: turn.turnId, turnGeneration: turn.generation,
+            cognitiveTier: decision?.tier ?? 'L0', taskPurpose: decision?.purpose,
+            traceId: decision?.traceId, taskId: decision?.taskId,
+            technicalOnly: true, skipDiary: true,
+            toolActivity: {
+              toolName: matched.toolName, status: inv.result.status,
+              errorCode: inv.result.errorCode, plugin: inv.result.plugin,
+              pluginInvocationId: inv.result.pluginInvocationId,
+              actionRequestId: inv.result.actionRequestId,
+              toolMessageId: inv.toolMessageId,
+            },
+          },
+        });
+        await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'completed', assistantMessageId: saved.id }).catch(() => undefined);
+        if (traceSession && cognitiveRun) {
+          await finishCognitiveTrace({ tenantId: auth.tenantId, session: traceSession, run: cognitiveRun, status: 'completed', finalTier: 'L0', resultMessageId: saved.id }).catch(() => undefined);
+        }
+        await coordinateOwnerInteractionFinish({
+          tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'completed', userText: turnText,
+        }).catch(() => undefined);
+        send('tool_result', {
+          toolName: matched.toolName, status: inv.result.status,
+          errorCode: inv.result.errorCode, plugin: inv.result.plugin,
+          pluginInvocationId: inv.result.pluginInvocationId,
+          actionRequestId: inv.result.actionRequestId,
+          toolMessageId: inv.toolMessageId, source: 'deterministic',
+        });
+        send('delta', { text: replyText });
+        send('done', {
+          duplicate: saved.duplicate, cancelled: false, assistantMessageId: saved.id || null, citations: saved.citations ?? [],
+          provider: 'local-rule', model: 'local-rule', usage: zeroUsage, finishReason: 'stop',
+          contextPackageId: context?.contextPackageId ?? null, turnId: turn.turnId,
+          cognitiveTier: decision?.tier ?? 'L0', finalTier: 'L0', cognitiveMode: plan?.mode ?? 'l0_local',
+          taskPurpose: decision?.purpose ?? 'tool', traceId: decision?.traceId, taskId: decision?.taskId,
+          reasonCode: decision?.reasonCode ?? 'subject_tool_deterministic',
+          proposals: [{ toolName: matched.toolName, plugin: inv.result.plugin, status: inv.result.status, errorCode: inv.result.errorCode, rejected: inv.result.status !== 'succeeded' }],
+          toolResult: { toolName: matched.toolName, status: inv.result.status, toolMessageId: inv.toolMessageId },
+        });
+        raw.end();
+        return;
+      }
+    }
     if (turn && decision && decision.tier === 'L0' && decision.reasonCode === 'local_routine_rule') {
       // L0：只读取已存在的活动进度并做确定性汇总，零模型请求、零外发、不伪造用量记录。
       const active = await query<{ title: string; state: string; step: string | null }>(
@@ -866,6 +937,17 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
         }
       }
       if (!controller.signal.aborted) {
+        try {
+          const toolPrompt = await buildSubjectToolPrompt(auth.tenantId, 'web', 'private');
+          if (toolPrompt) {
+            // 保持既有首个 system 提示（人格/认知整合指令）位置不变，避免改变上游模型对主提示的识别。
+            const toolMsg = { role: 'system', content: toolPrompt } as (typeof finalMessages)[number];
+            const insertAt = finalMessages[0]?.role === 'system' ? 1 : 0;
+            finalMessages = [...finalMessages.slice(0, insertAt), toolMsg, ...finalMessages.slice(insertAt)];
+          }
+        } catch { /* 工具目录读取失败不阻断普通聊天 */ }
+      }
+      if (!controller.signal.aborted) {
         const remainingMs = traceSession.deadlineAt - Date.now();
         if (remainingMs <= 250) {
           deadlineExceeded = true;
@@ -1097,6 +1179,44 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       const proposals = parseActionProposals(full);
       for (const p of proposals) {
         try {
+          // M15.5.2 FIX-011：模型提案中的插件动作走主体工具链；本地可逆动作须主人明确确认，模型不能直接触发。
+          const desc = (await discoverSubjectTools(auth.tenantId, 'web', 'private')).find((t) => t.name === p.toolName);
+          if (desc && desc.plugin && desc.pluginInstanceId) {
+            let result;
+            let toolMessageId: string | null = null;
+            if (desc.impactLevel !== 'read_only') {
+              result = {
+                status: 'pending_confirmation' as const, toolName: p.toolName, channel: 'web' as const, visibilityScope: 'private',
+                plugin: true, pluginInvocationId: null, actionRequestId: null, errorCode: 'CONFIRMATION_REQUIRED', outputSummary: null,
+                userMessage: `模型请求调用 ${p.toolName}，按策略需要主人明确确认；未执行。请直接发送明确指令（如 /tool ${p.toolName} ${desc.inputHint}）或使用对应动作确认。`,
+              };
+              try {
+                toolMessageId = (await recordSubjectToolMessage({
+                  tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId,
+                  triggerMessageId: turn?.triggerMessageId ?? String(userMessage.id),
+                  source: 'model_action_proposal', result,
+                })).id;
+              } catch { toolMessageId = null; }
+            } else {
+              const inv = await invokeSubjectToolForConversation({
+                tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId,
+                triggerMessageId: turn?.triggerMessageId ?? String(userMessage.id),
+                channel: 'web', visibilityScope: 'private', toolName: p.toolName, args: p.arguments,
+                source: 'model_action_proposal', correlationId: req.correlationId ?? null,
+              });
+              result = inv.result;
+              toolMessageId = inv.toolMessageId;
+            }
+            const item = {
+              toolName: p.toolName, plugin: true, state: `tool_${result.status}`,
+              decision: result.status === 'succeeded' ? 'allow_with_constraints' : result.status === 'pending_confirmation' ? 'require_confirmation' : 'deny',
+              reasons: [result.userMessage], rejected: result.status === 'denied' || result.status === 'invalid_arguments',
+              status: result.status, errorCode: result.errorCode, toolMessageId,
+            };
+            proposalsOut.push(item);
+            send('tool_result', { ...item, source: 'model_action_proposal' });
+            continue;
+          }
           const res = await proposeAction(
             auth.tenantId,
             agentId,

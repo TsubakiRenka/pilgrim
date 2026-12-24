@@ -18,6 +18,12 @@ import { buildConversationContext } from '../context/builder.js';
 import { buildUnifiedConversationContext } from '../context/cognitive-context.js';
 import { recordMemoryRecall } from '../domain/memory-decay-service.js';
 import { completeChat } from '../capabilities/gateway.js';
+import { parseActionProposals } from '../actions/gateway.js';
+import {
+  matchDeterministicSubjectToolIntent,
+  invokeSubjectToolForConversation,
+  buildSubjectToolPrompt,
+} from '../domain/subject-tool-service.js';
 import { registerConversationTurn, completeConversationTurn } from '../domain/conversation-turn-service.js';
 import { attachDecisionToContextPackage } from '../domain/cognitive-orchestrator.js';
 import {
@@ -604,8 +610,42 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
       });
       let terminalFinalized = false;
       try {
-        // L0：规则直接读取进度/状态，零模型调用；群聊不泄露主人私人活动进度。
-        if (decision.tier === 'L0' && decision.reasonCode === 'local_routine_rule') {
+        // M15.5.2 FIX-011：QQ 私聊确定性工具路由（仅私有可见域；群聊不匹配）。零模型、真实执行、结果回注 tool 消息。
+        const qqToolMatch = !isGroupChannel && visibility?.scope !== 'group'
+          ? matchDeterministicSubjectToolIntent(turnText, 'qq', 'private')
+          : null;
+        if (qqToolMatch) {
+          const inv = await invokeSubjectToolForConversation({
+            tenantId, agentId, userId, conversationId,
+            triggerMessageId, channel: 'qq', visibilityScope: 'private',
+            toolName: qqToolMatch.toolName, args: qqToolMatch.args,
+            source: 'deterministic', correlationId: correlationId ?? null,
+          });
+          const zeroUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimated: true };
+          const saved = await recordAssistantMessage({
+            tenantId, agentId, userId, conversationId,
+            replyToMessageId: triggerMessageId,
+            content: inv.result.userMessage,
+            contextPackageId: null,
+            provider: 'local-rule', capabilityKey: 'subject.tool', model: 'local-rule',
+            usage: zeroUsage, finishReason: 'stop', correlationId: correlationId ?? undefined,
+            skipMemoryExtract: true,
+            extraMeta: {
+              ...(turn ? { turnId: turn.turnId, turnGeneration: turn.generation } : {}),
+              cognitiveTier: 'L0', taskPurpose: 'tool', technicalOnly: true, skipDiary: true,
+              toolActivity: {
+                toolName: qqToolMatch.toolName, status: inv.result.status, errorCode: inv.result.errorCode,
+                plugin: inv.result.plugin, pluginInvocationId: inv.result.pluginInvocationId,
+                actionRequestId: inv.result.actionRequestId, toolMessageId: inv.toolMessageId,
+                channel: 'qq', source: 'deterministic',
+              },
+            },
+          });
+          assistantMessageId = saved.id;
+          if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'completed', assistantMessageId }).catch(() => undefined);
+          await finishCognitiveTrace({ tenantId, session: traceSession, run: cognitiveRun, status: 'completed', finalTier: 'L0', resultMessageId: assistantMessageId });
+          await finishOwner('completed');
+        } else if (decision.tier === 'L0' && decision.reasonCode === 'local_routine_rule') {
           let routineText = '这个涉及到私人进度，不方便在群里展开，晚点私下告诉你。';
           if (!isGroupChannel) {
             const active = await query<{ title: string; state: string; step: string | null }>(
@@ -727,6 +767,17 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
             await finishOwner('failed');
             throw new AppError('PROVIDER_TIMEOUT', '渠道回复超过认知时间预算');
           }
+          if (!isGroupChannel) {
+            try {
+              const toolPrompt = await buildSubjectToolPrompt(tenantId, 'qq', 'private');
+              if (toolPrompt) {
+                // 保持既有首个 system 提示（人格/认知整合指令）位置不变，避免改变上游模型对主提示的识别。
+                const toolMsg = { role: 'system', content: toolPrompt } as (typeof finalMessages)[number];
+                const insertAt = finalMessages[0]?.role === 'system' ? 1 : 0;
+                finalMessages = [...finalMessages.slice(0, insertAt), toolMsg, ...finalMessages.slice(insertAt)];
+              }
+            } catch { /* 工具目录读取失败不阻断普通渠道回复 */ }
+          }
           const result = await completeChat(
             tenantId,
             {
@@ -746,8 +797,29 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
           if (context.selectedMemoryRefs.length > 0) {
             await recordMemoryRecall(tenantId, context.selectedMemoryRefs, { userId, agentId }).catch(() => undefined);
           }
-          const normalized = normalizeAssistantOutput(result.text);
-          if (!normalized.content.trim()) {
+          // M15.5.2 FIX-011：QQ 私聊模型提案走主体工具链（仅白名单内只读工具可执行；其余明确拒绝并记 tool 消息）。
+          let deliveredText = result.text;
+          const toolNotes: string[] = [];
+          if (!isGroupChannel && visibility?.scope !== 'group') {
+            const qqProposals = parseActionProposals(result.text);
+            if (qqProposals.length > 0) {
+              deliveredText = result.text
+                .replace(/```action-proposal[\s\S]*?```/gi, '')
+                .replace(/<action_proposal>[\s\S]*?<\/action_proposal>/gi, '')
+                .trim();
+              for (const p of qqProposals.slice(0, 3)) {
+                const inv = await invokeSubjectToolForConversation({
+                  tenantId, agentId, userId, conversationId,
+                  triggerMessageId, channel: 'qq', visibilityScope: 'private',
+                  toolName: p.toolName, args: p.arguments,
+                  source: 'model_action_proposal', correlationId: correlationId ?? null,
+                });
+                toolNotes.push(inv.result.userMessage);
+              }
+            }
+          }
+          const normalized = normalizeAssistantOutput(deliveredText);
+          if (!normalized.content.trim() && toolNotes.length === 0) {
             if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'failed', reason: 'EMPTY_OUTPUT' }).catch(() => undefined);
             await finishCognitiveTrace({ tenantId, session: traceSession, run: cognitiveRun, status: 'failed', finalTier: 'L2' });
             await finishOwner('failed');
@@ -762,7 +834,7 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
           const saved = await recordAssistantMessage({
             tenantId, agentId, userId, conversationId,
             replyToMessageId: triggerMessageId,
-            content: normalized.content,
+            content: [normalized.content, ...toolNotes].filter(Boolean).join('\n\n'),
             rawContent: result.text,
             contextPackageId: context.contextPackageId,
             provider: result.meta.connectionKey,

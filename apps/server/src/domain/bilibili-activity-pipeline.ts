@@ -668,8 +668,8 @@ async function commitExperienceAndProposals(input: {
           `INSERT INTO memory_records(
              id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
              normalized_claims, provenance_type, source_refs, evidence_refs, confidence, importance,
-             dedupe_key, visibility_scope, group_id, embedding_status
-           ) VALUES ($1,$2,$3,$4,$4,'episodic','validated',$5,$6::jsonb,'agent_experience',$7::jsonb,$8::jsonb,$9,$10,$11,'private',NULL,'pending')`,
+             dedupe_key, visibility_scope, group_id, embedding_status, semantic_kind
+           ) VALUES ($1,$2,$3,$4,$4,'episodic','validated',$5,$6::jsonb,'agent_experience',$7::jsonb,$8::jsonb,$9,$10,$11,'private',NULL,'pending','agent_experience')`,
           [
             memoryId, row.tenant_id, row.agent_id, row.user_id, experienceText,
             JSON.stringify([{ type: 'bilibili_experience', activityId: row.id, evidenceIds: verifiedEvidenceIds, fullWatch: false, perceptionScope: (input.progressPatch.perception as Record<string, unknown> | undefined)?.actual ?? null }]),

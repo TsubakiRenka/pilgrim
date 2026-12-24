@@ -19,6 +19,10 @@ import {
 } from './goal-relationship-service.js';
 import { applyPreferenceProposalInTx } from './preference-service.js';
 import { applyMemoryCorrectionInTx } from './memory-correction-service.js';
+import {
+  classifyMemoryOverlap,
+  inferSemanticKind,
+} from './memory-quality-service.js';
 
 const PROPOSAL_COLUMNS = `id, tenant_id, agent_id, user_id, target_type, operation,
   proposed_patch, evidence_refs, confidence, rationale, state, expected_target_version,
@@ -119,6 +123,27 @@ export async function createProposalInTx(
       if (existing.rows[0]) return camelRow(existing.rows[0] as Record<string, unknown>);
     }
   }
+  if (input.targetType === 'relationship' && (input.actorType === 'agent_runtime' || input.actorType === 'worker')) {
+    assertRelationshipPatchShape((input.proposedPatch ?? {}) as Record<string, unknown>);
+    const relationMemoryIds = (input.evidenceRefs ?? [])
+      .map((r) => (r.startsWith('memory:') ? r.slice('memory:'.length) : r))
+      .filter((r) => isUuid(r));
+    if (relationMemoryIds.length === 0) {
+      throw new AppError('RELATIONSHIP_EVIDENCE_UNCONFIRMED', '关系状态提案必须引用已确认记忆证据（候选/推断/单方面表达不得改变关系）');
+    }
+    const confirmedEvidence = await client.query<{ id: string }>(
+      `SELECT id FROM memory_records
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id = ANY($4::uuid[])
+         AND deleted_at IS NULL AND status IN ('active','validated')
+         AND COALESCE(semantic_kind,'unknown') <> 'agent_inference'
+         AND COALESCE(provenance_type,'') NOT IN ('agent_inference','inference','model_generated')
+       LIMIT 1`,
+      [tenantId, agentId, userId, relationMemoryIds],
+    );
+    if (confirmedEvidence.rows.length === 0) {
+      throw new AppError('RELATIONSHIP_EVIDENCE_UNCONFIRMED', '关系状态提案缺少已确认正式记忆证据，拒绝创建');
+    }
+  }
   const id = newId();
   const { rows } = await client.query(
     `INSERT INTO reflection_proposals(
@@ -199,68 +224,203 @@ export async function createMemoryCandidate(
     /** A5：派生记忆继承原始消息的可见范围（默认 private）。 */
     visibilityScope?: 'private' | 'group' | 'public';
     groupId?: string | null;
+    /** 0058：语义类型、正式/候选控制、来源与认识状态（由质量闸门或用户确认决定，不依赖模型自报置信度）。 */
+    semanticKind?: string;
+    formal?: boolean;
+    provenanceSource?: string;
+    epistemicStatus?: string;
+    derivedFrom?: string[];
+    /** 供审计：是否来自工具/技术文本或纯推断（默认 false）。 */
+    sourceTechnical?: boolean;
   },
-): Promise<{ id: string; conflicted: boolean } | null> {
-  const dedupeKey = dedupeKeyOf(input.content);
-  // B2：并发提取同一去重键时串行化（配合 0010 的 memory_dedupe_uq 唯一索引兜底）。
+): Promise<{ id: string; conflicted: boolean; action?: 'created' | 'evidence_appended' | 'promoted_and_appended' | 'conflict_marked' | 'ignored_unverified_duplicate' } | null> {
+  const rawContent = String(input.content ?? '').trim();
+  if (!rawContent) return null;
+  const memoryType = String(input.memoryType ?? 'semantic');
+  const semanticKind = inferSemanticKind({ content: rawContent, memoryType, provenanceType: input.provenanceType, explicit: input.semanticKind });
+  const formal = input.formal === true;
+  const visScope = input.visibilityScope ?? 'private';
+  const groupId = visScope === 'group' ? (input.groupId ?? null) : null;
+  const ownerId = input.userId;
+  const confidence =
+    typeof input.confidence === 'number' && Number.isFinite(input.confidence)
+      ? Math.min(1, Math.max(0, input.confidence))
+      : formal ? 0.86 : 0.5;
+  const evidenceIncoming = Array.from(new Set((input.evidenceRefs ?? []).filter((x): x is string => typeof x === 'string' && x.length > 0)));
+  const sourceIncoming = Array.from(new Set((input.sourceRefs ?? []).filter((x): x is string => typeof x === 'string' && x.length > 0)));
+  const provenanceType = formal
+    ? (input.provenanceType ?? 'user_assertion')
+    : (input.provenanceType ?? 'agent_inference');
+  const provenanceSource = input.provenanceSource ?? (formal ? 'user_input' : 'system_generated');
+  const epistemicStatus = input.epistemicStatus ?? (
+    semanticKind === 'agent_inference' ? 'inferred'
+      : semanticKind === 'behavior_observation' || semanticKind === 'shared_experience' || semanticKind === 'agent_experience' ? 'observed'
+        : formal ? 'asserted' : 'extracted'
+  );
+
+  const standardDedupeKey = dedupeKeyOf(rawContent);
   await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
-    `memory-card:${input.tenantId}:${input.agentId}:${input.userId}:${dedupeKey}`,
+    `memory-card:${input.tenantId}:${input.agentId}:${input.userId}:${standardDedupeKey}`,
   ]);
-  const existing = await client.query<{
+  type ExistingRow = {
     id: string;
     content: string;
     status: string;
     version: number;
-  }>(
-    `SELECT id, content, status, version FROM memory_records
+    memory_type: string;
+    semantic_kind: string | null;
+    visibility_scope: string | null;
+    group_id: string | null;
+    owner_user_id: string | null;
+    provenance_type: string | null;
+    evidence_refs: unknown;
+    source_refs: unknown;
+    evidence_count: number | null;
+    confidence: string | number | null;
+  };
+  const selectCols = `id, content, status, version, memory_type, semantic_kind, visibility_scope, group_id,
+    owner_user_id, provenance_type, evidence_refs, source_refs, evidence_count, confidence`;
+  const sameScope = (r: ExistingRow) =>
+    String(r.visibility_scope ?? 'private') === visScope &&
+    String(r.group_id ?? '') === String(groupId ?? '') &&
+    String(r.owner_user_id ?? '') === String(ownerId);
+
+  const mergeEvidence = async (existing: ExistingRow, action: 'evidence_appended' | 'promoted_and_appended' | 'consolidated') => {
+    // 正式记忆只接受“有本轮引文验证的正式输入”追加证据；未经引文验证的候选/推断不得污染正式记忆证据。
+    if (['active', 'validated'].includes(existing.status) && !formal) {
+      return { id: existing.id, conflicted: false, action: 'ignored_unverified_duplicate' as const };
+    }
+    const prevEv = Array.isArray(existing.evidence_refs) ? existing.evidence_refs.filter((x): x is string => typeof x === 'string') : [];
+    const prevSrc = Array.isArray(existing.source_refs) ? existing.source_refs.filter((x): x is string => typeof x === 'string') : [];
+    const mergedEv = Array.from(new Set([...prevEv, ...evidenceIncoming]));
+    const mergedSrc = Array.from(new Set([...prevSrc, ...sourceIncoming]));
+    const addedEv = mergedEv.filter((x) => !prevEv.includes(x));
+    const addedSrc = mergedSrc.filter((x) => !prevSrc.includes(x));
+    const promote = formal && !['active', 'validated'].includes(existing.status);
+    const nextStatus = promote ? 'active' : existing.status;
+    await client.query(
+      `UPDATE memory_records
+       SET evidence_refs=$5::jsonb, source_refs=$6::jsonb,
+           evidence_count=COALESCE(evidence_count,0)+1,
+           confidence=GREATEST(COALESCE(confidence,0), $7),
+           status=$8,
+           provenance_type=CASE WHEN $9 THEN $10 ELSE provenance_type END,
+           provenance_source=CASE WHEN $9 THEN $11 ELSE provenance_source END,
+           epistemic_status=CASE WHEN $9 THEN $12 ELSE epistemic_status END,
+           semantic_kind=CASE WHEN semantic_kind='unknown' OR $9 THEN $13 ELSE semantic_kind END,
+           version=version+1, updated_at=now()
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4`,
+      [
+        existing.id, input.tenantId, input.agentId, input.userId,
+        JSON.stringify(mergedEv), JSON.stringify(mergedSrc),
+        confidence, nextStatus, promote, provenanceType, provenanceSource, epistemicStatus, semanticKind,
+      ],
+    );
+    await appendEvent(client, {
+      tenantId: input.tenantId,
+      agentId: input.agentId,
+      userId: input.userId,
+      eventType: action === 'evidence_appended' ? 'memory.evidence_appended' : 'memory.consolidated',
+      aggregateType: 'memory',
+      aggregateId: existing.id,
+      aggregateVersion: Number(existing.version ?? 1) + 1,
+      payload: { action, addedEvidenceRefs: addedEv, addedSourceRefs: addedSrc, promoted: promote, semanticKind },
+    });
+    return { id: existing.id, conflicted: nextStatus === 'conflicted', action: promote ? 'promoted_and_appended' as const : action === 'evidence_appended' ? 'evidence_appended' as const : 'evidence_appended' as const };
+  };
+
+  // 1) 精确去重键：同可见域时追加证据（不得丢弃证据或重复入库）；跨可见域时改用带作用域的去重键，禁止跨隐私边界合并。
+  const existingExact = await client.query<ExistingRow>(
+    `SELECT ${selectCols} FROM memory_records
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND dedupe_key=$4
        AND deleted_at IS NULL
        AND status IN ('candidate','validated','active','conflicted')
      LIMIT 1`,
-    [input.tenantId, input.agentId, input.userId, dedupeKey],
+    [input.tenantId, input.agentId, input.userId, standardDedupeKey],
   );
-  if (existing.rows[0]) return null;
+  let dedupeKey = standardDedupeKey;
+  if (existingExact.rows[0]) {
+    const existing = existingExact.rows[0];
+    if (sameScope(existing)) {
+      return mergeEvidence(existing, 'evidence_appended');
+    }
+    dedupeKey = dedupeKeyOf(`${rawContent}#scope:${visScope}:${groupId ?? ''}:${ownerId}`);
+    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+      `memory-card:${input.tenantId}:${input.agentId}:${input.userId}:${dedupeKey}`,
+    ]);
+    const scopedExisting = await client.query<ExistingRow>(
+      `SELECT ${selectCols} FROM memory_records
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND dedupe_key=$4
+         AND deleted_at IS NULL AND status IN ('candidate','validated','active','conflicted')
+       LIMIT 1`,
+      [input.tenantId, input.agentId, input.userId, dedupeKey],
+    );
+    if (scopedExisting.rows[0]) return mergeEvidence(scopedExisting.rows[0], 'evidence_appended');
+  }
 
-  const actives = await client.query<{ id: string; content: string; status: string; version: number }>(
-    `SELECT id, content, status, version FROM memory_records
+  // 2) 同可见域内近似去重/合并/冲突检测：只在语义类别一致且相似度达到阈值时追加证据，真实差异保留独立记忆。
+  const actives = await client.query<ExistingRow>(
+    `SELECT ${selectCols} FROM memory_records
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
-       AND deleted_at IS NULL AND status IN ('active','validated')
-     ORDER BY updated_at DESC LIMIT 200`,
-    [input.tenantId, input.agentId, input.userId],
+       AND deleted_at IS NULL AND status IN ('candidate','validated','active','conflicted')
+       AND COALESCE(visibility_scope,'private')=$4
+       AND COALESCE(group_id::text,'')=$5
+       AND COALESCE(owner_user_id::text,'')=$6
+     ORDER BY updated_at DESC LIMIT 300`,
+    [input.tenantId, input.agentId, input.userId, visScope, String(groupId ?? ''), String(ownerId)],
   );
-  const conflicting = actives.rows.filter(
-    (r) => detectConflict(input.content, r.content) === 'contradicts',
-  );
+  type Scored = { row: ExistingRow; overlap: 'duplicate' | 'near_duplicate' | 'conflict' | 'distinct'; similarity: number };
+  const scored: Scored[] = actives.rows.map((row) => {
+    const kindRow = inferSemanticKind({ content: row.content, memoryType: row.memory_type, explicit: row.semantic_kind });
+    const sameKind = kindRow === semanticKind || kindRow === 'unknown' || semanticKind === 'unknown';
+    const c = classifyMemoryOverlap(rawContent, row.content, { sameSemanticKind: sameKind, sameScope: true });
+    let overlap = c.overlap;
+    if (overlap === 'distinct' && detectConflict(rawContent, row.content) === 'contradicts') overlap = 'conflict';
+    return { row, overlap, similarity: c.similarity };
+  });
+  const bestMerge = scored
+    .filter((x) => x.overlap === 'duplicate' || x.overlap === 'near_duplicate')
+    .filter((x) => x.overlap !== 'conflict')
+    .sort((a, b) => b.similarity - a.similarity)[0];
+  // 矛盾优先于近似合并：若存在明确冲突，不把新内容合并到冲突对象上。
+  const conflicting = scored.filter((x) => x.overlap === 'conflict').map((x) => x.row);
+  if (conflicting.length === 0 && bestMerge) {
+    const merged = await mergeEvidence(bestMerge.row, bestMerge.overlap === 'duplicate' ? 'evidence_appended' : 'consolidated');
+    if (merged) return merged;
+  }
 
+  const status = conflicting.length > 0 ? 'conflicted' : (formal ? 'active' : 'candidate');
   const id = newId();
-  const status = conflicting.length > 0 ? 'conflicted' : 'candidate';
-  const confidence =
-    typeof input.confidence === 'number' && Number.isFinite(input.confidence)
-      ? Math.min(1, Math.max(0, input.confidence))
-      : 0.5;
-  const visScope = input.visibilityScope ?? 'private';
+  const initialEvidenceCount = Math.max(evidenceIncoming.length, evidenceIncoming.length > 0 ? 1 : 0);
+  const derivedFrom = Array.isArray(input.derivedFrom) ? input.derivedFrom : [];
   await client.query(
     `INSERT INTO memory_records(
        id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
-       provenance_type, source_refs, evidence_refs, confidence, importance, dedupe_key,
-       visibility_scope, group_id
-     ) VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+       provenance_type, provenance_source, epistemic_status, source_refs, evidence_refs, derived_from,
+       confidence, importance, dedupe_key, visibility_scope, group_id, semantic_kind, evidence_count
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,$15,$16,$17,$18,$19,$20,$21)`,
     [
       id,
       input.tenantId,
       input.agentId,
       input.userId,
-      input.memoryType,
+      ownerId,
+      memoryType,
       status,
-      input.content,
-      input.provenanceType ?? 'agent_inference',
-      JSON.stringify(input.sourceRefs ?? []),
-      JSON.stringify(input.evidenceRefs ?? []),
+      rawContent,
+      provenanceType,
+      provenanceSource,
+      epistemicStatus,
+      JSON.stringify(sourceIncoming),
+      JSON.stringify(evidenceIncoming),
+      JSON.stringify(derivedFrom),
       confidence,
       0.5,
       dedupeKey,
       visScope,
-      visScope === 'group' ? (input.groupId ?? null) : null,
+      groupId,
+      semanticKind,
+      initialEvidenceCount,
     ],
   );
 
@@ -292,9 +452,9 @@ export async function createMemoryCandidate(
       aggregateType: 'memory',
       aggregateId: id,
       aggregateVersion: 1,
-      payload: { status },
+      payload: { status, semanticKind },
     });
-    return { id, conflicted: true };
+    return { id, conflicted: true, action: 'conflict_marked' };
   }
 
   await appendEvent(client, {
@@ -305,9 +465,9 @@ export async function createMemoryCandidate(
     aggregateType: 'memory',
     aggregateId: id,
     aggregateVersion: 1,
-    payload: { status },
+    payload: { status, semanticKind, formal },
   });
-  return { id, conflicted: false };
+  return { id, conflicted: false, action: 'created' };
 }
 
 function str(v: unknown): string | undefined {
@@ -446,25 +606,24 @@ async function applyMemory(
     const content = str(patch.content);
     const memoryType = str(patch.memoryType) ?? 'semantic';
     if (!content) throw AppError.validation('记忆提案缺少 content');
-    const id = newId();
-    await client.query(
-      `INSERT INTO memory_records(
-         id, tenant_id, agent_id, user_id, memory_type, status, content,
-         provenance_type, evidence_refs, confidence, importance, dedupe_key
-       ) VALUES ($1,$2,$3,$4,$5,'active',$6,'agent_inference',$7,$8,$9,$10)`,
-      [
-        id,
-        tenantId,
-        agentId,
-        userId,
-        memoryType,
-        content,
-        JSON.stringify(evidenceRefs),
-        Number(proposal.confidence ?? 0.5),
-        Number(patch.importance ?? 0.5),
-        dedupeKeyOf(content),
-      ],
-    );
+    // FIX-051/052：owner 明确批准的记忆提案按“用户已确认”正式入库，并复用去重/合并/冲突逻辑，避免重复记忆。
+    const semanticKind = inferSemanticKind({ content, memoryType, provenanceType: 'user_confirmed', explicit: patch.semanticKind });
+    const res = await createMemoryCandidate(client, {
+      tenantId,
+      agentId,
+      userId,
+      content,
+      memoryType,
+      evidenceRefs,
+      provenanceType: 'user_confirmed',
+      provenanceSource: 'user_input',
+      epistemicStatus: semanticKind === 'shared_experience' || semanticKind === 'behavior_observation' ? 'observed' : 'asserted',
+      confidence: Number(proposal.confidence ?? 0.5),
+      semanticKind,
+      formal: true,
+    });
+    if (!res) throw AppError.validation('记忆提案内容为空或无法保存');
+    const id = res.id;
     await appendEvent(client, {
       tenantId,
       agentId,
@@ -474,7 +633,7 @@ async function applyMemory(
       aggregateType: 'memory',
       aggregateId: id,
       aggregateVersion: 1,
-      payload: { proposalId: proposal.id, operation: 'add' },
+      payload: { proposalId: proposal.id, operation: 'add', semanticKind },
     });
     return id;
   }
@@ -503,13 +662,16 @@ async function applyMemory(
   if (operation === 'modify') {
     const content = str(patch.content);
     if (!content) throw AppError.validation('记忆修改缺少 content');
+    const correctedKind = inferSemanticKind({ content, memoryType: str(patch.memoryType) ?? 'semantic', provenanceType: 'user_confirmed' });
     const upd = await client.query(
       `UPDATE memory_records
        SET content=$5, dedupe_key=$6, version=version+1, updated_at=now(),
-           evidence_refs = evidence_refs || $7::jsonb
+           evidence_refs = evidence_refs || $7::jsonb,
+           provenance_type='user_confirmed', provenance_source='user_input', epistemic_status='asserted',
+           semantic_kind=$9
        WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4 AND version=$8
        RETURNING id`,
-      [memoryId, tenantId, agentId, userId, content, dedupeKeyOf(content), JSON.stringify(evidenceRefs), memory.version],
+      [memoryId, tenantId, agentId, userId, content, dedupeKeyOf(content), JSON.stringify(evidenceRefs), memory.version, correctedKind],
     );
     if ((upd.rowCount ?? 0) === 0) throw AppError.conflict('VERSION_CONFLICT', '目标记忆版本冲突');
     await appendEvent(client, {
@@ -528,27 +690,25 @@ async function applyMemory(
   if (operation === 'supersede') {
     const content = str(patch.content);
     if (!content) throw AppError.validation('记忆替代缺少 content');
+    const memoryType = str(patch.memoryType) ?? 'semantic';
     await transitionMemory(tenantId, agentId, userId, memoryId, 'supersede', memory.version, correlationId, client);
-    const newId_ = newId();
-    await client.query(
-      `INSERT INTO memory_records(
-         id, tenant_id, agent_id, user_id, memory_type, status, content,
-         provenance_type, evidence_refs, derived_from, confidence, importance, dedupe_key
-       ) VALUES ($1,$2,$3,$4,$5,'active',$6,'agent_inference',$7,$8,$9,$10,$11)`,
-      [
-        newId_,
-        tenantId,
-        agentId,
-        userId,
-        str(patch.memoryType) ?? 'semantic',
-        content,
-        JSON.stringify(evidenceRefs),
-        JSON.stringify([memoryId]),
-        Number(proposal.confidence ?? 0.5),
-        Number(patch.importance ?? 0.5),
-        dedupeKeyOf(content),
-      ],
-    );
+    const semanticKind = inferSemanticKind({ content, memoryType, provenanceType: 'user_confirmed', explicit: patch.semanticKind });
+    const res = await createMemoryCandidate(client, {
+      tenantId,
+      agentId,
+      userId,
+      content,
+      memoryType,
+      evidenceRefs,
+      provenanceType: 'user_confirmed',
+      provenanceSource: 'user_input',
+      epistemicStatus: 'asserted',
+      confidence: Number(proposal.confidence ?? 0.5),
+      semanticKind,
+      formal: true,
+      derivedFrom: [memoryId],
+    });
+    if (!res) throw AppError.validation('记忆替代内容为空或无法保存');
     await appendEvent(client, {
       tenantId,
       agentId,
@@ -556,11 +716,11 @@ async function applyMemory(
       correlationId: correlationId ?? null,
       eventType: 'memory.validated',
       aggregateType: 'memory',
-      aggregateId: newId_,
+      aggregateId: res.id,
       aggregateVersion: 1,
-      payload: { proposalId: proposal.id, operation: 'supersede', supersedes: memoryId },
+      payload: { proposalId: proposal.id, operation: 'supersede', supersedes: memoryId, semanticKind },
     });
-    return newId_;
+    return res.id;
   }
   throw AppError.validation(`记忆提案不支持操作 ${operation}`);
 }
@@ -607,6 +767,54 @@ async function applyGoalStrategy(
   return goalId;
 }
 
+const RELATIONSHIP_METRIC_KEY_RE = /(affection|intimacy|closeness|trust|dependency|love|score|level|familiarity|attachment|好感|亲密|信任度|依赖度|关系数值)/i;
+
+function assertRelationshipPatchShape(patch: Record<string, unknown>): void {
+  for (const key of Object.keys(patch)) {
+    if (RELATIONSHIP_METRIC_KEY_RE.test(key)) {
+      throw AppError.validation('关系状态提案不得机械修改好感/亲密/信任等数值字段；关系变化只能通过既有状态机与双方明确证据');
+    }
+  }
+  if (typeof patch.toState !== 'string' || !patch.toState.trim()) {
+    throw AppError.validation('relationship 提案需要 toState');
+  }
+}
+
+/**
+ * FIX-054：关系状态提案只能引用已确认证据（active/validated 且非主体推断/非玩笑记忆）。
+ * 候选记忆、单方面玩笑/称呼或推断不能作为关系状态迁移依据；通过后仍走 transitionRelationshipInTx 状态机/版本/审计。
+ */
+async function assertRelationshipProposalEvidence(
+  client: TxClient,
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  proposal: Pick<ProposalRow, 'evidence_refs' | 'proposed_patch'>,
+): Promise<void> {
+  const patch = (proposal.proposed_patch ?? {}) as Record<string, unknown>;
+  assertRelationshipPatchShape(patch);
+  const refs = (Array.isArray(proposal.evidence_refs) ? proposal.evidence_refs : [])
+    .filter((x): x is string => typeof x === 'string' && x.length > 0);
+  const memoryIds = refs
+    .map((r) => (r.startsWith('memory:') ? r.slice('memory:'.length) : r))
+    .filter((r) => isUuid(r));
+  if (memoryIds.length === 0) {
+    throw new AppError('RELATIONSHIP_EVIDENCE_UNCONFIRMED', '关系状态提案必须引用已确认记忆证据（候选记忆、单方面玩笑或纯推断不能驱动关系变化）');
+  }
+  const confirmed = await client.query<{ id: string }>(
+    `SELECT id FROM memory_records
+     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id = ANY($4::uuid[])
+       AND deleted_at IS NULL AND status IN ('active','validated')
+       AND COALESCE(semantic_kind,'unknown') <> 'agent_inference'
+       AND COALESCE(provenance_type,'') NOT IN ('agent_inference','inference','model_generated')
+     LIMIT 1`,
+    [tenantId, agentId, userId, memoryIds],
+  );
+  if (confirmed.rows.length === 0) {
+    throw new AppError('RELATIONSHIP_EVIDENCE_UNCONFIRMED', '关系状态提案缺少已确认的正式记忆证据；候选记忆/推断/单方面表达不得直接改变关系状态');
+  }
+}
+
 async function applyRelationship(
   client: TxClient,
   tenantId: string,
@@ -616,8 +824,9 @@ async function applyRelationship(
   correlationId?: string,
 ): Promise<string> {
   const patch = (proposal.proposed_patch ?? {}) as Record<string, unknown>;
-  const toState = str(patch.toState);
-  if (!toState) throw AppError.validation('relationship 提案需要 toState');
+  assertRelationshipPatchShape(patch);
+  await assertRelationshipProposalEvidence(client, tenantId, agentId, userId, proposal);
+  const toState = str(patch.toState)!;
   const cur = await client.query<{ id: string; version: number }>(
     `SELECT id, version FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 FOR UPDATE`,
     [tenantId, agentId, userId],

@@ -59,7 +59,9 @@ export function goalPlanJobKey(goalId: string, planVersion: number, triggerAt: D
 
 export const INTEREST_COLUMNS = `id, tenant_id, agent_id, user_id, topic_key, display_name, state,
   affinity, curiosity, evidence_refs, exploration_count, last_explored_at,
-  next_review_at, owner_type, owner_user_id, source_kind, version, created_at, updated_at`;
+  next_review_at, owner_type, owner_user_id, source_kind, version, created_at, updated_at,
+  recommendation_state, last_recommended_at, attempt_count, effective_exploration_count,
+  evidence_count, last_evidence_at, review_schedule_reason`;
 
 export const REL_COLUMNS = `id, tenant_id, agent_id, user_id, status, communication_preferences,
   boundaries, shared_context_refs, commitments, last_interaction_at, version,
@@ -576,13 +578,23 @@ export async function createInterest(
         : sourceKind === 'user_interest' ? 'user'
           : sourceKind === 'joint_interest' ? 'joint'
             : 'unknown');
+    const uniqueEvidence = Array.from(new Set((input.evidenceRefs ?? []).filter((r) => typeof r === 'string' && r.trim())));
+    const initialEvidenceCount = uniqueEvidence.length;
+    // 初始回访不写死 1 天：有真实证据 3 天后复审；零证据 14 天后再尝试，避免空转消耗预算。
+    const initialDays = initialEvidenceCount > 0 ? 3 : 14;
+    const initialNextReviewAt = new Date(Date.now() + initialDays * 24 * 3600 * 1000);
+    const initialReason = initialEvidenceCount > 0 ? 'initial_with_evidence' : 'initial_without_evidence';
     const { rows } = await c.query(
       `INSERT INTO interest_profiles(
          id, tenant_id, agent_id, user_id, topic_key, display_name, state,
-         affinity, curiosity, evidence_refs, owner_type, owner_user_id, source_kind, next_review_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,'discovered',$7,$8,$9,$10,$11,$12, now() + interval '1 day')
+         affinity, curiosity, evidence_refs, owner_type, owner_user_id, source_kind, next_review_at,
+         attempt_count, effective_exploration_count, evidence_count, last_evidence_at, review_schedule_reason
+       ) VALUES ($1,$2,$3,$4,$5,$6,'discovered',$7,$8,$9,$10,$11,$12,$13,0,0,$14,
+                 CASE WHEN $14 > 0 THEN now() ELSE NULL END, $15)
        ON CONFLICT (tenant_id, agent_id, (COALESCE(user_id, '00000000-0000-0000-0000-000000000000'::uuid)), topic_key) DO UPDATE SET
-         evidence_refs = EXCLUDED.evidence_refs,
+         evidence_refs = CASE WHEN jsonb_array_length(COALESCE(EXCLUDED.evidence_refs,'[]'::jsonb)) > 0 THEN EXCLUDED.evidence_refs ELSE interest_profiles.evidence_refs END,
+         evidence_count = GREATEST(interest_profiles.evidence_count, EXCLUDED.evidence_count),
+         last_evidence_at = CASE WHEN EXCLUDED.evidence_count > 0 THEN COALESCE(interest_profiles.last_evidence_at, now()) ELSE interest_profiles.last_evidence_at END,
          owner_type = CASE WHEN interest_profiles.owner_type='unknown' THEN EXCLUDED.owner_type ELSE interest_profiles.owner_type END,
          owner_user_id = COALESCE(interest_profiles.owner_user_id, EXCLUDED.owner_user_id),
          source_kind = CASE WHEN interest_profiles.source_kind='unknown' AND EXCLUDED.source_kind <> 'unknown' THEN EXCLUDED.source_kind ELSE interest_profiles.source_kind END,
@@ -599,10 +611,13 @@ export async function createInterest(
         input.displayName,
         input.affinity ?? 0.5,
         input.curiosity ?? 0.5,
-        JSON.stringify(input.evidenceRefs ?? []),
+        JSON.stringify(uniqueEvidence),
         derivedOwnerType,
         derivedOwnerType === 'unknown' ? null : userId,
         sourceKind,
+        initialNextReviewAt,
+        initialEvidenceCount,
+        initialReason,
       ],
     );
     const row = camelRow(rows[0] as Record<string, unknown>);

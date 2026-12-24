@@ -10,6 +10,7 @@ import { AppError } from '../lib/errors.js';
 import { appendEvent } from '../events/outbox.js';
 import { writeAudit } from '../lib/audit.js';
 import { dedupeKeyOf } from './memory-service.js';
+import { inferSemanticKind } from './memory-quality-service.js';
 import { DEFAULT_INVARIANTS, getPersonaCard } from './persona-service.js';
 import { requestDeletion, requestDeletionInTx } from '../privacy/deletion-service.js';
 
@@ -221,13 +222,16 @@ export async function createAgent(
       const memoryId = newId();
       const content = m.content.trim();
       if (!content) continue;
+      const initialKind = inferSemanticKind({ content, memoryType: memoryTypeForSection(m.section), provenanceType: 'user_assertion' });
       await client.query(
         `INSERT INTO memory_records(
-           id, tenant_id, agent_id, user_id, memory_type, status, content,
-           provenance_type, source_refs, confidence, importance, dedupe_key,
-           pinned, clarity, clarity_changed_at, last_seen_at, recall_count, card_section
-         ) VALUES ($1,$2,$3,$4,$5,'active',$6,'user_assertion','["memory_card:manual","memory_card:onboarding"]'::jsonb,
-                   1,0.85,$7,$8,'vivid',now(),now(),0,$9)
+           id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
+           provenance_type, provenance_source, epistemic_status, semantic_kind, evidence_count,
+           source_refs, confidence, importance, dedupe_key,
+           pinned, clarity, clarity_changed_at, last_seen_at, recall_count, card_section, visibility_scope
+         ) VALUES ($1,$2,$3,$4,$4,$5,'active',$6,'user_assertion','user_input','asserted',$10,0,
+                   '["memory_card:manual","memory_card:onboarding"]'::jsonb,
+                   1,0.85,$7,$8,'vivid',now(),now(),0,$9,'private')
          ON CONFLICT DO NOTHING`,
         [
           memoryId,
@@ -239,6 +243,7 @@ export async function createAgent(
           dedupeKeyOf(content),
           m.pinned ?? true,
           m.section,
+          initialKind,
         ],
       );
     }

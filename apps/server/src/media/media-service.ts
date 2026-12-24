@@ -145,6 +145,13 @@ function toMediaRef(row: Record<string, unknown>): MediaRef & {
   captureSource: string;
   capturePurpose: string;
   consentScope: string | null;
+  understandingStatus: 'not_started' | 'processing' | 'understood' | 'failed' | 'skipped';
+  understandingErrorCode: string | null;
+  understandingErrorMessage: string | null;
+  understandingModel: string | null;
+  understandingUpdatedAt: string | null;
+  userDescription: string | null;
+  descriptionUpdatedAt: string | null;
 } {
   const kind = String(row.kind) as MediaRef['kind'];
   return {
@@ -162,11 +169,19 @@ function toMediaRef(row: Record<string, unknown>): MediaRef & {
     createdAt: row.created_at,
     sourceChannel: row.source_channel ? String(row.source_channel) : null,
     consentRef: row.consent_ref ? String(row.consent_ref) : null,
+    understandingStatus: (['not_started','processing','understood','failed','skipped'].includes(String(row.understanding_status))
+      ? String(row.understanding_status) : 'not_started') as 'not_started' | 'processing' | 'understood' | 'failed' | 'skipped',
+    understandingErrorCode: row.understanding_error_code ? String(row.understanding_error_code) : null,
+    understandingErrorMessage: row.understanding_error_message ? String(row.understanding_error_message) : null,
+    understandingModel: row.understanding_model ? String(row.understanding_model) : null,
+    understandingUpdatedAt: row.understanding_updated_at ? new Date(String(row.understanding_updated_at)).toISOString() : null,
+    userDescription: row.user_description ? String(row.user_description) : null,
+    descriptionUpdatedAt: row.description_updated_at ? new Date(String(row.description_updated_at)).toISOString() : null,
   };
 }
 
 const MEDIA_COLUMNS =
-  'id, tenant_id, agent_id, user_id, conversation_id, kind, mime, size_bytes, sha256, storage_path, retention_class, consent_ref, source_channel, duration_ms, metadata, capture_source, capture_purpose, created_at, deleted_at';
+  'id, tenant_id, agent_id, user_id, conversation_id, kind, mime, size_bytes, sha256, storage_path, retention_class, consent_ref, source_channel, duration_ms, metadata, capture_source, capture_purpose, created_at, deleted_at, understanding_status, understanding_error_code, understanding_error_message, understanding_model, understanding_updated_at, user_description, description_updated_at';
 
 const CAPTURE_SOURCES = ['file', 'camera', 'screen', 'microphone'] as const;
 const CAPTURE_PURPOSES = ['chat', 'research', 'record', 'other'] as const;
@@ -401,6 +416,76 @@ export async function listMedia(tenantId: string, agentId: string, userId: strin
     [tenantId, agentId, userId, Math.min(200, Math.max(1, limit))],
   );
   return rows.map((r) => toMediaRef(r as Record<string, unknown>));
+}
+
+/** M15.5.2：显式更新媒体理解状态，供列表/详情和 UI 展示真实失败原因（绝不伪造成功）。 */
+export async function markMediaUnderstanding(
+  tenantId: string,
+  mediaId: string,
+  input: {
+    status: 'not_started' | 'processing' | 'understood' | 'failed' | 'skipped';
+    errorCode?: string | null;
+    errorMessage?: string | null;
+    model?: string | null;
+  },
+) {
+  await query(
+    `UPDATE media_objects SET understanding_status=$3, understanding_error_code=$4,
+       understanding_error_message=$5, understanding_model=COALESCE($6, understanding_model),
+       understanding_updated_at=now()
+     WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`,
+    [tenantId, mediaId, input.status, input.errorCode ?? null, input.errorMessage ? input.errorMessage.slice(0, 300) : null, input.model ?? null],
+  ).catch(() => undefined);
+}
+
+/** 用户对媒体的说明/标注；与模型推断保持独立字段，不覆盖观察内容。 */
+export async function updateMediaUserDescription(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  mediaId: string,
+  description: string | null,
+) {
+  const clean = description === null ? null : description.trim().slice(0, 2000);
+  const res = await query(
+    `UPDATE media_objects SET user_description=$5, description_updated_at=now()
+     WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4 AND deleted_at IS NULL
+     RETURNING ${MEDIA_COLUMNS}`,
+    [mediaId, tenantId, agentId, userId, clean],
+  );
+  if (!res.rows[0]) throw new AppError('MEDIA_NOT_FOUND', '媒体不存在或已删除');
+  return toMediaRef(res.rows[0] as Record<string, unknown>);
+}
+
+/** 媒体列表（M15.5.2 兼容分页/筛选）；沿用原 toMediaRef 字段并增加理解状态和用户说明。 */
+export async function listMediaDetailed(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  opts: { limit?: number; kind?: string | null; status?: string | null } = {},
+) {
+  const limit = Math.max(1, Math.min(100, Number(opts.limit ?? 50)));
+  const params: unknown[] = [tenantId, agentId, userId];
+  const where = [`tenant_id=$1`, `agent_id=$2`, `user_id=$3`, `deleted_at IS NULL`];
+  if (opts.kind && ['image','audio','video','file'].includes(opts.kind)) { params.push(opts.kind); where.push(`kind=$${params.length}`); }
+  if (opts.status && ['not_started','processing','understood','failed','skipped'].includes(opts.status)) {
+    params.push(opts.status); where.push(`understanding_status=$${params.length}`);
+  }
+  params.push(limit);
+  const { rows } = await query(
+    `SELECT ${MEDIA_COLUMNS} FROM media_objects WHERE ${where.join(' AND ')}
+     ORDER BY created_at DESC, id DESC LIMIT $${params.length}`,
+    params,
+  );
+  const items = rows.map((r) => toMediaRef(r as Record<string, unknown>));
+  const totals = { image: 0, audio: 0, video: 0, file: 0, understood: 0, failed: 0, processing: 0 };
+  for (const it of items) {
+    totals[it.kind as keyof typeof totals] += 1;
+    if (it.understandingStatus === 'understood') totals.understood += 1;
+    if (it.understandingStatus === 'failed') totals.failed += 1;
+    if (it.understandingStatus === 'processing') totals.processing += 1;
+  }
+  return { items, totals, nextCursor: null };
 }
 
 export async function deleteMedia(

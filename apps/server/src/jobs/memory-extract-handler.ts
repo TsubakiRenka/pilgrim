@@ -8,6 +8,14 @@ import { logger } from '../lib/logger.js';
 import { writeAudit } from '../lib/audit.js';
 import { decideMemoryExtraction } from '../context/partition.js';
 import { messageContentForPromptSlice } from '../context/message-content.js';
+import { isTechnicalContaminationText } from '../domain/memory-contamination-service.js';
+import {
+  assessMemoryDraft,
+  inferSemanticKind,
+  isEvidenceQuoteInTranscript,
+  splitFactAndInference,
+  type SemanticKind,
+} from '../domain/memory-quality-service.js';
 
 interface ExtractPayload {
   conversationId?: string;
@@ -23,13 +31,27 @@ interface JobLike {
 
 class NonRetryable extends Error {}
 
+const semanticKindSchema = z.enum([
+  'objective_fact', 'user_statement', 'behavior_observation', 'agent_inference',
+  'user_preference', 'agent_preference', 'mutual_agreement', 'shared_experience', 'unknown',
+]);
+const longTermValueSchema = z.enum([
+  'temporary_chitchat', 'short_term_context', 'important_experience', 'stable_preference',
+  'identity_fact', 'relationship_agreement', 'long_term_cognition',
+]);
 const extractedMemorySchema = z.object({
   content: z.string().trim().min(1).max(2000),
   memoryType: z.enum(['episodic', 'semantic', 'procedural', 'preference', 'relationship']).catch('semantic'),
+  semanticKind: semanticKindSchema.optional().catch(undefined),
+  longTermValue: longTermValueSchema.optional().catch(undefined),
+  evidenceQuote: z.string().trim().max(160).nullable().optional(),
+  explicitAgreement: z.boolean().optional(),
+  tentative: z.boolean().optional(),
 });
+type ParsedMemoryDraft = z.infer<typeof extractedMemorySchema>;
 const extractedMemoriesSchema = z.object({ memories: z.array(z.unknown()).max(20).default([]) });
 
-function parseMemories(text: string): { content: string; memoryType: string }[] {
+function parseMemories(text: string): ParsedMemoryDraft[] {
   const cleaned = text.replace(/```json/gi, '').replace(/```/g, '').trim();
   const start = cleaned.indexOf('{');
   const end = cleaned.lastIndexOf('}');
@@ -38,7 +60,7 @@ function parseMemories(text: string): { content: string; memoryType: string }[] 
     const raw = JSON.parse(cleaned.slice(start, end + 1)) as unknown;
     const outer = extractedMemoriesSchema.safeParse(raw);
     if (!outer.success) return [];
-    const out: { content: string; memoryType: string }[] = [];
+    const out: ParsedMemoryDraft[] = [];
     for (const item of outer.data.memories) {
       const parsed = extractedMemorySchema.safeParse(item);
       if (parsed.success) out.push(parsed.data);
@@ -201,6 +223,7 @@ export async function handleMemoryExtractJob(job: JobLike): Promise<void> {
        AND m.role IN ('user', 'assistant')
        AND COALESCE((m.meta->>'synthetic')::boolean, false) = false
        AND COALESCE((m.meta->>'skipMemoryExtract')::boolean, false) = false
+       AND COALESCE((m.meta->>'technicalOnly')::boolean, false) = false
        AND COALESCE(m.meta->>'inputProvenance', '') NOT IN ('system_context','agent_inference')
        AND m.created_at <= (SELECT m2.created_at FROM messages m2 WHERE m2.id=$4 AND m2.conversation_id=$1 AND m2.tenant_id=$2)
        ${cursorSql}
@@ -280,13 +303,23 @@ export async function handleMemoryExtractJob(job: JobLike): Promise<void> {
     return;
   }
 
-  const transcript = ordered
+  // M15.5.2 FIX-029：技术失败/工具日志/状态机文本不进入记忆提取 transcript，防止再次污染记忆。
+  const transcriptMessages = ordered.filter((m) => !(m.role === 'assistant' && isTechnicalContaminationText(m.content)));
+  const isInferredUserMessage = (m: { role: string; meta?: Record<string, unknown> | null }) => {
+    const meta = (m.meta ?? {}) as Record<string, unknown>;
+    const provenance = String(meta.inputProvenance ?? '');
+    return m.role === 'user' && (provenance === 'agent_inference' || Boolean(meta.transcriptionOf) || meta.mediaDerived === true);
+  };
+  // 正式记忆的引文只能来自本轮新增的用户明确输入（不把语音转写/推断当作用户明确陈述）。
+  const newExplicitUserText = newMessages
+    .filter((m) => m.role === 'user' && !isInferredUserMessage(m))
+    .map((m) => m.content)
+    .join('\n');
+  const newUserMessages = newMessages.filter((m) => m.role === 'user');
+  const allNewUserInferred = newUserMessages.length > 0 && newUserMessages.every(isInferredUserMessage);
+  const transcript = transcriptMessages
     .map((m) => {
-      const meta = (m.meta ?? {}) as Record<string, unknown>;
-      const provenance = String(meta.inputProvenance ?? '');
-      const isInferred =
-        m.role === 'user' &&
-        (provenance === 'agent_inference' || Boolean(meta.transcriptionOf) || meta.mediaDerived === true);
+      const isInferred = isInferredUserMessage(m);
       const label = isInferred ? 'user(语音转写/推断，非用户明确陈述)' : m.role;
       const prefix = isNew(m) ? '[新增]' : '[已处理前文，仅用于消歧]';
       const content = messageContentForPromptSlice(m.role, m.content, 1000);
@@ -313,10 +346,20 @@ export async function handleMemoryExtractJob(job: JobLike): Promise<void> {
           {
             role: 'system',
             content:
-              '你是记忆提取器。只从标为“[新增]”的对话中提取值得长期保存的用户事实、偏好、关系信息；标为“[已处理前文，仅用于消歧]”的内容不得重复提取或写成新事实。' +
-              '只输出 JSON：{"memories":[{"content":"...","memoryType":"preference|semantic|episodic|procedural|relationship"}]}，' +
+              '你是记忆质量治理后的记忆提取器。只从标为“[新增]”的对话中提取具有明确长期价值的可靠信息；标为“[已处理前文，仅用于消歧]”的内容不得重复提取或写成新事实。' +
+              '先判断长期价值：普通玩笑、调侃、假设/角色扮演、临时情绪、天气问候、一次性的短期情境不要提取（不要每轮都产生记忆）；' +
+              '但具有明确长期价值的可靠信息（身份事实、稳定偏好、明确约定、重要经历、长期认知）在单次清晰表达后即可提取，不设机械的最低出现次数。' +
+              '只输出 JSON：{"memories":[{"content":"...","memoryType":"preference|semantic|episodic|procedural|relationship",' +
+              '"semanticKind":"objective_fact|user_statement|behavior_observation|agent_inference|user_preference|agent_preference|mutual_agreement|shared_experience",' +
+              '"longTermValue":"temporary_chitchat|short_term_context|important_experience|stable_preference|identity_fact|relationship_agreement|long_term_cognition",' +
+              '"evidenceQuote":"本轮[新增]用户原文中的逐字引文（不超过80字）","explicitAgreement":false,"tentative":false}]}；' +
               '没有值得保存的内容时输出 {"memories":[]}。不要输出其他文字。' +
-              '标注为“语音转写/推断”的内容不是用户明确陈述，只能作为低置信参考，不得写成确定性用户事实；纯画面系统占位不参与记忆提取。',
+              '规则：1) 每条必须是客观事实/用户明确陈述/行为观察/用户偏好/双方明确约定/实际共同经历之一，不得把推断与客观事实混写；心理动机、性格归因、猜测必须单独一条且 semanticKind=agent_inference、tentative=true。' +
+              '2) 单方面表达（如开玩笑式约会邀请、称呼、期望）不得写成 mutual_agreement；只有双方在对话中明确约定才可 semanticKind=mutual_agreement 且 explicitAgreement=true。' +
+              '3) evidenceQuote 必须逐字来自本轮[新增]用户消息；没有可靠引文时不要以确定性事实输出。' +
+              '4) 标注为“语音转写/推断”的内容不是用户明确陈述，只能作为低置信参考并 semanticKind=agent_inference、tentative=true，不得写成确定性用户事实；纯画面系统占位不参与记忆提取。' +
+              '5) 工具执行失败、错误码、ActionProposal、状态机迁移、技术日志、插件调用失败等属于技术事件，不是用户个人经历或关系事实，绝不要提取为记忆。' +
+              '6) 不要输出对他人的心理诊断或未经支持的因果推断；不要根据亲昵称呼或互动频率推断关系状态。',
           },
           { role: 'user', content: transcript },
         ],
@@ -340,25 +383,79 @@ export async function handleMemoryExtractJob(job: JobLike): Promise<void> {
     throw err;
   }
 
-  const candidates = parseMemories(result.text);
+  const rawCandidates = parseMemories(result.text).filter((c) => !isTechnicalContaminationText(c.content));
   let conflicted = 0;
-  if (candidates.length > 0) {
+  let acceptedCount = 0;
+  const qualityRejected: Record<string, number> = {};
+  const actions: string[] = [];
+  if (rawCandidates.length > 0) {
     await withTransaction(async (client) => {
       const evidenceRefs = Array.from(new Set([assistantMessageId, ...newMessages.map((m) => m.id)]));
-      for (const c of candidates) {
-        const res = await createMemoryCandidate(client, {
-          tenantId: job.tenant_id,
-          agentId: conv.agent_id,
-          userId: conv.user_id,
-          content: c.content,
-          memoryType: c.memoryType,
-          evidenceRefs,
-          visibilityScope: derivedVis,
-          groupId: derivedVis === 'group' ? conv.group_id : null,
-        });
-        if (res?.conflicted) conflicted++;
+      for (const c of rawCandidates) {
+        // FIX-052：混合的心理动机推断与客观事实拆开保存；推断只作为 agent_inference 候选。
+        const explicitKind = c.semanticKind ? inferSemanticKind({ content: c.content, memoryType: c.memoryType, explicit: c.semanticKind }) : undefined;
+        const split = explicitKind === 'agent_inference'
+          ? { facts: [] as string[], inferences: [c.content] }
+          : splitFactAndInference(c.content);
+        const drafts: Array<{ content: string; semanticKind?: SemanticKind; inferenceDraft: boolean }> = [];
+        for (const fact of split.facts) drafts.push({ content: fact, semanticKind: explicitKind, inferenceDraft: false });
+        for (const inf of split.inferences) drafts.push({ content: inf, semanticKind: 'agent_inference', inferenceDraft: true });
+        if (drafts.length === 0) drafts.push({ content: c.content, semanticKind: explicitKind, inferenceDraft: false });
+        for (const d of drafts) {
+          const quoteVerified = d.inferenceDraft
+            ? false
+            : Boolean(c.evidenceQuote && isEvidenceQuoteInTranscript(c.evidenceQuote, newExplicitUserText));
+          const assessment = assessMemoryDraft({
+            content: d.content,
+            memoryType: c.memoryType,
+            semanticKind: d.inferenceDraft ? 'agent_inference' : d.semanticKind,
+            longTermValue: c.longTermValue,
+            evidenceQuote: c.evidenceQuote ?? null,
+            quoteVerified,
+            explicitAgreement: c.explicitAgreement === true,
+            fromTranscriptionOrInference: c.tentative === true || allNewUserInferred,
+          });
+          if (!assessment.accept) {
+            qualityRejected[assessment.reason] = (qualityRejected[assessment.reason] ?? 0) + 1;
+            continue;
+          }
+          const res = await createMemoryCandidate(client, {
+            tenantId: job.tenant_id,
+            agentId: conv.agent_id,
+            userId: conv.user_id,
+            content: d.content,
+            memoryType: c.memoryType,
+            evidenceRefs,
+            visibilityScope: derivedVis,
+            groupId: derivedVis === 'group' ? conv.group_id : null,
+            semanticKind: assessment.semanticKind,
+            formal: assessment.formal,
+            provenanceType: assessment.provenanceType,
+            provenanceSource: assessment.provenanceSource,
+            epistemicStatus: assessment.epistemicStatus,
+            confidence: assessment.confidence,
+          });
+          if (res) {
+            if (res.action !== 'ignored_unverified_duplicate') acceptedCount += 1;
+            if (res.conflicted) conflicted += 1;
+            actions.push(res.action ?? 'created');
+          }
+        }
       }
     });
+  }
+  if (Object.keys(qualityRejected).length > 0) {
+    await writeAudit({ query } as unknown as Parameters<typeof writeAudit>[0], {
+      tenantId: job.tenant_id,
+      actorType: 'system',
+      actorId: 'worker',
+      action: 'memory.extract.quality_filtered',
+      targetType: 'conversation',
+      targetId: conversationId,
+      outcome: 'denied',
+      reasonCode: 'MEMORY_QUALITY_GATE',
+      metadata: { jobId: job.id, rejected: qualityRejected, accepted: acceptedCount, actions },
+    }).catch(() => undefined);
   }
   await advanceProgress({
     tenantId: job.tenant_id,
@@ -370,19 +467,19 @@ export async function handleMemoryExtractJob(job: JobLike): Promise<void> {
     lastMessageId: lastNew.id,
     lastCreatedAt: lastNew.created_at,
     processedDelta: newMessages.length,
-    outcome: candidates.length > 0 ? 'extracted' : 'no_candidates',
-    reason: decision.reason,
+    outcome: acceptedCount > 0 ? 'extracted' : 'no_candidates',
+    reason: Object.keys(qualityRejected).length > 0 && acceptedCount === 0 ? 'quality_gate_filtered' : decision.reason,
   });
   await writeRunReceipt({
     tenantId: job.tenant_id,
     jobId: job.id,
     conversationId,
     assistantMessageId,
-    outcome: candidates.length > 0 ? 'extracted' : 'no_candidates',
-    reason: decision.reason,
+    outcome: acceptedCount > 0 ? 'extracted' : 'no_candidates',
+    reason: Object.keys(qualityRejected).length > 0 && acceptedCount === 0 ? 'quality_gate_filtered' : decision.reason,
     fromMessageId: firstNew.id,
     toMessageId: lastNew.id,
-    extractedCount: candidates.length,
+    extractedCount: acceptedCount,
   });
-  logger.info('记忆候选已生成', { count: candidates.length, conflicted, jobId: job.id });
+  logger.info('记忆候选已生成', { accepted: acceptedCount, raw: rawCandidates.length, conflicted, qualityRejected, actions, jobId: job.id });
 }

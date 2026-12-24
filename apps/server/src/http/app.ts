@@ -29,6 +29,7 @@ import autonomyRoutes from './routes-autonomy.js';
 import m153Routes from './routes-m153.js';
 import m155Routes from './routes-m155.js';
 import m155CloseoutRoutes from './routes-m155-closeout.js';
+import m1552Routes from './routes-m1552.js';
 
 export async function buildApp() {
   const config = getConfig();
@@ -149,6 +150,7 @@ await api.register(knowledgeRoutes);
       await api.register(autonomyRoutes);
       await api.register(m153Routes);
       await api.register(m155Routes);
+      await api.register(m1552Routes);
       await api.register(m155CloseoutRoutes);
       await api.register(partnerRoutes);
       await api.register(opsRoutes);

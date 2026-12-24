@@ -8,6 +8,7 @@ import {
   loadMemoryCardForContext,
   MEMORY_CARD_BUDGET_TOKENS,
 } from '../domain/memory-card-service.js';
+import { loadTentativeMemoriesForContext } from '../domain/memory-tentative-service.js';
 import { getMessageForContext, getRecentMessages } from '../domain/chat-service.js';
 import { AppError } from '../lib/errors.js';
 import { retrieveKnowledge } from '../knowledge/retrieval-service.js';
@@ -401,7 +402,29 @@ export async function buildConversationContextLegacy(params: {
       provenanceRefs.push(`memory:${m.id}`);
     }
   }
-  if (memoryText) memoryText = `[关于用户的记忆卡（按置顶/重要度/最近召回排序；标注来源、分区与清晰度；冲突项不得当作确定事实）]\n${memoryText}`;
+  if (partition.budget.allowMemory) {
+    try {
+      const tentative = await loadTentativeMemoriesForContext({
+        tenantId: params.tenantId,
+        agentId: params.agentId,
+        userId: params.userId,
+        queryText: currentInputMsg?.content ?? '',
+        limit: 2,
+      });
+      if (tentative.length > 0) {
+        let tentativeText = '';
+        for (const t of tentative) {
+          const line = `- [⚠未确认候选，不得当作事实或关系依据，仅当前话题有限参考] ${t.firstPersonText || t.content} [来源：memory:${t.id} | 未确认候选]\n`;
+          if (estimateTokens(memoryText + tentativeText + line) > memoryBudget && selectedMemoryRefs.length > 0) break;
+          tentativeText += line;
+        }
+        if (tentativeText) {
+          memoryText += `[待确认候选记忆（未经确认，仅供当前话题有限参考，不得当作事实，不得驱动关系/权限/高风险动作）]\n${tentativeText}`;
+        }
+      }
+    } catch { /* 候选加载失败不影响正式记忆 */ }
+  }
+  if (memoryText) memoryText = `[关于用户的记忆卡（按置顶/重要度/最近召回排序；标注来源、分区与清晰度；冲突项不得当作确定事实；⚠未确认候选不得当作事实或关系依据）]\n${memoryText}`;
   sections.push({ name: 'memories', tokenEstimate: estimateTokens(memoryText), budget: memoryBudget });
 
   // ---- 知识参考（第三层：supported ≠ 已验证事实；候选仅研究/规划/反思可用；冲突成对展示）----

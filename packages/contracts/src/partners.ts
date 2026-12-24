@@ -165,6 +165,17 @@ export interface MemoryCardItemDTO {
   id: string;
   section: MemoryCardSection;
   content: string;
+  /** M15.5.2 FIX-055：确定性生成的主体第一人称表达；不引入原文没有的事实。 */
+  firstPersonText: string;
+  semanticKind: string;
+  semanticKindLabel: string;
+  statusLabel: string;
+  uncertainty: 'confirmed' | 'unconfirmed' | 'conflicted' | 'historical';
+  isCandidate: boolean;
+  evidenceCount: number;
+  visibilityScope: string;
+  provenanceSource: string | null;
+  epistemicStatus: string | null;
   memoryType: string;
   source: 'manual' | 'auto';
   provenanceType: string;
@@ -194,6 +205,11 @@ export interface MemoryCardGroupsDTO {
 
 export interface MemoryCardResponseDTO {
   agentId: string;
+  /** 兼容旧前端：完整条目列表；新前端应使用 confirmedItems / pendingItems / historicalItems 分区展示。 */
+  items: MemoryCardItemDTO[];
+  confirmedItems: MemoryCardItemDTO[];
+  pendingItems: MemoryCardItemDTO[];
+  historicalItems: MemoryCardItemDTO[];
   groups: MemoryCardGroupsDTO;
   counts: { total: number; pinned: number; pending: number; forgotten: number };
   totalTokenEstimate: number;

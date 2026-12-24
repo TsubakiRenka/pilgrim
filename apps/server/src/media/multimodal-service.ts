@@ -5,13 +5,14 @@ import { AppError } from '../lib/errors.js';
 import { writeAudit } from '../lib/audit.js';
 import { appendObservationCreatedEvent } from '../events/observation-events.js';
 import { callCapability } from '../capabilities/gateway.js';
-import { readOwnedMedia } from './media-service.js';
+import { getOwnedMedia, markMediaUnderstanding, readOwnedMedia, resolveStoragePath } from './media-service.js';
+import { sampleVideoFrames } from './video-probe.js';
 import { findEnabledInstanceByProvider, processWithInstance, selectRequestedProcessorInstance } from '../plugins/manager.js';
 
 export interface ProcessedObservation {
   id: string;
   mediaId: string;
-  modality: 'image' | 'audio';
+  modality: 'image' | 'audio' | 'video';
   observationType: string;
   content: string;
   label: string;
@@ -43,6 +44,33 @@ export interface ProcessedChatMedia {
 
 const VISION_PROMPT = '请客观描述这张图片中可见的内容，不猜测未显示的信息。';
 const MAX_BASE64_INPUT = 28 * 1024 * 1024;
+const VISION_SUPPORTED_MIME = new Set(['image/jpeg','image/png','image/webp']);
+const TRANSCRIBE_SUPPORTED_MIME = new Set(['audio/wav','audio/mp3','audio/mpeg','audio/mp4','audio/x-m4a','audio/ogg','audio/webm']);
+
+function classifyMediaFailure(err: unknown, modality: 'image' | 'audio'): { code: string; message: string } {
+  const e = err instanceof AppError ? err : null;
+  const rawMessage = err instanceof Error ? err.message.slice(0, 200) : '附件理解失败';
+  const parseCode = modality === 'image' ? 'VISION_PARSE_FAILED' : 'TRANSCRIBE_PARSE_FAILED';
+  if (e?.code) {
+    if (e.code === 'CAPABILITY_OUTPUT_INVALID' || String(e.code) === 'VISION_OUTPUT_INVALID') {
+      return { code: parseCode, message: e.message || '模型输出无法解析' };
+    }
+    return { code: e.code, message: e.message || rawMessage };
+  }
+  if (/timeout|timed out|ETIMEDOUT|aborted/i.test(rawMessage)) {
+    return { code: 'PROVIDER_TIMEOUT', message: '模型响应超时，未能完成附件理解' };
+  }
+  if (/JSON|parse|Unexpected token|invalid response|无法解析/i.test(rawMessage)) {
+    return { code: parseCode, message: '模型返回内容无法解析为有效观察' };
+  }
+  if (/rate.?limit|quota|budget|预算|额度/i.test(rawMessage)) {
+    return { code: 'RESOURCE_BUDGET_EXCEEDED', message: '模型调用额度/预算不足' };
+  }
+  if (/ENOTFOUND|ECONNREFUSED|ECONNRESET|network|socket|fetch failed/i.test(rawMessage)) {
+    return { code: 'PROVIDER_UNAVAILABLE', message: '模型服务网络不可用' };
+  }
+  return { code: 'PROVIDER_UNAVAILABLE', message: rawMessage };
+}
 
 async function callVisionDirect(
   tenantId: string,
@@ -50,13 +78,18 @@ async function callVisionDirect(
   mimeType: string,
   buffer: Buffer,
 ): Promise<{ text: string; model: string | null }> {
+  if (!VISION_SUPPORTED_MIME.has(mimeType)) {
+    throw new AppError('VISION_FORMAT_UNSUPPORTED', `当前图片理解不支持该格式：${mimeType}`);
+  }
   const res = await callCapability<{ text: string; model: string }>(
     tenantId,
     { agentId: ctx.agentId, userId: ctx.userId, mediaSessionId: ctx.mediaSessionId ?? undefined, taskType: 'conversation', source: 'chat.vision', correlationId: ctx.correlationId ?? null },
     'vision.analyze',
-    { image: { mimeType, dataBase64: buffer.toString('base64') }, prompt: VISION_PROMPT },
+    { image: { mimeType, dataBase64: buffer.toString('base64') }, prompt: VISION_PROMPT, maxOutputTokens: 512 },
   );
-  return { text: res.output.text, model: res.output.model ?? res.meta.model ?? null };
+  const text = typeof (res.output as { text?: unknown } | null)?.text === 'string' ? res.output.text.trim() : '';
+  if (!text) throw new AppError('VISION_PARSE_FAILED', '视觉模型未返回可解析的图片描述');
+  return { text, model: res.output.model ?? res.meta.model ?? null };
 }
 
 async function callTranscribeDirect(
@@ -65,13 +98,18 @@ async function callTranscribeDirect(
   mimeType: string,
   buffer: Buffer,
 ): Promise<{ text: string; model: string | null }> {
+  if (!TRANSCRIBE_SUPPORTED_MIME.has(mimeType)) {
+    throw new AppError('TRANSCRIBE_FORMAT_UNSUPPORTED', `当前音频转写不支持该格式：${mimeType}`);
+  }
   const res = await callCapability<{ text: string; model: string }>(
     tenantId,
     { agentId: ctx.agentId, userId: ctx.userId, mediaSessionId: ctx.mediaSessionId ?? undefined, taskType: 'conversation', source: 'chat.audio', correlationId: ctx.correlationId ?? null },
     'audio.transcribe',
     { audio: { mimeType, dataBase64: buffer.toString('base64') } },
   );
-  return { text: res.output.text, model: res.output.model ?? res.meta.model ?? null };
+  const text = typeof (res.output as { text?: unknown } | null)?.text === 'string' ? res.output.text.trim() : '';
+  if (!text) throw new AppError('TRANSCRIBE_PARSE_FAILED', '语音模型未返回可解析的转写文本');
+  return { text, model: res.output.model ?? res.meta.model ?? null };
 }
 
 /** M15：供实时会话分片处理器复用同一能力网关/已启用插件实例路径。 */
@@ -128,7 +166,7 @@ export async function analyzeMediaBuffer(
 }
 
 /** R05：读取/分析前先校验媒体授权仍有效；撤权后不得读取内容、调用视觉/转写模型或返回旧观察。 */
-async function assertMediaConsentActive(tenantId: string, userId: string, mediaId: string): Promise<void> {
+export async function assertMediaReadable(tenantId: string, userId: string, mediaId: string): Promise<void> {
   const res = await query<{
     deleted_at: Date | null;
     consent_ref: string | null;
@@ -151,13 +189,17 @@ async function assertMediaConsentActive(tenantId: string, userId: string, mediaI
   }
 }
 
+async function assertMediaConsentActive(tenantId: string, userId: string, mediaId: string): Promise<void> {
+  return assertMediaReadable(tenantId, userId, mediaId);
+}
+
 async function persistObservation(input: {
   tenantId: string;
   agentId: string;
   userId: string;
   conversationId: string;
   mediaId: string;
-  modality: 'image' | 'audio';
+  modality: 'image' | 'audio' | 'video';
   observationType: string;
   text: string;
   model: string | null;
@@ -168,7 +210,9 @@ async function persistObservation(input: {
   const label =
     input.modality === 'image'
       ? `[图片理解|模型推断|基于 media:${input.mediaId}]`
-      : `[语音转写|模型推断|基于 media:${input.mediaId}]`;
+      : input.modality === 'video'
+        ? `[视频关键帧感知|非实时|模型推断|基于 media:${input.mediaId}]`
+        : `[语音转写|模型推断|基于 media:${input.mediaId}]`;
   await withTransaction(async (client) => {
     // M15：提交前在事务内锁定媒体行并复检删除/同意，避免“删除先提交、迟到转写/视觉结果仍落库”。
     const mediaGate = await client.query<{
@@ -307,7 +351,7 @@ export async function processChatMedia(
         sha256: String(row.sha256),
         ...(row.duration_ms !== null && row.duration_ms !== undefined ? { durationMs: Number(row.duration_ms) } : {}),
         retentionClass: String(row.retention_class),
-        consentScope: String(row.kind) === 'image' ? 'media.image' : String(row.kind) === 'audio' ? 'media.audio' : null,
+        consentScope: String(row.kind) === 'image' ? 'media.image' : String(row.kind) === 'audio' ? 'media.audio' : String(row.kind) === 'video' ? 'media.video' : null,
         captureSource: row.capture_source ? String(row.capture_source) : 'file',
         capturePurpose: row.capture_purpose ? String(row.capture_purpose) : 'chat',
         consentRef: row.consent_ref ? String(row.consent_ref) : null,
@@ -332,9 +376,29 @@ export async function processChatMedia(
     }
 
     const kind = String(row.kind);
-    if (kind !== 'image' && kind !== 'audio') continue;
+    if (kind === 'video') {
+      // M15.5.2：轻量非实时视频感知（抽样 4-8 关键帧 → 现有视觉理解 → 观察回注）；不做实时多模态/音频轨分析。
+      try {
+        const videoResult = await analyzeOwnedVideo(tenantId, agentId, userId, mediaId, {
+          conversationId: row.conversation_id ? String(row.conversation_id) : conversationId,
+          correlationId,
+          beforePersist: opts?.beforePersist,
+        });
+        if (videoResult.observation) result.observations.push(videoResult.observation);
+      } catch (err) {
+        const failure = { mediaId, ...classifyMediaFailure(err, 'image') };
+        result.failures.push({ mediaId, code: failure.code, message: failure.message });
+      }
+      continue;
+    }
+    if (kind !== 'image' && kind !== 'audio') {
+      await markMediaUnderstanding(tenantId, mediaId, { status: 'skipped', errorCode: null, errorMessage: null });
+      continue;
+    }
     if (buffer.length > MAX_BASE64_INPUT) {
-      result.failures.push({ mediaId, code: 'MEDIA_TOO_LARGE', message: '附件过大，无法进行多模态理解' });
+      const failure = { mediaId, code: 'MEDIA_TOO_LARGE', message: '附件过大，无法进行多模态理解' };
+      result.failures.push(failure);
+      await markMediaUnderstanding(tenantId, mediaId, { status: 'failed', errorCode: failure.code, errorMessage: failure.message });
       continue;
     }
     const mediaRef: MediaRef = {
@@ -346,6 +410,7 @@ export async function processChatMedia(
       ...(row.duration_ms !== null && row.duration_ms !== undefined ? { durationMs: Number(row.duration_ms) } : {}),
     };
 
+    await markMediaUnderstanding(tenantId, mediaId, { status: 'processing', errorCode: null, errorMessage: null });
     try {
       let out: { observationType: string; content: string; model: string | null };
       if (kind === 'image') {
@@ -404,18 +469,19 @@ export async function processChatMedia(
         consentRef: row.consent_ref ? String(row.consent_ref) : null,
       });
       result.observations.push(obs);
+      await markMediaUnderstanding(tenantId, mediaId, {
+        status: 'understood', errorCode: null, errorMessage: null, model: out.model,
+      });
       if (kind === 'audio') {
         result.transcripts.push({ mediaId, text: out.content });
         if (!result.transcriptionOf) result.transcriptionOf = mediaId;
       }
     } catch (err) {
-      const e = err instanceof AppError ? err : null;
-      const failure = {
-        mediaId,
-        code: e?.code ?? 'PROVIDER_UNAVAILABLE',
-        message: err instanceof Error ? err.message.slice(0, 200) : '附件理解失败',
-      };
+      const failure = { mediaId, ...classifyMediaFailure(err, kind) };
       result.failures.push(failure);
+      await markMediaUnderstanding(tenantId, mediaId, {
+        status: 'failed', errorCode: failure.code, errorMessage: failure.message,
+      });
       await withTransaction(async (client) => {
         await writeAudit(client, {
           tenantId,
@@ -457,18 +523,26 @@ export async function transcribeOwnedMedia(
   if (String(row.kind) !== 'audio') throw new AppError('MEDIA_UNSUPPORTED', '仅音频可转写');
   const convId = row.conversation_id ? String(row.conversation_id) : null;
   const audioInstance = await resolveMediaProcessorInstance(tenantId, 'audio', processorInstanceId);
+  await markMediaUnderstanding(tenantId, mediaId, { status: 'processing', errorCode: null, errorMessage: null });
   let out: { observationType: string; content: string; model: string | null };
-  if (audioInstance) {
-    const p = await processWithInstance(tenantId, audioInstance.instanceId, {
-      mediaRef: { mediaId, mimeType, sizeBytes: buffer.length, kind: 'audio', sha256: String(row.sha256) },
-      modality: 'audio',
-      hints: {},
-      actor: { userId, agentId },
-    });
-    out = { observationType: p.observationType, content: p.content, model: p.model ?? null };
-  } else {
-    const d = await callTranscribeDirect(tenantId, { agentId, userId, correlationId }, mimeType, buffer);
-    out = { observationType: 'transcript', content: d.text, model: d.model };
+  try {
+    if (audioInstance) {
+      const p = await processWithInstance(tenantId, audioInstance.instanceId, {
+        mediaRef: { mediaId, mimeType, sizeBytes: buffer.length, kind: 'audio', sha256: String(row.sha256) },
+        modality: 'audio',
+        hints: {},
+        actor: { userId, agentId },
+      });
+      out = { observationType: p.observationType, content: p.content, model: p.model ?? null };
+    } else {
+      const d = await callTranscribeDirect(tenantId, { agentId, userId, correlationId }, mimeType, buffer);
+      out = { observationType: 'transcript', content: d.text, model: d.model };
+    }
+    await markMediaUnderstanding(tenantId, mediaId, { status: 'understood', errorCode: null, errorMessage: null, model: out.model });
+  } catch (err) {
+    const failure = classifyMediaFailure(err, 'audio');
+    await markMediaUnderstanding(tenantId, mediaId, { status: 'failed', errorCode: failure.code, errorMessage: failure.message });
+    throw err instanceof AppError ? err : new AppError(failure.code as never, failure.message);
   }
   if (convId) {
     const obs = await persistObservation({
@@ -491,4 +565,81 @@ export async function transcribeOwnedMedia(
     text: out.content,
     provenance: { provenanceSource: 'system_generated', epistemicStatus: 'inferred' },
   };
+}
+
+
+/**
+ * M15.5.2 FIX-012：非实时视频感知（轻量）。
+ * 复用既有受限 ffmpeg 抽帧（4-8 帧）+ 现有 vision.analyze 能力/已启用视觉插件（走同一预算、同意、插件路由）；
+ * 仅做关键帧静态理解与主体/场景描述；不分析音频轨、不做连续动作/实时流，不把元数据当作已观看。
+ */
+export async function analyzeOwnedVideo(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  mediaId: string,
+  opts: {
+    conversationId?: string | null;
+    correlationId?: string | null;
+    maxFrames?: number;
+    beforePersist?: (mediaId: string) => Promise<void>;
+  } = {},
+): Promise<{ observation: ProcessedObservation | null; text: string; model: string | null; frames: number; timestampsMs: number[]; limitations: string[] }> {
+  await assertMediaReadable(tenantId, userId, mediaId);
+  const row = await getOwnedMedia(tenantId, userId, mediaId, agentId);
+  if (String(row.kind) !== 'video') throw new AppError('MEDIA_UNSUPPORTED', '仅视频可进行视频关键帧感知');
+  const convId = opts.conversationId ?? (row.conversation_id ? String(row.conversation_id) : null);
+  await markMediaUnderstanding(tenantId, mediaId, { status: 'processing', errorCode: null, errorMessage: null });
+  try {
+    const sampled = await sampleVideoFrames(resolveStoragePath(String(row.storage_path)), {
+      maxFrames: Math.max(4, Math.min(8, opts.maxFrames ?? 6)),
+      timeoutMs: 15_000,
+    });
+    const descriptions: string[] = [];
+    const failures: string[] = [];
+    let model: string | null = null;
+    for (const frame of sampled.actualFrames) {
+      try {
+        const mediaRef: MediaRef = {
+          mediaId, mimeType: 'image/jpeg', sizeBytes: frame.bytes, kind: 'image', sha256: frame.sha256,
+        };
+        const out = await analyzeMediaBuffer(
+          tenantId,
+          { agentId, userId, correlationId: opts.correlationId ?? null },
+          'image',
+          mediaRef,
+          'image/jpeg',
+          frame.buffer,
+        );
+        model = model ?? out.model;
+        descriptions.push(`[${(frame.timestampMs / 1000).toFixed(2)}s] ${out.content}`);
+      } catch (err) {
+        const f = classifyMediaFailure(err, 'image');
+        failures.push(`frame@${frame.timestampMs}ms:${f.code}`);
+        // 同意被撤销/额度不足属于整段失败，立即中止，避免继续消耗或绕过同意。
+        if (f.code === 'CONSENT_REQUIRED' || f.code === 'RESOURCE_BUDGET_EXCEEDED') throw err;
+      }
+    }
+    if (descriptions.length === 0) {
+      throw new AppError('VISION_PARSE_FAILED', `视频关键帧均未能完成视觉理解：${failures.slice(0, 4).join('; ') || '无可用帧'}`);
+    }
+    const limitations = [...sampled.limitations, ...(failures.length ? [`部分帧失败(${failures.length}/${sampled.requestedFrames})`] : []), '仅关键帧静态理解，未分析音频轨、动作连续性或完整观看'];
+    const header = `视频关键帧感知（非实时抽样 ${descriptions.length}/${sampled.requestedFrames} 帧，时长约 ${(sampled.durationMs / 1000).toFixed(1)}s；仅关键帧静态理解，不等同于完整观看）`;
+    const text = `${header}：\n${descriptions.join('\n')}\n限制：${limitations.join('；')}`;
+    if (opts.beforePersist) await opts.beforePersist(mediaId);
+    let observation: ProcessedObservation | null = null;
+    if (convId) {
+      observation = await persistObservation({
+        tenantId, agentId, userId, conversationId: convId, mediaId,
+        modality: 'video', observationType: 'video_keyframe_description', text, model,
+        retentionClass: String(row.retention_class), consentRef: row.consent_ref ? String(row.consent_ref) : null,
+      });
+    }
+    await markMediaUnderstanding(tenantId, mediaId, { status: 'understood', errorCode: null, errorMessage: null, model });
+    return { observation, text, model, frames: descriptions.length, timestampsMs: sampled.actualFrames.map((f) => f.timestampMs), limitations };
+  } catch (err) {
+    const failure = classifyMediaFailure(err, 'image');
+    await markMediaUnderstanding(tenantId, mediaId, { status: 'failed', errorCode: failure.code, errorMessage: failure.message });
+    throw err instanceof AppError ? err : new AppError(failure.code as never, failure.message);
+  }
 }

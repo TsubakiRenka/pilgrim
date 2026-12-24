@@ -125,6 +125,15 @@ export function validateReflectionItem(item: ReflectionItem): string | null {
   if (item.targetType === 'identity' && hasInvariantKey(patch)) {
     return '不得修改身份 Core Invariants';
   }
+  if (item.targetType === 'relationship') {
+    for (const key of Object.keys(patch)) {
+      if (/(affection|intimacy|closeness|trust|dependency|love|score|level|familiarity|attachment|好感|亲密|信任度|依赖度|关系数值)/i.test(key)) {
+        return '关系状态提案不得机械修改好感/亲密/信任等数值字段';
+      }
+    }
+    const toState = typeof patch.toState === 'string' ? patch.toState.trim() : '';
+    if (!toState) return '关系状态提案需要明确的 toState，且必须基于双方明确证据与既有状态机';
+  }
   return null;
 }
 
@@ -253,11 +262,17 @@ export async function loadReflectionContext(
       [tenantId, agentId, userId],
     ),
     query<Record<string, unknown>>(
-      `SELECT id, content, memory_type, status, confidence
+      `SELECT id, content, memory_type, status, confidence, semantic_kind, provenance_type
        FROM memory_records
        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
-         AND deleted_at IS NULL AND status <> 'tombstoned'
-       ORDER BY created_at DESC LIMIT 8`,
+         AND deleted_at IS NULL AND clarity <> 'forgotten'
+         AND (
+           (status IN ('active','validated','conflicted')
+             AND COALESCE(semantic_kind,'unknown') <> 'agent_inference'
+             AND COALESCE(provenance_type,'') NOT IN ('agent_inference','inference','model_generated'))
+           OR status='candidate'
+         )
+       ORDER BY CASE WHEN status='candidate' THEN 1 ELSE 0 END, created_at DESC LIMIT 8`,
       [tenantId, agentId, userId],
     ),
     query<Record<string, unknown>>(
@@ -302,7 +317,9 @@ export async function loadReflectionContext(
     identity: identity.rows[0] ?? null,
     relationship: relationship.rows[0] ?? null,
     goals: goals.rows,
-    memories: memories.rows,
+    memories: memories.rows.map((m) => String(m.status) === 'candidate'
+      ? { ...m, tentative: true, uncertainty: 'unconfirmed_candidate_do_not_treat_as_fact_or_relationship_evidence' }
+      : { ...m, tentative: false }),
     actions: actions.rows,
     messages: messages.rows.slice().reverse().map((m) => ({
       id: m.id,

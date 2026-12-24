@@ -80,6 +80,9 @@ export interface PlanningOutcome {
   actionRequestId?: string;
   actionState?: string;
   nextAt?: string;
+  effective?: boolean;
+  evidenceCount?: number;
+  scheduleReason?: string;
 }
 
 /** 兴趣复审后的下次时间：有产出 +7 天；无产出按探索次数 14d → 28d → 30d（封顶）。 */
@@ -88,6 +91,23 @@ export function computeNextInterestReviewAt(now: Date, explorationCountAfter: nu
   const exp = Math.min(2, Math.max(0, explorationCountAfter - 1));
   const days = Math.min(30, 14 * Math.pow(2, exp));
   return new Date(now.getTime() + days * 24 * 3600 * 1000);
+}
+
+/** M15.5.2：区分尝试、有效探索与证据，避免零证据计数与固定回访；保留旧函数供兼容调用。 */
+export function computeInterestReviewSchedule(
+  now: Date,
+  attemptCountAfter: number,
+  opts: { produced: boolean; effective: boolean },
+): { nextAt: Date; reason: string; days: number } {
+  if (opts.produced && opts.effective) {
+    return { nextAt: new Date(now.getTime() + 7 * 24 * 3600 * 1000), reason: 'produced_with_evidence', days: 7 };
+  }
+  if (opts.produced && !opts.effective) {
+    return { nextAt: new Date(now.getTime() + 14 * 24 * 3600 * 1000), reason: 'produced_without_evidence', days: 14 };
+  }
+  const exp = Math.min(2, Math.max(0, attemptCountAfter - 1));
+  const days = Math.min(30, 14 * Math.pow(2, exp));
+  return { nextAt: new Date(now.getTime() + days * 24 * 3600 * 1000), reason: 'no_goal_backoff', days };
 }
 
 /** goal.plan 退避：产出动作 +6h，无动作 +12h，失败/跳过 +24h。 */
@@ -375,16 +395,31 @@ async function settleInterestReview(
     if (!row) {
       return { nextAt: new Date(now.getTime() + 14 * 24 * 3600 * 1000), newVersion: 0 };
     }
+    // 兼容旧字段 exploration_count（历史代表“复审尝试次数”），同时显式增加 attempt_count；
+    // 失败/无证据的复审绝不增加 effective_exploration_count 或 evidence_count。
     const countAfter = Number(row.exploration_count ?? 0) + 1;
-    const nextAt = computeNextInterestReviewAt(now, countAfter, opts.produced);
+    const attemptAfter = Number((row as Record<string, unknown>).attempt_count ?? 0) + 1;
+    const schedule = computeInterestReviewSchedule(now, attemptAfter, { produced: opts.produced, effective: false });
+    const nextAt = schedule.nextAt;
     const upd = await client.query(
       `UPDATE interest_profiles
        SET last_explored_at=$3, next_review_at=$4, exploration_count=exploration_count+1,
+           attempt_count=attempt_count+1, review_schedule_reason=$5,
            version=version+1, updated_at=$3
        WHERE id=$1 AND tenant_id=$2
        RETURNING version`,
-      [interestId, tenantId, now, nextAt],
+      [interestId, tenantId, now, nextAt, schedule.reason],
     );
+    await client.query(
+      `INSERT INTO interest_review_attempts(
+         id, tenant_id, agent_id, user_id, interest_id, attempted_at, produced_goal, effective,
+         evidence_count_delta, evidence_refs, next_review_at, schedule_reason, reason
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,false,0,'[]'::jsonb,$8,$9,$10)`,
+      [
+        newId(), tenantId, String(row.agent_id), (row.user_id as string | null) ?? opts.userId ?? null,
+        interestId, now, opts.produced, nextAt, schedule.reason, opts.reasonCode ?? null,
+      ],
+    ).catch(() => undefined);
     const newVersion = Number(upd.rows[0]?.version ?? Number(row.version) + 1);
     await appendEvent(client, {
       tenantId,
@@ -400,8 +435,10 @@ async function settleInterestReview(
         interestId,
         jobId,
         produced: opts.produced,
+        effective: false,
         reasonCode: opts.reasonCode ?? null,
         nextReviewAt: nextAt?.toISOString(),
+        scheduleReason: schedule.reason,
       },
     });
     await writeAudit(client, {
@@ -873,7 +910,8 @@ export async function runInterestReview(
     const result = await withTransaction(async (client) => {
       await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`interest:${interestId}`]);
       const cur = await client.query(
-        `SELECT id, agent_id, user_id, exploration_count, state, version
+        `SELECT id, agent_id, user_id, exploration_count, attempt_count, effective_exploration_count,
+                evidence_count, evidence_refs, last_explored_at, next_review_at, state, version
          FROM interest_profiles WHERE id=$1 AND tenant_id=$2 FOR UPDATE`,
         [interestId, tenantId],
       );
@@ -906,14 +944,46 @@ export async function runInterestReview(
         if (!created.skipped && created.goalId) goalIds.push(created.goalId);
       }
       const produced = goalIds.length > 0;
-      const nextAt = computeNextInterestReviewAt(now, countAfter, produced);
+      // 有效探索必须同时满足：真实创建了 Goal 且附有通过服务端白名单校验的证据引用。
+      const evidenceSet = new Set<string>();
+      if (produced) {
+        for (const g of parsed.goals) for (const ref of g.evidenceRefs) evidenceSet.add(ref);
+      }
+      const validatedEvidence = Array.from(evidenceSet);
+      const effective = produced && validatedEvidence.length > 0;
+      const attemptAfter = Number(row.attempt_count ?? 0) + 1;
+      const schedule = computeInterestReviewSchedule(now, attemptAfter, { produced, effective });
+      // 兼容旧契约：无产出时沿用原退避公式；有产出时由新调度区分“有证据 7 天 / 零证据 14 天”。
+      const legacyNoGoalNextAt = computeNextInterestReviewAt(now, countAfter, produced);
+      const nextAt = produced ? schedule.nextAt : legacyNoGoalNextAt;
+      const evidenceDelta = produced ? validatedEvidence.length : 0;
       const upd = await client.query(
         `UPDATE interest_profiles
          SET last_explored_at=$3, next_review_at=$4, exploration_count=exploration_count+1,
+             attempt_count=attempt_count+1,
+             effective_exploration_count=effective_exploration_count + $5,
+             evidence_count=GREATEST(evidence_count, 0) + $6,
+             evidence_refs = CASE WHEN $6 > 0 THEN (
+               SELECT COALESCE(jsonb_agg(DISTINCT r), '[]'::jsonb)
+               FROM jsonb_array_elements_text(COALESCE(interest_profiles.evidence_refs,'[]'::jsonb) || $7::jsonb) AS r
+             ) ELSE interest_profiles.evidence_refs END,
+             last_evidence_at = CASE WHEN $6 > 0 THEN $3 ELSE interest_profiles.last_evidence_at END,
+             review_schedule_reason=$8,
              version=version+1, updated_at=$3
          WHERE id=$1 AND tenant_id=$2
          RETURNING version`,
-        [interestId, tenantId, now, nextAt],
+        [interestId, tenantId, now, nextAt, effective ? 1 : 0, evidenceDelta, JSON.stringify(validatedEvidence), schedule.reason],
+      );
+      await client.query(
+        `INSERT INTO interest_review_attempts(
+           id, tenant_id, agent_id, user_id, interest_id, attempted_at, produced_goal, effective,
+           evidence_count_delta, evidence_refs, next_review_at, schedule_reason, reason
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13)`,
+        [
+          newId(), tenantId, agentId, userId, interestId, now, produced, effective,
+          evidenceDelta, JSON.stringify(validatedEvidence), nextAt, schedule.reason,
+          produced ? 'INTEREST_GOAL_CREATED' : 'INTEREST_GOAL_SKIPPED',
+        ],
       );
       const newVersion = Number(upd.rows[0]?.version ?? Number(row.version) + 1);
       await appendEvent(client, {
@@ -930,9 +1000,12 @@ export async function runInterestReview(
           interestId,
           jobId,
           produced,
+          effective,
+          evidenceCount: validatedEvidence.length,
           reasonCode: produced ? null : 'INTEREST_GOAL_SKIPPED',
           goalIds,
           nextReviewAt: nextAt?.toISOString(),
+          scheduleReason: schedule.reason,
         },
       });
       await writeAudit(client, {
@@ -945,9 +1018,9 @@ export async function runInterestReview(
         outcome: 'success',
         reasonCode: produced ? null : 'INTEREST_GOAL_SKIPPED',
         correlationId,
-        metadata: { jobId, produced, goalIds, nextReviewAt: nextAt?.toISOString() },
+        metadata: { jobId, produced, effective, evidenceCount: validatedEvidence.length, goalIds, nextReviewAt: nextAt?.toISOString(), scheduleReason: schedule.reason },
       });
-      return { nextAt, goalIds, produced };
+      return { nextAt, goalIds, produced, effective, evidenceCount: validatedEvidence.length };
     });
     if (!result.produced) {
       return {

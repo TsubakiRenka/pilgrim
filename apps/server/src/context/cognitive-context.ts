@@ -14,6 +14,8 @@ import {
   loadMemoryCardForContext,
   MEMORY_CARD_BUDGET_TOKENS,
 } from '../domain/memory-card-service.js';
+import { loadTentativeMemoriesForContext } from '../domain/memory-tentative-service.js';
+import { semanticKindLabel } from '../domain/memory-quality-service.js';
 import { getMessageForContext, getRecentMessages } from '../domain/chat-service.js';
 import { getInternalState } from '../domain/internal-state-service.js';
 import { retrieveKnowledge } from '../knowledge/retrieval-service.js';
@@ -804,6 +806,25 @@ export async function buildUnifiedConversationContext(params: {
           };
         });
       }
+      // FIX-053：仅私聊、仅当轮话题命中时读取最多 2 条候选，显式标注不确定，不混入已确认记忆。
+      if (audience.scope === 'private') {
+        try {
+          const tentative = await loadTentativeMemoriesForContext({
+            tenantId: params.tenantId,
+            agentId: params.agentId,
+            userId: params.userId,
+            queryText: trigger.content,
+            audience,
+            limit: 2,
+          });
+          for (const t of tentative) {
+            memoryLines.push({
+              id: t.id,
+              text: `- [⚠未确认候选，不得当作事实或关系依据，仅当前话题有限参考] ${t.firstPersonText || t.content} [来源：memory:${t.id} | 未确认候选 | 置信度 ${t.confidence.toFixed(2)}]\n`,
+            });
+          }
+        } catch { /* 候选加载失败不影响正式记忆 */ }
+      }
     } catch {
       memoryLines = [];
       const reason = 'optional_source_failed:memories';
@@ -814,7 +835,7 @@ export async function buildUnifiedConversationContext(params: {
     name: 'memories',
     budget: memoryBudget,
     header: memoryBudget > 0
-      ? '[关于用户的记忆卡（标注来源、分区与清晰度；冲突项不得当作确定事实）]\n'
+      ? '[关于用户的记忆卡（标注来源、分区与清晰度；冲突项不得当作确定事实；带⚠未确认候选标记的条目不得当作事实或关系依据）]\n'
       : undefined,
     lines: memoryLines,
   });
@@ -1905,12 +1926,18 @@ export async function buildUnifiedReflectionContext(params: {
       : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
     memoryBudget > 0
       ? query<Record<string, unknown>>(
-          `SELECT id, content, memory_type, status, confidence
+          `SELECT id, content, memory_type, status, confidence, semantic_kind, provenance_type
            FROM memory_records
            WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
-             AND deleted_at IS NULL AND status <> 'tombstoned' AND clarity <> 'forgotten'
+             AND deleted_at IS NULL AND clarity <> 'forgotten'
              AND ${vis}
-           ORDER BY created_at DESC, id ASC LIMIT 8`,
+             AND (
+               (status IN ('active','validated','conflicted')
+                 AND COALESCE(semantic_kind,'unknown') <> 'agent_inference'
+                 AND COALESCE(provenance_type,'') NOT IN ('agent_inference','inference','model_generated'))
+               OR status='candidate'
+             )
+           ORDER BY CASE WHEN status='candidate' THEN 1 ELSE 0 END, created_at DESC, id ASC LIMIT 8`,
           [params.tenantId, params.agentId, params.userId],
         )
       : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
@@ -1945,7 +1972,24 @@ export async function buildUnifiedReflectionContext(params: {
   ]);
   const goalTrim = trimSectionLines({ name: 'goals', budget: goalBudget, header: goalBudget > 0 ? '[目标]\n' : undefined, lines: goalsRes.rows.map((g) => ({ id: String(g.id), text: `- ${String(g.title ?? '')}\n` })) });
   for (const id of goalTrim.selectedIds) { selectedRefs.goals.push(id); provenanceRefs.push(`goal:${id}`); }
-  const memoryTrim = trimSectionLines({ name: 'memories', budget: memoryBudget, header: memoryBudget > 0 ? '[记忆]\n' : undefined, lines: memoriesRes.rows.map((m) => ({ id: String(m.id), text: `- ${String(m.content ?? '').slice(0, 300)}\n` })) });
+  const memoryTrim = trimSectionLines({
+    name: 'memories',
+    budget: memoryBudget,
+    header: memoryBudget > 0 ? '[记忆（正式记忆；未确认候选已显式标注，不得当作已确认事实）]\n' : undefined,
+    lines: memoriesRes.rows.map((m) => {
+      const isCandidate = String(m.status) === 'candidate';
+      if (isCandidate) {
+        return {
+          id: String(m.id),
+          text: `- [未确认候选记忆｜不得当作事实，不得驱动关系/权限/高风险动作，仅当前情境有限参考] ${String(m.content ?? '').slice(0, 200)} [memory:${String(m.id)} | 待确认 | ${semanticKindLabel(String(m.semantic_kind ?? ''))}]\n`,
+        };
+      }
+      return {
+        id: String(m.id),
+        text: `- ${String(m.content ?? '').slice(0, 300)} [memory:${String(m.id)} | 已确认 | ${semanticKindLabel(String(m.semantic_kind ?? ''))}]\n`,
+      };
+    }),
+  });
   for (const id of memoryTrim.selectedIds) { selectedRefs.memory.push(id); provenanceRefs.push(`memory:${id}`); }
   const actionTrim = trimSectionLines({ name: 'actions', budget: actionBudget, header: actionBudget > 0 ? '[近期动作]\n' : undefined, lines: actionsRes.rows.map((a) => ({ id: String(a.id), text: `- ${String(a.tool_name ?? '')} (${String(a.state ?? '')})\n` })) });
   for (const id of actionTrim.selectedIds) { selectedRefs.actions.push(id); provenanceRefs.push(`action:${id}`); }
@@ -2024,7 +2068,9 @@ export async function buildUnifiedReflectionContext(params: {
       sharedContextRefs: anchor.relationship.sharedContextRefs,
     },
     goals: selectedGoals,
-    memories: selectedMemories,
+    memories: selectedMemories.map((m) => String(m.status) === 'candidate'
+      ? { ...m, tentative: true, uncertainty: 'unconfirmed_candidate_do_not_treat_as_fact_or_relationship_evidence' }
+      : { ...m, tentative: false }),
     actions: selectedActions,
     messages: selectedMessages.slice().reverse().map((m) => ({
       id: m.id,

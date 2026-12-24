@@ -18,6 +18,13 @@ import { dedupeKeyOf, normalizeMemoryContent } from './memory-service.js';
 import { recoverClarityOnRecall } from './memory-decay-service.js';
 import type { ContextAudience } from '../context/types.js';
 import { buildRecordVisibilitySql, validateAudience } from '../context/visibility.js';
+import {
+  inferSemanticKind,
+  renderFirstPersonMemory,
+  semanticKindLabel,
+  memoryUncertainty,
+  memoryStatusLabel,
+} from './memory-quality-service.js';
 
 /** 参与“内容已存在”判定的活跃类状态；superseded/retracted/tombstoned 不参与。 */
 export const ACTIVE_DEDUPE_STATUSES = ['candidate', 'validated', 'active', 'conflicted'] as const;
@@ -39,9 +46,10 @@ const PROVENANCE_LABELS: Record<string, string> = {
   tool_result: '工具结果',
 };
 
-const CARD_COLUMNS = `id, tenant_id, agent_id, user_id, memory_type, status, content,
-  provenance_type, source_refs, evidence_refs, relation_refs, confidence, importance,
-  valid_from, valid_until, version, created_at, updated_at,
+const CARD_COLUMNS = `id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
+  provenance_type, provenance_source, epistemic_status, semantic_kind, evidence_count,
+  source_refs, evidence_refs, relation_refs, confidence, importance,
+  valid_from, valid_until, version, created_at, updated_at, visibility_scope, group_id,
   pinned, clarity, clarity_changed_at, last_seen_at, recall_count, card_section, forgotten_at`;
 
 export function deriveCardSection(memoryType: string | null | undefined): MemoryCardSection {
@@ -98,10 +106,28 @@ export function toMemoryCardItem(row: Record<string, unknown>): MemoryCardItemDT
   const clarity = (typeof row.clarity === 'string' ? row.clarity : 'vivid') as MemoryClarity;
   const section = (typeof row.card_section === 'string' ? row.card_section : deriveCardSection(String(row.memory_type ?? ''))) as MemoryCardSection;
   const sourceRefs = stringArray(row.source_refs);
+  const status = String(row.status ?? 'active');
+  const content = String(row.content ?? '');
+  const semanticKind = inferSemanticKind({
+    content,
+    memoryType: String(row.memory_type ?? 'semantic'),
+    provenanceType,
+    explicit: row.semantic_kind,
+  });
   return {
     id: String(row.id),
     section,
-    content: String(row.content ?? ''),
+    content,
+    firstPersonText: renderFirstPersonMemory({ content, semanticKind, status, provenanceType }),
+    semanticKind,
+    semanticKindLabel: semanticKindLabel(semanticKind),
+    statusLabel: memoryStatusLabel(status),
+    uncertainty: memoryUncertainty(status),
+    isCandidate: status === 'candidate',
+    evidenceCount: Number(row.evidence_count ?? 0),
+    visibilityScope: String(row.visibility_scope ?? 'private'),
+    provenanceSource: row.provenance_source ? String(row.provenance_source) : null,
+    epistemicStatus: row.epistemic_status ? String(row.epistemic_status) : null,
     memoryType: String(row.memory_type ?? 'semantic'),
     source: provenanceType === 'user_assertion' || sourceRefs.some((s) => s.startsWith('memory_card:manual'))
       ? 'manual'
@@ -115,7 +141,7 @@ export function toMemoryCardItem(row: Record<string, unknown>): MemoryCardItemDT
     confidence: Number(row.confidence ?? 0.5),
     lastSeenAt: row.last_seen_at ? new Date(row.last_seen_at as string | Date).toISOString() : null,
     recallCount: Number(row.recall_count ?? 0),
-    status: String(row.status ?? 'active'),
+    status,
     conflicts: conflictsOf(row.relation_refs),
     version: Number(row.version ?? 1),
     createdAt: row.created_at ? new Date(row.created_at as string | Date).toISOString() : new Date().toISOString(),
@@ -243,8 +269,15 @@ export async function listMemoryCard(
     0,
   );
 
+  const confirmedItems = items.filter((i) => ['active', 'validated', 'conflicted'].includes(i.status));
+  const pendingItems = items.filter((i) => i.status === 'candidate');
+  const historicalItems = items.filter((i) => ['retracted', 'superseded'].includes(i.status));
   return {
     agentId,
+    items,
+    confirmedItems,
+    pendingItems,
+    historicalItems,
     groups,
     counts: {
       total: Number(s?.total ?? 0),
@@ -342,14 +375,18 @@ export async function createMemoryCardEntry(
 
     const id = newId();
     const sourceRefs = ['memory_card:manual', ...(idemRef ? [idemRef] : [])];
+    const semanticKind = inferSemanticKind({ content: input.content, memoryType, provenanceType: 'user_assertion' });
     let inserted;
     try {
       inserted = await client.query<Record<string, unknown>>(
         `INSERT INTO memory_records(
-           id, tenant_id, agent_id, user_id, memory_type, status, content,
-           provenance_type, source_refs, confidence, importance, dedupe_key,
-           pinned, clarity, clarity_changed_at, last_seen_at, recall_count, card_section
-         ) VALUES ($1,$2,$3,$4,$5,'active',$6,'user_assertion',$7::jsonb,1,$8,$9,$10,'vivid',now(),now(),0,$11)
+           id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
+           provenance_type, provenance_source, epistemic_status, semantic_kind, evidence_count,
+           source_refs, confidence, importance, dedupe_key,
+           pinned, clarity, clarity_changed_at, last_seen_at, recall_count, card_section,
+           visibility_scope, group_id
+         ) VALUES ($1,$2,$3,$4,$4,$5,'active',$6,'user_assertion','user_input','asserted',$12,0,
+                   $7::jsonb,1,$8,$9,$10,'vivid',now(),now(),0,$11,'private',NULL)
          RETURNING ${CARD_COLUMNS}`,
         [
           id,
@@ -363,6 +400,7 @@ export async function createMemoryCardEntry(
           dedupeKey,
           pinned,
           section,
+          semanticKind,
         ],
       );
     } catch (err) {
@@ -459,16 +497,19 @@ export async function updateMemoryCardEntry(
         [memoryId, tenantId, old.version],
       );
       const dedupeKey = newDedupeKey;
+      const revisedKind = inferSemanticKind({ content: input.content!, memoryType: String(old.memory_type ?? 'semantic'), provenanceType: 'user_assertion' });
       let inserted;
       try {
         inserted = await client.query<Record<string, unknown>>(
           `INSERT INTO memory_records(
-             id, tenant_id, agent_id, user_id, memory_type, status, content,
-             provenance_type, source_refs, evidence_refs, relation_refs, confidence, importance,
+             id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
+             provenance_type, provenance_source, epistemic_status, semantic_kind, evidence_count,
+             source_refs, evidence_refs, relation_refs, confidence, importance,
              dedupe_key, pinned, clarity, clarity_changed_at, last_seen_at, recall_count,
-             card_section, forgotten_at
-           ) VALUES ($1,$2,$3,$4,$5,'active',$6,'user_assertion','["memory_card:manual"]'::jsonb,
-                     $7::jsonb,$8::jsonb,1,$9,$10,$11,$12,now(),now(),0,$13,NULL)
+             card_section, forgotten_at, visibility_scope, group_id
+           ) VALUES ($1,$2,$3,$4::uuid,COALESCE($14::uuid,$4::uuid),$5,'active',$6,'user_assertion','user_input','asserted',$15::text,
+                     COALESCE($16::int,0)+1,'["memory_card:manual"]'::jsonb,
+                     $7::jsonb,$8::jsonb,1,$9,$10,$11,$12,now(),now(),0,$13,NULL,$17::text,$18::uuid)
            RETURNING ${CARD_COLUMNS}`,
           [
             newMemoryId,
@@ -484,6 +525,11 @@ export async function updateMemoryCardEntry(
             input.pinned ?? Boolean(old.pinned),
             nextClarity,
             nextSection,
+            old.owner_user_id ?? null,
+            revisedKind,
+            old.evidence_count ?? 0,
+            String(old.visibility_scope ?? 'private'),
+            old.group_id ?? null,
           ],
         );
       } catch (err) {

@@ -36,7 +36,7 @@ import { ingestChannelEnvelope } from '../channels/channel-service.js';
 const OWNER_COLUMNS =
   'id, tenant_id, plugin_id, version, manifest, checksum, source, trust_level, approved_permissions, created_at, deleted_at';
 const INSTANCE_COLUMNS =
-  'id, tenant_id, installation_id, instance_key, display_name, config, platform_binding, enabled, health, version, created_at, updated_at';
+  'id, tenant_id, installation_id, instance_key, display_name, config, platform_binding, enabled, health, version, created_at, updated_at, desired_enabled, desired_state_updated_at, recovery_state, recovery_attempts, recovery_next_retry_at, recovery_last_error, recovery_updated_at';
 
 interface RuntimeEntry {
   instanceId: string;
@@ -66,6 +66,7 @@ const failureCounts = new Map<string, number>();
 const instanceEpoch = new Map<string, number>();
 const restartTimers = new Map<string, NodeJS.Timeout>();
 const startingInstances = new Map<string, Promise<void>>();
+const reconcilingInstances = new Set<string>();
 
 export function pluginsRoot(): string {
   if (process.env.PLUGINS_DIR) return resolve(process.env.PLUGINS_DIR);
@@ -973,7 +974,14 @@ export async function startInstance(tenantId: string, instanceId: string, opts: 
       return;
     }
     await query(
-      `UPDATE plugin_instances SET health=$3::jsonb, updated_at=now() WHERE id=$1 AND tenant_id=$2`,
+      `UPDATE plugin_instances SET health=$3::jsonb,
+         recovery_state = CASE WHEN enabled=true AND desired_enabled=true THEN 'running' ELSE recovery_state END,
+         recovery_attempts = CASE WHEN enabled=true AND desired_enabled=true THEN 0 ELSE recovery_attempts END,
+         recovery_next_retry_at = CASE WHEN enabled=true AND desired_enabled=true THEN NULL ELSE recovery_next_retry_at END,
+         recovery_last_error = CASE WHEN enabled=true AND desired_enabled=true THEN NULL ELSE recovery_last_error END,
+         recovery_updated_at = CASE WHEN enabled=true AND desired_enabled=true THEN now() ELSE recovery_updated_at END,
+         updated_at=now()
+       WHERE id=$1 AND tenant_id=$2`,
       [instanceId, tenantId, JSON.stringify({ status: 'ok', checkedAt: new Date().toISOString(), error: null })],
     );
     if (platformInjected) {
@@ -993,8 +1001,13 @@ export async function startInstance(tenantId: string, instanceId: string, opts: 
     if (instanceEpoch.get(instanceId) !== epoch) return;
     const message = err instanceof Error ? err.message.slice(0, 300) : '启动失败';
     await query(
-      `UPDATE plugin_instances SET health=$3::jsonb, updated_at=now() WHERE id=$1 AND tenant_id=$2`,
-      [instanceId, tenantId, JSON.stringify({ status: 'error', checkedAt: new Date().toISOString(), error: message })],
+      `UPDATE plugin_instances SET health=$3::jsonb,
+         recovery_state = CASE WHEN enabled=true AND desired_enabled=true THEN 'failed' ELSE recovery_state END,
+         recovery_last_error = CASE WHEN enabled=true AND desired_enabled=true THEN $4::text ELSE recovery_last_error END,
+         recovery_updated_at = CASE WHEN enabled=true AND desired_enabled=true THEN now() ELSE recovery_updated_at END,
+         updated_at=now()
+       WHERE id=$1 AND tenant_id=$2`,
+      [instanceId, tenantId, JSON.stringify({ status: 'error', checkedAt: new Date().toISOString(), error: message }), message],
     ).catch(() => undefined);
     throw new AppError('PLUGIN_INSTALL_INVALID', `插件实例启动失败：${message}`);
   }
@@ -1637,6 +1650,70 @@ export async function executeWithInstance(
   };
 }
 
+export interface ToolCapableInstance {
+  instanceId: string;
+  installationId: string;
+  trustLevel: 'first_party' | 'third_party';
+  manifest: PluginManifest;
+  enabled: boolean;
+  runtimeRunning: boolean;
+}
+
+/** M15.5.2：列出可被主体安全发现的 tool/output_executor 实例（enabled + 权限已批准 + 未删除）。 */
+export async function listToolCapableInstances(tenantId: string): Promise<ToolCapableInstance[]> {
+  const { rows } = await query(
+    `SELECT i.id, i.installation_id, i.enabled, p.manifest, p.trust_level, p.approved_permissions, p.deleted_at
+     FROM plugin_instances i JOIN plugin_installations p ON p.id=i.installation_id AND p.tenant_id=i.tenant_id
+     WHERE i.tenant_id=$1 AND i.enabled=true AND p.deleted_at IS NULL
+     ORDER BY i.created_at ASC`,
+    [tenantId],
+  );
+  const out: ToolCapableInstance[] = [];
+  for (const r of rows) {
+    try {
+      const manifest = parseManifest(r.manifest);
+      if (manifest.kind !== 'tool' && manifest.kind !== 'output_executor') continue;
+      if (!isApproved({ trust_level: r.trust_level, approved_permissions: r.approved_permissions } as never, manifest)) continue;
+      out.push({
+        instanceId: String(r.id),
+        installationId: String(r.installation_id),
+        trustLevel: r.trust_level === 'first_party' ? 'first_party' : 'third_party',
+        manifest,
+        enabled: r.enabled === true,
+        runtimeRunning: !!runtimes.get(String(r.id))?.proc.running,
+      });
+    } catch { /* skip invalid manifest */ }
+  }
+  return out;
+}
+
+/** 主体工具动作调用：统一预留/结算插件额度、记录调用流水并保持原始失败语义。 */
+export async function executeSubjectPluginAction(
+  tenantId: string,
+  instanceId: string,
+  params: { invocationId: string; actionKind: string; payload: Record<string, unknown>; deadlineMs?: number; context?: Record<string, unknown> },
+) {
+  const reservation = await reservePluginQuota(tenantId, instanceId, 'plugin');
+  const startedAt = Date.now();
+  try {
+    const res = await executeWithInstance(tenantId, instanceId, params);
+    await finalizePluginQuota(reservation, 'settled', {
+      tenantId, instanceId, capabilityKey: params.actionKind, source: 'plugin',
+      status: res.status === 'succeeded' ? 'succeeded' : 'failed',
+      errorCode: res.errorCode, durationMs: Date.now() - startedAt,
+    });
+    return res;
+  } catch (err) {
+    const code = err instanceof AppError ? err.code : 'PLUGIN_EXECUTION_FAILED';
+    await finalizePluginQuota(reservation, 'released', {
+      tenantId, instanceId, capabilityKey: params.actionKind, source: 'plugin',
+      status: 'failed', errorCode: code, durationMs: Date.now() - startedAt,
+    }).catch(() => undefined);
+    await recordPluginCall(tenantId, instanceId, params.actionKind, 'host', 'failed', code, Date.now() - startedAt).catch(() => undefined);
+    throw err;
+  }
+}
+
 export async function resolveInstanceCapabilityBinding(
   tenantId: string,
   instanceId: string,
@@ -1765,8 +1842,8 @@ export async function createInstance(
   if (existingKey.rows[0]) throw new AppError('PLUGIN_ALREADY_EXISTS', '实例标识已存在');
   await withTransaction(async (client) => {
     await client.query(
-      `INSERT INTO plugin_instances(id, tenant_id, installation_id, instance_key, display_name, config, platform_binding, enabled, client_request_id)
-       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,false,$8)`,
+      `INSERT INTO plugin_instances(id, tenant_id, installation_id, instance_key, display_name, config, platform_binding, enabled, desired_enabled, desired_state_updated_at, recovery_state, client_request_id)
+       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,false,false,now(),'disabled',$8)`,
       [
         id,
         tenantId,
@@ -1809,9 +1886,17 @@ export async function createInstance(
   }
   if (input.enabled) {
     try {
-      await startInstance(tenantId, id);
-      await query(`UPDATE plugin_instances SET enabled=true WHERE id=$1 AND tenant_id=$2`, [id, tenantId]);
+      // 新建实例先以 allowDisabled 启动，进程真正就绪后再同时写入 enabled/desired_enabled；
+      // 启动失败则清理半成品实例，绝不留下“已启用但无进程”的假启用状态。
+      await startInstance(tenantId, id, { allowDisabled: true });
+      await query(
+        `UPDATE plugin_instances SET enabled=true, desired_enabled=true, desired_state_updated_at=now(),
+           recovery_state='running', recovery_attempts=0, recovery_next_retry_at=NULL, recovery_last_error=NULL, recovery_updated_at=now()
+         WHERE id=$1 AND tenant_id=$2`,
+        [id, tenantId],
+      );
     } catch (err) {
+      await stopInstance(id);
       await query(`DELETE FROM plugin_instances WHERE id=$1 AND tenant_id=$2`, [id, tenantId]).catch(() => undefined);
       throw err;
     }
@@ -1860,9 +1945,7 @@ export async function updateInstance(
     }
   }
   const nextEnabled = input.enabled ?? Boolean(current.enabled);
-  if (nextEnabled && !input.enabled && !runtimes.has(id)) {
-    // 保持原状
-  }
+  const wasRunning = !!runtimes.get(id)?.proc.running;
   if (input.enabled === true) {
     const preflight = await preflightInstanceEnable(tenantId, id);
     if (!preflight.canEnable) {
@@ -1872,20 +1955,62 @@ export async function updateInstance(
         { details: { preflight } },
       );
     }
-    // 预检已通过；启动过程中实例的 enabled 字段随后才更新为 true。
+    // 预检已通过；先把进程拉起，随后用乐观锁同时持久化 enabled + desired_enabled。
     await startInstance(tenantId, id, { allowDisabled: true });
     if (input.config) {
-      // 热更新配置（非敏感）
       await runtimes.get(id)?.proc.request('configure', { config: input.config }, 5000).catch(() => undefined);
     }
   }
-  if (input.enabled === false) await stopInstance(id);
+  if (input.enabled === false) {
+    // 停用先落库 desired_enabled=false 再停进程，避免异步恢复/健康定时器把刚停用的实例拉起。
+    const disabledRow = await query(
+      `UPDATE plugin_instances SET
+         display_name = COALESCE($4, display_name),
+         config = COALESCE($5::jsonb, config),
+         platform_binding = COALESCE($6::jsonb, platform_binding),
+         enabled = false,
+         desired_enabled = false,
+         desired_state_updated_at = now(),
+         recovery_state = 'disabled',
+         recovery_attempts = 0,
+         recovery_next_retry_at = NULL,
+         recovery_last_error = NULL,
+         recovery_updated_at = now(),
+         version = version + 1,
+         updated_at = now()
+       WHERE id=$1 AND tenant_id=$2 AND version=$3
+       RETURNING ${INSTANCE_COLUMNS}`,
+      [
+        id, tenantId, input.expectedVersion, input.displayName ?? null,
+        input.config ? JSON.stringify(input.config) : null,
+        input.platformBinding ? JSON.stringify(input.platformBinding) : null,
+      ],
+    );
+    if (!disabledRow.rows[0]) throw AppError.conflict('VERSION_CONFLICT', '插件实例已被修改，请刷新后重试');
+    await stopInstance(id);
+    await withTransaction(async (client) => {
+      await writeAudit(client, {
+        tenantId, actorType: 'user', actorId: actor.userId,
+        action: 'plugin.instance.update', targetType: 'plugin_instance', targetId: id,
+        outcome: 'success', correlationId: actor.correlationId ?? null,
+        metadata: { enabled: false, desiredEnabled: false, version: Number(disabledRow.rows[0]!.version) },
+      });
+    });
+    return { ...camelRow(disabledRow.rows[0]!), running: false };
+  }
   const updated = await query(
     `UPDATE plugin_instances SET
        display_name = COALESCE($4, display_name),
        config = COALESCE($5::jsonb, config),
        platform_binding = COALESCE($6::jsonb, platform_binding),
        enabled = $7,
+       desired_enabled = $7,
+       desired_state_updated_at = now(),
+       recovery_state = CASE WHEN $7 THEN 'running' ELSE 'disabled' END,
+       recovery_attempts = CASE WHEN $7 THEN 0 ELSE recovery_attempts END,
+       recovery_next_retry_at = CASE WHEN $7 THEN NULL ELSE recovery_next_retry_at END,
+       recovery_last_error = CASE WHEN $7 THEN NULL ELSE recovery_last_error END,
+       recovery_updated_at = now(),
        version = version + 1,
        updated_at = now()
      WHERE id=$1 AND tenant_id=$2 AND version=$3
@@ -1900,7 +2025,10 @@ export async function updateInstance(
       nextEnabled,
     ],
   );
-  if (!updated.rows[0]) throw AppError.conflict('VERSION_CONFLICT', '插件实例已被修改，请刷新后重试');
+  if (!updated.rows[0]) {
+    if (input.enabled === true && !wasRunning) await stopInstance(id).catch(() => undefined);
+    throw AppError.conflict('VERSION_CONFLICT', '插件实例已被修改，请刷新后重试');
+  }
   await withTransaction(async (client) => {
     await writeAudit(client, {
       tenantId,
@@ -2155,7 +2283,7 @@ export async function upgradeInstance(
   try {
     updatedRow = await withTransaction(async (client) => {
       const updated = await client.query(
-        `UPDATE plugin_instances SET installation_id=$3, enabled=false, health=$4::jsonb, version=version+1, updated_at=now()
+        `UPDATE plugin_instances SET installation_id=$3, enabled=false, desired_enabled=false, desired_state_updated_at=now(), recovery_state='disabled', recovery_next_retry_at=NULL, health=$4::jsonb, version=version+1, updated_at=now()
          WHERE id=$1 AND tenant_id=$2 RETURNING ${INSTANCE_COLUMNS}`,
         [instanceId, tenantId, target!.id, JSON.stringify({ status: 'disabled', checkedAt: new Date().toISOString(), error: null, reason: 'version_switched' })],
       );
@@ -2240,7 +2368,7 @@ export async function rollbackInstance(
   try {
     updatedRow = await withTransaction(async (client) => {
       const updated = await client.query(
-        `UPDATE plugin_instances SET installation_id=$3, enabled=false, health=$4::jsonb, version=version+1, updated_at=now()
+        `UPDATE plugin_instances SET installation_id=$3, enabled=false, desired_enabled=false, desired_state_updated_at=now(), recovery_state='disabled', recovery_next_retry_at=NULL, health=$4::jsonb, version=version+1, updated_at=now()
          WHERE id=$1 AND tenant_id=$2 RETURNING ${INSTANCE_COLUMNS}`,
         [instanceId, tenantId, target!.id, JSON.stringify({ status: 'disabled', checkedAt: new Date().toISOString(), error: null, reason: 'version_rolled_back' })],
       );
@@ -2398,76 +2526,244 @@ export async function setInstanceBindings(
   return { ok: true, bindings: nextRows };
 }
 
+/** 将恢复失败写入持久状态并计算指数退避（最大 5 分钟），不会改变 enabled/desired_enabled。 */
+async function recordPluginRecoveryFailure(tenantId: string, id: string, err: unknown, now = new Date()): Promise<void> {
+  const message = err instanceof Error ? err.message.slice(0, 300) : '插件启动失败';
+  const cur = await query<{ recovery_attempts: number; enabled: boolean; desired_enabled: boolean | null }>(
+    `SELECT recovery_attempts, enabled, desired_enabled FROM plugin_instances WHERE id=$1 AND tenant_id=$2`,
+    [id, tenantId],
+  ).catch(() => ({ rows: [] as Array<{ recovery_attempts: number; enabled: boolean; desired_enabled: boolean | null }> }));
+  const row = cur.rows[0];
+  if (!row || row.enabled !== true || row.desired_enabled === false) return;
+  const attempts = Math.max(0, Number(row.recovery_attempts ?? 0)) + 1;
+  const backoffSec = Math.min(300, Math.pow(2, Math.min(attempts - 1, 8)));
+  const nextRetry = new Date(now.getTime() + backoffSec * 1000);
+  const health = { status: 'error', checkedAt: now.toISOString(), error: message, recovery: 'backoff', attempts, nextRetryAt: nextRetry.toISOString() };
+  await query(
+    `UPDATE plugin_instances SET health=$3::jsonb, recovery_state='backoff', recovery_attempts=$4,
+       recovery_next_retry_at=$5, recovery_last_error=$6, recovery_updated_at=now(), updated_at=now()
+     WHERE id=$1 AND tenant_id=$2`,
+    [id, tenantId, JSON.stringify(health), attempts, nextRetry, message],
+  ).catch(() => undefined);
+  await writeAudit(getPool(), {
+    tenantId, actorType: 'system', actorId: 'plugin.recovery',
+    action: 'plugin.instance.recovery_failed', targetType: 'plugin_instance', targetId: id,
+    outcome: 'failure', reasonCode: 'PLUGIN_RECOVERY_FAILED',
+    metadata: { attempts, backoffSec, error: message },
+  }).catch(() => undefined);
+}
+
+async function markPluginRecovered(tenantId: string, id: string, recovered: boolean, now = new Date()): Promise<void> {
+  await query(
+    `UPDATE plugin_instances SET recovery_state='running', recovery_attempts=0, recovery_next_retry_at=NULL,
+       recovery_last_error=NULL, recovery_updated_at=now(), updated_at=now()
+     WHERE id=$1 AND tenant_id=$2 AND enabled=true AND desired_enabled=true`,
+    [id, tenantId],
+  );
+  if (recovered) {
+    await writeAudit(getPool(), {
+      tenantId, actorType: 'system', actorId: 'plugin.recovery',
+      action: 'plugin.instance.recovered', targetType: 'plugin_instance', targetId: id,
+      outcome: 'success', metadata: { recoveredAt: now.toISOString() },
+    }).catch(() => undefined);
+  }
+}
+
+/**
+ * 单个期望启用实例的对账：
+ * - desired_enabled=false / enabled=false → 立即停止并保持停用；
+ * - 进程缺失或已退出 → 按持久退避时间自动拉起；
+ * - 同一实例并发对账由 reconcilingInstances + startingInstances 双重去重；
+ * - 权限/安装失效时记录明确失败原因，不越过审批。
+ */
+export async function reconcilePluginInstance(
+  tenantId: string,
+  id: string,
+  opts: { now?: Date; ignoreBackoff?: boolean } = {},
+): Promise<{ status: 'running' | 'recovered' | 'backoff' | 'disabled' | 'failed'; recovered?: boolean; error?: string; nextRetryAt?: string | null }> {
+  const now = opts.now ?? new Date();
+  const key = `${tenantId}:${id}`;
+  if (reconcilingInstances.has(key)) {
+    const running = !!runtimes.get(id)?.proc.running;
+    return { status: running ? 'running' : 'backoff' };
+  }
+  reconcilingInstances.add(key);
+  try {
+    const { rows } = await query<{
+      id: string; enabled: boolean; desired_enabled: boolean | null; installation_id: string;
+      recovery_attempts: number; recovery_next_retry_at: Date | null; recovery_state: string;
+      installation_deleted_at: Date | null;
+    }>(
+      `SELECT i.id, i.enabled, i.desired_enabled, i.installation_id,
+              i.recovery_attempts, i.recovery_next_retry_at, i.recovery_state,
+              p.deleted_at AS installation_deleted_at
+       FROM plugin_instances i LEFT JOIN plugin_installations p ON p.id=i.installation_id AND p.tenant_id=i.tenant_id
+       WHERE i.id=$1 AND i.tenant_id=$2`,
+      [id, tenantId],
+    );
+    const row = rows[0];
+    if (!row) return { status: 'disabled' };
+    if (row.enabled !== true || row.desired_enabled !== true) {
+      await stopInstance(id);
+      if (row.recovery_state !== 'disabled' || row.enabled === true) {
+        await query(
+          `UPDATE plugin_instances SET enabled=false, desired_enabled=false, recovery_state='disabled',
+             recovery_next_retry_at=NULL, recovery_updated_at=now(), updated_at=now()
+           WHERE id=$1 AND tenant_id=$2 AND (enabled<>true OR desired_enabled IS DISTINCT FROM false)`,
+          [id, tenantId],
+        ).catch(() => undefined);
+      }
+      return { status: 'disabled' };
+    }
+    if (runtimes.get(id)?.proc.running) return { status: 'running' };
+    if (row.installation_deleted_at) {
+      const err = new AppError('PLUGIN_INSTALL_INVALID', '安装版本已删除，无法恢复');
+      await recordPluginRecoveryFailure(tenantId, id, err, now);
+      return { status: 'failed', error: err.message };
+    }
+    const nextRetry = row.recovery_next_retry_at ? new Date(row.recovery_next_retry_at) : null;
+    if (!opts.ignoreBackoff && nextRetry && nextRetry.getTime() > now.getTime()) {
+      return { status: 'backoff', nextRetryAt: nextRetry.toISOString() };
+    }
+    const hadFailure = Number(row.recovery_attempts ?? 0) > 0 || row.recovery_state === 'failed' || row.recovery_state === 'backoff' || !runtimes.has(id);
+    try {
+      await startInstance(tenantId, id, { allowDisabled: true });
+      const after = runtimes.get(id);
+      if (!after?.proc.running) throw new AppError('PLUGIN_NOT_FOUND', '插件进程启动后未进入运行态');
+      // 再次核对期望态，防止启动窗口内被停用/删除（停用优先于恢复）。
+      const check = await query<{ enabled: boolean; desired_enabled: boolean | null }>(
+        `SELECT enabled, desired_enabled FROM plugin_instances WHERE id=$1 AND tenant_id=$2`,
+        [id, tenantId],
+      );
+      if (check.rows[0]?.enabled !== true || check.rows[0]?.desired_enabled !== true) {
+        await stopInstance(id);
+        return { status: 'disabled' };
+      }
+      await markPluginRecovered(tenantId, id, hadFailure, now);
+      return { status: hadFailure ? 'recovered' : 'running', recovered: hadFailure };
+    } catch (err) {
+      await stopInstance(id).catch(() => undefined);
+      await recordPluginRecoveryFailure(tenantId, id, err, now);
+      return { status: 'failed', error: err instanceof Error ? err.message : '插件恢复失败' };
+    }
+  } finally {
+    reconcilingInstances.delete(key);
+  }
+}
+
+/** 启动与周期对账入口：恢复所有期望启用的实例，执行失败退避且遵守停用/撤销优先。 */
+export async function reconcileEnabledPlugins(opts: { now?: Date; ignoreBackoff?: boolean; tenantId?: string } = {}) {
+  const params: unknown[] = [];
+  let where = `enabled=true AND desired_enabled=true`;
+  if (opts.tenantId) { params.push(opts.tenantId); where += ` AND tenant_id=$1`; }
+  const { rows } = await query<{ tenant_id: string; id: string }>(
+    `SELECT tenant_id, id FROM plugin_instances WHERE ${where} ORDER BY created_at ASC`,
+    params,
+  ).catch(() => ({ rows: [] as Array<{ tenant_id: string; id: string }> }));
+  const results: Array<{ tenantId: string; instanceId: string; status: string; error?: string }> = [];
+  for (const r of rows) {
+    const res = await reconcilePluginInstance(String(r.tenant_id), String(r.id), opts).catch((err: unknown) => ({
+      status: 'failed' as const, error: err instanceof Error ? err.message : '对账失败',
+    }));
+    results.push({ tenantId: String(r.tenant_id), instanceId: String(r.id), ...res });
+  }
+  return results;
+}
+
 export async function healthCheckInstance(tenantId: string, id: string) {
   const instance = await getInstance(tenantId, id);
   const epochAtStart = instanceEpoch.get(id) ?? 0;
-  const entry = runtimes.get(id);
-  if (!instance.enabled) {
+  if (!instance.enabled || instance.desired_enabled === false) {
     const timer = restartTimers.get(id);
     if (timer) { clearTimeout(timer); restartTimers.delete(id); }
+    await stopInstance(id).catch(() => undefined);
+    const health = { status: 'disabled', checkedAt: new Date().toISOString(), error: null };
     await query(`UPDATE plugin_instances SET health=$3::jsonb, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [
-      id,
-      tenantId,
-      JSON.stringify({ status: 'disabled', checkedAt: new Date().toISOString(), error: null }),
+      id, tenantId, JSON.stringify(health),
     ]);
-    return { status: 'disabled', checkedAt: new Date().toISOString(), error: null };
+    return health;
+  }
+  const entry = runtimes.get(id);
+  if (!entry?.proc.running) {
+    // 进程缺失/崩溃：不再仅写 error，交给统一对账路径按期望态自动恢复（含退避）。
+    const reconciled = await reconcilePluginInstance(tenantId, id);
+    if (reconciled.status === 'recovered' || reconciled.status === 'running') {
+      const h = { status: 'ok', checkedAt: new Date().toISOString(), error: null, recovered: reconciled.status === 'recovered' };
+      await query(`UPDATE plugin_instances SET health=$3::jsonb, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [
+        id, tenantId, JSON.stringify(h),
+      ]).catch(() => undefined);
+      return h;
+    }
+    const state = await query<{ recovery_next_retry_at: Date | null; recovery_last_error: string | null; recovery_state: string }>(
+      `SELECT recovery_next_retry_at, recovery_last_error, recovery_state FROM plugin_instances WHERE id=$1 AND tenant_id=$2`,
+      [id, tenantId],
+    ).catch(() => ({ rows: [] as Array<{ recovery_next_retry_at: Date | null; recovery_last_error: string | null; recovery_state: string }> }));
+    const rr = state.rows[0];
+    const health = {
+      status: 'error', checkedAt: new Date().toISOString(), error: rr?.recovery_last_error ?? reconciled.error ?? '插件进程未运行',
+      recovery: { state: rr?.recovery_state ?? 'failed', nextRetryAt: rr?.recovery_next_retry_at ? new Date(rr.recovery_next_retry_at).toISOString() : null },
+    };
+    if ((instanceEpoch.get(id) ?? 0) === epochAtStart) {
+      await query(`UPDATE plugin_instances SET health=$3::jsonb, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [
+        id, tenantId, JSON.stringify(health),
+      ]).catch(() => undefined);
+    }
+    return health;
   }
   let health: Record<string, unknown>;
-  if (!entry?.proc.running) {
-    health = { status: 'error', checkedAt: new Date().toISOString(), error: '插件进程未运行' };
-  } else {
-    try {
-      const res = (await entry.proc.request('health', {}, 5000)) as Record<string, unknown>;
-      const s = String(res?.status ?? 'ok');
-      health = {
-        status: s === 'ok' || s === 'degraded' || s === 'error' ? s : 'degraded',
-        checkedAt: new Date().toISOString(),
-        details: res?.details ?? null,
-        error: null,
-      };
-      failureCounts.delete(id);
-    } catch (err) {
-      const count = (failureCounts.get(id) ?? 0) + 1;
-      failureCounts.set(id, count);
-      health = {
-        status: 'error',
-        checkedAt: new Date().toISOString(),
-        error: err instanceof Error ? err.message.slice(0, 300) : '健康检查失败',
-      };
-      if (count >= 2) {
-        const next = Math.min(10, Math.pow(2, Math.min(count - 2, 3)));
-        await stopInstance(id);
-        const timer = setTimeout(() => {
-          restartTimers.delete(id);
-          startInstance(tenantId, id).catch(() => undefined);
-        }, next * 1000);
-        timer.unref?.();
-        restartTimers.set(id, timer);
-      }
+  try {
+    const res = (await entry.proc.request('health', {}, 5000)) as Record<string, unknown>;
+    const s = String(res?.status ?? 'ok');
+    health = {
+      status: s === 'ok' || s === 'degraded' || s === 'error' ? s : 'degraded',
+      checkedAt: new Date().toISOString(),
+      details: res?.details ?? null,
+      error: null,
+    };
+    failureCounts.delete(id);
+  } catch (err) {
+    const count = (failureCounts.get(id) ?? 0) + 1;
+    failureCounts.set(id, count);
+    health = {
+      status: 'error',
+      checkedAt: new Date().toISOString(),
+      error: err instanceof Error ? err.message.slice(0, 300) : '健康检查失败',
+    };
+    if (count >= 2) {
+      // 连续失败：停止旧进程后由统一对账在退避窗口外重启；不会绕过 desired_enabled。
+      await stopInstance(id);
+      await reconcilePluginInstance(tenantId, id).catch(() => undefined);
     }
   }
   // R10：健康检查期间发生 stop/restart 时，旧检查结果不得覆盖新状态。
   if ((instanceEpoch.get(id) ?? 0) !== epochAtStart) return health;
   await query(`UPDATE plugin_instances SET health=$3::jsonb, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [
-    id,
-    tenantId,
-    JSON.stringify(health),
+    id, tenantId, JSON.stringify(health),
   ]);
   return health;
 }
 
 export async function restartInstance(tenantId: string, id: string) {
   await stopInstance(id);
-  await startInstance(tenantId, id);
+  try {
+    await startInstance(tenantId, id);
+    await markPluginRecovered(tenantId, id, false);
+  } catch (err) {
+    await recordPluginRecoveryFailure(tenantId, id, err);
+    throw err;
+  }
   return healthCheckInstance(tenantId, id);
 }
 
 let healthTimer: NodeJS.Timeout | null = null;
 export function startPluginHealthLoop(intervalMs = 15_000): void {
   if (healthTimer) return;
+  // 启动时立即对账一次（不等待首个 15s 周期），恢复所有期望启用但进程缺失的实例。
+  void reconcileEnabledPlugins().catch(() => undefined);
   healthTimer = setInterval(() => {
     void (async () => {
-      const { rows } = await query(`SELECT tenant_id, id FROM plugin_instances WHERE enabled=true`).catch(() => ({ rows: [] }));
+      await reconcileEnabledPlugins().catch(() => undefined);
+      const { rows } = await query(`SELECT tenant_id, id FROM plugin_instances WHERE enabled=true AND desired_enabled=true`).catch(() => ({ rows: [] }));
       for (const r of rows) {
         await healthCheckInstance(String(r.tenant_id), String(r.id)).catch(() => undefined);
       }

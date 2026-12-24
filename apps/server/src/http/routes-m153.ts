@@ -98,7 +98,12 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
       typeof body.date === 'string' && body.date.trim()
         ? body.date.trim()
         : new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-    return generateGrowthDayDiary(a.tenantId, agentId, a.userId, date, timeZone);
+    const modelTier = body.modelTier === 'L1' ? 'L1' : body.modelTier === 'L2' ? 'L2' : undefined;
+    return generateGrowthDayDiary(a.tenantId, agentId, a.userId, date, timeZone, {
+      useModel: body.useModel === true,
+      force: body.force === true,
+      ...(modelTier ? { modelTier } : {}),
+    });
   });
 
   app.post('/growth/day/diary/pause', async (req) => {

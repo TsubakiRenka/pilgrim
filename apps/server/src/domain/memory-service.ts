@@ -8,11 +8,14 @@ import { appendEvent } from '../events/outbox.js';
 import { writeAudit } from '../lib/audit.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { pageParams, slicePage } from '../lib/pagination.js';
+import { decorateMemoryRecord, inferSemanticKind } from './memory-quality-service.js';
 
-export const MEMORY_COLUMNS = `id, tenant_id, agent_id, user_id, memory_type, status, content,
-  normalized_claims, provenance_type, source_refs, evidence_refs, derived_from,
+export const MEMORY_COLUMNS = `id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
+  normalized_claims, provenance_type, provenance_source, provenance_processing, epistemic_status,
+  semantic_kind, evidence_count, source_refs, evidence_refs, derived_from,
   relation_refs, confidence, importance, valid_from, valid_until, retention_class,
-  privacy_scope, version, created_at, updated_at, embedding_status, embedding_error, embedding_updated_at`;
+  privacy_scope, visibility_scope, group_id, version, created_at, updated_at,
+  embedding_status, embedding_error, embedding_updated_at`;
 
 /**
  * 归属策略（FIX-05）：
@@ -30,6 +33,8 @@ export interface MemoryListFilter {
   dateFrom?: string;
   dateTo?: string;
   timeZone?: string;
+  /** M15.5.2：前端分区视图——正式记忆/候选记忆/历史版本；默认 all 保持旧列表兼容。 */
+  view?: 'confirmed' | 'candidate' | 'historical' | 'all';
 }
 
 function safeMemoryTimeZone(raw?: string): string {
@@ -73,6 +78,13 @@ export async function listMemories(
     conditions.push(`status=$${idx++}`);
     params.push(filter.status);
   }
+  if (filter.view === 'confirmed') {
+    conditions.push(`status IN ('active','validated','conflicted')`);
+  } else if (filter.view === 'candidate') {
+    conditions.push(`status='candidate'`);
+  } else if (filter.view === 'historical') {
+    conditions.push(`status IN ('retracted','superseded')`);
+  }
   if (filter.query) {
     conditions.push(`content ILIKE $${idx++} ESCAPE '\\'`);
     params.push(`%${escapeIlike(filter.query)}%`);
@@ -101,7 +113,7 @@ export async function listMemories(
     params,
   );
   const sliced = slicePage(camelRows(rows), page.limit, page.offset, rows.length);
-  return { items: sliced.items, nextCursor: sliced.nextCursor };
+  return { items: sliced.items.map((row) => decorateMemoryRecord(row as Record<string, unknown>)), nextCursor: sliced.nextCursor };
 }
 
 export async function requestMemoryEmbedding(
@@ -163,8 +175,23 @@ export async function getMemory(
      ORDER BY created_at DESC, id DESC`,
     [tenantId, agentId, userId, memoryId],
   );
+  const decorated = decorateMemoryRecord(camelRow(rows[0]!) as Record<string, unknown>);
+  const relationRefs = Array.isArray(decorated.relationRefs) ? (decorated.relationRefs as Array<Record<string, unknown>>) : [];
   return {
-    ...camelRow(rows[0]),
+    ...decorated,
+    mergeHistory: relationRefs.filter((r) => ['merged_from', 'merged_into', 'merged_from_deleted', 'merged_into_deleted'].includes(String(r?.type ?? ''))),
+    versions: corrections.rows.map((c) => ({
+      id: c.id,
+      versionBefore: Number(c.memory_version_before),
+      versionAfter: Number(c.memory_version_after),
+      status: c.status,
+      createdAt: c.created_at instanceof Date ? c.created_at.toISOString() : new Date(c.created_at).toISOString(),
+      rolledBackAt: c.rolled_back_at
+        ? c.rolled_back_at instanceof Date
+          ? c.rolled_back_at.toISOString()
+          : new Date(c.rolled_back_at).toISOString()
+        : null,
+    })),
     corrections: corrections.rows.map((c) => ({
       id: c.id,
       versionBefore: Number(c.memory_version_before),
@@ -249,16 +276,18 @@ export async function createUserMemory(
        LIMIT 1`,
       [tenantId, agentId, userId, dedupeKey],
     );
-    if (existing.rows[0]) return camelRow(existing.rows[0]);
+    if (existing.rows[0]) return decorateMemoryRecord(camelRow(existing.rows[0]) as Record<string, unknown>);
 
     const id = newId();
+    const semanticKind = inferSemanticKind({ content: input.content, memoryType: input.memoryType, provenanceType: 'user_assertion' });
     const { rows } = await client.query(
       `INSERT INTO memory_records(
-         id, tenant_id, agent_id, user_id, memory_type, status, content,
-         provenance_type, confidence, importance, dedupe_key
-       ) VALUES ($1,$2,$3,$4,$5,'active',$6,'user_assertion',$7,$8,$9)
+         id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
+         provenance_type, provenance_source, epistemic_status, semantic_kind, evidence_count,
+         confidence, importance, dedupe_key, visibility_scope
+       ) VALUES ($1,$2,$3,$4,$4,$5,'active',$6,'user_assertion','user_input','asserted',$10,0,$7,$8,$9,'private')
        RETURNING ${MEMORY_COLUMNS}`,
-      [id, tenantId, agentId, userId, input.memoryType, input.content, input.confidence, input.importance, dedupeKey],
+      [id, tenantId, agentId, userId, input.memoryType, input.content, input.confidence, input.importance, dedupeKey, semanticKind],
     );
     await appendEvent(client, {
       tenantId,
@@ -281,7 +310,7 @@ export async function createUserMemory(
       outcome: 'success',
       correlationId: correlationId ?? null,
     });
-    return camelRow(rows[0] as Record<string, unknown>);
+    return decorateMemoryRecord(camelRow(rows[0] as Record<string, unknown>));
   });
 }
 
@@ -328,12 +357,17 @@ export async function transitionMemory(
       throw AppError.validation(`当前状态 ${current.rows[0].status} 不允许执行 ${action}`);
     }
 
+    const promoting = action === 'validate' || action === 'activate';
     const updated = await c.query(
-      `UPDATE memory_records SET status=$5, version=version+1, updated_at=now()
+      `UPDATE memory_records SET status=$5, version=version+1, updated_at=now(),
+         provenance_type=CASE WHEN $7 AND status='candidate' THEN 'user_confirmed' ELSE provenance_type END,
+         provenance_source=CASE WHEN $7 AND status='candidate' THEN 'user_input' ELSE provenance_source END,
+         epistemic_status=CASE WHEN $7 AND status='candidate' THEN 'asserted' ELSE epistemic_status END,
+         semantic_kind=CASE WHEN $7 AND status='candidate' AND semantic_kind='agent_inference' THEN 'user_statement' ELSE semantic_kind END
        WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4
          AND version=$6 AND deleted_at IS NULL AND status <> 'tombstoned'
        RETURNING ${MEMORY_COLUMNS}`,
-      [memoryId, tenantId, agentId, userId, rule.to, expectedVersion],
+      [memoryId, tenantId, agentId, userId, rule.to, expectedVersion, promoting],
     );
     if ((updated.rowCount ?? 0) === 0) {
       throw AppError.conflict('VERSION_CONFLICT', '记忆版本冲突，请刷新后重试');
@@ -360,7 +394,7 @@ export async function transitionMemory(
       outcome: 'success',
       correlationId: correlationId ?? null,
     });
-    return camelRow(updated.rows[0] as Record<string, unknown>);
+    return decorateMemoryRecord(camelRow(updated.rows[0] as Record<string, unknown>));
   };
 
   return client ? exec(client) : withTransaction(exec);
@@ -376,6 +410,25 @@ export async function tombstoneMemoryInTx(
   userId: string,
   memoryId: string,
 ): Promise<boolean> {
+  return tombstoneMemoryCascadeInTx(client, tenantId, userId, memoryId, new Set());
+}
+
+async function tombstoneMemoryCascadeInTx(
+  client: pg.PoolClient,
+  tenantId: string,
+  userId: string,
+  memoryId: string,
+  visited: Set<string>,
+): Promise<boolean> {
+  if (visited.has(memoryId)) return false;
+  visited.add(memoryId);
+  const before = await client.query<{ relation_refs: unknown }>(
+    `SELECT relation_refs FROM memory_records
+     WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND deleted_at IS NULL AND status <> 'tombstoned'
+     FOR UPDATE`,
+    [memoryId, tenantId, userId],
+  );
+  const refs = Array.isArray(before.rows[0]?.relation_refs) ? (before.rows[0]!.relation_refs as Array<Record<string, unknown>>) : [];
   const res = await client.query<{ id: string }>(
     `UPDATE memory_records
      SET status='tombstoned', content='', normalized_claims='[]',
@@ -385,17 +438,139 @@ export async function tombstoneMemoryInTx(
     [memoryId, tenantId, userId],
   );
   const hit = (res.rowCount ?? 0) > 0;
-  if (hit) {
-    await client.query(
-      `DELETE FROM memory_embeddings WHERE tenant_id=$1 AND memory_id=$2`,
-      [tenantId, memoryId],
-    );
-    await client.query(
-      `DELETE FROM memory_corrections WHERE tenant_id=$1 AND user_id=$2 AND memory_id=$3`,
-      [tenantId, userId, memoryId],
-    );
+  if (!hit) return false;
+  await client.query(
+    `DELETE FROM memory_embeddings WHERE tenant_id=$1 AND memory_id=$2`,
+    [tenantId, memoryId],
+  );
+  await client.query(
+    `DELETE FROM memory_corrections WHERE tenant_id=$1 AND user_id=$2 AND memory_id=$3`,
+    [tenantId, userId, memoryId],
+  );
+
+  // FIX-051 删除级联：
+  // - 删除合并目标（含 merged_from）时，递归墓碑其来源记忆，避免来源内容残留；
+  // - 删除合并来源时，只从目标的历史引用中移除快照正文（保留来源 id + 已删除标记），不删除目标本体。
+  for (const ref of refs) {
+    const type = String(ref?.type ?? '');
+    const refId = typeof ref?.id === 'string' ? ref.id : null;
+    if (!refId) continue;
+    if (type === 'merged_from') {
+      await tombstoneMemoryCascadeInTx(client, tenantId, userId, refId, visited);
+    } else if (type === 'merged_into') {
+      await client.query(
+        `UPDATE memory_records
+         SET relation_refs = (
+               SELECT COALESCE(jsonb_agg(
+                 CASE WHEN elem->>'type'='merged_from' AND elem->>'id'=$3
+                      THEN jsonb_build_object('type','merged_from_deleted','id',$3,'deletedAt',now())
+                      ELSE elem END
+               ), '[]'::jsonb)
+               FROM jsonb_array_elements(COALESCE(relation_refs,'[]'::jsonb)) elem
+             ),
+             version=version+1, updated_at=now()
+         WHERE id=$1 AND tenant_id=$2 AND user_id=$4 AND deleted_at IS NULL AND status <> 'tombstoned'`,
+        [refId, tenantId, memoryId, userId],
+      );
+    }
   }
-  return hit;
+  return true;
+}
+
+/** FIX-051：显式合并多条同可见域记忆到一个目标；需 owner confirm=true，保留版本/证据/来源/删除级联。 */
+export async function mergeMemories(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  targetId: string,
+  sourceIds: string[],
+  opts: { confirm?: boolean; correlationId?: string } = {},
+) {
+  if (opts.confirm !== true) {
+    throw new AppError('CONFIRMATION_REQUIRED', '合并记忆需要显式 confirm=true');
+  }
+  const sources = Array.from(new Set(sourceIds.filter((x) => typeof x === 'string' && x.length > 0 && x !== targetId)));
+  if (sources.length === 0) throw AppError.validation('至少提供一个不同于目标的来源记忆');
+  return withTransaction(async (client) => {
+    const lockRes = await client.query<{
+      id: string; content: string; status: string; version: number; memory_type: string; semantic_kind: string | null;
+      visibility_scope: string | null; group_id: string | null; owner_user_id: string | null;
+      evidence_refs: unknown; source_refs: unknown; relation_refs: unknown; evidence_count: number | null;
+    }>(
+      `SELECT id, content, status, version, memory_type, semantic_kind, visibility_scope, group_id, owner_user_id,
+              evidence_refs, source_refs, relation_refs, evidence_count
+       FROM memory_records
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id = ANY($4::uuid[])
+         AND deleted_at IS NULL AND status <> 'tombstoned'
+       FOR UPDATE`,
+      [tenantId, agentId, userId, [targetId, ...sources]],
+    );
+    const byId = new Map(lockRes.rows.map((r) => [r.id, r]));
+    const target = byId.get(targetId);
+    if (!target) throw AppError.notFound('合并目标记忆不存在');
+    if (!['active', 'validated', 'candidate'].includes(target.status)) throw AppError.validation(`目标记忆状态 ${target.status} 不可作为合并目标`);
+    const targetScope = `${target.visibility_scope ?? 'private'}|${target.group_id ?? ''}|${target.owner_user_id ?? ''}`;
+    const sourceRows = sources.map((id) => byId.get(id)).filter((r): r is NonNullable<typeof r> => Boolean(r));
+    if (sourceRows.length !== sources.length) throw AppError.notFound('部分来源记忆不存在或不属于当前用户');
+    for (const src of sourceRows) {
+      const srcScope = `${src.visibility_scope ?? 'private'}|${src.group_id ?? ''}|${src.owner_user_id ?? ''}`;
+      if (srcScope !== targetScope) {
+        throw new AppError('MEMORY_MERGE_SCOPE_MISMATCH', '合并不得跨越可见域/隐私边界（来源与目标的可见域或群组不同）');
+      }
+      if (!['active', 'validated', 'candidate', 'conflicted'].includes(src.status)) {
+        throw AppError.validation(`来源记忆 ${src.id} 状态 ${src.status} 不可合并`);
+      }
+    }
+    const arr = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+    const mergedEvidence = Array.from(new Set([...arr(target.evidence_refs), ...sourceRows.flatMap((r) => arr(r.evidence_refs))]));
+    const mergedSources = Array.from(new Set([...arr(target.source_refs), ...sourceRows.flatMap((r) => arr(r.source_refs))]));
+    const targetRefs = Array.isArray(target.relation_refs) ? [...(target.relation_refs as Array<Record<string, unknown>>)] : [];
+    for (const src of sourceRows) {
+      targetRefs.push({
+        type: 'merged_from',
+        id: src.id,
+        contentSnapshot: src.content,
+        versionSnapshot: Number(src.version),
+        statusSnapshot: src.status,
+        evidenceRefs: arr(src.evidence_refs),
+        sourceRefs: arr(src.source_refs),
+        mergedAt: new Date().toISOString(),
+      });
+    }
+    const targetKind = target.semantic_kind && target.semantic_kind !== 'unknown'
+      ? target.semantic_kind
+      : (sourceRows.find((r) => r.semantic_kind && r.semantic_kind !== 'unknown')?.semantic_kind ?? inferSemanticKind({ content: target.content, memoryType: target.memory_type }));
+    const nextVersion = Number(target.version) + 1;
+    await client.query(
+      `UPDATE memory_records
+       SET evidence_refs=$5::jsonb, source_refs=$6::jsonb, relation_refs=$7::jsonb,
+           semantic_kind=$8, evidence_count=COALESCE(evidence_count,0)+$9,
+           version=$10, updated_at=now()
+       WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4`,
+      [targetId, tenantId, agentId, userId, JSON.stringify(mergedEvidence), JSON.stringify(mergedSources), JSON.stringify(targetRefs), targetKind, sourceRows.length, nextVersion],
+    );
+    for (const src of sourceRows) {
+      const srcRefs = Array.isArray(src.relation_refs) ? [...(src.relation_refs as Array<Record<string, unknown>>)] : [];
+      srcRefs.push({ type: 'merged_into', id: targetId, mergedAt: new Date().toISOString() });
+      await client.query(
+        `UPDATE memory_records SET status='superseded', relation_refs=$5::jsonb, version=version+1, updated_at=now()
+         WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4`,
+        [src.id, tenantId, agentId, userId, JSON.stringify(srcRefs)],
+      );
+      await client.query(`DELETE FROM memory_embeddings WHERE tenant_id=$1 AND memory_id=$2`, [tenantId, src.id]);
+    }
+    await appendEvent(client, {
+      tenantId, agentId, userId, correlationId: opts.correlationId ?? null,
+      eventType: 'memory.merged', aggregateType: 'memory', aggregateId: targetId, aggregateVersion: nextVersion,
+      payload: { targetId, sourceIds: sources, semanticKind: targetKind },
+    });
+    await writeAudit(client, {
+      tenantId, actorType: 'user', actorId: userId, action: 'memory.merge', targetType: 'memory', targetId,
+      outcome: 'success', correlationId: opts.correlationId ?? null, metadata: { sourceIds: sources },
+    });
+    const out = await client.query(`SELECT ${MEMORY_COLUMNS} FROM memory_records WHERE id=$1 AND tenant_id=$2`, [targetId, tenantId]);
+    return { ...decorateMemoryRecord(camelRow(out.rows[0]!) as Record<string, unknown>), mergedSourceIds: sources };
+  });
 }
 
 /** 批量 tombstone 某用户的全部记忆，并按该用户自己的 memory_id 集合清理 embedding。 */

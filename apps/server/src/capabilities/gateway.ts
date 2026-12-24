@@ -26,6 +26,7 @@ import { getLlm, type ChatMessage, type StreamChunk } from '../llm/gateway.js';
 import type { ResolvedProvider } from '../settings/provider-service.js';
 import { localNetworkPolicyForUrl } from '../connections/model-network-policy.js';
 import { resolveConnectionProxy, type OutboundProxy } from '../connections/network-proxy.js';
+import { resolveEffectiveProxyForConnection, type EffectiveProxyResolution } from '../connections/network-proxy-service.js';
 import { getCapabilityRouteRow, type CapabilityRouteRecord } from '../capability-routes/route-service.js';
 import { callOperationCapability } from '../operations/operation-service.js';
 import { acquireLocalModelSlot, releaseLocalModelSlot, isLocalOnlyConnection, resolveLocalModelLimits, type AcquiredLocalSlot } from './local-model-limits.js';
@@ -196,6 +197,14 @@ function normalizeModel(conn: ConnectionRecord, capabilityKey: string, candidate
   return conn.adapter === 'fake' ? 'fake-audio-synth' : 'default';
 }
 
+type EffectiveConnection = ConnectionRecord & { __effectiveProxy?: EffectiveProxyResolution };
+
+function effectiveProxyForConnection(conn: ConnectionRecord): OutboundProxy | null {
+  const override = (conn as EffectiveConnection).__effectiveProxy;
+  if (override) return override.proxy;
+  return resolveConnectionProxy(conn);
+}
+
 function toResolvedProvider(conn: ConnectionRecord, capabilityKey: string, model: string): ResolvedProvider {
   const secret = decryptConnectionSecret(conn.tenant_id, conn);
   return {
@@ -207,7 +216,7 @@ function toResolvedProvider(conn: ConnectionRecord, capabilityKey: string, model
     apiKey: secret,
     config: conn.config ?? {},
     dataPolicy: (conn.data_policy ?? {}) as Record<string, unknown>,
-    proxy: resolveConnectionProxy(conn),
+    proxy: effectiveProxyForConnection(conn),
   };
 }
 
@@ -325,6 +334,9 @@ async function checkCandidate(
   }
   assertPolicyConstraints(conn, route, capabilityKey);
   await assertCapabilityConsent(tenantId, ctx.userId, conn, capabilityKey);
+  // M15.5.2 FIX-035：解析生效代理（模型路由分配 > 连接分配 > 旧连接代理配置 > 默认）；失败 fail-closed，不静默直连。
+  const effective = await resolveEffectiveProxyForConnection(tenantId, conn, route.id);
+  (conn as EffectiveConnection).__effectiveProxy = effective;
   return conn;
 }
 
@@ -337,10 +349,10 @@ function localNetworkOptionsForConnection(conn: ConnectionRecord, url: string): 
 } {
   const policy = localNetworkPolicyForUrl(url, (conn.data_policy ?? {}) as Record<string, unknown>);
   if (policy) {
-    if (resolveConnectionProxy(conn)) throw new AppError('POLICY_DENIED', '本地/私网模型连接禁止经代理出站');
+    if (effectiveProxyForConnection(conn)) throw new AppError('POLICY_DENIED', '本地/私网模型连接禁止经代理出站');
     return { localNetworkPolicy: policy, maxRedirects: 0 };
   }
-  return { proxy: resolveConnectionProxy(conn) };
+  return { proxy: effectiveProxyForConnection(conn) };
 }
 
 /* ---------- adapter 调用 ---------- */

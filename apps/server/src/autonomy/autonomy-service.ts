@@ -527,9 +527,10 @@ export async function recordReadonlyFetch(
       `INSERT INTO memory_records(
          id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
          provenance_type, source_refs, evidence_refs, confidence, importance, retention_class,
-         visibility_scope, privacy_scope, provenance_source, provenance_processing, epistemic_status
+         visibility_scope, privacy_scope, provenance_source, provenance_processing, epistemic_status,
+         semantic_kind
        ) VALUES ($1,$2,$3,$4,$4,'episodic','active',$5,'external_source',$6,$7,0.6,0.3,'ephemeral',
-                 'private','agent_local','external_web','["parsed","summarized"]'::jsonb,'extracted')`,
+                 'private','agent_local','external_web','["parsed","summarized"]'::jsonb,'extracted','agent_experience')`,
       [
         memoryId,
         ctx.tenantId,

@@ -23,6 +23,7 @@ import {
   getActiveProviderId,
 } from '../settings/provider-service.js';
 import {
+  CONSENT_SCOPE_CATALOG,
   listConsents,
   grantConsent,
   revokeConsent,
@@ -119,6 +120,22 @@ export default async function governanceRoutes(app: FastifyInstance): Promise<vo
     const a = req.auth!;
     return { items: await listConsents(a.tenantId, a.userId) };
   });
+
+  app.get('/consents/scopes', async () => ({
+    items: CONSENT_SCOPE_CATALOG,
+    processingLocations: [
+      { key: 'local_only', label: '仅本地处理', description: '数据不离开本机/NAS。' },
+      { key: 'approved_cloud', label: '指定云端提供方', description: '仅发送给你选定的云端提供方。' },
+      { key: 'either', label: '本地或指定云端', description: '按当前路由选择本地或指定云端提供方。' },
+    ],
+    retentionClasses: [
+      { key: 'ephemeral', label: '临时' },
+      { key: 'session', label: '会话期间' },
+      { key: 'standard', label: '标准期限' },
+      { key: 'user_managed', label: '由用户手动管理' },
+    ],
+    note: '查看目录不会授予任何权限；授权必须通过 POST /consents 由所有者明确提交。',
+  }));
 
   app.post('/consents', async (req) => {
     requireOwner(req);
