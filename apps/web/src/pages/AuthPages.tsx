@@ -13,6 +13,18 @@ function safeNext(raw: string | null): string {
   return '/chat';
 }
 
+function authTheme(): 'light' | 'dark' {
+  try {
+    const saved = window.localStorage.getItem('pilgrim:theme');
+    if (saved === 'dark' || saved === 'light') return saved;
+  } catch {
+    /* ignore */
+  }
+  return typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches
+    ? 'dark'
+    : 'light';
+}
+
 function AuthShell({
   title,
   subtitle,
@@ -23,15 +35,19 @@ function AuthShell({
   children: React.ReactNode;
 }) {
   return (
-    <div className="flex min-h-full items-center justify-center bg-gradient-to-br from-indigo-50 via-white to-sky-50 p-4">
-      <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-8 shadow-lg">
-        <div className="mb-6 text-center">
-          <div className="mb-3 text-3xl font-semibold tracking-tight text-indigo-700">pilgrim</div>
-          <h1 className="text-xl font-semibold text-slate-800">{title}</h1>
-          <p className="mt-1 text-sm text-slate-600">{subtitle}</p>
+    <div className="pui auth-page" data-theme={authTheme()}>
+      <main className="auth-card panel">
+        <div className="auth-brand">
+          <span className="brandmark" aria-hidden>P</span>
+          <strong>pilgrim</strong>
+        </div>
+        <div className="auth-intro">
+          <h1>{title}</h1>
+          <p className="muted">{subtitle}</p>
         </div>
         {children}
-      </div>
+      </main>
+      <p className="auth-foot muted">本地优先 · 数据保存在你的实例</p>
     </div>
   );
 }
@@ -81,7 +97,7 @@ export function Setup() {
 
   return (
     <AuthShell title="初始化你的实例" subtitle="创建唯一的所有者账号，数据保存在本机">
-      <form onSubmit={submit} className="space-y-4">
+      <form onSubmit={submit} className="stack">
         <ErrorText error={error} />
         <Field label="管理员用户名" hint="至少 3 位，仅支持字母、数字、下划线、点和连字符">
           <Input value={username} onChange={(e) => setUsername(e.target.value)} required />
@@ -162,7 +178,7 @@ export function Login() {
 
   return (
     <AuthShell title="欢迎回来" subtitle="登录以继续与你的伙伴对话">
-      <form onSubmit={submit} className="space-y-4">
+      <form onSubmit={submit} className="stack">
         <ErrorText error={error} />
         <Field label="用户名">
           <Input

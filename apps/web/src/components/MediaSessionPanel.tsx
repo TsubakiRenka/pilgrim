@@ -965,19 +965,19 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
       data-session-id={session?.id ?? ''}
       data-session-state={session?.state ?? ''}
       data-session-epoch={session?.epoch ?? ''}
-      className="mb-2 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 text-xs"
+      className="media-session-panel"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <span className="font-semibold text-slate-800">{session?.mode === 'video' ? '视频会话' : '语音会话'}</span>
-          <span className="ml-2 text-slate-500">语音段与转写/画面描述均标注「AI 识别结果，仅供参考」，不会混充用户事实。</span>
+      <div className="panel-head">
+        <div className="row-main">
+          <span className="subtitle">{session?.mode === 'video' ? '视频会话' : '语音会话'}</span>
+          <span className="muted-xs ml-1">语音段与转写/画面描述均标注「AI 识别结果，仅供参考」，不会混充用户事实。</span>
         </div>
         {(!session || ['ended', 'revoked', 'expired'].includes(session.state)) && (
-          <div className="flex gap-2">
+          <div className="inline-actions">
             <button
               type="button"
               data-testid="session-start-audio"
-              className="rounded-md bg-indigo-600 px-2.5 py-1.5 font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+              className="btn primary small"
               disabled={!conversationId || acting !== null || sendingTurn}
               onClick={() => void startSession('audio')}
             >
@@ -986,7 +986,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
             <button
               type="button"
               data-testid="session-start-video"
-              className="rounded-md border border-indigo-300 bg-white px-2.5 py-1.5 font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+              className="btn secondary small"
               disabled={!conversationId || acting !== null || sendingTurn}
               onClick={() => void startSession('video')}
             >
@@ -997,31 +997,31 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
       </div>
 
       {session && (
-        <div className="mt-2 space-y-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="rounded-full bg-white px-2 py-0.5 font-medium text-indigo-700">
+        <div className="stack-sm mt-2">
+          <div className="badge-row">
+            <span className="session-pill">
               {session.mode === 'audio' ? '语音' : '视频'} · {STATE_LABEL[session.state] ?? session.state} · 第 {session.epoch} 轮会话
             </span>
             {TIMER_VISIBLE_STATES.includes(session.state) && (
               <span data-testid="session-timer"
                 data-session-state={session.state}
-                className="tabular-nums text-slate-600"
+                className="timer-text"
               >
                 已进行 {formatElapsed(session.startedAt, clockNow)}
               </span>
             )}
-            <span className="text-slate-500">
+            <span className="muted-xs">
               已理解 {processedCount} 条 · 已忽略 {discardedCount} 条
               {capturing ? ' · 采集中' : ''}
             </span>
-            <div className="ml-auto flex flex-wrap gap-1.5">
+            <div className="inline-actions ml-auto">
               {session.state === 'active' && (
                 <>
                   {session.mode === 'video' && (
                     <button
                       type="button"
                       data-testid="session-look-now"
-                      className="rounded border border-indigo-300 bg-white px-2 py-1 text-indigo-700"
+                      className="btn secondary small"
                       disabled={acting !== null || uploadingRef.current}
                       onClick={() => {
                         lookNowRef.current = true;
@@ -1034,7 +1034,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                   <button
                     type="button"
                     data-testid="session-pause"
-                    className="rounded border border-slate-300 bg-white px-2 py-1"
+                    className="btn secondary small"
                     disabled={acting !== null}
                     onClick={() => void act('pause')}
                   >
@@ -1043,7 +1043,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                   <button
                     type="button"
                     data-testid="session-interrupt"
-                    className="rounded border border-slate-300 bg-white px-2 py-1"
+                    className="btn secondary small"
                     disabled={acting !== null}
                     onClick={() => void act('interrupt')}
                   >
@@ -1052,7 +1052,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                   <button
                     type="button"
                     data-testid="session-disconnect"
-                    className="rounded border border-slate-300 bg-white px-2 py-1"
+                    className="btn secondary small"
                     disabled={acting !== null}
                     onClick={() => void act('disconnect')}
                   >
@@ -1061,14 +1061,14 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                   <button
                     type="button"
                     data-testid="session-send-turn"
-                    className="rounded bg-indigo-600 px-2 py-1 text-white disabled:opacity-50"
+                    className="btn primary small"
                     disabled={sendingTurn || acting !== null}
                     onClick={() => void sendTurn()}
                   >
                     {sendingTurn ? '生成中…' : '发送本段'}
                   </button>
                   {sendingTurn && (
-                    <span className="self-center text-[11px] text-slate-500" aria-live="polite">
+                    <span className="muted-xs" aria-live="polite">
                       可随时暂停/打断/结束/撤权
                     </span>
                   )}
@@ -1078,7 +1078,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                 <button
                   type="button"
                   data-testid="session-resume"
-                  className="rounded bg-indigo-600 px-2 py-1 text-white"
+                  className="btn primary small"
                   disabled={acting !== null}
                   onClick={() => void act('resume')}
                 >
@@ -1089,7 +1089,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                 <button
                   type="button"
                   data-testid="session-reconnect"
-                  className="rounded bg-indigo-600 px-2 py-1 text-white"
+                  className="btn primary small"
                   disabled={acting !== null}
                   onClick={() => void act('reconnect')}
                 >
@@ -1101,7 +1101,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                   <button
                     type="button"
                     data-testid="session-end"
-                    className="rounded border border-rose-300 bg-white px-2 py-1 text-rose-700"
+                    className="btn danger small"
                     disabled={acting !== null}
                     onClick={() => void act('end')}
                   >
@@ -1110,7 +1110,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                   <button
                     type="button"
                     data-testid="session-revoke"
-                    className="rounded border border-rose-300 bg-white px-2 py-1 text-rose-700"
+                    className="btn danger small"
                     disabled={acting !== null}
                     onClick={() => void act('revoke')}
                   >
@@ -1121,10 +1121,10 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
             </div>
           </div>
           {session.mode === 'video' && (
-            <video ref={videoRef} muted playsInline className="max-h-40 rounded-lg border border-slate-200 bg-black" />
+            <video ref={videoRef} muted playsInline className="session-video" />
           )}
           {detail && (
-            <div className="flex flex-wrap gap-1">
+            <div className="chunk-row">
               {detail.chunks.slice(-12).map((c) => {
                 const statusLabel =
                   c.status === 'processed'
@@ -1142,15 +1142,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                   data-epoch={c.epoch}
                   data-seq={c.seq}
                   data-status={c.status}
-                  className={`rounded px-1.5 py-0.5 text-[11px] ${
-                    c.status === 'processed'
-                      ? 'bg-emerald-100 text-emerald-700'
-                      : c.status === 'discarded'
-                        ? 'bg-amber-100 text-amber-800'
-                        : c.status === 'failed'
-                          ? 'bg-rose-100 text-rose-700'
-                          : 'bg-white text-slate-600'
-                  }`}
+                  className={`chunk-pill ${c.status}`}
                   title={`第 ${c.epoch} 轮会话 · 第 ${c.seq} 条语音 · ${statusLabel}`}
                 >
                   第{c.epoch}轮·{c.seq} {statusLabel}
@@ -1160,23 +1152,23 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
             </div>
           )}
           {detail && detail.transcripts.length > 0 && (
-            <div className="text-slate-600">
+            <div className="muted-xs">
               已生成 {detail.transcripts.length} 条语音转写（模型推断）；回放/正文请在聊天消息中查看。
             </div>
           )}
         </div>
       )}
 
-      {note && <div className="mt-2 rounded-lg border border-indigo-200 bg-white px-2.5 py-2 text-slate-700">{note}</div>}
+      {note && <div className="session-note">{note}</div>}
       {revokePending && (
-        <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-amber-900">
+        <div className="notice amber panel-head mt-2">
           <span data-testid="revoke-pending">本地已停，撤权待确认（网络恢复后核对服务端回执）。</span>
           <button
             type="button"
             data-testid="session-revoke-confirm"
             disabled={acting !== null}
             onClick={() => void confirmRevokePending()}
-            className="min-h-[36px] rounded-lg border border-amber-400 bg-white px-3 py-1 font-medium text-amber-900 disabled:opacity-50"
+            className="btn secondary small warn"
           >
             核对撤权回执
           </button>
@@ -1189,7 +1181,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
             data-testid="session-retry-turn"
             disabled={acting !== null}
             onClick={() => void sendTurn(retryTurnId ? { turnId: retryTurnId, failed: true } : undefined)}
-            className="min-h-[36px] rounded-lg border border-indigo-300 bg-white px-3 py-1 font-medium text-indigo-700 disabled:opacity-50"
+            className="btn secondary small"
           >
             重试这一轮
           </button>
@@ -1199,11 +1191,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
         <div
           data-testid="session-reply"
           data-reply-epoch={lastReply.epoch}
-          className={`mt-2 rounded-lg border px-2.5 py-2 ${
-            lastReply.discarded
-              ? 'border-amber-200 bg-amber-50 text-amber-800'
-              : 'border-emerald-200 bg-emerald-50 text-emerald-800'
-          }`}
+          className={`reply-panel mt-2 ${lastReply.discarded ? 'discarded' : 'ok'}`}
         >
           {lastReply.discarded ? (
             <div>
@@ -1212,10 +1200,10 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
             </div>
           ) : (
             <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="rounded bg-white px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">模型回复</span>
+              <div className="badge-row">
+                <span className="tag-inline verify-ok">模型回复</span>
                 {lastReply.turnId && (
-                  <span className="text-[11px] text-slate-500">
+                  <span className="muted-xs">
                     绑定第 {lastReply.epoch} 轮会话 · 已生成回复
                   </span>
                 )}
@@ -1224,7 +1212,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                     type="button"
                     data-testid="session-tts-play"
                     title="播放语音"
-                    className="rounded border border-emerald-300 bg-white px-2 py-0.5 text-[11px] font-medium text-emerald-700 disabled:opacity-50"
+                    className="btn secondary small"
                     disabled={acting !== null || lastReply.ttsStatus === 'generating' || !isLatestTurn}
                     onClick={() => void playReplySpeech()}
                   >
@@ -1239,34 +1227,34 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                   <button
                     type="button"
                     data-testid="session-tts-stop"
-                    className="rounded border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-700"
+                    className="btn secondary small warn"
                     onClick={() => stopVoice('idle')}
                   >
                     停止朗读
                   </button>
                 )}
                 {lastReply.ttsStatus === 'playing' && (
-                  <span data-testid="session-tts-status" className="font-medium text-indigo-700">
+                  <span data-testid="session-tts-status" className="strong accent-text">
                     🔊 正在说话
                   </span>
                 )}
                 {lastReply.ttsStatus === 'generating' && (
-                  <span data-testid="session-tts-status" className="text-slate-600">
+                  <span data-testid="session-tts-status" className="muted-xs">
                     语音生成中…
                   </span>
                 )}
                 {lastReply.ttsStatus === 'discarded' && (
-                  <span data-testid="session-tts-status" className="text-amber-800">
+                  <span data-testid="session-tts-status" className="warn-inline">
                     语音结果已丢弃{lastReply.ttsError ? `（${lastReply.ttsError}）` : ''}
                   </span>
                 )}
                 {lastReply.ttsStatus === 'failed' && (
-                  <span data-testid="session-tts-status" className="text-rose-700">
+                  <span data-testid="session-tts-status" className="error-inline">
                     语音不可用{lastReply.ttsError ? `：${lastReply.ttsError}` : ''}
                   </span>
                 )}
               </div>
-              <div className="mt-1 whitespace-pre-wrap text-slate-800">{lastReply.text}</div>
+              <div className="prewrap mt-1">{lastReply.text}</div>
               {lastReply.audioUrl && (
                 <audio
                   ref={audioRef}
@@ -1274,17 +1262,17 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
                   controls
                   playsInline
                   src={lastReply.audioUrl}
-                  className="mt-2 h-8 w-full max-w-xs"
+                  className="session-audio"
                 />
               )}
               {lastReply.turnId && session && lastReply.epoch !== session.epoch && (
-                <div className="mt-1 text-[11px] text-amber-700">上一轮会话的语音结果已失效，迟到语音不会播放。</div>
+                <div className="warn-inline mt-1">上一轮会话的语音结果已失效，迟到语音不会播放。</div>
               )}
             </div>
           )}
         </div>
       )}
-      <div className="mt-2 text-[11px] text-slate-600">
+      <div className="muted-xs mt-2">
         会话需要已授予 media.audio（视频还需 media.image）同意；暂停/结束/撤销/断线/过期后，仍在处理的迟到语音段、回复与语音结果会被丢弃并留审计。
         朗读仅在点击后按需生成（绑定当前会话与回复轮次），不自动播放；说话状态只同步现有表情动作，不含角色动画或音素级口型。
       </div>

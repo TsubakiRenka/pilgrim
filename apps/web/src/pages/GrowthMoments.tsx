@@ -113,7 +113,7 @@ export default function GrowthMoments() {
   };
 
   return (
-    <div className="pui space-y-3">
+    <div className="stack">
       <Panel className="stack">
         <div className="row">
           <div className="grow">
@@ -124,7 +124,7 @@ export default function GrowthMoments() {
             <Button variant="primary" busy={busy === 'derive'} onClick={() => void derive()}>从真实记录归纳（近 30 天）</Button>
           )}
         </div>
-        {notice && <div role="status" className="text-xs text-emerald-800">{notice}</div>}
+        {notice && <div role="status" className="notice green">{notice}</div>}
         {err && <State kind="error" text={err} retry={() => void load()} />}
         {deriveResult && Array.isArray(deriveResult.skipped) && deriveResult.skipped.length > 0 && (
           <details>
@@ -136,7 +136,7 @@ export default function GrowthMoments() {
             </ul>
           </details>
         )}
-        <label className="flex items-center gap-2 text-sm">
+        <label className="check-row">
           <input type="checkbox" checked={includeDismissed} onChange={(e) => setIncludeDismissed(e.target.checked)} />
           显示已隐藏的成长瞬间
         </label>
@@ -145,7 +145,7 @@ export default function GrowthMoments() {
       {isOwner && (
         <Panel className="stack">
           <h2>手动记录一条成长瞬间</h2>
-          <div className="grid gap-2 md:grid-cols-3">
+          <div className="form-grid">
             <Field label="标题" hint="必填；不能是技术日志或状态机事件">
               <input value={form.title} maxLength={120} onChange={(e) => setForm((f) => ({ ...f, title: e.target.value }))} />
             </Field>
@@ -159,7 +159,7 @@ export default function GrowthMoments() {
               </select>
             </Field>
           </div>
-          <div className="row end">
+          <div className="inline-actions">
             <Button variant="primary" busy={busy === 'create'} disabled={!form.title.trim()} onClick={() => void create()}>保存</Button>
           </div>
         </Panel>
@@ -187,7 +187,7 @@ export default function GrowthMoments() {
               ['证据', `${Array.isArray(m.evidenceRefs) ? m.evidenceRefs.length : 0} 条${Array.isArray(m.mergedFrom) && m.mergedFrom.length ? ` · 合并自 ${m.mergedFrom.length} 条历史` : ''}`],
             ]} />
             {isOwner && m.status === 'active' && (
-              <div className="row end">
+              <div className="inline-actions">
                 <Button busy={busy === `dismiss-${m.id}`} onClick={() => void dismiss(m.id)}>隐藏这条瞬间</Button>
               </div>
             )}

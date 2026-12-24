@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { AssistantOutputNormalizer } from '@pilgrim/contracts';
 import { api, postSse, uploadFormData, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
-import { Badge, Spinner, Empty } from '../components/ui';
+import { Badge, Button, Spinner, Empty } from '../components/ui';
 import { Icon } from '../components/icons';
 import { MediaCapturePanel, type CapturedMedia } from '../components/MediaCapturePanel';
 import { MediaSessionPanel } from '../components/MediaSessionPanel';
@@ -992,7 +992,7 @@ export default function Chat() {
 
   if (me && !agentId) {
     return (
-      <div className="rounded-2xl border border-slate-200 bg-white p-6">
+      <div className="panel">
         <Empty text={isOwner ? '还没有伙伴，请先在「设置 → 伙伴管理」创建伙伴。' : '当前账号尚未绑定伙伴，请联系所有者为你配置后再开始聊天。'} />
       </div>
     );
@@ -1002,12 +1002,8 @@ export default function Chat() {
   const canSend = (!!draft.trim() || attached.length > 0) && pendingUploads.length === 0;
 
   return (
-    <div
-      data-testid="chat-page"
-      className="relative flex h-[calc(100dvh-124px)] min-h-[420px] flex-col overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm md:h-[calc(100dvh-4.2rem)]"
-    >
-      {/* U2 顶栏：头像/名字/可解释状态 + 搜索 + 语音/视频入口 */}
-      <div className="relative flex shrink-0 items-center justify-between gap-2 border-b border-slate-100 px-3 py-2 md:px-4">
+    <div data-testid="chat-page" className="talk chat-layout">
+      <div className="chatbar line">
         <button
           type="button"
           data-testid="chat-profile-button"
@@ -1017,31 +1013,46 @@ export default function Chat() {
             setProfileOpen((v) => !v);
             setShowAddMenu(false);
           }}
-          className="flex min-h-[44px] min-w-0 items-center gap-2 rounded-xl px-1 text-left hover:bg-slate-50"
+          className="chat-profile-btn"
         >
           {me?.agent?.avatarUrl ? (
-            <img src={me.agent.avatarUrl} alt="" className="h-9 w-9 shrink-0 rounded-full object-cover" />
+            <img src={me.agent.avatarUrl} alt="" className="who-avatar" />
           ) : (
-            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-sky-100 text-sm font-semibold text-sky-800">
+            <span className="who-avatar" aria-hidden>
               {(me?.agent?.name ?? 'P').slice(0, 1)}
             </span>
           )}
-          <span className="min-w-0">
-            <span className="block truncate text-sm font-semibold text-slate-800">{me?.agent?.name ?? '对话'}</span>
-            <span className="block truncate text-[11px] text-slate-500" title="仅表示文字聊天可用；语音/视频需显式开启并授予同意">
+          <span className="chatbar-title grow">
+            <h1>{me?.agent?.name ?? '对话'}</h1>
+            <span
+              className="muted"
+              title="仅表示文字聊天可用；语音/视频需显式开启并授予同意"
+            >
               {busy ? '正在回复…' : switching ? '正在切换伙伴…' : '可以聊天'}
             </span>
           </span>
         </button>
-        <div className="flex items-center gap-1.5 text-xs">
+
+        <div className="chatbar-actions">
           {speakingMeta && (
-            <span data-testid="speaking-status" aria-live="polite" className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-medium text-emerald-700" title="语音正在播放（不做未实现的音素级口型）">
+            <span
+              data-testid="speaking-status"
+              aria-live="polite"
+              className="tag green speaking"
+              title="语音正在播放（不做未实现的音素级口型）"
+            >
               🔊 正在说话
             </span>
           )}
           {expressionEffect && (
-            <span data-testid="expression-status" aria-live="polite" className="hidden rounded-full border border-sky-100 bg-sky-50 px-2.5 py-1 text-sky-700 sm:inline" title="伙伴表情状态">
-              {EXPRESSION_EMOJI[expressionEffect.expression] ?? '🙂'} {EXPRESSION_LABEL[expressionEffect.expression] ?? expressionEffect.expression}
+            <span
+              data-testid="expression-status"
+              aria-live="polite"
+              className="tag blue expression hidden sm:inline-flex"
+              title="伙伴表情状态"
+            >
+              {EXPRESSION_EMOJI[expressionEffect.expression] ?? '🙂'}{' '}
+              {EXPRESSION_LABEL[expressionEffect.expression] ?? expressionEffect.expression}
             </span>
           )}
           <button
@@ -1050,8 +1061,9 @@ export default function Chat() {
             aria-label={showStage ? '形象模式：切换回标准模式（不新建会话、不丢草稿）' : '标准模式：切换为形象模式（不新建会话、不丢草稿）'}
             title="标准模式仅文字；形象模式叠加立绘。切换不新建会话、不丢失输入草稿。"
             aria-expanded={showStage}
+            aria-pressed={showStage}
             onClick={() => setShowStage((v) => !v)}
-            className={`flex min-h-[44px] items-center gap-1 rounded-xl border px-2.5 text-slate-600 hover:bg-slate-50 ${showStage ? 'border-brand-200 bg-brand-50 text-brand-800' : 'border-slate-200 bg-white'}`}
+            className="pill-btn"
           >
             <Icon name={showStage ? 'image' : 'chat'} className="h-4 w-4" />
             <span className="hidden sm:inline">{showStage ? '形象模式' : '标准模式'}</span>
@@ -1065,7 +1077,7 @@ export default function Chat() {
               setSearchOpen((v) => !v);
               closeMenus();
             }}
-            className="flex h-11 w-11 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100"
+            className="tool"
             title="搜索历史消息"
           >
             <span aria-hidden>⌕</span>
@@ -1075,36 +1087,36 @@ export default function Chat() {
             data-testid="toggle-media-session"
             aria-label="语音/视频会话"
             aria-expanded={showMediaSession}
+            aria-pressed={showMediaSession}
             onClick={() => {
               closeMenus();
               if (!showMediaSession) setShowCapture(false);
               setShowMediaSession((v) => !v);
             }}
-            className={`flex min-h-[44px] items-center gap-1 rounded-xl border px-2.5 text-slate-600 hover:bg-slate-50 ${showMediaSession ? 'border-sky-200 bg-sky-50 text-sky-800' : 'border-slate-200 bg-white'}`}
+            className="pill-btn"
           >
             <span aria-hidden>◉</span>
             <span className="hidden sm:inline">语音/视频</span>
           </button>
         </div>
+
         {profileOpen && (
-          <div role="menu" aria-label="伙伴简介" className="absolute left-3 top-[calc(100%+4px)] z-40 w-72 max-w-[calc(100vw-2rem)] rounded-2xl border border-slate-200 bg-white p-2 text-sm shadow-xl">
-            <div className="px-2 py-1.5">
-              <div className="font-semibold text-slate-800">{me?.agent?.name ?? '伙伴'}</div>
-              <p className="mt-0.5 text-xs leading-relaxed text-slate-500">
-                {me?.agent?.tagline || '当前伙伴。可在个人资料查看完整人设、身份与版本记录。'}
-              </p>
+          <div role="menu" aria-label="伙伴简介" className="profile-pop">
+            <div className="muted">
+              <strong style={{ color: 'var(--text)', fontSize: 14 }}>{me?.agent?.name ?? '伙伴'}</strong>
+              <p>{me?.agent?.tagline || '当前伙伴。可在个人资料查看完整人设、身份与版本记录。'}</p>
             </div>
-            <a href="/companion" className="flex min-h-[44px] items-center rounded-xl px-2.5 py-2 hover:bg-slate-50">个人资料</a>
-            <a href="/memories" className="flex min-h-[44px] items-center rounded-xl px-2.5 py-2 hover:bg-slate-50">共同回忆</a>
+            <a href="/companion" className="pop-item">个人资料</a>
+            <a href="/memories" className="pop-item">共同回忆</a>
             {isOwner && (
-              <a href="/partners" className="flex min-h-[44px] items-center rounded-xl px-2.5 py-2 hover:bg-slate-50">切换 / 管理伙伴</a>
+              <a href="/partners" className="pop-item">切换 / 管理伙伴</a>
             )}
           </div>
         )}
       </div>
 
       {showStage && me?.agent?.id && (
-        <div className="pointer-events-none absolute left-2 top-14 z-20 max-h-60 max-w-[42vw] overflow-hidden rounded-2xl bg-white/85 p-1 shadow-sm backdrop-blur-sm sm:max-w-xs">
+        <div className="stage-float pointer-events-none" aria-hidden>
           <CharacterStage
             appearance={appearanceQuery.data?.appearance ?? null}
             avatarUrl={me.agent.avatarUrl ?? null}
@@ -1119,8 +1131,8 @@ export default function Chat() {
 
       {/* U1-C 历史搜索/筛选面板（未加载历史全文搜索、日期跳转、图片/语音/文件筛选） */}
       {searchOpen && (
-        <div data-testid="chat-search-panel" className="shrink-0 border-b border-slate-100 bg-slate-50/80 p-3 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
+        <div data-testid="chat-search-panel" className="search-panel">
+          <div className="row">
             <input
               aria-label="搜索历史消息内容"
               placeholder="搜索未加载的历史全文…"
@@ -1129,58 +1141,88 @@ export default function Chat() {
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.nativeEvent.isComposing) void runSearch(false);
               }}
-              className="min-h-[40px] min-w-[160px] flex-1 rounded-xl border border-slate-300 bg-white px-3 text-sm"
+              className="flex-1 min-w-[160px]"
             />
-            <label className="flex items-center gap-1">
-              从 <input type="date" aria-label="起始日期" value={searchFrom} onChange={(e) => setSearchFrom(e.target.value)} className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-2" />
+            <label className="row">
+              从
+              <input
+                type="date"
+                aria-label="起始日期"
+                value={searchFrom}
+                onChange={(e) => setSearchFrom(e.target.value)}
+              />
             </label>
-            <label className="flex items-center gap-1">
-              至 <input type="date" aria-label="结束日期" value={searchTo} onChange={(e) => setSearchTo(e.target.value)} className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-2" />
+            <label className="row">
+              至
+              <input
+                type="date"
+                aria-label="结束日期"
+                value={searchTo}
+                onChange={(e) => setSearchTo(e.target.value)}
+              />
             </label>
-            <select aria-label="附件类型筛选" value={searchKind} onChange={(e) => setSearchKind(e.target.value)} className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-2">
+            <select aria-label="附件类型筛选" value={searchKind} onChange={(e) => setSearchKind(e.target.value)}>
               <option value="">全部类型</option>
               <option value="image">图片</option>
               <option value="audio">语音</option>
               <option value="file">文件</option>
             </select>
-            <select aria-label="日期时区" value={searchTz} onChange={(e) => setSearchTz(e.target.value)} className="min-h-[40px] max-w-[150px] rounded-xl border border-slate-300 bg-white px-2">
+            <select
+              aria-label="日期时区"
+              value={searchTz}
+              onChange={(e) => setSearchTz(e.target.value)}
+              className="max-w-[150px]"
+            >
               <option value={localTimeZone()}>本地时区（{localTimeZone()}）</option>
               <option value="Asia/Shanghai">Asia/Shanghai</option>
               <option value="UTC">UTC</option>
             </select>
-            <button type="button" onClick={() => void runSearch(false)} disabled={searchBusy} className="min-h-[40px] rounded-xl bg-sky-700 px-3 font-medium text-white disabled:opacity-50">
+            <Button type="button" onClick={() => void runSearch(false)} disabled={searchBusy}>
               {searchBusy ? '搜索中…' : '搜索'}
-            </button>
-            <button type="button" onClick={() => { setSearchOpen(false); setSearchNotice(null); }} className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-slate-600">关闭</button>
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={() => {
+                setSearchOpen(false);
+                setSearchNotice(null);
+              }}
+            >
+              关闭
+            </Button>
           </div>
-          {searchNotice && <div className="mt-2 text-slate-600" role="status">{searchNotice}</div>}
+          {searchNotice && (
+            <div className="muted" role="status">
+              {searchNotice}
+            </div>
+          )}
           {searchResults.length > 0 && (
-            <div className="mt-2 max-h-56 space-y-1 overflow-y-auto">
+            <div className="results">
               {searchResults.map((r) => (
-                <button
-                  key={r.id}
-                  type="button"
-                  onClick={() => void locateMessage(r.id)}
-                  className="block w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-left hover:border-sky-200 hover:bg-sky-50/40"
-                >
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                <button key={r.id} type="button" onClick={() => void locateMessage(r.id)} className="result-item">
+                  <span className="muted" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <span>{r.role === 'user' ? '我' : '伙伴'}</span>
                     <span>{formatLocal(r.createdAt)}</span>
                     {r.unavailable && <Badge tone="amber">内容已不可见</Badge>}
-                  </div>
-                  <div className="mt-0.5 break-words text-slate-700">
+                  </span>
+                  <span>
                     {r.unavailable
                       ? '该内容已不可见或已删除'
                       : r.role === 'assistant'
                         ? stripMessageProvenance(r.snippet || r.content.slice(0, 120)) || '（无正文）'
                         : r.snippet || r.content.slice(0, 120)}
-                  </div>
+                  </span>
                 </button>
               ))}
               {searchCursor && (
-                <button type="button" onClick={() => void runSearch(true)} disabled={searchBusy} className="min-h-[40px] w-full rounded-xl border border-slate-300 bg-white px-3 text-slate-600">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={() => void runSearch(true)}
+                  disabled={searchBusy}
+                >
                   加载更多搜索结果
-                </button>
+                </Button>
               )}
             </div>
           )}
@@ -1188,15 +1230,25 @@ export default function Chat() {
       )}
 
       {locatedItems && (
-        <div data-testid="located-banner" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-100 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+        <div data-testid="located-banner" className="located-bar">
           <span>正在查看历史定位结果 · 原消息已高亮</span>
-          <button type="button" data-testid="back-to-latest" onClick={() => { setLocatedItems(null); setLocatedTargetId(null); setHasNewBelow(false); scrollToBottom(); }} className="min-h-[36px] rounded-lg border border-amber-300 bg-white px-3 text-amber-900">
+          <button
+            type="button"
+            data-testid="back-to-latest"
+            onClick={() => {
+              setLocatedItems(null);
+              setLocatedTargetId(null);
+              setHasNewBelow(false);
+              scrollToBottom();
+            }}
+            className="btn secondary small"
+          >
             回到最新
           </button>
         </div>
       )}
 
-      <div ref={scrollRef} onScroll={onScroll} data-testid="message-scroll" className="pilgrim-chat-thread relative min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-5 md:px-8">
+      <div ref={scrollRef} onScroll={onScroll} data-testid="message-scroll" className="thread">
         {convQuery.isLoading || switching ? (
           <Spinner text="加载当前伙伴的历史消息…" />
         ) : convQuery.isError ? (
@@ -1206,13 +1258,19 @@ export default function Chat() {
         ) : (
           <>
             {!locatedItems && (
-              <div className="flex justify-center">
+              <div className="loadmore">
                 {hasOlder && olderCursor ? (
-                  <button type="button" data-testid="load-older-messages" disabled={loadingOlder} onClick={() => void loadOlder()} className="min-h-[40px] rounded-full border border-slate-200 bg-white px-4 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-50">
+                  <button
+                    type="button"
+                    data-testid="load-older-messages"
+                    disabled={loadingOlder}
+                    onClick={() => void loadOlder()}
+                    className="btn secondary small"
+                  >
                     {loadingOlder ? '加载更早消息…' : '加载更早的消息'}
                   </button>
                 ) : (
-                  <span className="text-[11px] text-slate-600">已到最早的消息</span>
+                  <span className="muted" style={{ fontSize: 11 }}>已到最早的消息</span>
                 )}
               </div>
             )}
@@ -1230,45 +1288,69 @@ export default function Chat() {
                   !!m.meta?.transcriptionOf ||
                   m.meta?.inputProvenance === 'agent_inference';
                 return (
-              <div key={m.id} id={`msg-${m.id}`} data-message-id={m.id} data-synthetic={m.meta?.synthetic === true ? 'true' : undefined} className={m.id === locatedTargetId ? 'rounded-2xl ring-2 ring-amber-300 ring-offset-2' : undefined}>
-                {inferred && (
-                  <div data-testid="message-source-label" className="mb-1 flex justify-end">
-                    <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] text-amber-800">
-                      语音转写/模型推断（非用户明确陈述）
-                    </span>
+                  <div
+                    key={m.id}
+                    id={`msg-${m.id}`}
+                    data-message-id={m.id}
+                    data-synthetic={m.meta?.synthetic === true ? 'true' : undefined}
+                    className={'msg-item' + (m.id === locatedTargetId ? ' msg-target' : '')}
+                  >
+                    {inferred && (
+                      <div data-testid="message-source-label" className="msg-source-label">
+                        <span className="tag amber">语音转写/模型推断（非用户明确陈述）</span>
+                      </div>
+                    )}
+                    <MessageBubble
+                      id={m.id}
+                      createdAt={m.createdAt}
+                      role={m.role}
+                      content={m.unavailable ? '该消息内容已不可见或已删除。' : m.content}
+                      attachments={
+                        Array.isArray(m.meta?.attachments)
+                          ? (m.meta!.attachments as MessageAttachment[])
+                          : []
+                      }
+                      hasObservation={
+                        Array.isArray(m.meta?.observationRefs) &&
+                        (m.meta!.observationRefs as unknown[]).length > 0
+                      }
+                      proactive={m.meta?.proactive === true}
+                      proactiveContext={m.proactiveContext ?? null}
+                      citations={m.role === 'assistant' ? (m.citations ?? []) : []}
+                      citationInvalidated={
+                        m.role === 'assistant' &&
+                        (m.citationInvalidated === true || Boolean(m.meta?.citationInvalidatedAt))
+                      }
+                      conversationId={conversationId}
+                    />
                   </div>
-                )}
-                <MessageBubble
-                  id={m.id}
-                  createdAt={m.createdAt}
-                  role={m.role}
-                  content={m.unavailable ? '该消息内容已不可见或已删除。' : m.content}
-                  attachments={Array.isArray(m.meta?.attachments) ? (m.meta!.attachments as MessageAttachment[]) : []}
-                  hasObservation={Array.isArray(m.meta?.observationRefs) && (m.meta!.observationRefs as unknown[]).length > 0}
-                  proactive={m.meta?.proactive === true}
-                  proactiveContext={m.proactiveContext ?? null}
-                  citations={m.role === 'assistant' ? (m.citations ?? []) : []}
-                  citationInvalidated={m.role === 'assistant' && (m.citationInvalidated === true || Boolean(m.meta?.citationInvalidatedAt))}
-                  conversationId={conversationId}
-                />
-              </div>
                 );
               })}
             {pendingUser && <MessageBubble role="user" content={pendingUser} />}
             {streaming && <MessageBubble role="assistant" content={streaming} streaming />}
-            {busy && !streaming && <div className="text-xs text-slate-500">伙伴正在思考…</div>}
+            {busy && !streaming && <div className="typing">伙伴正在思考…</div>}
             {proposals.length > 0 && (
-              <div className="space-y-2 rounded-2xl border border-sky-100 bg-sky-50/60 p-3">
-                <div className="text-xs font-medium text-sky-800">本轮回复包含需要确认的操作（等待确认）：</div>
+              <div className="notice blue notice-block stack">
+                <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)' }}>
+                  本轮回复包含需要确认的操作（等待确认）：
+                </div>
                 {proposals.map((p, i) => (
-                  <div key={i} className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="font-mono text-slate-700">{p.toolName}</span>
+                  <div key={i} className="cluster" style={{ fontSize: 12 }}>
+                    <span className="code" style={{ padding: '2px 6px' }}>{p.toolName}</span>
                     {p.rejected ? (
-                      <><Badge tone="red">已拒绝</Badge><span className="text-rose-600">{[p.code, p.message].filter(Boolean).join('：')}</span></>
+                      <>
+                        <Badge tone="red">已拒绝</Badge>
+                        <span style={{ color: 'var(--danger)' }}>
+                          {[p.code, p.message].filter(Boolean).join('：')}
+                        </span>
+                      </>
                     ) : (
-                      <>{p.state && <Badge tone="amber">{p.state}</Badge>}{p.decision && <Badge tone="amber">{p.decision}</Badge>}</>
+                      <>
+                        {p.state && <Badge tone="amber">{p.state}</Badge>}
+                        {p.decision && <Badge tone="amber">{p.decision}</Badge>}
+                      </>
                     )}
-                    <a href="/actions" className="text-sky-700 underline">查看操作与授权</a>
+                    <a href="/actions" className="inline-link">查看操作与授权</a>
                   </div>
                 ))}
               </div>
@@ -1280,284 +1362,410 @@ export default function Chat() {
             type="button"
             data-testid="jump-to-latest"
             onClick={scrollToBottom}
-            className="sticky bottom-2 left-1/2 z-10 -translate-x-1/2 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-700 shadow"
+            className="btn secondary small jump"
           >
             {hasNewBelow || streaming ? '有新消息 · 回到最新' : '回到最新'}
           </button>
         )}
       </div>
 
-      {sendError && (
-        <div role="alert" className="mx-3 mb-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800 md:mx-4">
-          {sendError}
-        </div>
-      )}
-
       {showAlertImage && (
-        <div className="shrink-0 border-t border-slate-100 bg-slate-50/40 px-3 pt-2 md:px-4">
-          {showCapture && (
-            <MediaCapturePanel
-              conversationId={conversationId}
-              disabled={busy || uploading || switching}
-              autoStartMicSignal={captureSignal}
-              onUploaded={(m: CapturedMedia) => {
-                if (!agentId || agentRef.current !== agentId) return;
-                setAttachedByAgent((cur) => {
-                  const list = cur[agentId] ?? [];
-                  if (list.some((x) => x.mediaId === m.mediaId) || list.length >= 4) return cur;
-                  return { ...cur, [agentId]: [...list, m] };
-                });
+        <div className="chat-session-panel">
+          <div className="inner">
+            {showCapture && (
+              <MediaCapturePanel
+                conversationId={conversationId}
+                disabled={busy || uploading || switching}
+                autoStartMicSignal={captureSignal}
+                onUploaded={(m: CapturedMedia) => {
+                  if (!agentId || agentRef.current !== agentId) return;
+                  setAttachedByAgent((cur) => {
+                    const list = cur[agentId] ?? [];
+                    if (list.some((x) => x.mediaId === m.mediaId) || list.length >= 4) return cur;
+                    return { ...cur, [agentId]: [...list, m] };
+                  });
                 }}
-              onConsentRequired={(scope, retry) => {
-                setSendError(null);
-                openInlineConsent([scope], retry);
-              }}
-            />
-          )}
-          {showMediaSession && <MediaSessionPanel conversationId={conversationId} onVoiceChange={handleVoiceChange} />}
+                onConsentRequired={(scope, retry) => {
+                  setSendError(null);
+                  openInlineConsent([scope], retry);
+                }}
+              />
+            )}
+            {showMediaSession && (
+              <MediaSessionPanel conversationId={conversationId} onVoiceChange={handleVoiceChange} />
+            )}
+          </div>
         </div>
       )}
 
-      <div className="shrink-0 border-t border-slate-100 p-2.5 md:p-3">
-        {pendingUploads.length > 0 && (
-          <div data-testid="upload-preview" className="mb-2 rounded-xl border border-sky-200 bg-sky-50/60 p-2 text-xs">
-            <div className="mb-1.5 font-medium text-sky-900">待确认上传（尚未上传，取消即零上传）</div>
-            <div className="flex flex-wrap gap-2">
-              {pendingUploads.map((item, index) => (
-                <div key={`${item.file.name}-${item.file.size}-${index}`} className="flex max-w-full items-center gap-2 rounded-xl border border-slate-200 bg-white px-2 py-1">
-                  {item.previewUrl ? (
-                    <img src={item.previewUrl} alt={item.file.name} className="h-10 w-10 rounded-lg object-cover" />
+      <div className="dock">
+        {sendError && (
+          <div role="alert" className="notice red dock-alert">
+            {sendError}
+          </div>
+        )}
+        <div className="compose">
+          {pendingUploads.length > 0 && (
+            <div data-testid="upload-preview" className="upload-preview">
+              <div style={{ fontWeight: 600, color: 'var(--accent)' }}>
+                待确认上传（尚未上传，取消即零上传）
+              </div>
+              <div className="row" style={{ marginTop: 6 }}>
+                {pendingUploads.map((item, index) => (
+                  <div key={`${item.file.name}-${item.file.size}-${index}`} className="upload-chip">
+                    {item.previewUrl ? (
+                      <img src={item.previewUrl} alt={item.file.name} />
+                    ) : (
+                      <span aria-hidden>{item.file.type.startsWith('audio/') ? '🎵' : '📎'}</span>
+                    )}
+                    <span className="name" title={item.file.name}>
+                      {item.file.name} · {Math.max(1, Math.round(item.file.size / 1024))}KB
+                    </span>
+                    <button
+                      type="button"
+                      data-testid={`cancel-pending-upload-${index}`}
+                      onClick={() => removePendingUpload(index)}
+                      className="tool"
+                      aria-label={`取消上传 ${item.file.name}`}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <div className="row" style={{ marginTop: 8 }}>
+                <button
+                  type="button"
+                  data-testid="confirm-upload"
+                  onClick={confirmPendingUploads}
+                  disabled={uploading}
+                  className="btn primary small"
+                >
+                  确认上传（{pendingUploads.length}）
+                </button>
+                <button
+                  type="button"
+                  data-testid="cancel-uploads"
+                  onClick={clearPendingUploads}
+                  disabled={uploading}
+                  className="btn secondary small"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+
+          {attached.length > 0 && (
+            <div className="picks" aria-label="已添加的附件">
+              {attached.map((a) => (
+                <div key={a.mediaId} className="attach-chip">
+                  {a.kind === 'image' && a.previewUrl ? (
+                    <img src={a.previewUrl} alt={a.name} />
                   ) : (
-                    <span>{item.file.type.startsWith('audio/') ? '🎵' : '📎'}</span>
+                    <span aria-hidden>{a.kind === 'audio' ? '🎵' : '📎'}</span>
                   )}
-                  <span className="max-w-[160px] truncate text-slate-700" title={item.file.name}>
-                    {item.file.name} · {Math.max(1, Math.round(item.file.size / 1024))}KB
-                  </span>
+                  <span className="ellipsis" style={{ maxWidth: 140 }}>{a.name}</span>
                   <button
                     type="button"
-                    data-testid={`cancel-pending-upload-${index}`}
-                    onClick={() => removePendingUpload(index)}
-                    className="flex h-9 w-9 items-center justify-center text-slate-500 hover:text-rose-600"
-                    aria-label={`取消上传 ${item.file.name}`}
+                    onClick={() => removeAttachment(a.mediaId)}
+                    className="tool"
+                    aria-label={`移除附件 ${a.name}`}
                   >
                     ✕
                   </button>
                 </div>
               ))}
             </div>
-            <div className="mt-2 flex flex-wrap gap-2">
-              <button
-                type="button"
-                data-testid="confirm-upload"
-                onClick={confirmPendingUploads}
-                disabled={uploading}
-                className="min-h-[44px] rounded-xl bg-sky-700 px-3 font-medium text-white hover:bg-sky-800 disabled:opacity-50"
-              >
-                确认上传（{pendingUploads.length}）
-              </button>
-              <button
-                type="button"
-                data-testid="cancel-uploads"
-                onClick={clearPendingUploads}
-                disabled={uploading}
-                className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-slate-600 hover:bg-slate-50 disabled:opacity-50"
-              >
-                取消
-              </button>
-            </div>
-          </div>
-        )}
-        {attached.length > 0 && (
-          <div className="mb-2 flex flex-wrap gap-2">
-            {attached.map((a) => (
-              <div key={a.mediaId} className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-2 py-1 text-xs">
-                {a.kind === 'image' && a.previewUrl ? (
-                  <img src={a.previewUrl} alt={a.name} className="h-10 w-10 rounded-lg object-cover" />
-                ) : (
-                  <span>{a.kind === 'audio' ? '🎵' : '📎'}</span>
-                )}
-                <span className="max-w-[120px] truncate text-slate-600">{a.name}</span>
-                <button type="button" onClick={() => removeAttachment(a.mediaId)} className="flex h-8 w-8 items-center justify-center text-slate-500 hover:text-rose-600" aria-label={`移除附件 ${a.name}`}>✕</button>
+          )}
+
+          {consentPrompt && (
+            <div data-testid="chat-consent-card" className="consent-card">
+              <div style={{ fontWeight: 600, color: 'var(--accent)' }}>
+                聊天内授权（仅授予本次所需范围，不会自动发送云端）
               </div>
-            ))}
-          </div>
-        )}
-        {consentPrompt && (
-          <div
-            data-testid="chat-consent-card"
-            className="mb-2 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 text-xs text-slate-700"
-          >
-            <div className="font-medium text-indigo-900">聊天内授权（仅授予本次所需范围，不会自动发送云端）</div>
-            <div className="mt-1 flex flex-wrap gap-1.5">
-              {consentPrompt.scopes.map((s) => (
-                <span key={s} className="rounded-full border border-indigo-200 bg-white px-2 py-0.5 font-mono text-[11px] text-indigo-800">
-                  {s === 'cloud.llm' ? 'cloud.llm · 云端模型' : s === 'media.image' ? 'media.image · 图片处理' : 'media.audio · 语音处理'}
-                </span>
-              ))}
-            </div>
-            <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-2 gap-y-1 text-[11px]">
-              <dt className="text-slate-500">处理方</dt>
-              <dd data-testid="chat-consent-processor">
-                {consentPrompt.scopes.includes('cloud.llm')
-                  ? (() => {
-                      const activeId = inlineActiveProvider.data?.activeProviderId ?? null;
-                      const p = inlineProviders.data?.items?.find((x) => x.providerId === activeId);
-                      return p ? `${p.displayName || p.providerId}（${p.kind || 'model_api'}，已配置云端模型服务商）` : `已配置云端模型服务商${activeId ? `（${activeId}）` : ''}`;
-                    })()
-                  : consentLocation === 'local_only'
-                    ? '当前浏览器 / 本地宿主（仅在本地处理，不发送云端）'
-                    : '当前浏览器 / 本地宿主，以及已批准的云端服务（需另行授予 cloud.vision / cloud.audio）'}
-              </dd>
-              <dt className="text-slate-500">用途</dt>
-              <dd>{consentPrompt.scopes.includes('cloud.llm') ? '在陪伴聊天中调用模型生成回复' : '在陪伴聊天中上传并处理图片/语音附件'}</dd>
-              <dt className="text-slate-500">保留范围</dt>
-              <dd>{consentPrompt.scopes.includes('cloud.llm') ? 'standard（按既有保留策略）' : 'session（会话期间，删除历史素材按既有删除策略）'}</dd>
-              <dt className="text-slate-500">到期时间</dt>
-              <dd>不自动过期；可随时在「授权管理」撤销</dd>
-              <dt className="text-slate-500">撤销入口</dt>
-              <dd><a href="/consents" className="text-indigo-700 underline">授权管理（查看并撤销）</a></dd>
-            </dl>
-            {consentPrompt.scopes.some((s) => s === 'media.image' || s === 'media.audio') && (
-              <label className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-700">
-                <span>处理位置：</span>
-                <select
-                  aria-label="聊天内授权处理位置"
-                  data-testid="chat-consent-location"
-                  value={consentLocation}
-                  onChange={(e) => setConsentLocation(e.target.value as 'local_only' | 'approved_cloud' | 'either')}
-                  disabled={consentBusy || !isOwner}
-                  className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
-                >
-                  <option value="local_only">仅本地（不发送云端）</option>
-                  <option value="approved_cloud">仅已批准云端</option>
-                  <option value="either">本地或已批准云端</option>
-                </select>
-                <span className="text-slate-500">仅授权本地时，本地失败也不会自动切换云端。</span>
-              </label>
-            )}
-            {consentError && <div role="alert" data-testid="chat-consent-error" className="mt-2 rounded-lg bg-rose-50 px-2 py-1 text-rose-700">{consentError}</div>}
-            {!isOwner ? (
-              <div className="mt-2 rounded-lg bg-amber-50 px-2 py-1 text-amber-800">
-                成员账号不能授予或撤回同意；请所有者在本页点击授权，或前往「授权管理」。文字聊天不受影响。
-                <button type="button" data-testid="chat-consent-dismiss" onClick={dismissInlineConsent} className="ml-2 min-h-[36px] rounded-lg border border-slate-300 bg-white px-2 text-slate-700">知道了</button>
+              <div className="cluster" style={{ marginTop: 6 }}>
+                {consentPrompt.scopes.map((s) => (
+                  <span key={s} className="tag blue">
+                    {s === 'cloud.llm'
+                      ? 'cloud.llm · 云端模型'
+                      : s === 'media.image'
+                        ? 'media.image · 图片处理'
+                        : 'media.audio · 语音处理'}
+                  </span>
+                ))}
               </div>
-            ) : (
-              <div className="mt-2 flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  data-testid="chat-consent-grant"
-                  disabled={consentBusy}
-                  onClick={() => void grantInlineConsent()}
-                  className="min-h-[44px] rounded-xl bg-indigo-700 px-3 font-medium text-white hover:bg-indigo-800 disabled:opacity-50"
-                >
-                  {consentBusy ? '授权中…' : '授权并继续'}
-                </button>
-                <button
-                  type="button"
-                  data-testid="chat-consent-deny"
-                  disabled={consentBusy}
-                  onClick={dismissInlineConsent}
-                  className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                >
-                  暂不授权
-                </button>
-                <span className="self-center text-[11px] text-slate-500">拒绝或取消不会影响文字聊天；授权后回到当前伙伴与原草稿，仍需你点击发送。</span>
-              </div>
-            )}
-          </div>
-        )}
-        <div className="relative flex items-end gap-2">
-          <input
-            ref={fileInputRef}
-            type="file"
-            data-testid="chat-file-input"
-            className="hidden"
-            accept="image/jpeg,image/png,image/webp,image/gif,audio/mpeg,audio/wav,audio/mp4,audio/ogg,.m4a,.mp3,.wav,.ogg,.pdf,.txt,.md,.docx"
-            multiple
-            onChange={(e) => stageFiles(e.target.files)}
-          />
-          <button
-            type="button"
-            data-testid="chat-add-button"
-            aria-label="添加文件、图片、拍照、截图或单次录音"
-            aria-haspopup="menu"
-            aria-expanded={showAddMenu}
-            className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl border border-slate-300 text-xl text-slate-600 hover:bg-slate-50 disabled:opacity-50"
-            disabled={!conversationId || switching || busy || uploading || pendingUploads.length > 0 || attached.length >= 4}
-            onClick={() => { setShowAddMenu((v) => !v); setProfileOpen(false); }}
-          >
-            ＋
-          </button>
-          {showAddMenu && (
-            <div role="menu" aria-label="添加内容" className="absolute bottom-[calc(100%+8px)] left-0 z-30 w-64 rounded-2xl border border-slate-200 bg-white p-1.5 text-sm shadow-xl">
-              <button type="button" role="menuitem" onClick={() => { setShowAddMenu(false); fileInputRef.current?.click(); }} className="flex min-h-[44px] w-full items-center gap-2 rounded-xl px-3 text-left hover:bg-slate-50">📎 文件</button>
-              <button type="button" role="menuitem" onClick={() => { setShowAddMenu(false); fileInputRef.current?.click(); }} className="flex min-h-[44px] w-full items-center gap-2 rounded-xl px-3 text-left hover:bg-slate-50">🖼 图片</button>
-              <button type="button" role="menuitem" data-testid="chat-open-capture" onClick={() => { setShowAddMenu(false); setShowMediaSession(false); setShowCapture(true); }} className="flex min-h-[44px] w-full items-center gap-2 rounded-xl px-3 text-left hover:bg-slate-50">📷 拍照 / 截图 / 单次录音</button>
-              <div className="px-3 py-1 text-[11px] text-slate-600">采集内容先预览，确认后才上传，取消零上传；单次录音最长 60 秒。</div>
+              <dl>
+                <dt>处理方</dt>
+                <dd data-testid="chat-consent-processor">
+                  {consentPrompt.scopes.includes('cloud.llm')
+                    ? (() => {
+                        const activeId = inlineActiveProvider.data?.activeProviderId ?? null;
+                        const p = inlineProviders.data?.items?.find((x) => x.providerId === activeId);
+                        return p
+                          ? `${p.displayName || p.providerId}（${p.kind || 'model_api'}，已配置云端模型服务商）`
+                          : `已配置云端模型服务商${activeId ? `（${activeId}）` : ''}`;
+                      })()
+                    : consentLocation === 'local_only'
+                      ? '当前浏览器 / 本地宿主（仅在本地处理，不发送云端）'
+                      : '当前浏览器 / 本地宿主，以及已批准的云端服务（需另行授予 cloud.vision / cloud.audio）'}
+                </dd>
+                <dt>用途</dt>
+                <dd>
+                  {consentPrompt.scopes.includes('cloud.llm')
+                    ? '在陪伴聊天中调用模型生成回复'
+                    : '在陪伴聊天中上传并处理图片/语音附件'}
+                </dd>
+                <dt>保留范围</dt>
+                <dd>
+                  {consentPrompt.scopes.includes('cloud.llm')
+                    ? 'standard（按既有保留策略）'
+                    : 'session（会话期间，删除历史素材按既有删除策略）'}
+                </dd>
+                <dt>到期时间</dt>
+                <dd>不自动过期；可随时在「授权管理」撤销</dd>
+                <dt>撤销入口</dt>
+                <dd>
+                  <a href="/consents" className="inline-link">授权管理（查看并撤销）</a>
+                </dd>
+              </dl>
+              {consentPrompt.scopes.some((s) => s === 'media.image' || s === 'media.audio') && (
+                <label className="cluster" style={{ marginTop: 6 }}>
+                  <span>处理位置：</span>
+                  <select
+                    aria-label="聊天内授权处理位置"
+                    data-testid="chat-consent-location"
+                    value={consentLocation}
+                    onChange={(e) =>
+                      setConsentLocation(e.target.value as 'local_only' | 'approved_cloud' | 'either')
+                    }
+                    disabled={consentBusy || !isOwner}
+                  >
+                    <option value="local_only">仅本地（不发送云端）</option>
+                    <option value="approved_cloud">仅已批准云端</option>
+                    <option value="either">本地或已批准云端</option>
+                  </select>
+                  <span className="muted">仅授权本地时，本地失败也不会自动切换云端。</span>
+                </label>
+              )}
+              {consentError && (
+                <div role="alert" data-testid="chat-consent-error" className="notice red" style={{ marginTop: 8 }}>
+                  {consentError}
+                </div>
+              )}
+              {!isOwner ? (
+                <div className="notice amber" style={{ marginTop: 8 }}>
+                  成员账号不能授予或撤回同意；请所有者在本页点击授权，或前往「授权管理」。文字聊天不受影响。
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    data-testid="chat-consent-dismiss"
+                    onClick={dismissInlineConsent}
+                    className="ml-2"
+                  >
+                    知道了
+                  </Button>
+                </div>
+              ) : (
+                <div className="cluster" style={{ marginTop: 8 }}>
+                  <Button
+                    type="button"
+                    data-testid="chat-consent-grant"
+                    disabled={consentBusy}
+                    onClick={() => void grantInlineConsent()}
+                  >
+                    {consentBusy ? '授权中…' : '授权并继续'}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    data-testid="chat-consent-deny"
+                    disabled={consentBusy}
+                    onClick={dismissInlineConsent}
+                  >
+                    暂不授权
+                  </Button>
+                  <span className="muted" style={{ flexBasis: '100%', fontSize: 11 }}>
+                    拒绝或取消不会影响文字聊天；授权后回到当前伙伴与原草稿，仍需你点击发送。
+                  </span>
+                </div>
+              )}
             </div>
           )}
-          <button
-            type="button"
-            data-testid="chat-mic-button"
-            aria-label="单次录音（先预览，最长 60 秒）"
-            disabled={!conversationId || switching || busy || uploading || pendingUploads.length > 0 || attached.length >= 4}
-            onClick={() => { setShowMediaSession(false); setShowCapture(true); setCaptureSignal((n) => n + 1); closeMenus(); }}
-            className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl border border-slate-300 text-slate-600 hover:bg-slate-50 disabled:opacity-50"
-          >
-            🎙
-          </button>
-          <textarea
-            aria-label="输入消息"
-            className="max-h-32 min-h-[44px] min-w-0 flex-1 resize-none rounded-xl border border-slate-300 px-3 py-2.5 text-base outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 md:text-sm"
-            placeholder={switching ? '正在切换伙伴，确认身份与对话后即可发送…' : conversationId ? (busy ? '可以继续输入；Enter 或“打断并发送”会停止当前回复并发送新内容' : '输入消息；Enter 发送，Shift+Enter 换行') : '正在准备对话…'}
-            value={draft}
-            disabled={!conversationId || switching}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key !== 'Enter' || e.shiftKey) return;
-              // IME 组合输入期间 Enter 只确认候选，不发送消息。
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              e.preventDefault();
-              if (busy) void interruptAndSend();
-              else void send();
-            }}
-          />
-          {busy ? (
-            <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
-              {draft.trim() && (
-                <button
-                  type="button"
-                  data-testid="interrupt-send"
-                  onClick={() => void interruptAndSend()}
-                  disabled={stopping || uploading || pendingUploads.length > 0}
-                  className="min-h-[44px] shrink-0 rounded-xl bg-sky-700 px-3 text-sm font-medium text-white hover:bg-sky-800 disabled:opacity-40"
-                >
-                  {stopping ? '停止中…' : '打断并发送'}
-                </button>
-              )}
+
+          <div className="drive">
+            <input
+              ref={fileInputRef}
+              type="file"
+              data-testid="chat-file-input"
+              className="hidden"
+              accept="image/jpeg,image/png,image/webp,image/gif,audio/mpeg,audio/wav,audio/mp4,audio/ogg,.m4a,.mp3,.wav,.ogg,.pdf,.txt,.md,.docx"
+              multiple
+              onChange={(e) => stageFiles(e.target.files)}
+            />
+            <div className="picker">
               <button
                 type="button"
-                data-testid="stop-generation"
-                onClick={() => void stop()}
-                disabled={stopping}
-                className="min-h-[44px] min-w-[56px] shrink-0 rounded-xl border border-slate-300 bg-white px-3 text-sm font-medium text-slate-700 disabled:opacity-50"
+                data-testid="chat-add-button"
+                aria-label="添加文件、图片、拍照、截图或单次录音"
+                aria-haspopup="menu"
+                aria-expanded={showAddMenu}
+                className="tool"
+                disabled={
+                  !conversationId ||
+                  switching ||
+                  busy ||
+                  uploading ||
+                  pendingUploads.length > 0 ||
+                  attached.length >= 4
+                }
+                onClick={() => {
+                  setShowAddMenu((v) => !v);
+                  setProfileOpen(false);
+                }}
               >
-                {stopping ? '停止中…' : '停止'}
+                ＋
               </button>
+              {showAddMenu && (
+                <div role="menu" aria-label="添加内容" className="menu-pop">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowAddMenu(false);
+                      fileInputRef.current?.click();
+                    }}
+                  >
+                    📎 文件
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowAddMenu(false);
+                      fileInputRef.current?.click();
+                    }}
+                  >
+                    🖼 图片
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="chat-open-capture"
+                    onClick={() => {
+                      setShowAddMenu(false);
+                      setShowMediaSession(false);
+                      setShowCapture(true);
+                    }}
+                  >
+                    📷 拍照 / 截图 / 单次录音
+                  </button>
+                  <div className="muted">
+                    采集内容先预览，确认后才上传，取消零上传；单次录音最长 60 秒。
+                  </div>
+                </div>
+              )}
             </div>
-          ) : (
             <button
               type="button"
-              data-testid="send-message"
-              onClick={() => void send()}
-              disabled={!canSend || !conversationId || uploading || switching}
-              className="min-h-[44px] min-w-[56px] shrink-0 rounded-xl bg-sky-700 px-4 text-sm font-medium text-white hover:bg-sky-800 disabled:opacity-40"
+              data-testid="chat-mic-button"
+              aria-label="单次录音（先预览，最长 60 秒）"
+              disabled={
+                !conversationId ||
+                switching ||
+                busy ||
+                uploading ||
+                pendingUploads.length > 0 ||
+                attached.length >= 4
+              }
+              onClick={() => {
+                setShowMediaSession(false);
+                setShowCapture(true);
+                setCaptureSignal((n) => n + 1);
+                closeMenus();
+              }}
+              className="tool"
             >
-              发送
+              🎙
             </button>
-          )}
+            <textarea
+              aria-label="输入消息"
+              rows={1}
+              placeholder={
+                switching
+                  ? '正在切换伙伴，确认身份与对话后即可发送…'
+                  : conversationId
+                    ? busy
+                      ? '可以继续输入；Enter 或“打断并发送”会停止当前回复并发送新内容'
+                      : '输入消息；Enter 发送，Shift+Enter 换行'
+                    : '正在准备对话…'
+              }
+              value={draft}
+              disabled={!conversationId || switching}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter' || e.shiftKey) return;
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                e.preventDefault();
+                if (busy) void interruptAndSend();
+                else void send();
+              }}
+            />
+            {busy ? (
+              <>
+                {draft.trim() && (
+                  <button
+                    type="button"
+                    data-testid="interrupt-send"
+                    onClick={() => void interruptAndSend()}
+                    disabled={stopping || uploading || pendingUploads.length > 0}
+                    className="btn primary"
+                  >
+                    {stopping ? '停止中…' : '打断并发送'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="stop-generation"
+                  onClick={() => void stop()}
+                  disabled={stopping}
+                  className="btn secondary"
+                >
+                  {stopping ? '停止中…' : '停止'}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                data-testid="send-message"
+                aria-label="发送"
+                title="发送"
+                onClick={() => void send()}
+                disabled={!canSend || !conversationId || uploading || switching}
+                className="send"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  width="22"
+                  height="22"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden
+                >
+                  <path d="M12 20V4m-7 7 7-7 7 7" />
+                </svg>
+              </button>
+            )}
+          </div>
         </div>
-        {uploading && <div className="mt-1.5 text-xs text-slate-500" role="status">附件上传中，完成后会加入当前伙伴的待发送附件…</div>}
+        <div className="hint">
+          {uploading
+            ? '附件上传中，完成后会加入当前伙伴的待发送附件…'
+            : attached.length > 0 ? `发送后才会随消息提交 · ${attached.length} / 4` : pendingUploads.length > 0 ? '确认上传后才会把附件加入待发送列表' : '可粘贴截图或拖入文件　·　Shift + Enter 换行'}
+        </div>
       </div>
     </div>
   );

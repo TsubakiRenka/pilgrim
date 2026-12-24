@@ -389,12 +389,12 @@ function InstanceConfigEditor({ instance, schema, onSaved }: { instance: PluginI
     } catch (e) { setError(e instanceof Error ? e.message : '保存失败'); }
     finally { setBusy(false); }
   };
-  return <div className="space-y-3" data-testid="plugin-instance-config">
-    {hasFields ? <PluginSchemaForm schema={schema} value={config} onChange={setConfig} disabled={busy} /> : <details><summary className="cursor-pointer py-3 text-sm">高级 JSON 配置（禁止写入密钥）</summary><Textarea aria-label="实例配置 JSON" value={raw} onChange={(e) => setRaw(e.target.value)} disabled={busy} className="font-mono" /></details>}
+  return <div className="stack-sm" data-testid="plugin-instance-config">
+    {hasFields ? <PluginSchemaForm schema={schema} value={config} onChange={setConfig} disabled={busy} /> : <details className="sub-card"><summary className="details-summary subtitle">高级 JSON 配置（禁止写入密钥）</summary><Textarea aria-label="实例配置 JSON" value={raw} onChange={(e) => setRaw(e.target.value)} disabled={busy} className="mono" /></details>}
     <ErrorText error={error ? new Error(error) : null} />
-    {version !== instance.version && <div className="text-sm text-amber-700">配置已被其他操作修改。<Button variant="secondary" onClick={() => { setConfig({ ...initialConfigFromSchema(schema), ...instance.config }); setRaw(JSON.stringify(instance.config ?? {}, null, 2)); setVersion(instance.version); setSavedConfig(JSON.stringify(instance.config ?? {})); setError(null); }}>重新加载已保存配置</Button></div>}
-    {notice && <p role="status" className="text-sm text-emerald-700">{notice}</p>}
-    <div className="flex flex-wrap items-center gap-2">
+    {version !== instance.version && <div className="notice amber">配置已被其他操作修改。<Button variant="secondary" onClick={() => { setConfig({ ...initialConfigFromSchema(schema), ...instance.config }); setRaw(JSON.stringify(instance.config ?? {}, null, 2)); setVersion(instance.version); setSavedConfig(JSON.stringify(instance.config ?? {})); setError(null); }}>重新加载已保存配置</Button></div>}
+    {notice && <p role="status" className="success-inline">{notice}</p>}
+    <div className="inline-actions">
       <Button loading={busy} onClick={() => void save()}>保存配置</Button>
       {instance.enabled && <Button variant="secondary" loading={busy} onClick={async () => {
         if (!window.confirm('确认重启该插件以加载已保存配置？连接将短暂中断。')) return;
@@ -601,20 +601,18 @@ function PluginInstallWizard({
 
   return (
     <Modal open size="xl" title={`安装向导 · ${product.name}`} onClose={onClose}>
-      <ol className="flex flex-wrap items-center gap-2 text-xs text-slate-600" aria-label="插件安装向导步骤">
+      <ol className="steps" aria-label="插件安装向导步骤">
         {stepLabels.map((label, idx) => {
           const n = idx + 1;
           return (
-            <li key={label} className="flex items-center gap-1.5">
+            <li key={label} className="step-item">
               <span
-                className={`flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-semibold ${
-                  step === n ? 'bg-brand-600 text-white' : step > n ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
-                }`}
+                className={`step-dot ${step === n ? 'current' : step > n ? 'done' : ''}`}
               >
                 {n}
               </span>
-              <span className={step === n ? 'font-semibold text-slate-900' : undefined}>{label}</span>
-              {idx < stepLabels.length - 1 && <span aria-hidden className="text-slate-300">→</span>}
+              <span className={step === n ? 'strong' : undefined}>{label}</span>
+              {idx < stepLabels.length - 1 && <span aria-hidden className="step-sep">→</span>}
             </li>
           );
         })}
@@ -622,17 +620,17 @@ function PluginInstallWizard({
       <ErrorText error={error || preflightError || enableError} />
 
       {doneMessage ? (
-        <div className="space-y-4 py-2">
+        <div className="stack py-2">
           <InfoBanner tone="green">{doneMessage}</InfoBanner>
-          <div className="flex justify-end">
+          <div className="inline-actions justify-end">
             <Button onClick={onClose}>完成</Button>
           </div>
         </div>
       ) : (
         <>
           {step === 1 && (
-            <div className="space-y-3">
-              <p className="text-sm leading-6 text-slate-600">
+            <div className="stack-sm">
+              <p className="muted-sm">
                 先选择要使用的已安装版本。若该插件已有实例，向导会复用现有实例，不会重复创建；多版本升级/回退仍在下方高级维护区操作。
               </p>
               <Field label="安装版本">
@@ -657,11 +655,11 @@ function PluginInstallWizard({
               </Field>
               {existingInstance && (
                 <InfoBanner tone="blue">
-                  已存在实例「{existingInstance.displayName}」（键 <span className="font-mono">{existingInstance.instanceKey}</span>
+                  已存在实例「{existingInstance.displayName}」（键 <span className="mono">{existingInstance.instanceKey}</span>
                   ），本次向导将复用它进行配置、预检与启用，不创建重复实例。
                 </InfoBanner>
               )}
-              <div className="flex justify-end gap-2">
+              <div className="inline-actions justify-end">
                 <Button variant="secondary" onClick={onClose}>取消</Button>
                 <Button disabled={!installationId} onClick={() => setStep(2)}>下一步：确认权限</Button>
               </div>
@@ -669,28 +667,28 @@ function PluginInstallWizard({
           )}
 
           {step === 2 && selectedIns && (
-            <div className="space-y-3">
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-sm">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-semibold text-slate-900">{selectedIns.manifest.name}</span>
-                  <span className="font-mono text-xs text-slate-600">{selectedIns.pluginId}@{selectedIns.version}</span>
+            <div className="stack-sm">
+              <div className="sub-card">
+                <div className="inline-actions">
+                  <span className="subtitle">{selectedIns.manifest.name}</span>
+                  <span className="mono muted-xs">{selectedIns.pluginId}@{selectedIns.version}</span>
                   {approved ? <Badge tone="green">权限已批准</Badge> : <Badge tone="amber">待批准权限</Badge>}
                 </div>
-                <div className="mt-2 text-xs leading-6 text-slate-600">
+                <div className="muted-xs mt-2">
                   所需能力：{product.requiredCapabilities.length ? product.requiredCapabilities.join('、') : '无'} · 网络：禁止 ·
                   存储：{String(selectedIns.manifest.permissions?.storage ?? 'plugin')} · 最大并发：
                   {String(selectedIns.manifest.permissions?.maxConcurrentCalls ?? '—')}
                 </div>
                 {selectedIns.manifest.description && (
-                  <p className="mt-1 text-xs leading-5 text-slate-600">{selectedIns.manifest.description}</p>
+                  <p className="muted-xs">{selectedIns.manifest.description}</p>
                 )}
               </div>
               <InfoBanner tone="amber">
                 批准权限不会自动启用实例，也不会绕过预检；拒绝或未批准时无法进入下一步。
               </InfoBanner>
-              <div className="flex flex-wrap justify-between gap-2">
+              <div className="panel-head">
                 <Button variant="secondary" onClick={() => setStep(1)}>上一步</Button>
-                <div className="flex flex-wrap gap-2">
+                <div className="inline-actions">
                   {!approved && (
                     <Button loading={busy === 'approve'} onClick={() => void approve()}>
                       批准 manifest 声明的权限
@@ -703,8 +701,8 @@ function PluginInstallWizard({
           )}
 
           {step === 3 && selectedIns && (
-            <div className="space-y-3">
-              <details className="rounded-lg border border-slate-200 px-3"><summary className="cursor-pointer py-3 text-sm">高级：实例名称与标识</summary><div className="grid gap-3 pb-3 md:grid-cols-2">
+            <div className="stack-sm">
+              <details className="sub-card"><summary className="details-summary subtitle">高级：实例名称与标识</summary><div className="form-grid pb-3">
                 <Field label="实例显示名称" required>
                   <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
                 </Field>
@@ -723,7 +721,7 @@ function PluginInstallWizard({
                 <Field label="实例配置 JSON（禁止密钥/令牌）">
                   <Textarea
                     aria-label="向导实例配置 JSON"
-                    className="font-mono text-xs"
+                    className="mono text-xs"
                     value={configText}
                     onChange={(e) => setConfigText(e.target.value)}
                   />
@@ -732,7 +730,7 @@ function PluginInstallWizard({
               <InfoBanner tone="gray">
                 提交后实例保持停用；下一步自动运行启用预检，预检通过后仍需你在最后一步确认启用。
               </InfoBanner>
-              <div className="flex justify-between gap-2">
+              <div className="panel-head">
                 <Button variant="secondary" onClick={() => setStep(2)}>上一步</Button>
                 <Button loading={busy === 'instance'} onClick={() => void saveOrCreateInstance()}>
                   {existingInstance ? '保存配置并预检' : '创建实例并预检'}
@@ -742,28 +740,28 @@ function PluginInstallWizard({
           )}
 
           {step === 4 && (
-            <div className="space-y-3">
+            <div className="stack-sm">
               {busy === 'preflight' && !preflight ? (
                 <Spinner text="正在运行启用预检…" />
               ) : preflight ? (
-                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm" data-testid="wizard-preflight">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium text-slate-900">启用预检：</span>
+                <div className="sub-card" data-testid="wizard-preflight">
+                  <div className="inline-actions">
+                    <span className="strong">启用预检：</span>
                     <Badge tone={preflight.canEnable ? 'green' : 'amber'}>{preflight.canEnable ? '可启用' : '禁止启动'}</Badge>
-                    <span className="text-slate-600">{preflight.note}</span>
+                    <span className="muted-xs">{preflight.note}</span>
                   </div>
                   {preflight.reasons.length > 0 && (
-                    <ul className="mt-2 list-disc pl-5 text-xs leading-5 text-rose-700">
+                    <ul className="bullet-list danger mt-2">
                       {preflight.reasons.map((r) => (
                         <li key={r.code}>{r.message} — 建议：{r.suggestion}</li>
                       ))}
                     </ul>
                   )}
                   {preflight.missingCapabilities.length > 0 && (
-                    <div className="mt-1 text-xs text-rose-700">缺少审批的能力：{preflight.missingCapabilities.join('、')}</div>
+                    <div className="error-inline mt-1">缺少审批的能力：{preflight.missingCapabilities.join('、')}</div>
                   )}
                   {preflight.warnings.length > 0 && (
-                    <ul className="mt-2 list-disc pl-5 text-xs text-amber-700">
+                    <ul className="bullet-list warn mt-2">
                       {preflight.warnings.map((w) => (
                         <li key={w.code}>{w.message}</li>
                       ))}
@@ -773,9 +771,9 @@ function PluginInstallWizard({
               ) : (
                 <InfoBanner tone="amber">尚未取得预检结果，可重试预检。</InfoBanner>
               )}
-              <div className="flex flex-wrap justify-between gap-2">
+              <div className="panel-head">
                 <Button variant="secondary" onClick={() => setStep(3)}>返回配置</Button>
-                <div className="flex flex-wrap gap-2">
+                <div className="inline-actions">
                   <Button
                     variant="secondary"
                     loading={busy === 'preflight'}
@@ -804,16 +802,16 @@ function PluginInstallWizard({
           )}
 
           {step === 5 && (
-            <div className="space-y-3">
+            <div className="stack-sm">
               <InfoBanner tone="amber">
                 当前实例仍保持停用。确认启用后才会真正启动；预检失败或启动失败会保留在此步骤，可重试或返回。
               </InfoBanner>
               {freshInstance?.enabled && (
-                <div className="text-sm text-slate-600">实例当前状态：已启用</div>
+                <div className="muted-sm">实例当前状态：已启用</div>
               )}
-              <div className="flex flex-wrap justify-between gap-2">
+              <div className="panel-head">
                 <Button variant="secondary" onClick={() => setStep(4)}>返回预检</Button>
-                <div className="flex flex-wrap gap-2">
+                <div className="inline-actions">
                   <Button variant="secondary" onClick={onClose}>暂不启用</Button>
                   <Button loading={busy === 'enable'} onClick={() => void confirmEnable()}>
                     确认启用
@@ -1138,20 +1136,20 @@ export default function Plugins() {
   };
 
   return (
-    <div className="space-y-5">
+    <div className="stack">
       <PageHeader
         eyebrow="设置 · 插件中心"
         title="插件中心"
         description="安装插件、连接账号并管理她可以使用的能力。"
         action={
           <>
-            <label className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-lg bg-brand-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-brand-700">
+            <label className="btn primary file-btn">
               <Icon name="plus" className="h-4 w-4" />
               {busy === 'upload' ? '上传中…' : '导入本地 ZIP'}
               <input
                 type="file"
                 accept=".zip,application/zip"
-                className="hidden"
+                className="input-hidden"
                 aria-label="上传第三方 ZIP 插件"
                 onChange={(e) => void uploadZip(e.target.files?.[0] ?? null)}
               />
@@ -1165,15 +1163,15 @@ export default function Plugins() {
 
       {error && <ErrorText error={error} />}
       {notice && (
-        <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm text-emerald-800">
+        <div role="status" className="notice green">
           {notice}
         </div>
       )}
 
-      <details className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-600">
-        <summary className="flex cursor-pointer flex-wrap items-center gap-2 text-sm text-slate-700">
-          <span className="flex items-center gap-1.5 font-medium">
-            <Icon name="shield" className="h-4 w-4 text-slate-500" /> 运行环境
+      <details className="sub-card">
+        <summary className="details-summary subtitle">
+          <span className="inline-actions strong">
+            <Icon name="shield" className="h-4 w-4" /> 运行环境
           </span>
           {data.sandbox.thirdPartyRunnable ? (
             <Badge tone="green">第三方插件沙箱已配置</Badge>
@@ -1189,29 +1187,29 @@ export default function Plugins() {
         </p>
       </details>
       {zipPreview && (
-        <Card className="space-y-3">
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700" data-testid="plugin-zip-preview">
-            <div className="font-medium text-slate-900">安装前预览（尚未安装）</div>
-            <div className="mt-2 grid gap-1 md:grid-cols-2">
+        <Card className="stack-sm">
+          <div className="sub-card" data-testid="plugin-zip-preview">
+            <div className="subtitle">安装前预览（尚未安装）</div>
+            <div className="form-grid mt-2">
               <div>包名：{zipPreview.packageName}（{zipPreview.manifest.id}）</div>
               <div>版本：{zipPreview.version}</div>
               <div>作者：{zipPreview.author ?? '未提供'}</div>
               <div>来源：{zipPreview.source === 'uploaded' ? '本地上传 ZIP' : '本地来源'} · {zipPreview.trustLevel === 'third_party' ? '第三方插件' : '第一方插件'}</div>
-              <details className="md:col-span-2">
+              <details className="span-all">
                 <summary className="cursor-pointer">校验：{zipPreview.validation.ok ? '通过' : '未通过'} · 查看校验摘要</summary>
-                <div className="mt-1 break-words">校验摘要 {zipPreview.checksum}</div>
+                <div className="muted-xs mt-1 break-text">校验摘要 {zipPreview.checksum}</div>
               </details>
-              <div className="md:col-span-2">所需能力：{zipPreview.requiredCapabilities.length ? zipPreview.requiredCapabilities.join('、') : '无'}</div>
-              <div className="md:col-span-2">
+              <div className="span-all">所需能力：{zipPreview.requiredCapabilities.length ? zipPreview.requiredCapabilities.join('、') : '无'}</div>
+              <div className="span-all">
                 沙箱：{zipPreview.sandbox.thirdPartyRunnable ? `已配置（${zipPreview.sandbox.mode}）` : '未配置（可安装审阅，禁止启动）'}
               </div>
             </div>
             {zipPreview.warnings.length > 0 && (
-              <ul className="mt-2 list-disc pl-5 text-amber-800">
+              <ul className="bullet-list warn mt-2">
                 {zipPreview.warnings.map((w) => <li key={w}>{w}</li>)}
               </ul>
             )}
-            <div className="mt-2 flex flex-wrap items-center gap-2">
+            <div className="inline-actions mt-2">
               {zipPreview.duplicate ? (
                 <>
                   <Badge tone="amber">重复版本：已有安装 {zipPreview.duplicate.id}</Badge>
@@ -1227,24 +1225,24 @@ export default function Plugins() {
       )}
 
       {/* 插件产品目录 */}
-      <section className="space-y-3" aria-label="插件目录">
+      <section className="stack-sm" aria-label="插件目录">
         <SectionHeader
           icon="grid"
           title="插件目录"
           description="安装、连接账号并管理她可以使用的能力；测试设备单独标注，不混入普通推荐。"
         />
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-[200px] flex-1">
-            <Icon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+        <div className="inline-actions">
+          <div className="search-field">
+            <Icon name="search" className="search-icon" />
             <Input
               aria-label="搜索插件"
-              className="pl-9"
+              className="search-input"
               placeholder="搜索插件…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
           </div>
-          <Select aria-label="按分类筛选插件" className="w-auto min-w-[140px]" value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)}>
+          <Select aria-label="按分类筛选插件" className="filter-select" value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)}>
             <option value="all">全部分类</option>
             <option value="communication">沟通渠道</option>
             <option value="model">模型能力</option>
@@ -1267,7 +1265,7 @@ export default function Plugins() {
             <Empty text="没有匹配的插件；可切换分类或清空搜索。" />
           </Card>
         ) : (
-          <div className="feature-grid">
+          <div className="card-grid">
             {filteredProducts.map((p) => {
               const status = productStatus(p);
               const cat = categoryOf(p);
@@ -1290,20 +1288,20 @@ export default function Plugins() {
                 );
               };
               return (
-                <div key={p.pluginId} className="feature-card">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <h3 className="feature-card-title">{p.name}</h3>
+                <div key={p.pluginId} className="item-card stack-sm">
+                  <div className="panel-head">
+                    <div className="row-main">
+                      <div className="badge-row">
+                        <h3 className="subtitle">{p.name}</h3>
                         <Badge tone={CATEGORY_TONE[cat] ?? 'gray'}>{CATEGORY_LABEL[cat] ?? '其他'}</Badge>
                         {isTestingCategory(p) && <Badge tone="amber">测试/模拟</Badge>}
                       </div>
-                      {developerMode && <div className="mt-1 break-words text-[11px] text-slate-500">v{p.version} · {p.pluginId} · {sourceLabel(p)} · {p.author}</div>}
+                      {developerMode && <div className="muted-xs mt-1 break-text">v{p.version} · {p.pluginId} · {sourceLabel(p)} · {p.author}</div>}
                     </div>
                     <Badge tone={status.tone}>{status.label}</Badge>
                   </div>
-                  <p className="feature-card-desc flex-1">{p.description || '暂无描述'}</p>
-                  <div className="mt-1 flex flex-wrap items-center gap-2">
+                  <p className="muted-sm row-main">{p.description || '暂无描述'}</p>
+                  <div className="inline-actions mt-2">
                     {primaryAction()}
                   </div>
                 </div>
@@ -1314,9 +1312,9 @@ export default function Plugins() {
       </section>
 
       {developerMode ? (
-      <details open={maintenanceOpen} onToggle={(e) => setMaintenanceOpen(e.currentTarget.open)} className="space-y-4"><summary className="cursor-pointer rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-700">开发者模式 · 诊断与维护</summary>
+      <details open={maintenanceOpen} onToggle={(e) => setMaintenanceOpen(e.currentTarget.open)} className="stack-sm"><summary className="details-summary section-title">开发者模式 · 诊断与维护</summary>
       {/* 安装与权限审批 */}
-      <section className="space-y-3">
+      <section className="stack-sm">
         <SectionHeader
           icon="shield"
           title="安装与权限审批"
@@ -1338,28 +1336,28 @@ export default function Plugins() {
                 key={ins.id}
                 id={`installation-${ins.id}`}
                 data-installation-id={ins.id}
-                className={`rounded-xl border bg-white p-4 ${highlightInstallationId === ins.id ? 'border-brand-400 ring-2 ring-brand-100' : 'border-slate-200'}`}
+                className={`item-card stack-sm ${highlightInstallationId === ins.id ? 'active-card' : ''}`}
               >
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium text-slate-900">{ins.manifest.name}</span>
-                  <span className="font-mono text-xs text-slate-600">{ins.pluginId}@{ins.version}</span>
+                <div className="inline-actions">
+                  <span className="strong">{ins.manifest.name}</span>
+                  <span className="mono muted-xs">{ins.pluginId}@{ins.version}</span>
                   <Badge tone={ins.trustLevel === 'first_party' ? 'blue' : 'amber'}>
                     {ins.trustLevel === 'first_party' ? '第一方' : '第三方'}
                   </Badge>
                   <Badge tone={ins.source === 'builtin' ? 'gray' : 'violet'}>{ins.source}</Badge>
                   {isApproved ? <Badge tone="green">权限已批准</Badge> : <Badge tone="amber">待批准权限</Badge>}
                 </div>
-                <div className="mt-2 text-xs text-slate-600">
+                <div className="muted-xs mt-2">
                   类型：{ins.manifest.kind} · 作者：{ins.author ?? ins.manifest.author ?? '未提供'} · 所需能力：
                   {requiredCaps.length ? requiredCaps.join('、') : '无'}
                   {ins.manifest.provides?.actions?.length ? ` · 提供动作：${ins.manifest.provides.actions.join('、')}` : ''}
                 </div>
-                <div className="mt-2 text-xs text-slate-600">
+                <div className="muted-xs mt-2">
                   权限范围：{Array.isArray(ins.manifest.permissions?.capabilities) && ins.manifest.permissions!.capabilities.length ? ins.manifest.permissions!.capabilities.join('、') : '无模型能力权限'} ·
                   网络：{ins.manifest.permissions?.network ? '声明允许（仍受沙箱限制）' : '禁止'} · 存储：插件私有目录 · 费用影响：由实例绑定路由与额度决定（未配置价格按未知处理，不计为免费）
                 </div>
-                {ins.manifest.description && <div className="mt-1 text-xs text-slate-500">{ins.manifest.description}</div>}
-                <div className="mt-3 flex flex-wrap items-center gap-2">
+                {ins.manifest.description && <div className="muted-xs mt-1">{ins.manifest.description}</div>}
+                <div className="inline-actions mt-2">
                   {!isApproved && (
                     <Button
                       loading={busy === `approve-${ins.id}`}
@@ -1391,22 +1389,22 @@ export default function Plugins() {
       </section>
 
       {/* 高级手动创建（保留兼容与 A3 E2E） */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-4" data-testid="plugin-create-instance">
+      <section className="item-card" data-testid="plugin-create-instance">
         <SectionHeader
           icon="plus"
           title="高级：手动创建实例"
           description="通常请使用插件卡片上的安装向导；此处保留手动填写入口与幂等请求键。"
         />
-        <p className="mt-1 text-xs text-slate-600">实例是某个已安装版本的一份独立运行配置。创建后默认停用，首次启用前必须通过预检；重复提交同一请求只创建一个实例。</p>
+        <p className="muted-xs mt-1">实例是某个已安装版本的一份独立运行配置。创建后默认停用，首次启用前必须通过预检；重复提交同一请求只创建一个实例。</p>
         {approvedInstallations.length === 0 ? (
-          <div className="mt-3 text-xs text-amber-700">请先安装并批准至少一个插件版本，再创建实例。</div>
+          <div className="notice amber mt-2">请先安装并批准至少一个插件版本，再创建实例。</div>
         ) : (
-          <div className="mt-3 grid gap-3 md:grid-cols-4">
-            <label className="text-xs text-slate-600">
+          <div className="form-grid mt-2">
+            <label className="field muted-xs">
               已批准安装版本
               <select
                 aria-label="创建实例的安装版本"
-                className="mt-1 w-full min-h-[36px] rounded border border-slate-300 bg-white px-2 py-1 text-sm"
+                className="control"
                 value={createForm.installationId}
                 onChange={(e) => setCreateForm((f) => ({ ...f, installationId: e.target.value }))}
               >
@@ -1418,36 +1416,36 @@ export default function Plugins() {
                 ))}
               </select>
             </label>
-            <label className="text-xs text-slate-600">
+            <label className="field muted-xs">
               显示名称
               <input
                 aria-label="实例显示名称"
-                className="mt-1 w-full min-h-[36px] rounded border border-slate-300 px-2 py-1 text-sm"
+                className="control"
                 value={createForm.displayName}
                 onChange={(e) => setCreateForm((f) => ({ ...f, displayName: e.target.value }))}
                 placeholder="例如 摄影整理助手"
               />
             </label>
-            <label className="text-xs text-slate-600">
+            <label className="field muted-xs">
               唯一键
               <input
                 aria-label="实例唯一键"
-                className="mt-1 w-full min-h-[36px] rounded border border-slate-300 px-2 py-1 text-sm"
+                className="control"
                 value={createForm.instanceKey}
                 onChange={(e) => setCreateForm((f) => ({ ...f, instanceKey: e.target.value }))}
                 placeholder="例如 photo-helper"
               />
             </label>
-            <label className="text-xs text-slate-600">
+            <label className="field muted-xs">
               配置（JSON 对象，禁止密钥/令牌）
               <input
                 aria-label="实例配置 JSON"
-                className="mt-1 w-full min-h-[36px] rounded border border-slate-300 px-2 py-1 font-mono text-xs"
+                className="control mono"
                 value={createForm.configText}
                 onChange={(e) => setCreateForm((f) => ({ ...f, configText: e.target.value }))}
               />
             </label>
-            <div className="md:col-span-4">
+            <div className="span-all">
               <Button
                 loading={busy === 'create-instance'}
                 disabled={!createForm.installationId || !createForm.displayName.trim() || !createForm.instanceKey.trim()}
@@ -1455,14 +1453,14 @@ export default function Plugins() {
               >
                 创建实例
               </Button>
-              <span className="ml-2 text-xs text-slate-500">校验：唯一键必填、配置必须为 JSON 对象；密钥字段会被服务端拒绝。</span>
+              <span className="muted-xs ml-1">校验：唯一键必填、配置必须为 JSON 对象；密钥字段会被服务端拒绝。</span>
             </div>
           </div>
         )}
       </section>
 
       {/* 插件实例与维护 */}
-      <section className="space-y-3">
+      <section className="stack-sm">
         <SectionHeader
           icon="sliders"
           title="实例与维护"
@@ -1495,21 +1493,21 @@ export default function Plugins() {
             const updateQuotaDraft = (patch: Partial<{ maxCallsPerDay: string; maxBackgroundPerHour: string; maxCostUsdPerDay: string }>) =>
               setQuotaDraft((cur) => ({ ...cur, [inst.id]: { ...quotaCur, ...patch } }));
             return (
-              <div key={inst.id} id={`instance-${inst.id}`} data-instance-key={inst.instanceKey} className="rounded-xl border border-slate-200 bg-white p-4">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium text-slate-900">{inst.displayName}</span>
-                  <span className="font-mono text-xs text-slate-600">{inst.instanceKey} · v{inst.version}</span>
+              <div key={inst.id} id={`instance-${inst.id}`} data-instance-key={inst.instanceKey} data-testid="plugin-instance-card" className="item-card stack-sm">
+                <div className="inline-actions">
+                  <span className="strong">{inst.displayName}</span>
+                  <span className="mono muted-xs">{inst.instanceKey} · v{inst.version}</span>
                   <Badge tone={inst.enabled ? 'green' : 'gray'}>{inst.enabled ? '已启用' : '已停用'}</Badge>
                   <Badge tone={health === 'ok' ? 'green' : health === 'error' ? 'red' : health === 'degraded' ? 'amber' : 'gray'}>
                     健康：{health}
                   </Badge>
                   {inst.running && <Badge tone="blue">进程运行中</Badge>}
                 </div>
-                {inst.health?.error && <div className="mt-2 text-xs text-rose-700">{inst.health.error}</div>}
-                <div className="mt-1 text-xs text-slate-600">
+                {inst.health?.error && <div className="error-inline mt-1">{inst.health.error}</div>}
+                <div className="muted-xs mt-1">
                   当前安装：{ins ? `${ins.manifest.name} · ${ins.pluginId}@${ins.version}` : inst.installationId} · 作者：{ins?.author ?? ins?.manifest.author ?? '未提供'}
                 </div>
-                <div className="mt-3 flex flex-wrap items-center gap-2">
+                <div className="inline-actions mt-2">
                   <Button
                     variant={inst.enabled ? 'secondary' : 'primary'}
                     loading={busy === `toggle-${inst.id}`}
@@ -1550,11 +1548,11 @@ export default function Plugins() {
                   >
                     样例运行
                   </Button>
-                  <label className="inline-flex cursor-pointer items-center rounded-lg border border-slate-300 px-3 py-1.5 text-sm hover:bg-slate-50">
+                  <label className="btn secondary small file-btn">
                     <input
                       type="file"
                       accept=".zip,application/zip"
-                      className="hidden"
+                      className="input-hidden"
                       aria-label={`更新实例 ${inst.instanceKey} 的 ZIP`}
                       onChange={(e) => {
                         const f = e.target.files?.[0] ?? null;
@@ -1593,24 +1591,24 @@ export default function Plugins() {
                 </div>
 
                 {preflight && (
-                  <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs" data-testid={`preflight-${inst.instanceKey}`}>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium text-slate-700">启用预检：</span>
+                  <div className="sub-card mt-2" data-testid={`preflight-${inst.instanceKey}`}>
+                    <div className="inline-actions">
+                      <span className="strong">启用预检：</span>
                       <Badge tone={preflight.canEnable ? 'green' : 'amber'}>{preflight.canEnable ? '可启用' : '禁止启动'}</Badge>
-                      <span className="text-slate-600">{preflight.note}</span>
+                      <span className="muted-xs">{preflight.note}</span>
                     </div>
                     {preflight.reasons.length > 0 && (
-                      <ul className="mt-2 list-disc pl-5 text-rose-700">
+                      <ul className="bullet-list danger mt-2">
                         {preflight.reasons.map((r) => (
                           <li key={r.code}>{r.message} — 建议：{r.suggestion}</li>
                         ))}
                       </ul>
                     )}
                     {preflight.missingCapabilities.length > 0 && (
-                      <div className="mt-1 text-rose-700">缺少审批的能力：{preflight.missingCapabilities.join('、')}</div>
+                      <div className="error-inline mt-1">缺少审批的能力：{preflight.missingCapabilities.join('、')}</div>
                     )}
                     {preflight.warnings.length > 0 && (
-                      <ul className="mt-2 list-disc pl-5 text-amber-700">
+                      <ul className="bullet-list warn mt-2">
                         {preflight.warnings.map((w) => (
                           <li key={w.code}>{w.message}</li>
                         ))}
@@ -1620,66 +1618,66 @@ export default function Plugins() {
                 )}
 
                 {enableErrorById[inst.id] && (
-                  <div className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700" data-testid={`enable-error-${inst.instanceKey}`}>
+                  <div className="notice red mt-2" data-testid={`enable-error-${inst.instanceKey}`}>
                     {enableErrorById[inst.id]}
                   </div>
                 )}
 
                 {trial && (
-                  <div className="mt-3 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800" data-testid={`trial-${inst.instanceKey}`}>
-                    <div className="font-medium">样例运行结果（无真实副作用）</div>
+                  <div className="notice green mt-2" data-testid={`trial-${inst.instanceKey}`}>
+                    <div className="strong">样例运行结果（无真实副作用）</div>
                     <div className="mt-1">状态：{trial.health.status} · 结果：{JSON.stringify(trial.result)}</div>
                     <div>最近错误：{trial.lastError ?? '无'} · 今日调用：{String(trial.usage?.callsToday ?? 0)} · 今日费用：{String(trial.usage?.costTodayUsd ?? 0)} USD</div>
-                    <div className="mt-1 text-emerald-700">{trial.note}</div>
+                    <div className="success-inline mt-1">{trial.note}</div>
                   </div>
                 )}
 
-                <div className="mt-3 rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
-                  <div className="font-medium">实例额度与用量（高级维护）</div>
+                <div className="sub-card muted-xs mt-2">
+                  <div className="subtitle">实例额度与用量（高级维护）</div>
                   <div className="mt-1">
                     今日调用：{inst.usage?.callsToday ?? 0} · 近一小时后台调用：{inst.usage?.backgroundLastHour ?? 0} · 今日费用：{inst.usage?.costTodayUsd ?? 0} USD
                     {(inst.usage?.unknownCostCallsToday ?? 0) > 0 ? `（未知费用调用 ${inst.usage!.unknownCostCallsToday} 次，不计为免费）` : ''}
                     {' '}· 最近错误：{inst.usage?.lastErrorCode ?? '无'}
                   </div>
-                  <div className="mt-2 grid gap-2 md:grid-cols-4">
-                    <label className="text-slate-600">
+                  <div className="form-grid mt-2">
+                    <label className="field">
                       每日最大调用次数（0=零额度，空=未设置）
                       <input
                         aria-label={`${inst.instanceKey} 每日最大调用次数`}
                         type="number"
                         min={0}
-                        className="mt-1 w-full min-h-[36px] rounded border border-slate-300 bg-white px-2 py-1"
+                        className="control"
                         placeholder="未设置"
                         value={quotaCur.maxCallsPerDay}
                         onChange={(e) => updateQuotaDraft({ maxCallsPerDay: e.target.value })}
                       />
                     </label>
-                    <label className="text-slate-600">
+                    <label className="field">
                       每小时最大后台调用（空=未设置）
                       <input
                         aria-label={`${inst.instanceKey} 每小时最大后台调用`}
                         type="number"
                         min={0}
-                        className="mt-1 w-full min-h-[36px] rounded border border-slate-300 bg-white px-2 py-1"
+                        className="control"
                         placeholder="未设置"
                         value={quotaCur.maxBackgroundPerHour}
                         onChange={(e) => updateQuotaDraft({ maxBackgroundPerHour: e.target.value })}
                       />
                     </label>
-                    <label className="text-slate-600">
+                    <label className="field">
                       每日最大费用 USD（空=未设置）
                       <input
                         aria-label={`${inst.instanceKey} 每日最大费用 USD`}
                         type="number"
                         min={0}
                         step="0.000001"
-                        className="mt-1 w-full min-h-[36px] rounded border border-slate-300 bg-white px-2 py-1"
+                        className="control"
                         placeholder="未设置"
                         value={quotaCur.maxCostUsdPerDay}
                         onChange={(e) => updateQuotaDraft({ maxCostUsdPerDay: e.target.value })}
                       />
                     </label>
-                    <div className="flex items-end">
+                    <div className="inline-actions items-end">
                       <Button variant="secondary" loading={busy === `quota-${inst.id}`} onClick={() => void saveQuota(inst.id)}>
                         保存额度
                       </Button>
@@ -1688,18 +1686,18 @@ export default function Plugins() {
                 </div>
 
                 {deletion && (
-                  <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800" data-testid={`deletion-${inst.instanceKey}`}>
-                    <div className="font-medium">删除依赖检查</div>
+                  <div className="notice red mt-2" data-testid={`deletion-${inst.instanceKey}`}>
+                    <div className="strong">删除依赖检查</div>
                     <div className="mt-1">
                       路由绑定 {String(deletion.dependencies.bindings ?? 0)} · 调用流水 {String(deletion.dependencies.callLogs ?? 0)} ·
                       用量记录 {String(deletion.dependencies.usageRecords ?? 0)} · 活跃进程：{deletion.dependencies.activeProcess ? '是' : '否'}
                     </div>
-                    <ul className="mt-2 list-disc pl-5">
+                    <ul className="bullet-list mt-2">
                       {deletion.dataOptions.map((o) => (
                         <li key={o.key}>{o.label}：{o.detail}</li>
                       ))}
                     </ul>
-                    <label className="mt-2 inline-flex items-center gap-2">
+                    <label className="check-row small mt-2">
                       <input
                         type="checkbox"
                         checked={!!deleteDataOnRemove[inst.id]}
@@ -1707,7 +1705,7 @@ export default function Plugins() {
                       />
                       同时删除实例私有数据目录
                     </label>
-                    <div className="mt-2 flex flex-wrap gap-2">
+                    <div className="inline-actions mt-2">
                       <Button
                         variant="secondary"
                         loading={busy === `delete-${inst.id}`}
@@ -1744,8 +1742,8 @@ export default function Plugins() {
                   </div>
                 )}
                 {caps.length > 0 && (
-                  <div className="mt-3 space-y-3 rounded-lg bg-slate-50 p-3">
-                    <div className="text-xs font-medium text-slate-600">
+                  <div className="sub-card stack-sm mt-2">
+                    <div className="muted-xs strong">
                       能力路由绑定（三态：禁止使用 / 使用系统默认 / 指定路由；禁止使用在失败、重启或旧客户端重试时都不会回退默认）
                     </div>
                     {caps.map((cap) => {
@@ -1764,12 +1762,12 @@ export default function Plugins() {
                           [inst.id]: { ...(cur[inst.id] ?? {}), [cap]: { ...current, ...patch } },
                         }));
                       return (
-                        <div key={cap} className="space-y-1 rounded-lg border border-slate-200 bg-white p-2 text-xs">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="w-40 font-mono text-slate-600">{cap}</span>
+                        <div key={cap} className="cap-binding">
+                          <div className="inline-actions">
+                            <span className="mono cap-key">{cap}</span>
                             <select
                               aria-label={`${cap} 绑定模式`}
-                              className="min-h-[36px] rounded border border-slate-300 bg-white px-2 py-1"
+                              className="control compact-control"
                               value={current.mode}
                               onChange={(e) => {
                                 const mode = e.target.value;
@@ -1791,7 +1789,7 @@ export default function Plugins() {
                             {current.mode === 'fixed' && (
                               <select
                                 aria-label={`${cap} 指定路由`}
-                                className="min-h-[36px] rounded border border-slate-300 bg-white px-2 py-1"
+                                className="control compact-control"
                                 value={current.routeId}
                                 onChange={(e) => updateDraft({ routeId: e.target.value })}
                               >
@@ -1806,31 +1804,31 @@ export default function Plugins() {
                             )}
                           </div>
                           {current.mode === 'deny' && (
-                            <div className="text-slate-600">禁止使用：直接拒绝，不查备用模型、不发请求、不产生费用。</div>
+                            <div className="muted-xs">禁止使用：直接拒绝，不查备用模型、不发请求、不产生费用。</div>
                           )}
                           {current.mode === 'default' && (
-                            <div className="text-slate-600">
+                            <div className="muted-xs">
                               使用系统默认：仅解析 is_default=true 且启用的通用默认路由；无合规默认时停止，不会任取第一条启用路由。
                             </div>
                           )}
                           {current.mode === 'fixed' && (
-                            <div className="text-slate-600">指定路由：只使用选中路由；路由停用、撤权或越预算时直接停止，不另选系统默认。</div>
+                            <div className="muted-xs">指定路由：只使用选中路由；路由停用、撤权或越预算时直接停止，不另选系统默认。</div>
                           )}
                           {savedMatchesDraft && saved?.available && saved.resolvedRoute ? (
-                            <div className="text-emerald-700">
+                            <div className="success-inline">
                               当前解析：{saved.resolvedRoute.routeName} · {saved.resolvedRoute.connectionKey} ·
                               模型 {saved.resolvedRoute.model ?? '未指定'} · 处理地点 {saved.resolvedRoute.processingLocation} ·
                               价格 {PRICING_LABEL[saved.resolvedRoute.pricingState] ?? saved.resolvedRoute.pricingState}
                               {saved.resolvedRoute.priceVersion ? `（${saved.resolvedRoute.priceVersion}）` : ''}
                             </div>
                           ) : savedMatchesDraft && saved?.reason ? (
-                            <div className="text-amber-700">
+                            <div className="warn-inline">
                               当前不可用：{BINDING_REASON_LABEL[saved.reason] ?? saved.reason}
                             </div>
                           ) : current.mode !== 'pending_confirmation' ? (
-                            <div className="text-slate-500">保存后生效，并显示实际解析的服务、模型、处理地点与价格状态。</div>
+                            <div className="muted-xs">保存后生效，并显示实际解析的服务、模型、处理地点与价格状态。</div>
                           ) : (
-                            <div className="text-amber-700">旧空绑定暂不允许调用；请明确选择禁止、默认或指定路由后保存。</div>
+                            <div className="warn-inline">旧空绑定暂不允许调用；请明确选择禁止、默认或指定路由后保存。</div>
                           )}
                         </div>
                       );
@@ -1865,7 +1863,7 @@ export default function Plugins() {
                       保存绑定
                     </Button>
                     {routeItems.filter((r) => caps.includes(r.capabilityKey)).length === 0 && (
-                      <div className="text-xs text-amber-700">对应能力尚未配置路由，请先到「模型与能力」创建路由。</div>
+                      <div className="notice amber">对应能力尚未配置路由，请先到「模型与能力」创建路由。</div>
                     )}
                   </div>
                 )}
@@ -1899,9 +1897,9 @@ export default function Plugins() {
             title={`${p.name} · 设置`}
             onClose={() => setDetail(null)}
           >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <button type="button" onClick={() => setDetail(null)} className="text-xs font-medium text-brand-700 underline underline-offset-2">← 返回插件列表</button>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+            <div className="panel-head">
+              <button type="button" onClick={() => setDetail(null)} className="link-inline">← 返回插件列表</button>
+              <div className="badge-row muted-xs">
               <span>v{p.version}</span>
               <Badge tone={CATEGORY_TONE[category] ?? 'gray'}>{CATEGORY_LABEL[category] ?? '其他'}</Badge>
               <Badge tone={productStatus(p).tone}>{productStatus(p).label}</Badge>
@@ -1910,7 +1908,7 @@ export default function Plugins() {
               </div>
             </div>
             {error && <ErrorText error={error} />}
-            {notice && <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">{notice}</div>}
+            {notice && <div role="status" className="notice green">{notice}</div>}
             <Tabs
               ariaLabel="插件详情分组"
               tabs={tabs}
@@ -1918,10 +1916,10 @@ export default function Plugins() {
               onChange={(key) => setDetail({ pluginId: p.pluginId, tab: key })}
             />
             {activeTab === 'overview' && (
-              <div className="space-y-4">
-                <p className="text-sm leading-6 text-slate-600">{p.description || '暂无描述'}</p>
+              <div className="stack">
+                <p className="muted-sm">{p.description || '暂无描述'}</p>
                 {developerMode && (
-                  <details className="text-xs text-slate-600"><summary className="cursor-pointer">开发者信息 · manifest 与安装记录</summary><div className="grid gap-2 p-3 md:grid-cols-2">
+                  <details className="sub-card muted-xs"><summary className="details-summary">开发者信息 · manifest 与安装记录</summary><div className="form-grid p-2">
                     <div>类型：{KIND_LABEL[p.kind] ?? p.kind}（{p.kind}）</div>
                     <div>插件标识：{p.pluginId}</div>
                     <div>来源：{sourceLabel(p)}</div>
@@ -1933,13 +1931,13 @@ export default function Plugins() {
                 )}
 
                 {special ? (
-                  <div className="space-y-3">
+                  <div className="stack-sm">
                     {!approvedIns ? (
                       <InfoBanner tone="amber">该插件尚未批准所需权限。请先到「权限与隐私」审阅并批准，再连接账号；批准不会自动启用。</InfoBanner>
                     ) : p.instances.length === 0 ? (
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="inline-actions">
                         <Button loading={busy === `ensure-${p.pluginId}`} onClick={() => void ensureDefaultFor(p)}>自动准备默认配置</Button>
-                        <span className="text-xs text-slate-500">按需创建一个默认实例，不会自动启用，也不会重复创建。</span>
+                        <span className="muted-xs">按需创建一个默认实例，不会自动启用，也不会重复创建。</span>
                       </div>
                     ) : (
                       <>
@@ -1958,10 +1956,10 @@ export default function Plugins() {
                           </Field>
                         )}
                         {selectedInstance ? (
-                          <div className="space-y-3">
-                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
-                              <div className="text-xs text-slate-700">
-                                <span className="font-medium">{selectedInstance.displayName}</span>
+                          <div className="stack-sm">
+                            <div className="sub-card panel-head">
+                              <div className="muted-xs">
+                                <span className="strong">{selectedInstance.displayName}</span>
                                 {' · '}
                                 {selectedInstance.enabled ? '已启用' : '已停用'}
                                 {statusError(selectedInstance) ? ` · ${statusError(selectedInstance)}` : ''}
@@ -1984,7 +1982,7 @@ export default function Plugins() {
                             )}
                           </div>
                         ) : (
-                          <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">请选择一个账号实例后继续；系统不会替你猜测要使用哪个账号。</div>
+                          <div className="sub-card muted-xs">请选择一个账号实例后继续；系统不会替你猜测要使用哪个账号。</div>
                         )}
                       </>
                     )}
@@ -1992,7 +1990,7 @@ export default function Plugins() {
                 ) : (
                   <>
                     {p.provides.channel && (
-                      <div className="space-y-2">
+                      <div className="stack-sm">
                         <SectionHeader icon="link" title="连接与身份绑定" description="填写连接信息并绑定你的账号与伙伴。" />
                         <ChannelConnectionPanel pluginId={p.pluginId} />
                       </div>
@@ -2005,17 +2003,17 @@ export default function Plugins() {
                       )
                     )}
                     {p.instances.length > 0 && (
-                      <details className="space-y-2" open>
-                        <summary className="cursor-pointer font-medium">插件配置</summary>
+                      <details className="sub-card stack-sm" open>
+                        <summary className="details-summary subtitle">插件配置</summary>
                         {p.instances.map((inst) => {
                           const schema = presentationSchema(p.installations.find((i) => i.id === inst.installationId)?.manifest.configSchema ?? p.configSchema, p.pluginId);
-                          return <div key={inst.id} className="rounded-xl border border-slate-200 p-3 space-y-3">
+                          return <div key={inst.id} className="item-card stack-sm">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="font-medium text-slate-900">{inst.displayName}</span>
+                              <span className="strong">{inst.displayName}</span>
                               <Badge tone={inst.enabled ? 'green' : 'gray'}>{inst.enabled ? '已启用' : '已停用'}</Badge>
                             </div>
                             <InstanceConfigEditor key={inst.id} instance={inst} schema={schema} onSaved={refresh} />
-                            <div className="flex flex-wrap gap-2">
+                            <div className="inline-actions">
                               {!inst.enabled && <Button variant="secondary" onClick={() => { setDetail(null); setWizardProduct(p); }}>启用向导</Button>}
                               {developerMode && <Button variant="secondary" onClick={() => scrollToInstance(inst.id)}>高级维护</Button>}
                             </div>
@@ -2026,7 +2024,7 @@ export default function Plugins() {
                   </>
                 )}
                 {p.installations.length === 0 && (
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-actions">
                     <Button loading={busy === `seed-${p.pluginId}`} onClick={() => void installBuiltin(p.pluginId)}>安装</Button>
                   </div>
                 )}
@@ -2034,17 +2032,17 @@ export default function Plugins() {
             )}
 
             {activeTab === 'behavior' && (
-              <div className="space-y-3 text-sm leading-6 text-slate-600">
+              <div className="stack-sm muted-sm">
                 <p>类型：{KIND_LABEL[p.kind] ?? p.kind}（{p.kind}）。{p.description}</p>
-                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs">
-                  <div className="font-semibold text-slate-800">提供能力</div>
-                  <ul className="mt-1 list-disc pl-5">
+                <div className="sub-card">
+                  <div className="subtitle">提供能力</div>
+                  <ul className="bullet-list mt-1">
                     {p.kind === 'input_channel' && <li>输入渠道（{String(p.provides.channel ?? '未声明')}）</li>}
                     {p.provides.actions?.length ? <li>动作：{p.provides.actions.join('、')}</li> : null}
                     {p.provides.tools?.length ? <li>工具：{p.provides.tools.map((t) => t.name).join('、')}</li> : null}
                     {!p.provides.actions?.length && !p.provides.tools?.length && p.kind !== 'input_channel' && <li>无声明动作/工具</li>}
                   </ul>
-                  {(p.pluginId === 'qq-onebot' || p.pluginId === 'bilibili') && <p className="mt-2 text-sm text-amber-700">真实 QQ OneBot 网关、B站账号读写、真实模型/TTS 与 24h 长时观察尚未在当前环境验证；本页可配置群授权、账号与独立开关，未验证能力不会显示为已通过，平台写入默认关闭并受逐稿审批限制。</p>}
+                  {(p.pluginId === 'qq-onebot' || p.pluginId === 'bilibili') && <p className="notice amber">真实 QQ OneBot 网关、B站账号读写、真实模型/TTS 与 24h 长时观察尚未在当前环境验证；本页可配置群授权、账号与独立开关，未验证能力不会显示为已通过，平台写入默认关闭并受逐稿审批限制。</p>}
                   <Button variant="secondary" onClick={() => setDetail({ pluginId: p.pluginId, tab: 'overview' })}>编辑插件配置</Button>
                 </div>
                 {isTestingCategory(p) && (
@@ -2054,19 +2052,19 @@ export default function Plugins() {
             )}
 
             {activeTab === 'model' && (
-              <div className="space-y-3">
+              <div className="stack-sm">
                 {p.requiredCapabilities.length === 0 && p.instances.length === 0 ? (
                   <InfoBanner tone="gray">该插件未声明模型能力需求。</InfoBanner>
                 ) : (
                   <>
-                    <p className="text-sm leading-6 text-slate-600">
+                    <p className="muted-sm">
                       插件默认继承系统默认路由，也可在实例维护中覆盖为禁止、默认或指定路由；禁止使用不会回退默认。
                     </p>
                     {p.requiredCapabilities.map((cap) => (
-                      <div key={cap} className="rounded-xl border border-slate-200 p-3 text-xs">
-                        <div className="font-mono font-medium text-slate-800">{cap}</div>
+                      <div key={cap} className="item-card">
+                        <div className="mono strong">{cap}</div>
                         {p.instances.length === 0 ? (
-                          <div className="mt-1 text-slate-600">尚无实例，创建实例后可配置绑定。</div>
+                          <div className="muted-xs mt-1">尚无实例，创建实例后可配置绑定。</div>
                         ) : (
                           p.instances.map((inst) => {
                             const b = data.bindings.find((x) => x.pluginInstanceId === inst.id && x.capabilityKey === cap);
@@ -2078,15 +2076,15 @@ export default function Plugins() {
                                   ? '使用系统默认'
                                   : '指定路由';
                             return (
-                              <div key={inst.id} className="mt-2 rounded-lg bg-slate-50 p-2">
-                                <div className="font-medium text-slate-800">{inst.displayName} · {status}</div>
+                              <div key={inst.id} className="sub-card mt-2">
+                                <div className="strong">{inst.displayName} · {status}</div>
                                 {b?.available && b.resolvedRoute ? (
-                                  <div className="mt-0.5 text-emerald-700">
+                                  <div className="success-inline mt-1">
                                     当前解析：{b.resolvedRoute.routeName} · {b.resolvedRoute.connectionKey} · 模型 {b.resolvedRoute.model ?? '未指定'} · 处理地点{' '}
                                     {b.resolvedRoute.processingLocation} · 价格 {PRICING_LABEL[b.resolvedRoute.pricingState] ?? b.resolvedRoute.pricingState}
                                   </div>
                                 ) : b?.reason ? (
-                                  <div className="mt-0.5 text-amber-700">当前不可用：{BINDING_REASON_LABEL[b.reason] ?? b.reason}</div>
+                                  <div className="warn-inline mt-1">当前不可用：{BINDING_REASON_LABEL[b.reason] ?? b.reason}</div>
                                 ) : null}
                               </div>
                             );
@@ -2095,7 +2093,7 @@ export default function Plugins() {
                       </div>
                     ))}
                     {p.instances.length > 0 && developerMode && (
-                      <div className="flex flex-wrap gap-2">
+                      <div className="inline-actions">
                         {p.instances.map((inst) => (
                           <Button key={inst.id} variant="secondary" onClick={() => scrollToInstance(inst.id)}>
                             前往 {inst.displayName} 维护
@@ -2104,7 +2102,7 @@ export default function Plugins() {
                       </div>
                     )}
                     {p.instances.length > 0 && !developerMode && (
-                      <div className="text-xs text-slate-500">模型绑定按实例独立配置；如需查看实例标识或维护诊断，请在高级系统管理开启开发者模式。</div>
+                      <div className="muted-xs">模型绑定按实例独立配置；如需查看实例标识或维护诊断，请在高级系统管理开启开发者模式。</div>
                     )}
                   </>
                 )}
@@ -2112,22 +2110,22 @@ export default function Plugins() {
             )}
 
             {activeTab === 'permissions' && (
-              <div className="space-y-3 text-sm leading-6 text-slate-600">
-                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs">
+              <div className="stack-sm muted-sm">
+                <div className="sub-card">
                   <div>所需模型能力：{p.requiredCapabilities.length ? p.requiredCapabilities.join('、') : '无'}</div>
                   <div>模型能力权限：{Array.isArray(perms.capabilities) && perms.capabilities.length ? (perms.capabilities as string[]).join('、') : '无'}</div>
                   <div>网络：{perms.network ? '声明允许（仍受沙箱限制）' : '禁止'} · 存储：{String(perms.storage ?? 'plugin')}</div>
                   <div>最大并发：{String(perms.maxConcurrentCalls ?? '—')} · 最大执行时间：{String(perms.maxExecutionMs ?? '—')} ms</div>
                   <div>费用：由实例绑定路由、价格与额度决定；未知价格不计为免费。</div>
                 </div>
-                <div className="space-y-2">
+                <div className="stack-sm">
                   {p.installations.map((ins) => (
-                    <div key={ins.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 text-xs">
+                    <div key={ins.id} className="sub-card panel-head muted-xs">
                       <span>
                         v{ins.version} · {isApprovedInstallation(ins) ? '权限已批准' : '待批准权限'}
                         {developerMode ? ` · ${ins.source}` : ''}
                       </span>
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="inline-actions">
                         {!isApprovedInstallation(ins) && (
                           <Button
                             loading={busy === `approve-${ins.id}`}
@@ -2152,7 +2150,7 @@ export default function Plugins() {
                       </div>
                     </div>
                   ))}
-                  {p.installations.length === 0 && <div className="text-xs text-slate-600">尚未安装此插件。</div>}
+                  {p.installations.length === 0 && <div className="empty-inline">尚未安装此插件。</div>}
                 </div>
                 <InfoBanner tone="amber">
                   第三方插件仅在真实容器沙箱可用时允许启动；未配置沙箱时仍可审阅权限与安装，但不能启用。拒绝/撤销授权不会回退到其他模型。
@@ -2161,14 +2159,14 @@ export default function Plugins() {
             )}
 
             {activeTab === 'advanced' && (
-              <div className="space-y-3">
+              <div className="stack-sm">
                 <InfoBanner tone="gray">
                   多版本升级/回退、额度用量、删除依赖检查在下方「实例与维护」卡片中统一操作；此向导不重复创建实例。平台真实容器与真实模型能力仍需单独验证。
                 </InfoBanner>
-                <div className="space-y-2">
+                <div className="stack-sm">
                   {p.installations.map((ins) => (
-                    <div key={ins.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 text-xs">
-                      <span className="font-mono">{ins.pluginId}@{ins.version} · {ins.source} · {ins.trustLevel}</span>
+                    <div key={ins.id} className="sub-card panel-head muted-xs">
+                      <span className="mono">{ins.pluginId}@{ins.version} · {ins.source} · {ins.trustLevel}</span>
                       <Button
                         variant="secondary"
                         onClick={() => {
@@ -2184,7 +2182,7 @@ export default function Plugins() {
                   ))}
                 </div>
                 {p.instances.map((inst) => (
-                  <div key={inst.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 text-xs">
+                  <div key={inst.id} className="sub-card panel-head muted-xs">
                     <span>{inst.displayName}（{inst.instanceKey}） · v{inst.version} · {inst.enabled ? '已启用' : '已停用'}</span>
                     <Button variant="secondary" onClick={() => scrollToInstance(inst.id)}>前往实例维护</Button>
                   </div>

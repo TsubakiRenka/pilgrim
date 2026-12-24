@@ -57,7 +57,7 @@ export function SharedExperiences() {
   });
 
   return (
-    <div className="space-y-4">
+    <div className="stack">
       <PageHeader
         eyebrow="共同回忆"
         title="共同经历"
@@ -70,7 +70,7 @@ export function SharedExperiences() {
       ) : query.isLoading ? (
         <Spinner text="正在整理共同经历…" />
       ) : query.isError ? (
-        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-800">
+        <div role="alert" className="notice red">
           共同经历读取失败：{query.error instanceof Error ? query.error.message : '请稍后再试'}
         </div>
       ) : items.length === 0 ? (
@@ -78,27 +78,27 @@ export function SharedExperiences() {
           <Empty text="还没有共同经历记录" />
         </Card>
       ) : (
-        <div className="space-y-4">
-          <ol className="space-y-4">
+        <div className="stack">
+          <ol className="stack">
             {items.map((item, index) => {
               const label = dayLabel(item.occurredAt);
               const prevLabel = index > 0 ? dayLabel(items[index - 1]!.occurredAt) : '';
               return (
                 <li key={item.id}>
                   {label !== prevLabel && (
-                    <h2 className="mb-1.5 text-sm font-semibold text-slate-700">{label}</h2>
+                    <h2 className="subtitle mb-1">{label}</h2>
                   )}
-                  <div className="flex min-w-0 items-start gap-3 border-b border-slate-100 py-2 text-sm">
+                  <div className="timeline-row">
                     <Badge tone="blue">{EXPERIENCE_KIND_LABEL[item.kind] ?? '共同记录'}</Badge>
-                    <div className="min-w-0 flex-1">
-                      <div className="break-words font-medium text-slate-800">{stripMessageProvenance(item.title ?? '')}</div>
-                      {item.summary && <p className="mt-0.5 break-words text-xs leading-5 text-slate-600">{item.summary}</p>}
-                      <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                    <div className="row-main">
+                      <div className="strong">{stripMessageProvenance(item.title ?? '')}</div>
+                      {item.summary && <p className="muted-xs">{item.summary}</p>}
+                      <div className="toolbar-row muted-xs mt-1">
                         <time dateTime={item.occurredAt}>{formatDate(item.occurredAt)}</time>
                         {item.refs && item.refs.length > 0 && (
                           <details>
                             <summary className="cursor-pointer">查看记录详情</summary>
-                            <div className="mt-1 break-words rounded bg-slate-50 px-2 py-1">
+                            <div className="sub-card mt-1">
                               {item.refs.slice(0, 3).map((r) => `${r.type} · ${r.id.slice(0, 8)}…`).join('、')}
                             </div>
                           </details>
@@ -111,7 +111,7 @@ export function SharedExperiences() {
             })}
           </ol>
           {query.hasNextPage && (
-            <div className="flex justify-center">
+            <div className="center-row">
               <Button variant="secondary" loading={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>
                 加载更多
               </Button>
@@ -142,7 +142,7 @@ export function MemoryAlbum() {
   );
 
   return (
-    <div className="space-y-4">
+    <div className="stack">
       <PageHeader
         eyebrow="共同回忆"
         title="相册"
@@ -151,7 +151,7 @@ export function MemoryAlbum() {
       {query.isLoading ? (
         <Spinner text="正在打开相册…" />
       ) : query.isError ? (
-        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-800">
+        <div role="alert" className="notice red">
           相册读取失败：{query.error instanceof Error ? query.error.message : '请稍后再试'}
         </div>
       ) : images.length === 0 ? (
@@ -159,26 +159,26 @@ export function MemoryAlbum() {
           <Empty text="相册里还没有照片" />
         </Card>
       ) : (
-        <div className="feature-grid">
+        <div className="card-grid album-grid">
           {images.map((item) => (
             <a
               key={item.mediaId}
               href={`/api/media/${item.mediaId}`}
               target="_blank"
               rel="noreferrer"
-              className="feature-card overflow-hidden p-0"
+              className="album-card"
             >
               <img
                 src={`/api/media/${item.mediaId}`}
                 alt={captureLabel(item.captureSource ?? 'file', item.capturePurpose ?? 'chat')}
                 loading="lazy"
-                className="h-44 w-full object-cover"
+                className="album-thumb"
               />
-              <span className="block px-3 py-2">
-                <span className="feature-card-title text-sm">
+              <span className="caption">
+                <span className="subtitle">
                   {captureLabel(item.captureSource ?? 'file', item.capturePurpose ?? 'chat')}
                 </span>
-                <span className="feature-card-desc block text-xs">{formatDate(item.createdAt)}</span>
+                <span className="muted-xs block">{formatDate(item.createdAt)}</span>
               </span>
             </a>
           ))}

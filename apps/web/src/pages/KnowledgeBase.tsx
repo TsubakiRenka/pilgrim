@@ -85,7 +85,7 @@ export default function KnowledgeBase() {
   const { me } = useAuth();
   const readOnly = me?.user.role !== 'owner';
   return (
-    <div className="space-y-5">
+    <div className="stack">
       <PageHeader
         eyebrow="她的世界"
         title="探索"
@@ -102,7 +102,7 @@ export default function KnowledgeBase() {
         ]}
       />
       {readOnly && (
-        <p data-testid="knowledge-readonly" className="text-sm leading-6 text-slate-600">
+        <p data-testid="knowledge-readonly" className="muted-sm">
           当前为成员账户，可查看探索资料、知识记录与研究问题；新增来源或修改内容由所有者操作。
         </p>
       )}
@@ -179,15 +179,15 @@ function SourcesTab({ readOnly = false }: { readOnly?: boolean }) {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="stack">
       {!readOnly && (
       <Card>
-        <div className="space-y-3">
-          <div className="font-medium">新增只读采集</div>
-          <div className="text-xs text-gray-500">
+        <div className="stack-sm">
+          <div className="subtitle">新增只读采集</div>
+          <div className="muted-xs">
             网页仅允许公网 https，最多 2MB 正文；文件仅支持 TXT / Markdown / PDF / DOCX（需先在媒体库上传）。采集内容视为不可信外部资料，不会执行其中指令。
           </div>
-          <div className="grid gap-3 md:grid-cols-3">
+          <div className="form-grid">
             <Field label="来源类型">
               <Select value={kind} onChange={(e) => setKind(e.target.value as 'web' | 'file')}>
                 <option value="web">网页 URL</option>
@@ -221,20 +221,20 @@ function SourcesTab({ readOnly = false }: { readOnly?: boolean }) {
           <Field label="标题（可选）">
             <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="留空时自动使用网页标题或文件名" />
           </Field>
-          <div className="flex items-center gap-2">
+          <div className="inline-actions">
             <Button variant="primary" onClick={submit} disabled={submitting}>
               {submitting ? '提交中...' : '开始只读采集'}
             </Button>
-            {notice && <span className="text-sm text-green-700">{notice}</span>}
+            {notice && <span className="success-inline">{notice}</span>}
           </div>
-          {actionError && <div className="rounded border border-red-200 bg-red-50 p-2 text-sm text-red-700">{actionError}</div>}
+          {actionError && <div className="notice red">{actionError}</div>}
         </div>
       </Card>
       )}
 
       <Card>
-        <div className="mb-3 flex items-center justify-between">
-          <div className="font-medium">来源列表</div>
+        <div className="panel-head mb-2">
+          <div className="subtitle">来源列表</div>
           <Button variant="secondary" onClick={() => qc.invalidateQueries({ queryKey: ['sources'] })}>
             刷新
           </Button>
@@ -246,14 +246,14 @@ function SourcesTab({ readOnly = false }: { readOnly?: boolean }) {
         ) : !list.data?.items?.length ? (
           <Empty text="还没有采集来源" />
         ) : (
-          <div className="space-y-3">
+          <div className="stack-sm">
             {list.data.items.map((s) => (
-              <div key={s.id} className="rounded border p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+              <div key={s.id} className="item-card">
+                <div className="panel-head">
+                  <div className="inline-actions">
                     <Badge tone={sourceTone(s.sourceStatus)}>{SOURCE_STATUS_LABEL[s.sourceStatus] ?? s.sourceStatus}</Badge>
-                    <span className="font-medium">{s.title || '未命名来源'}</span>
-                    <span className="text-xs text-gray-500">{s.sourceType === 'web' ? '网页' : '本地文档'}</span>
+                    <span className="strong">{s.title || '未命名来源'}</span>
+                    <span className="muted-xs">{s.sourceType === 'web' ? '网页' : '本地文档'}</span>
                   </div>
                   {!readOnly && (
                   <Button variant="danger" disabled={deletingId === s.id} onClick={() => remove(s.id)}>
@@ -262,25 +262,25 @@ function SourcesTab({ readOnly = false }: { readOnly?: boolean }) {
                   )}
                 </div>
                 {s.canonicalUrl && (
-                  <a href={s.canonicalUrl} target="_blank" rel="noreferrer" className="mt-1 block break-words text-xs text-blue-700" title={s.canonicalUrl}>
+                  <a href={s.canonicalUrl} target="_blank" rel="noreferrer" className="link-inline break-text block" title={s.canonicalUrl}>
                     {s.canonicalUrl}
                   </a>
                 )}
-                <details className="mt-1 text-xs text-slate-500">
+                <details className="muted-xs mt-1">
                   <summary className="cursor-pointer">来源详情</summary>
-                  <div className="mt-1 break-words rounded bg-slate-50 px-2 py-1">
+                  <div className="sub-card mt-1">
                     可见范围：{s.visibilityScope === 'user' ? '仅自己' : '当前伙伴'} · 保留方式：
                     {{ standard: '标准保留', ephemeral: '阅后即清理', session: '仅本次会话', user_managed: '由我管理' }[s.retentionClass as string] ?? '默认'}
                   </div>
                 </details>
-                {s.summary && <div className="mt-2 text-sm text-gray-700">{s.summary}</div>}
+                {s.summary && <div className="muted-sm">{s.summary}</div>}
                 {s.permittedExcerpt && (
-                  <div className="mt-1 rounded bg-gray-50 p-2 text-xs text-gray-600">摘录：{s.permittedExcerpt}</div>
+                  <div className="sub-card muted-xs">摘录：{s.permittedExcerpt}</div>
                 )}
                 {s.lastError && s.sourceStatus === 'failed' && (
-                  <div className="mt-2 text-xs text-red-700">失败原因：{s.lastError}</div>
+                  <div className="error-inline">失败原因：{s.lastError}</div>
                 )}
-                <div className="mt-1 text-xs text-gray-400">
+                <div className="muted-xs mt-1">
                   ID: {s.id} · 采集时间：{formatDate(s.fetchedAt ?? s.createdAt ?? null)}
                 </div>
               </div>
@@ -371,31 +371,31 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
   };
 
   return (
-    <div className="space-y-4">
-      <div className="grid gap-3 md:grid-cols-4">
+    <div className="stack">
+      <div className="summary-grid">
         <Card>
-          <div className="text-xs text-gray-500">知识项总数</div>
-          <div className="text-2xl font-semibold">{stats.data?.stats.total ?? 0}</div>
+          <div className="muted-xs">知识项总数</div>
+          <div className="v">{stats.data?.stats.total ?? 0}</div>
         </Card>
         <Card>
-          <div className="text-xs text-gray-500">有支持证据（未验证）</div>
-          <div className="text-2xl font-semibold">{stats.data?.stats.byStatus.supported ?? 0}</div>
+          <div className="muted-xs">有支持证据（未验证）</div>
+          <div className="v">{stats.data?.stats.byStatus.supported ?? 0}</div>
         </Card>
         <Card>
-          <div className="text-xs text-gray-500">冲突中</div>
-          <div className="text-2xl font-semibold text-red-700">{stats.data?.stats.byStatus.conflicted ?? 0}</div>
+          <div className="muted-xs">冲突中</div>
+          <div className="v danger-text">{stats.data?.stats.byStatus.conflicted ?? 0}</div>
         </Card>
         <Card>
-          <div className="text-xs text-gray-500">外部来源</div>
-          <div className="text-2xl font-semibold">{stats.data?.stats.sources ?? 0}</div>
+          <div className="muted-xs">外部来源</div>
+          <div className="v">{stats.data?.stats.sources ?? 0}</div>
         </Card>
       </div>
-      <div className="rounded border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800">
+      <div className="notice amber">
         注意：<b>supported ≠ 已验证事实</b>，仅表示存在支持证据；MVP 未开启自动验证，界面与 API 均不提供标记为 validated 的入口。冲突项会同时展示支持与反驳双方证据。
       </div>
 
       <Card>
-        <div className="grid gap-3 md:grid-cols-5">
+        <div className="form-grid">
           <Field label="状态">
             <Select value={status} onChange={(e) => setStatus(e.target.value)}>
               <option value="">全部</option>
@@ -437,9 +437,9 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
         </div>
       </Card>
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="cols-2">
         <Card>
-          <div className="mb-3 font-medium">知识列表</div>
+          <div className="subtitle mb-2">知识列表</div>
           {list.isLoading ? (
             <Spinner text="加载知识中..." />
           ) : list.isError ? (
@@ -447,7 +447,7 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
           ) : !list.data?.items?.length ? (
             <Empty text="暂无知识项；请先在来源管理采集网页或文档" />
           ) : (
-            <div className="space-y-2">
+            <div className="stack-sm">
               {list.data.items.map((k) => (
                 <button
                   key={k.id}
@@ -457,23 +457,21 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
                     setActionError(null);
                     setNotice(null);
                   }}
-                  className={`block w-full rounded border p-3 text-left transition ${
-                    selectedId === k.id ? 'border-blue-500 bg-blue-50' : 'hover:bg-gray-50'
-                  }`}
+                  className={`select-card ${selectedId === k.id ? 'active' : ''}`}
                 >
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="toolbar-row">
                     <Badge tone={knowledgeTone(k.epistemicStatus)}>
                       {KNOWLEDGE_STATUS_LABEL[k.epistemicStatus] ?? k.epistemicStatus}
                     </Badge>
-                    <span className="text-xs text-gray-500">{k.knowledgeType}</span>
+                    <span className="muted-xs">{k.knowledgeType}</span>
                     {k.domainTags?.map((t) => (
-                      <span key={t} className="rounded bg-gray-100 px-1 text-xs text-gray-600">
+                      <span key={t} className="tag-inline">
                         #{t}
                       </span>
                     ))}
                   </div>
-                  <div className="mt-1 line-clamp-2 text-sm">{k.statement}</div>
-                  <div className="mt-1 text-xs text-gray-400">
+                  <div className="clamp-2">{k.statement}</div>
+                  <div className="muted-xs mt-1">
                     证据 {k.evidenceCount ?? 0} · 独立支持组 {k.independentSupportCount ?? 0} · 版本 v{k.version}
                   </div>
                 </button>
@@ -483,7 +481,7 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
         </Card>
 
         <Card>
-          <div className="mb-3 font-medium">知识详情</div>
+          <div className="subtitle mb-2">知识详情</div>
           {!selectedId ? (
             <Empty text="点击左侧知识项查看证据与操作" />
           ) : detail.isLoading ? (
@@ -491,18 +489,18 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
           ) : detail.isError ? (
             <ErrorText error={detail.error} />
           ) : detail.data ? (
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="stack-sm">
+              <div className="toolbar-row">
                 <Badge tone={knowledgeTone(detail.data.item.epistemicStatus)}>
                   {KNOWLEDGE_STATUS_LABEL[detail.data.item.epistemicStatus] ?? detail.data.item.epistemicStatus}
                 </Badge>
-                <span className="text-xs text-gray-500">
+                <span className="muted-xs">
                   版本 v{detail.data.item.version} · 置信度 {detail.data.item.confidence ?? '—'} · 可见域 {detail.data.item.visibilityScope}
                 </span>
               </div>
-              <div className="text-sm font-medium">{detail.data.item.statement}</div>
-              {detail.data.item.summary && <div className="text-sm text-gray-600">{detail.data.item.summary}</div>}
-              <div className="text-xs text-gray-500">
+              <div className="subtitle">{detail.data.item.statement}</div>
+              {detail.data.item.summary && <div className="muted-sm">{detail.data.item.summary}</div>}
+              <div className="muted-xs">
                 来源轴：{detail.data.item.provenance?.source ?? '—'} · 处理：
                 {(detail.data.item.provenance?.processing ?? []).join('/') || '—'} · 认知：{detail.data.item.provenance?.epistemicStatus ?? '—'}
                 {detail.data.item.validationRuleVersion && ` · 规则 ${detail.data.item.validationRuleVersion}`}
@@ -510,21 +508,21 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
               </div>
 
               {detail.data.contradictions && (
-                <div className="rounded border border-red-200 bg-red-50 p-2">
-                  <div className="mb-1 text-sm font-medium text-red-800">冲突证据（成对展示）</div>
-                  <div className="grid gap-2 md:grid-cols-2">
+                <div className="notice red">
+                  <div className="subtitle">冲突证据（成对展示）</div>
+                  <div className="cols-2">
                     <div>
-                      <div className="text-xs font-medium text-green-700">支持（{detail.data.contradictions.supports.length}）</div>
+                      <div className="muted-xs verify-ok strong">支持（{detail.data.contradictions.supports.length}）</div>
                       {detail.data.contradictions.supports.map((e) => (
-                        <div key={String(e.id)} className="mt-1 text-xs text-gray-700">
+                        <div key={String(e.id)} className="muted-xs mt-1">
                           {String(e.excerptRef ?? '（无摘录）')}
                         </div>
                       ))}
                     </div>
                     <div>
-                      <div className="text-xs font-medium text-red-700">反驳（{detail.data.contradictions.refutes.length}）</div>
+                      <div className="muted-xs error-inline strong">反驳（{detail.data.contradictions.refutes.length}）</div>
                       {detail.data.contradictions.refutes.map((e) => (
-                        <div key={String(e.id)} className="mt-1 text-xs text-gray-700">
+                        <div key={String(e.id)} className="muted-xs mt-1">
                           {String(e.excerptRef ?? '（无摘录）')}
                         </div>
                       ))}
@@ -534,19 +532,19 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
               )}
 
               <div>
-                <div className="mb-1 text-sm font-medium">证据（{detail.data.evidence.length}）</div>
-                <div className="space-y-2">
+                <div className="subtitle mb-1">证据（{detail.data.evidence.length}）</div>
+                <div className="stack-sm">
                   {detail.data.evidence.map((e) => (
-                    <div key={e.id} className="rounded border p-2 text-xs">
-                      <div className="flex flex-wrap items-center gap-2">
+                    <div key={e.id} className="sub-card muted-xs">
+                      <div className="toolbar-row">
                         <Badge tone={e.evidenceRole === 'refutes' ? 'red' : e.evidenceRole === 'supports' ? 'green' : 'gray'}>
                           {e.evidenceRole === 'supports' ? '支持' : e.evidenceRole === 'refutes' ? '反驳' : '参考资料'}
                         </Badge>
-                        <span className="text-gray-600">{e.source?.title || e.source?.canonicalUrl || e.externalSourceId}</span>
-                        {e.source?.sourceStatus && <span className="text-gray-400">[{e.source.sourceStatus}]</span>}
+                        <span>{e.source?.title || e.source?.canonicalUrl || e.externalSourceId}</span>
+                        {e.source?.sourceStatus && <span className="muted-xs">[{e.source.sourceStatus}]</span>}
                       </div>
-                      {e.excerptRef && <div className="mt-1 text-gray-700">摘录：{e.excerptRef}</div>}
-                      <details className="mt-1 text-gray-400">
+                      {e.excerptRef && <div className="mt-1">摘录：{e.excerptRef}</div>}
+                      <details className="mt-1 muted-xs">
                         <summary className="cursor-pointer">查看证据详情</summary>
                         <div className="mt-1 break-words">
                           定位：{e.locator ?? '—'} · 独立性组：{e.independenceGroup ?? '—'} · 摘录哈希：{e.excerptHash ?? '—'}
@@ -559,12 +557,12 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
 
               {detail.data.relations.length > 0 && (
                 <div>
-                  <div className="mb-1 text-sm font-medium">关系</div>
-                  <div className="space-y-1 text-xs">
+                  <div className="subtitle mb-1">关系</div>
+                  <div className="stack-xs muted-xs">
                     {detail.data.relations.map((r) => (
-                      <div key={r.id} className="rounded border p-2">
+                      <div key={r.id} className="sub-card">
                         <Badge tone="violet">{r.relationType}</Badge> {r.fromStatement} → {r.toStatement}
-                        {r.reason && <div className="text-gray-500">原因：{r.reason}</div>}
+                        {r.reason && <div className="muted-xs">原因：{r.reason}</div>}
                       </div>
                     ))}
                   </div>
@@ -576,7 +574,7 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
               <Field label="操作原因（可选）">
                 <Textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={2} placeholder="例如：来源已过时 / 重新核验" />
               </Field>
-              <div className="flex flex-wrap gap-2">
+              <div className="inline-actions">
                 <Button
                   variant="secondary"
                   disabled={busy}
@@ -598,12 +596,12 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
                 >
                   撤回
                 </Button>
-                <span className="self-center text-xs text-gray-400">不提供“标记为已验证事实”按钮（MVP 禁止 validated）</span>
+                <span className="muted-xs">不提供“标记为已验证事实”按钮（MVP 禁止 validated）</span>
               </div>
               </>
               )}
-              {notice && <div className="rounded bg-green-50 p-2 text-sm text-green-700">{notice}</div>}
-              {actionError && <div className="rounded bg-red-50 p-2 text-sm text-red-700">{actionError}</div>}
+              {notice && <div className="notice green">{notice}</div>}
+              {actionError && <div className="notice red">{actionError}</div>}
             </div>
           ) : null}
         </Card>
@@ -787,22 +785,22 @@ function ResearchTab({ readOnly = false }: { readOnly?: boolean }) {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="stack">
       {!readOnly && (
       <Card>
-        <div className="mb-3 text-sm font-medium">新建研究问题</div>
-        <div className="space-y-3">
+        <div className="subtitle mb-2">新建研究问题</div>
+        <div className="stack-sm">
           <Field label="研究问题（必填，≤500 字）">
             <Textarea value={question} onChange={(e) => setQuestion(e.target.value)} rows={2} maxLength={500} placeholder="例如：这个来源中的说法有哪些支持或反驳证据？" />
           </Field>
           <Field label="结束条件（必填，≤500 字）">
             <Textarea value={stopCondition} onChange={(e) => setStopCondition(e.target.value)} rows={2} maxLength={500} placeholder="例如：找到至少 2 个独立支持组，或确认证据不足/冲突" />
           </Field>
-          <button type="button" className="text-xs text-indigo-600 underline" onClick={() => setShowAdvanced((v) => !v)}>
+          <button type="button" className="link-inline" onClick={() => setShowAdvanced((v) => !v)}>
             {showAdvanced ? '收起高级预算/期限' : '高级：轮次/模型调用预算与期限'}
           </button>
           {showAdvanced && (
-            <div className="grid gap-3 md:grid-cols-3">
+            <div className="form-grid">
               <Field label="最大轮次（1–5）">
                 <Input type="number" min={1} max={5} value={maxRounds} onChange={(e) => setMaxRounds(e.target.value)} />
               </Field>
@@ -814,22 +812,22 @@ function ResearchTab({ readOnly = false }: { readOnly?: boolean }) {
               </Field>
             </div>
           )}
-          <div className="flex items-center gap-3">
+          <div className="inline-actions">
             <Button disabled={busy || !question.trim() || !stopCondition.trim()} onClick={() => void create()}>
               {busy ? '处理中…' : '创建并开始研究'}
             </Button>
-            <span className="text-xs text-gray-500">只引用可用、可见且未删除的已导入来源证据；候选知识只作线索，不会自动升级。</span>
+            <span className="muted-xs">只引用可用、可见且未删除的已导入来源证据；候选知识只作线索，不会自动升级。</span>
           </div>
-          {notice && <div className="rounded bg-green-50 p-2 text-sm text-green-700">{notice}</div>}
-          {actionError && <div className="rounded bg-red-50 p-2 text-sm text-red-700">{actionError}</div>}
+          {notice && <div className="notice green">{notice}</div>}
+          {actionError && <div className="notice red">{actionError}</div>}
         </div>
       </Card>
       )}
 
-      <div className="grid gap-4 lg:grid-cols-5">
+      <div className="cols-research">
         <Card>
-          <div className="mb-2 flex items-center justify-between">
-            <div className="text-sm font-medium">研究问题列表</div>
+          <div className="panel-head mb-2">
+            <div className="subtitle">研究问题列表</div>
             <Button variant="secondary" onClick={() => void sizeRefresh(refreshAll)}>刷新</Button>
           </div>
           {list.isLoading ? (
@@ -839,26 +837,26 @@ function ResearchTab({ readOnly = false }: { readOnly?: boolean }) {
           ) : !list.data?.items?.length ? (
             <Empty text="还没有研究问题" />
           ) : (
-            <div className="space-y-2">
+            <div className="stack-sm">
               {list.data.items.map((r) => (
                 <button
                   key={r.id}
                   type="button"
                   onClick={() => setSelectedId(r.id)}
-                  className={`w-full rounded-lg border p-2 text-left text-xs ${selectedId === r.id ? 'border-indigo-300 bg-indigo-50' : 'border-slate-200 hover:bg-slate-50'}`}
+                  className={`select-card compact ${selectedId === r.id ? 'active' : ''}`}
                 >
-                  <div className="mb-1 flex items-center gap-2">
+                  <div className="badge-row mb-1">
                     <Badge tone={researchTone(r.state)}>{RESEARCH_STATE_LABEL[r.state] ?? r.state}</Badge>
-                    <span className="text-gray-500">第 {r.roundsUsed}/{r.maxRounds} 轮</span>
+                    <span className="muted-xs">第 {r.roundsUsed}/{r.maxRounds} 轮</span>
                   </div>
-                  <div className="line-clamp-2 font-medium text-slate-800">{r.question}</div>
+                  <div className="clamp-2 strong">{r.question}</div>
                 </button>
               ))}
             </div>
           )}
         </Card>
 
-        <div className="lg:col-span-4">
+        <div className="row-main">
           <Card>
             {!selectedId ? (
               <Empty text="选择左侧研究问题查看结论、引用与步骤" />
@@ -867,12 +865,12 @@ function ResearchTab({ readOnly = false }: { readOnly?: boolean }) {
             ) : detail.isError ? (
               <ErrorText error={detail.error} />
             ) : detail.data ? (
-              <div className="space-y-3 text-sm">
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="stack-sm">
+                <div className="toolbar-row">
                   <Badge tone={researchTone(detail.data.state)}>{RESEARCH_STATE_LABEL[detail.data.state] ?? detail.data.state}</Badge>
-                  <span className="text-xs text-gray-500">版本 {String((detail.data as unknown as { version?: number }).version ?? '')}</span>
+                  <span className="muted-xs">版本 {String((detail.data as unknown as { version?: number }).version ?? '')}</span>
                   {!readOnly && (
-                  <div className="ml-auto flex gap-2">
+                  <div className="inline-actions ml-auto">
                     <Button variant="secondary" disabled={busy || detail.data.state === 'researching' || detail.data.state === 'expired' || detail.data.state === 'cancelled'} onClick={() => void run(detail.data!.id)}>
                       重跑
                     </Button>
@@ -885,79 +883,79 @@ function ResearchTab({ readOnly = false }: { readOnly?: boolean }) {
                   </div>
                   )}
                 </div>
-                <div className="rounded border border-slate-200 bg-slate-50 p-2">
-                  <div className="text-xs text-gray-500">研究问题</div>
-                  <div className="font-medium whitespace-pre-wrap">{detail.data.question}</div>
-                  <div className="mt-1 text-xs text-gray-500">结束条件</div>
-                  <div className="whitespace-pre-wrap text-slate-700">{detail.data.stopCondition}</div>
+                <div className="sub-card">
+                  <div className="muted-xs">研究问题</div>
+                  <div className="strong prewrap">{detail.data.question}</div>
+                  <div className="mt-1 muted-xs">结束条件</div>
+                  <div className="prewrap">{detail.data.stopCondition}</div>
                 </div>
-                <div className="grid gap-2 text-xs md:grid-cols-3">
+                <div className="form-grid muted-xs">
                   <div>轮次：{detail.data.roundsUsed}/{detail.data.maxRounds}</div>
                   <div>模型调用：{detail.data.modelCallsUsed}/{detail.data.maxModelCalls}</div>
                   <div>截止：{formatDate(detail.data.deadlineAt)}</div>
                 </div>
                 {detail.data.reasonCode && (
-                  <details className="text-xs text-gray-500">
+                  <details className="muted-xs">
                     <summary className="cursor-pointer">查看结束原因</summary>
                     <span className="mt-1 block">原因码：{detail.data.reasonCode}</span>
                   </details>
                 )}
                 {detail.data.conclusion && (
-                  <div className="rounded border border-emerald-200 bg-emerald-50 p-2">
-                    <div className="mb-1 text-xs font-medium text-emerald-800">结论（仅基于当前支持证据，不等于已经验证的事实）</div>
-                    <div className="whitespace-pre-wrap">{detail.data.conclusion}</div>
+                  <div className="notice green">
+                    <div className="strong mb-1">结论（仅基于当前支持证据，不等于已经验证的事实）</div>
+                    <div className="prewrap">{detail.data.conclusion}</div>
                   </div>
                 )}
                 {detail.data.missingEvidence && (
-                  <div className="rounded border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800">
+                  <div className="notice amber">
                     缺失证据：{detail.data.missingEvidence}
                   </div>
                 )}
                 {detail.data.remainingQuestions?.length > 0 && (
-                  <div className="text-xs text-slate-600">剩余问题：{detail.data.remainingQuestions.join('；')}</div>
+                  <div className="muted-xs">剩余问题：{detail.data.remainingQuestions.join('；')}</div>
                 )}
                 {detail.data.citations?.length > 0 && (
                   <div>
-                    <div className="mb-1 text-xs font-medium text-slate-600">引用（{detail.data.citations.length}）</div>
-                    <ol className="space-y-1.5 rounded border border-slate-200 p-2 text-xs">
+                    <div className="muted-xs strong mb-1">引用（{detail.data.citations.length}）</div>
+                    <ol className="sub-card stack-sm muted-xs">
                       {detail.data.citations.map((c) => (
                         <li key={`${c.citationIndex}-${c.statement}`}>
-                          <span className="text-gray-500">[{c.citationIndex}]</span>{' '}
+                          <span className="muted-xs">[{c.citationIndex}]</span>{' '}
                           <Badge tone={c.role === 'support' ? 'green' : 'red'}>{c.role === 'support' ? '支持' : '反驳'}</Badge>{' '}
                           <Badge tone={c.knowledgeStatus === 'conflicted' ? 'amber' : 'blue'}>{{ supported: '有证据支持', validated: '已核验', conflicted: '存在冲突' }[c.knowledgeStatus] ?? '证据状态未知'}</Badge>{' '}
                           {c.sourceUrl && /^https?:\/\//i.test(c.sourceUrl) ? (
-                            <a href={c.sourceUrl} target="_blank" rel="noreferrer noopener" className="inline-link text-indigo-600 underline">
+                            <a href={c.sourceUrl} target="_blank" rel="noreferrer noopener" className="link-inline">
                               {c.sourceTitle || c.sourceType}
                             </a>
                           ) : (
-                            <span className="font-medium">{c.sourceTitle || c.sourceType}</span>
+                            <span className="strong">{c.sourceTitle || c.sourceType}</span>
                           )}
-                          {c.locator && <span className="text-gray-500">（{c.locator}）</span>}
-                          <div className="text-slate-700">{c.statement}</div>
+                          {c.locator && <span className="muted-xs">（{c.locator}）</span>}
+                          <div>{c.statement}</div>
                         </li>
                       ))}
                     </ol>
                   </div>
                 )}
                 <div>
-                  <div className="mb-1 text-xs font-medium text-slate-600">最近步骤</div>
+                  <div className="muted-xs strong mb-1">最近步骤</div>
                   {!detail.data.steps?.length ? (
-                    <div className="text-xs text-gray-500">暂无步骤（等待 worker 执行）</div>
+                    <div className="muted-xs">暂无步骤（等待 worker 执行）</div>
                   ) : (
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs">
-                        <thead className="text-gray-500">
-                          <tr><th className="py-1 pr-2">#</th><th className="py-1 pr-2">步骤</th><th className="py-1 pr-2">结果</th><th className="py-1 pr-2">证据数</th><th className="py-1 pr-2">独立支持/反驳</th><th className="py-1">原因</th></tr>
+                    <div className="table-wrap">
+                      <table className="data-table">
+                        <thead>
+                          <tr><th>#</th><th>步骤</th><th>结果</th><th>证据数</th><th>独立支持/反驳</th><th>原因</th></tr>
                         </thead>
                         <tbody>
                           {detail.data.steps.map((s, i) => (
-                            <tr key={`${s.stepNo}-${s.stepKind}-${i}`} className="border-t border-slate-100">
-                              <td className="py-1 pr-2">{s.stepNo}</td>
-                              <td className="py-1 pr-2 font-mono">{s.stepKind}</td>
-                              <td className="py-1 pr-2">{s.outcome}</td>
-                              <td className="py-1 pr-2">{s.evidenceCount}</td>
-                              <td className="py-1 pr-2">{s.independentSupportCount}/{s.independentRefuteCount}</td>
-                              <td className="py-1 text-gray-500">{s.reasonCode ?? '—'}</td>
+                            <tr key={`${s.stepNo}-${s.stepKind}-${i}`} >
+                              <td>{s.stepNo}</td>
+                              <td className="mono">{s.stepKind}</td>
+                              <td>{s.outcome}</td>
+                              <td>{s.evidenceCount}</td>
+                              <td>{s.independentSupportCount}/{s.independentRefuteCount}</td>
+                              <td className="muted-xs">{s.reasonCode ?? '—'}</td>
                             </tr>
                           ))}
                         </tbody>

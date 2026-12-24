@@ -1,5 +1,15 @@
 import React, { useEffect, useId, useRef } from 'react';
 import { Icon, type IconName } from './icons';
+import { Button as DesignButton, Panel } from '../design/components';
+
+/**
+ * Host-facing compatibility layer over the delivered v2 design system.
+ *
+ * M15.5.2 Stage 3.1: every official page imports these primitives. They now
+ * render the shared `.pui` components/tokens from `apps/web/src/design`
+ * instead of maintaining a second visual language. Business pages keep their
+ * existing controllers and API calls; only presentation ownership moved here.
+ */
 
 export function cn(...parts: (string | false | null | undefined)[]) {
   return parts.filter(Boolean).join(' ');
@@ -28,16 +38,14 @@ export function PageHeader({
   eyebrow?: string;
 }) {
   return (
-    <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
-      <div className="min-w-0">
-        {eyebrow && (
-          <div className="mb-1 text-xs font-medium tracking-normal text-brand-700">{eyebrow}</div>
-        )}
-        <h1 className="text-xl font-semibold tracking-tight text-slate-900 md:text-2xl">{title}</h1>
-        {description && <p className="mt-1.5 max-w-3xl text-sm leading-6 text-slate-600">{description}</p>}
+    <header className="row page-head">
+      <div className="grow">
+        {eyebrow && <div className="eyebrow">{eyebrow}</div>}
+        <h1>{title}</h1>
+        {description && <p className="muted">{description}</p>}
       </div>
-      {action && <div className="flex shrink-0 flex-wrap items-center gap-2">{action}</div>}
-    </div>
+      {action && <div className="page-actions">{action}</div>}
+    </header>
   );
 }
 
@@ -55,19 +63,19 @@ export function SectionHeader({
   className?: string;
 }) {
   return (
-    <div className={cn('flex flex-wrap items-start justify-between gap-3', className)}>
-      <div className="flex min-w-0 items-start gap-2.5">
+    <div className={cn('row section-head', className)}>
+      <div className="row grow" style={{ alignItems: 'flex-start', gap: 10 }}>
         {icon && (
-          <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-brand-50 text-brand-700">
-            <Icon name={icon} className="h-4 w-4" />
+          <span className="section-icon" aria-hidden>
+            <Icon name={icon} />
           </span>
         )}
-        <div className="min-w-0">
-          <h2 className="text-base font-semibold text-slate-900">{title}</h2>
-          {description && <p className="mt-0.5 text-sm leading-5 text-slate-600">{description}</p>}
+        <div className="grow">
+          <h2>{title}</h2>
+          {description && <p className="muted">{description}</p>}
         </div>
       </div>
-      {action && <div className="flex shrink-0 flex-wrap items-center gap-2">{action}</div>}
+      {action && <div className="page-actions">{action}</div>}
     </div>
   );
 }
@@ -81,9 +89,9 @@ export function Card({
   className?: string;
 }) {
   return (
-    <div {...rest} className={cn('pilgrim-card p-4', className)}>
+    <Panel className={className} {...rest}>
       {children}
-    </div>
+    </Panel>
   );
 }
 
@@ -99,28 +107,27 @@ export function Button({
   variant?: ButtonVariant;
   loading?: boolean;
 }) {
-  const styles: Record<ButtonVariant, string> = {
-    primary: 'bg-brand-600 text-white shadow-sm hover:bg-brand-700 disabled:bg-brand-100 disabled:text-brand-700/60',
-    secondary:
-      'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:text-slate-400',
-    danger: 'bg-rose-700 text-white hover:bg-rose-800 disabled:bg-rose-200',
-    ghost: 'text-slate-600 hover:bg-slate-100',
-  };
+  const mapped = {
+    primary: 'primary',
+    secondary: 'secondary',
+    danger: 'danger',
+    ghost: 'ghost',
+  }[variant] as 'primary' | 'secondary' | 'danger' | 'ghost';
+  // Keep layout-only utility classes (width/grow/spacing) but never let a
+  // caller re-skin the shared button with the old palette.
+  const layoutOnly = (className ?? '')
+    .split(/\s+/)
+    .filter((c) => c && /^(w-|min-w-|max-w-|shrink|grow|flex-|self-|ml-|mr-|mt-|mb-|hidden|sm:|md:|lg:)/.test(c))
+    .join(' ');
   return (
-    <button
-      className={cn(
-        'inline-flex items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-medium transition-colors disabled:cursor-not-allowed',
-        styles[variant],
-        className,
-      )}
-      disabled={loading || rest.disabled}
+    <DesignButton
       {...rest}
+      variant={mapped}
+      busy={Boolean(loading)}
+      className={layoutOnly}
     >
-      {loading && (
-        <span aria-hidden className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-t-transparent" />
-      )}
       {children}
-    </button>
+    </DesignButton>
   );
 }
 
@@ -136,42 +143,43 @@ export function Field({
   required?: boolean;
 }) {
   return (
-    <label className="block">
-      <span className="mb-1 block text-sm font-medium text-slate-700">
+    <label className="field">
+      <span className="field-label">
         {label}
-        {required && <span className="ml-0.5 text-rose-700" aria-hidden>*</span>}
+        {required && (
+          <span aria-hidden style={{ color: 'var(--danger)', marginLeft: 2 }}>
+            *
+          </span>
+        )}
       </span>
       {children}
-      {hint && <span className="mt-1 block text-xs leading-5 text-slate-600">{hint}</span>}
+      {hint && <span className="muted">{hint}</span>}
     </label>
   );
 }
 
-const inputClass =
-  'w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none placeholder:text-slate-400 focus:border-brand-600 focus:ring-2 focus:ring-brand-100 disabled:bg-slate-50 disabled:text-slate-500';
-
 export function Input(props: React.InputHTMLAttributes<HTMLInputElement>) {
-  return <input {...props} className={cn(inputClass, props.className)} />;
+  return <input {...props} className={cn('control', props.className)} />;
 }
 
 export function Textarea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement>) {
-  return <textarea {...props} className={cn(inputClass, 'min-h-[80px]', props.className)} />;
+  return <textarea {...props} className={cn('control', props.className)} />;
 }
 
 export function Select(props: React.SelectHTMLAttributes<HTMLSelectElement>) {
-  return <select {...props} className={cn(inputClass, props.className)} />;
+  return <select {...props} className={cn('control', props.className)} />;
 }
 
-const toneMap: Record<string, string> = {
-  gray: 'bg-slate-100 text-slate-700',
-  green: 'bg-emerald-100 text-emerald-800',
-  blue: 'bg-sky-100 text-sky-800',
-  amber: 'bg-amber-100 text-amber-900',
-  red: 'bg-rose-100 text-rose-800',
-  violet: 'bg-violet-100 text-violet-800',
+const toneClass: Record<string, string> = {
+  gray: '',
+  green: 'green',
+  blue: 'blue',
+  amber: 'amber',
+  red: 'red',
+  violet: 'violet',
 };
 
-export type BadgeTone = keyof typeof toneMap;
+export type BadgeTone = keyof typeof toneClass;
 
 export function Badge({
   children,
@@ -180,16 +188,7 @@ export function Badge({
   children: React.ReactNode;
   tone?: BadgeTone;
 }) {
-  return (
-    <span
-      className={cn(
-        'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium',
-        toneMap[tone],
-      )}
-    >
-      {children}
-    </span>
-  );
+  return <span className={cn('tag', toneClass[tone])}>{children}</span>;
 }
 
 export function InfoBanner({
@@ -201,45 +200,39 @@ export function InfoBanner({
   tone?: 'blue' | 'amber' | 'red' | 'green' | 'gray';
   className?: string;
 }) {
-  const styles = {
-    blue: 'border-sky-200 bg-sky-50 text-sky-900',
-    amber: 'border-amber-200 bg-amber-50 text-amber-900',
-    red: 'border-rose-200 bg-rose-50 text-rose-800',
-    green: 'border-emerald-200 bg-emerald-50 text-emerald-800',
-    gray: 'border-slate-200 bg-slate-50 text-slate-700',
-  }[tone];
-  return (
-    <div className={cn('rounded-xl border px-3.5 py-2.5 text-sm leading-6', styles, className)}>
-      {children}
-    </div>
-  );
+  return <div className={cn('notice', tone, className)}>{children}</div>;
 }
 
 export function Empty({ text = '暂无数据' }: { text?: string }) {
   return (
-    <div className="flex flex-col items-center justify-center py-12 text-sm text-slate-600">
-      <span className="mb-2 flex h-10 w-10 items-center justify-center rounded-full bg-slate-100 text-slate-500" aria-hidden>
-        <Icon name="book" className="h-5 w-5" />
+    <div className="state empty" role="status">
+      <span className="state-icon" aria-hidden>
+        <Icon name="book" className="glyph" />
       </span>
-      {text}
+      <span>{text}</span>
     </div>
   );
 }
 
 export function Spinner({ text }: { text?: string }) {
   return (
-    <div role="status" className="flex items-center justify-center gap-2 py-12 text-sm text-slate-600">
-      <span aria-hidden className="h-4 w-4 animate-spin rounded-full border-2 border-brand-500 border-t-transparent" />
-      {text ?? '加载中…'}
+    <div className="state loading" role="status">
+      <span className="spinner" aria-hidden />
+      <span>{text ?? '加载中…'}</span>
     </div>
   );
 }
 
 export function ErrorText({ error }: { error: unknown }) {
   if (!error) return null;
-  const message = error instanceof Error ? error.message : '操作失败，请稍后重试';
+  const raw = error instanceof Error ? error.message.trim() : '';
+  const message = /failed to fetch|load failed|networkerror/i.test(raw)
+    ? '网络异常：读取失败，请检查连接后重试。'
+    : error instanceof DOMException && error.name === 'AbortError'
+      ? '请求超时，请稍后重试。'
+      : raw || '操作失败，请稍后重试';
   return (
-    <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">
+    <div role="alert" className="notice red error">
       {message}
     </div>
   );
@@ -279,7 +272,7 @@ export function Tabs({
       role="tablist"
       aria-label={ariaLabel}
       onKeyDown={onKeyDown}
-      className={cn('pilgrim-scroll-x flex max-w-full gap-1 rounded-lg bg-slate-100/80 p-1', className)}
+      className={cn('tabs max-w-full', className)}
     >
       {tabs.map((tab) => {
         const active = tab.key === value;
@@ -292,22 +285,9 @@ export function Tabs({
             aria-selected={active}
             tabIndex={active ? 0 : -1}
             onClick={() => onChange(tab.key)}
-            className={cn(
-              'inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm transition-colors',
-              active ? 'bg-white font-semibold text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900',
-            )}
           >
             {tab.label}
-            {typeof tab.count === 'number' && (
-              <span
-                className={cn(
-                  'rounded-full px-1.5 py-0.5 text-[11px] font-semibold',
-                  active ? 'bg-brand-50 text-brand-700' : 'bg-slate-200 text-slate-700',
-                )}
-              >
-                {tab.count}
-              </span>
-            )}
+            {typeof tab.count === 'number' && <span className="tabs-count">{tab.count}</span>}
           </button>
         );
       })}
@@ -386,36 +366,48 @@ export function Modal({
   }, [open]);
 
   if (!open) return null;
-  const widthClass = { sm: 'max-w-md', md: 'max-w-lg', lg: 'max-w-2xl', xl: 'max-w-4xl' }[size];
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 p-3 md:p-4"
+      className="modal-backdrop"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
+      onTouchEnd={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
     >
+      <button
+        type="button"
+        className="modal-backdrop-hit"
+        aria-label="关闭弹窗"
+        tabIndex={-1}
+        onClick={onClose}
+      />
       <div
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
-        className={cn('max-h-[92vh] w-full overflow-y-auto rounded-2xl bg-white p-5 shadow-xl outline-none md:p-6', widthClass)}
+        className={cn('modal-card', size)}
       >
-        <div className="mb-4 flex items-center justify-between gap-2">
-          <h2 id={titleId} className="text-lg font-semibold text-slate-900">{title}</h2>
+        <div className="modal-head">
+          <h2 id={titleId}>{title}</h2>
           <button
             type="button"
             onClick={onClose}
             data-testid="modal-close"
-            className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg p-1 text-slate-600 hover:bg-slate-100"
+            className="tool"
             aria-label="关闭"
           >
-            <Icon name="close" className="h-5 w-5" />
+            <Icon name="close" className="glyph" />
           </button>
         </div>
-        <div className="space-y-3">{children}</div>
-        {footer && <div className="mt-5 flex justify-end gap-2">{footer}</div>}
+        <div className="modal-body">{children}</div>
+        {footer && <div className="modal-foot">{footer}</div>}
       </div>
     </div>
   );

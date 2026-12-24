@@ -115,17 +115,17 @@ function TimelinePanel() {
   }, [kind]);
 
   return (
-    <Card className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <Card className="stack-sm">
+      <div className="panel-head">
         <div>
-          <div className="text-base font-semibold text-slate-800">成长时间线</div>
-          <p className="mt-1 text-xs text-slate-600">
+          <div className="section-title">成长时间线</div>
+          <p className="muted-xs">
             按时间回看她的学习、兴趣、相处偏好和重要变化。
           </p>
         </div>
         <select
           aria-label="按类型筛选时间线"
-          className="rounded-lg border border-slate-300 px-2 py-1.5 text-sm"
+          className="date-input"
           value={kind}
           onChange={(e) => setKind(e.target.value)}
         >
@@ -137,11 +137,11 @@ function TimelinePanel() {
           ))}
         </select>
       </div>
-      {error && <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</div>}
+      {error && <div className="notice red">{error}</div>}
       {loading && items.length === 0 ? (
         <Spinner />
       ) : items.length > 0 ? (
-        <ol className="divide-y divide-slate-100">
+        <ol className="rows">
           {items.map((it) => (
             <li key={it.id} className="flex items-start gap-3 py-3 text-sm">
               <div className="mt-0.5 flex shrink-0 flex-wrap items-center gap-1">
@@ -151,14 +151,14 @@ function TimelinePanel() {
                 </Badge>
               </div>
               <div className="min-w-0 flex-1">
-                <div className="font-medium text-slate-800">{stripMessageProvenance(it.title ?? '')}</div>
-                {it.summary && <div className="mt-0.5 break-words text-xs leading-relaxed text-slate-600">{it.summary}</div>}
-                <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                <div className="strong">{stripMessageProvenance(it.title ?? '')}</div>
+                {it.summary && <div className="muted-xs">{it.summary}</div>}
+                <div className="badge-row muted-xs">
                   <span>{formatDate(it.occurredAt)}</span>
                   {it.refs?.length > 0 && (
                     <details className="text-xs">
                       <summary className="cursor-pointer">查看记录详情</summary>
-                      <div className="mt-1 break-words rounded bg-slate-50 px-2 py-1 text-slate-600">
+                      <div className="sub-card muted-xs">
                         {it.refs.slice(0, 3).map((r) => `${r.type} · ${r.id.slice(0, 8)}…`).join('、')}
                         {it.resultCode ? ` · 结果 ${it.resultCode}` : ''}
                       </div>
@@ -226,23 +226,23 @@ function PreferencesPanel() {
   };
 
   return (
-    <Card className="space-y-3">
+    <Card className="stack-sm">
       <div>
-        <div className="text-base font-semibold text-slate-800">偏好与修正</div>
-        <p className="mt-1 text-xs text-slate-600">
+        <div className="section-title">偏好与修正</div>
+        <p className="muted-xs">
           这里记录她理解的你的相处偏好；可以回看旧版本、恢复或撤回。撤回后不再用于后续对话。
         </p>
       </div>
-      {error && <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</div>}
+      {error && <div className="notice red">{error}</div>}
       {query.isLoading ? (
         <Spinner />
       ) : query.data?.items?.length ? (
-        <div className="space-y-3">
+        <div className="stack-sm">
           {query.data.items.map((p) => {
             const current = p.currentVersion;
             return (
-              <div key={p.id} className="rounded-xl border border-slate-200 bg-white p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+              <div key={p.id} className="item-card">
+                <div className="panel-head">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Badge tone={p.state === 'active' ? 'green' : 'gray'}>{p.state === 'active' ? '生效中' : '已撤回'}</Badge>
                     <Badge tone="blue">{CATEGORY_LABEL[p.category] ?? p.category}</Badge>
@@ -251,7 +251,7 @@ function PreferencesPanel() {
                       {current?.scopeKey ? `：${current.scopeKey.slice(0, 8)}` : ''}
                     </Badge>
                     {current?.explicitRequest && <Badge tone="amber">明确要求</Badge>}
-                    <span className="text-xs text-slate-500">当前版本 v{p.currentVersionNo}</span>
+                    <span className="muted-xs">当前版本 v{p.currentVersionNo}</span>
                   </div>
                   {p.state === 'active' && (
                     <Button
@@ -264,27 +264,27 @@ function PreferencesPanel() {
                   )}
                 </div>
                 {current ? (
-                  <div className="mt-2 rounded-lg bg-slate-50 px-3 py-2 text-sm text-slate-800">{current.statement}</div>
+                  <div className="sub-card strong">{current.statement}</div>
                 ) : (
-                  <div className="mt-2 text-sm text-slate-500">暂无生效版本</div>
+                  <div className="muted-sm">暂无生效版本</div>
                 )}
                 {current && current.normalizedClaims.length > 0 && (
-                  <div className="mt-1.5 text-xs text-slate-500">要点：{current.normalizedClaims.join('；')}</div>
+                  <div className="muted-xs">要点：{current.normalizedClaims.join('；')}</div>
                 )}
                 <div className="mt-2 space-y-1.5">
                   {p.versions.map((v) => (
-                    <div key={v.id} className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-slate-100 px-2.5 py-2 text-xs">
+                    <div key={v.id} className="sub-card panel-head">
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-medium text-slate-700">v{v.versionNo}</span>
+                          <span className="strong">v{v.versionNo}</span>
                           <Badge tone={v.status === 'active' ? 'green' : v.status === 'retracted' ? 'red' : 'gray'}>
                             {v.status === 'active' ? '生效中' : v.status === 'retracted' ? '已撤回' : v.status === 'superseded' ? '已替代' : '记录'}
                           </Badge>
-                          <span className="text-slate-500">{v.sourceKind === 'explicit_request' ? '你明确提出' : v.sourceKind === 'feedback' ? '对话中调整' : '相处记录'}</span>
+                          <span className="muted-xs">{v.sourceKind === 'explicit_request' ? '你明确提出' : v.sourceKind === 'feedback' ? '对话中调整' : '相处记录'}</span>
                           {v.explicitRequest && <Badge tone="amber">明确要求</Badge>}
-                          <span className="text-slate-500">{formatDate(v.createdAt)}</span>
+                          <span className="muted-xs">{formatDate(v.createdAt)}</span>
                         </div>
-                        <div className="mt-1 break-words text-slate-700">{v.statement}</div>
+                        <div className="row-main">{v.statement}</div>
                       </div>
                       {p.state === 'active' && v.status !== 'active' && (
                         <Button
@@ -351,26 +351,26 @@ export function ContactControlsCard() {
   };
 
   return (
-    <Card className="space-y-3">
+    <Card className="stack-sm">
       <div>
-        <div className="text-base font-semibold text-slate-800">主动表达与联系节奏</div>
-        <p className="mt-1 text-xs text-slate-600">
+        <div className="section-title">主动表达与联系节奏</div>
+        <p className="muted-xs">
           暂停只影响主动消息，普通聊天正常。恢复后不会补发暂停期间的内容，也不会创建新的主动消息。
         </p>
       </div>
-      {notice && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{notice}</div>}
-      {error && <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</div>}
+      {notice && <div className="notice green">{notice}</div>}
+      {error && <div className="notice red">{error}</div>}
       {query.isLoading ? (
         <Spinner />
       ) : query.data?.items?.length ? (
-        <ul className="divide-y divide-slate-100 text-sm">
+        <ul className="rows">
           {query.data.items.map((c) => (
             <li key={c.id} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
               <div className="min-w-0">
-                <div className="font-medium text-slate-800">
+                <div className="strong">
                   {c.kind === 'pause_all' ? '暂停全部主动提醒' : `减少类别：${c.topicLabel ?? c.topicKey ?? '未知类别'}`}
                 </div>
-                <div className="mt-0.5 text-xs text-slate-500">设置时间：{formatDate(c.createdAt)}</div>
+                <div className="muted-xs">设置时间：{formatDate(c.createdAt)}</div>
               </div>
               <Button variant="secondary" loading={busyId === c.id} disabled={busyId !== null} onClick={() => void resume(c)}>
                 恢复
@@ -562,17 +562,17 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
   const pendingCount = q.data?.pendingDecisions?.length ?? 0;
 
   return (
-    <div className="space-y-4">
+    <div className="stack">
       <PageHeader
         eyebrow="她的世界"
         title="今天"
         description="看看她今天真实经历的事、正在做的事，以及想对你说的话。"
       />
       <section data-testid="growth-today" className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-3">
+        <div className="panel panel-tight daybar">
           <div className="min-w-0">
-            <div className="text-base font-semibold text-slate-900">{friendlyDate(date)}</div>
-            <div className="mt-0.5 text-xs text-slate-500">
+            <div className="section-title">{friendlyDate(date)}</div>
+            <div className="muted-xs">
               {date === todayStr ? '今天' : '回看这一天'} · 按本地时间排列
             </div>
           </div>
@@ -586,7 +586,7 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
               value={date}
               max={todayStr}
               onChange={(e) => e.target.value && setDate(e.target.value)}
-              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-800"
+              className="date-input"
             />
             <Button variant="secondary" onClick={() => setDate((d) => shiftDate(d, 1))} disabled={date >= todayStr} aria-label="后一天">
               后一天
@@ -602,27 +602,27 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
         {q.isLoading ? (
           <Spinner text="正在看这一天…" />
         ) : q.isError ? (
-          <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-800">
+          <div role="alert" className="notice red">
             读取这一天失败：{q.error instanceof Error ? q.error.message : '请稍后再试'}
           </div>
         ) : q.data ? (
-          <div className="space-y-4">
-            <Card className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-base font-semibold text-slate-900">这一天发生的事</h2>
-                <span className="text-xs text-slate-500">共 {todayItems.length} 条</span>
+          <div className="stack">
+            <Card className="stack-sm">
+              <div className="panel-head">
+                <h2 className="section-title">这一天发生的事</h2>
+                <span className="muted-xs">共 {todayItems.length} 条</span>
               </div>
               {todayItems.length === 0 ? (
                 <Empty text="今天还没有可展示的活动记录" />
               ) : (
                 <>
-                  <ol className="divide-y divide-slate-100">
+                  <ol className="rows">
                     {shownToday.map((item) => (
-                      <li key={item.id} className="flex min-w-0 items-start gap-3 py-2.5 text-sm">
-                        <time className="w-12 shrink-0 pt-0.5 text-xs tabular-nums text-slate-500" dateTime={item.occurredAt}>
+                      <li key={item.id} className="row-item">
+                        <time className="row-time" dateTime={item.occurredAt}>
                           {formatClock(item.occurredAt)}
                         </time>
-                        <span className="min-w-0 flex-1 break-words leading-6 text-slate-700">{stripMessageProvenance(item.title ?? '')}</span>
+                        <span className="row-main">{stripMessageProvenance(item.title ?? '')}</span>
                       </li>
                     ))}
                   </ol>
@@ -635,17 +635,17 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
               )}
             </Card>
 
-            <Card className="space-y-2.5">
-              <h2 className="text-base font-semibold text-slate-900">正在进行与留到明天的事</h2>
-              {activityError && <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">{activityError}</div>}
+            <Card className="stack-sm">
+              <h2 className="section-title">正在进行与留到明天的事</h2>
+              {activityError && <div role="alert" className="notice red">{activityError}</div>}
               {q.data.leftForTomorrow.length === 0 ? (
-                <p className="text-sm text-slate-500">暂时没有正在进行的目标或事项。</p>
+                <p className="muted-sm">暂时没有正在进行的目标或事项。</p>
               ) : (
-                <ul className="divide-y divide-slate-100 text-sm">
+                <ul className="rows">
                   {q.data.leftForTomorrow.map((item) => (
-                    <li key={item.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 py-2.5">
-                      <span className="min-w-0 flex-1 break-words text-slate-700">{stripMessageProvenance(item.title ?? '')}</span>
-                      <span className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                    <li key={item.id} className="row-item panel-head">
+                      <span className="row-main">{stripMessageProvenance(item.title ?? '')}</span>
+                      <span className="badge-row muted-xs">
                         {item.pauseReason && <span>{item.pauseReason === 'owner_interaction' ? '主人对话期间暂存进度' : item.pauseReason === 'user_paused' ? '你已让她先停一停' : item.pauseReason === 'interaction_interrupted' ? '上次对话中断，等待恢复' : item.pauseReason}</span>}
                         {item.resumeAfter && <span>计划 {formatDate(item.resumeAfter)} 继续</span>}
                         <Badge tone={item.state === 'paused' ? 'amber' : 'blue'}>
@@ -673,31 +673,31 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
               )}
             </Card>
 
-            <Card data-testid="growth-bilibili-activities" className="space-y-2.5">
+            <Card data-testid="growth-bilibili-activities" className="stack-sm">
               <div>
-                <h2 className="text-base font-semibold text-slate-900">自主探索活动</h2>
-                <p className="text-xs text-slate-500">只展示真实活动状态与感知范围；获取元数据或有限抽帧不等于完整观看。</p>
+                <h2 className="section-title">自主探索活动</h2>
+                <p className="muted-xs">只展示真实活动状态与感知范围；获取元数据或有限抽帧不等于完整观看。</p>
               </div>
               {recentActivities.isLoading ? (
-                <p className="text-sm text-slate-500">正在读取活动…</p>
+                <p className="muted-sm">正在读取活动…</p>
               ) : recentActivities.isError ? (
-                <p className="text-sm text-rose-700">读取自主活动失败。</p>
+                <p className="error-inline">读取自主活动失败。</p>
               ) : (recentActivities.data?.items?.length ?? 0) === 0 ? (
-                <p className="text-sm text-slate-500">最近还没有B站自主探索活动。</p>
+                <p className="muted-sm">最近还没有B站自主探索活动。</p>
               ) : (
-                <ul className="divide-y divide-slate-100 text-sm">
+                <ul className="rows">
                   {(recentActivities.data?.items ?? []).slice(0, 6).map((item) => (
                     <li key={item.id} className="space-y-2 py-3">
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
-                          <div className="break-words font-medium text-slate-800">{stripMessageProvenance(item.title || item.bvid || 'B站视频')}</div>
-                          <div className="mt-1 text-xs text-slate-500">
+                          <div className="strong">{stripMessageProvenance(item.title || item.bvid || 'B站视频')}</div>
+                          <div className="muted-xs">
                             感知范围：字幕覆盖 {Math.round((item.perceptionSummary.subtitleCoverageRatio || 0) * 100)}%（{item.perceptionSummary.subtitleLines} 行）
                             {item.perceptionSummary.frameCount > 0 ? ` · 抽看 ${item.perceptionSummary.frameCount} 帧` : ' · 未抽看画面'}
                             {' '}· 音频{item.perceptionSummary.audioStatus === 'disabled' ? '未启用' : item.perceptionSummary.audioStatus}
                             {' '}· 完整观看：否
                           </div>
-                          <div className="mt-1 text-xs text-slate-500">
+                          <div className="muted-xs">
                             调用 {Number(item.usage?.modelCalls ?? 0)} 次 / {Number(item.usage?.totalTokens ?? 0)} tokens
                             {Number(item.usage?.unknownCostAttempts ?? 0) > 0 ? ` · ${Number(item.usage?.unknownCostAttempts)} 次费用未知` : item.usage?.knownCostUsd !== undefined ? ` · 已知费用 $${Number(item.usage.knownCostUsd).toFixed(4)}` : ''}
                             {item.outcome?.experienceFormed ? ' · 已形成经历' : ''}
@@ -737,34 +737,34 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
             </Card>
 
             {autonomy.data && (autonomy.data.dependency.concentrated || autonomy.data.nextStep.action === 'respect_pause' || autonomy.data.nextStep.action === 'explore_alternate') && (
-              <Card data-testid="growth-autonomy" className="space-y-1.5">
-                <h2 className="text-sm font-semibold text-slate-800">她接下来的小方向</h2>
+              <Card data-testid="growth-autonomy" className="stack-xs">
+                <h2 className="subtitle">她接下来的小方向</h2>
                 {autonomy.data.nextStep.action === 'respect_pause' ? (
-                  <p className="text-sm text-slate-600">这件事先按之前说好的停一停，等合适的时候再继续，不会催你。</p>
+                  <p className="muted-sm">这件事先按之前说好的停一停，等合适的时候再继续，不会催你。</p>
                 ) : autonomy.data.nextStep.action === 'explore_alternate' && autonomy.data.dependency.alternate ? (
-                  <p className="text-sm text-slate-600">
+                  <p className="muted-sm">
                     最近在「{autonomy.data.dependency.dominantTopic ?? '同一个方向'}」上比较集中，下次会试着看看「{autonomy.data.dependency.alternate.displayName ?? autonomy.data.dependency.alternate.topicKey}」；只是她自己的小探索，不会自动对外发布。
                   </p>
                 ) : (
-                  <p className="text-sm text-slate-600">最近她比较常停留在「{autonomy.data.dependency.dominantTopic ?? '同一个方向'}」，之后会试着自己换换口味。</p>
+                  <p className="muted-sm">最近她比较常停留在「{autonomy.data.dependency.dominantTopic ?? '同一个方向'}」，之后会试着自己换换口味。</p>
                 )}
               </Card>
             )}
 
             {pendingCount > 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-3 text-sm text-amber-900">
+              <div className="notice amber panel-head">
                 <span>有 {pendingCount} 件事想先听听你的意见，确认前不会对外执行。</span>
-                <Link to="/proposals" className="font-medium text-brand-700 underline underline-offset-2">
+                <Link to="/proposals" className="link-inline">
                   前往待确认中心查看
                 </Link>
               </div>
             )}
 
-            <Card className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+            <Card className="stack-sm">
+              <div className="panel-head">
                 <div>
-                  <h2 className="text-base font-semibold text-slate-900">她想和你说 · 当天日记</h2>
-                  <p className="mt-0.5 text-xs text-slate-500">
+                  <h2 className="section-title">她想和你说 · 当天日记</h2>
+                  <p className="muted-xs">
                     {q.data.diaryStatus === 'paused'
                       ? '这一天暂停写日记'
                       : q.data.diaryStatus === 'available'
@@ -778,14 +778,14 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
                   </Button>
                 )}
               </div>
-              {diaryError && <div role="alert" className="text-sm text-rose-700">{diaryError}</div>}
+              {diaryError && <div role="alert" className="error-inline">{diaryError}</div>}
               {q.data.diary?.content ? (
-                <div className="space-y-2">
-                  <div className="chat-body text-sm text-slate-700">
+                <div className="stack-sm">
+                  <div className="chat-body">
                     {q.data.diary.content.split(/\n{2,}/).filter(Boolean).map((para, i) => <p key={i}>{para}</p>)}
                   </div>
                   {Array.isArray(q.data.diary.facts) && q.data.diary.facts.length > 0 && (
-                    <details className="text-xs text-slate-500">
+                    <details className="muted-xs">
                       <summary className="cursor-pointer">查看今天的事实依据</summary>
                       <ul className="mt-1 list-disc space-y-0.5 pl-5">
                         {q.data.diary.facts.slice(0, 20).map((f, i) => (
@@ -796,12 +796,12 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
                   )}
                 </div>
               ) : (
-                <p className="text-sm text-slate-500">
+                <p className="muted-sm">
                   {q.data.today.length === 0 ? '今天还没有可写的经历，暂时留白。' : '还没有写这一天的日记。'}
                 </p>
               )}
               <div className="text-xs">
-                <Link to="/growth/diary" className="font-medium text-brand-700 underline underline-offset-2">
+                <Link to="/growth/diary" className="link-inline">
                   查看日记与成长记录
                 </Link>
               </div>
@@ -890,39 +890,39 @@ function DiaryJournalPanel() {
 
   const items = q.data?.items ?? [];
   return (
-    <Card className="space-y-3" data-testid="diary-journal-panel">
+    <Card className="stack-sm" data-testid="diary-journal-panel">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <div className="text-sm font-semibold text-slate-900">日记原文与可见范围</div>
-          <div className="mt-0.5 text-xs text-slate-500">版本由服务端原子校验；公开（public）只能通过待确认中心的发布审批生效。不存在日记时显示为空，不生成占位内容。</div>
+          <div className="subtitle">日记原文与可见范围</div>
+          <div className="muted-xs">版本由服务端原子校验；公开（public）只能通过待确认中心的发布审批生效。不存在日记时显示为空，不生成占位内容。</div>
         </div>
         <Button variant="secondary" loading={q.isFetching} onClick={() => void refresh()}>刷新</Button>
       </div>
-      {notice && <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">{notice}</div>}
-      {err && <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">{err}</div>}
+      {notice && <div role="status" className="notice green">{notice}</div>}
+      {err && <div role="alert" className="notice red">{err}</div>}
       {q.isLoading ? <Spinner text="正在读取日记…" /> : q.isError ? (
-        <div role="alert" className="text-xs text-rose-700">读取日记失败：{q.error instanceof Error ? q.error.message : '请稍后再试'}</div>
+        <div role="alert" className="error-inline">读取日记失败：{q.error instanceof Error ? q.error.message : '请稍后再试'}</div>
       ) : items.length === 0 ? (
         <Empty text="还没有写下的日记；空白是正常的，不做占位或自动补写。" />
       ) : items.map((j) => (
-        <div key={`${j.id}-${j.version}`} className="rounded-xl border border-slate-200 p-3">
+        <div key={`${j.id}-${j.version}`} className="item-card">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-medium text-slate-900">{j.localDate}</span>
+            <span className="strong">{j.localDate}</span>
             <Badge tone="blue">v{j.version}</Badge>
             <Badge tone={j.visibility === 'public' ? 'green' : j.visibility === 'shared' ? 'amber' : 'slate'}>
               {j.visibility === 'public' ? '已公开（审批生效）' : j.visibility === 'shared' ? '共同共享' : '仅自己可见'}
             </Badge>
-            <span className="text-xs text-slate-500">{j.publishedAt ? `公开于 ${formatDate(j.publishedAt)}` : `更新于 ${formatDate(j.updatedAt)}`}</span>
+            <span className="muted-xs">{j.publishedAt ? `公开于 ${formatDate(j.publishedAt)}` : `更新于 ${formatDate(j.updatedAt)}`}</span>
           </div>
-          <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs text-slate-700">{j.content}</pre>
-          <div className="mt-2 flex flex-wrap items-center gap-2">
+          <pre className="code max-h-56">{j.content}</pre>
+          <div className="inline-actions">
             <Button variant={j.visibility === 'shared' ? 'primary' : 'secondary'} loading={busy === `${j.id}-shared`} disabled={j.visibility === 'public' || j.visibility === 'shared'} onClick={() => void setVisibility(j, 'shared')}>设为共享</Button>
             <Button variant={j.visibility === 'private' ? 'primary' : 'secondary'} loading={busy === `${j.id}-private`} disabled={j.visibility === 'private'} onClick={() => void setVisibility(j, 'private')}>设为仅自己可见</Button>
             {j.visibility !== 'public' && (
               <>
                 <input
                   aria-label={`公开申请原因 ${j.localDate}`}
-                  className="min-w-[180px] flex-1 rounded-lg border border-slate-300 px-2 py-1 text-xs"
+                  className="control flex-1 min-w-[180px]"
                   placeholder="公开申请原因（可选）"
                   value={reasonById[j.id] ?? ''}
                   onChange={(e) => setReasonById((cur) => ({ ...cur, [j.id]: e.target.value }))}
@@ -932,7 +932,7 @@ function DiaryJournalPanel() {
             )}
           </div>
           {j.visibility === 'shared' && (
-            <div className="mt-1 text-xs text-slate-500">共享可见不会进入公开平台；如对方平台尚未接入发布，不会发生外部发送。</div>
+            <div className="muted-xs">共享可见不会进入公开平台；如对方平台尚未接入发布，不会发生外部发送。</div>
           )}
         </div>
       ))}
@@ -942,7 +942,7 @@ function DiaryJournalPanel() {
 
 function DiaryGrowth({ isOwner }: { isOwner: boolean }) {
   return (
-    <div className="space-y-4">
+    <div className="stack">
       <PageHeader
         eyebrow="她的世界"
         title="日记与成长"

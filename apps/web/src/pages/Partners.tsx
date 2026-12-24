@@ -141,29 +141,27 @@ function CreateAgentForm({
   };
 
   return (
-    <form onSubmit={submit} className="space-y-4">
+    <form onSubmit={submit} className="stack">
       <ErrorText error={error} />
-      <ol className="flex items-center gap-2 text-xs text-slate-600" aria-label="创建伙伴步骤">
+      <ol className="steps" aria-label="创建伙伴步骤">
         {['基本信息', '人格与语气', '边界与初始记忆'].map((label, index) => {
           const n = index + 1;
           return (
-            <li key={label} className="flex min-w-0 items-center gap-2">
+            <li key={label} className="step-item">
               <span
-                className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold ${
-                  step === n ? 'bg-brand-600 text-white' : step > n ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
-                }`}
+                className={`step-dot ${step === n ? 'current' : step > n ? 'done' : ''}`}
               >
                 {n}
               </span>
-              <span className={step === n ? 'font-medium text-slate-900' : 'truncate'}>{label}</span>
-              {index < 2 && <span aria-hidden className="text-slate-300">/</span>}
+              <span className={step === n ? 'strong' : 'truncate'}>{label}</span>
+              {index < 2 && <span aria-hidden className="step-sep">/</span>}
             </li>
           );
         })}
       </ol>
 
       {step === 1 && (
-        <div className={`grid gap-3 ${compact ? '' : 'md:grid-cols-2'}`}>
+        <div className="form-grid">
           <Field label="伙伴名称 *" hint="1–40 个字符，同一租户下活跃伙伴不可重名" required>
             <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：小伴" required />
           </Field>
@@ -189,7 +187,7 @@ function CreateAgentForm({
 
       {step === 2 && (
         <>
-          <div className={`grid gap-3 ${compact ? '' : 'md:grid-cols-3'}`}>
+          <div className="form-grid">
             <Field label="核心价值观（每行/逗号分隔）">
               <Textarea value={coreValues} onChange={(e) => setCoreValues(e.target.value)} placeholder="真诚&#10;尊重边界" />
             </Field>
@@ -208,7 +206,7 @@ function CreateAgentForm({
               />
             </Field>
           </div>
-          <div className={`grid gap-3 ${compact ? '' : 'md:grid-cols-3'}`}>
+          <div className="form-grid">
             <Field label="语气（tone）">
               <Input value={tone} onChange={(e) => setTone(e.target.value)} placeholder="温柔、克制" />
             </Field>
@@ -233,7 +231,7 @@ function CreateAgentForm({
 
       {step === 3 && (
         <>
-          <div className={`grid gap-3 ${compact ? '' : 'md:grid-cols-2'}`}>
+          <div className="form-grid">
             <Field label="边界与雷区（每行一条）" hint="写入人设卡与上下文，模型不会越过这些边界">
               <Textarea
                 value={boundaries}
@@ -255,7 +253,7 @@ function CreateAgentForm({
         </>
       )}
 
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="inline-actions">
         {step > 1 && (
           <Button type="button" variant="secondary" onClick={() => setStep((s) => Math.max(1, s - 1))}>
             上一步
@@ -270,7 +268,7 @@ function CreateAgentForm({
             创建伙伴
           </Button>
         )}
-        <span className="text-xs text-slate-500">第 {step} / 3 步；填写内容在切换步骤时保留。</span>
+        <span className="muted-xs">第 {step} / 3 步；填写内容在切换步骤时保留。</span>
       </div>
     </form>
   );
@@ -440,25 +438,25 @@ function PersonaTab({
     setSpeakingStyle((s) => ({ ...s, [key]: value }));
 
   return (
-    <div className="space-y-4">
+    <div className="stack">
       <ErrorText error={error} />
       {notice && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+        <div className="notice green">
           {notice}
         </div>
       )}
-      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+      <div className="badge-row muted-xs">
         <Badge tone="blue">人设卡 v{persona.version}</Badge>
         <span>更新于 {formatDate(persona.updatedAt)}</span>
         <span>· 修改将生成新版本，不覆盖历史</span>
       </div>
 
       {readOnly && (
-        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+        <div className="notice amber">
           人设卡为只读状态：请先到「归档与删除」恢复该伙伴后再编辑。
         </div>
       )}
-      <div className="grid gap-3 md:grid-cols-2">
+      <div className="form-grid">
         <Field label="名称">
           <Input value={name} onChange={(e) => setName(e.target.value)} disabled={readOnly} />
         </Field>
@@ -473,7 +471,7 @@ function PersonaTab({
         </Field>
       </div>
 
-      <div className="grid gap-3 md:grid-cols-3">
+      <div className="form-grid">
         <Field label="核心价值观（每行/逗号分隔）">
           <Textarea value={coreValues} onChange={(e) => setCoreValues(e.target.value)} disabled={readOnly} />
         </Field>
@@ -485,7 +483,7 @@ function PersonaTab({
         </Field>
       </div>
 
-      <div className="grid gap-3 md:grid-cols-3">
+      <div className="form-grid">
         <Field label="语气 tone">
           <Input value={tone} onChange={(e) => setStyle('tone', e.target.value)} disabled={readOnly} />
         </Field>
@@ -506,7 +504,7 @@ function PersonaTab({
         </Field>
       </div>
 
-      <div className="grid gap-3 md:grid-cols-2">
+      <div className="form-grid">
         <Field label="边界与雷区（每行一条）">
           <Textarea value={boundaries} onChange={(e) => setBoundaries(e.target.value)} disabled={readOnly} />
         </Field>
@@ -520,31 +518,31 @@ function PersonaTab({
         </Field>
       </div>
 
-      <div className="rounded-lg border border-amber-100 bg-amber-50/60 p-3">
-        <div className="text-xs font-medium text-amber-800">不可修改的核心约束（只读）</div>
-        <ul className="mt-1 list-disc space-y-0.5 pl-5 text-xs text-amber-700">
+      <div className="notice amber">
+        <div className="strong">不可修改的核心约束（只读）</div>
+        <ul className="bullet-list mt-1">
           {persona.invariants.map((inv) => (
             <li key={inv}>{inv}</li>
           ))}
         </ul>
       </div>
 
-      <div className="flex flex-wrap gap-2">
+      <div className="inline-actions">
         <Button onClick={save} loading={busy} disabled={readOnly}>
           保存人设卡（生成 v{persona.version + 1}）
         </Button>
       </div>
 
-      <div className="rounded-xl border border-slate-200 p-3" data-testid="persona-version-history">
-        <div className="mb-1 text-sm font-medium text-slate-700">版本历史</div>
-        <p className="mb-2 text-xs text-slate-500">
+      <div className="item-card" data-testid="persona-version-history">
+        <div className="subtitle mb-1">版本历史</div>
+        <p className="muted-xs mb-2">
           切换基础人设不会回滚记忆、兴趣、目标、关系、成长或历史对话；当前使用版本不可归档或删除。
         </p>
         <ErrorText error={versionError} />
         {versions.isLoading ? (
           <Spinner />
         ) : versions.data?.items?.length ? (
-          <div className="space-y-2">
+          <div className="stack-sm">
             {versions.data.items.map((v, index) => {
               const newer = versions.data.items[index - 1];
               const previous = versions.data.items[index + 1];
@@ -554,20 +552,20 @@ function PersonaTab({
                 <div
                   key={v.version}
                   data-testid={`persona-version-${v.version}`}
-                  className="rounded-lg border border-slate-100 px-3 py-2 text-xs"
+                  className="sub-card"
                 >
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-sm font-medium text-slate-800">v{v.version} · {v.name || '未命名版本'}</span>
+                  <div className="panel-head">
+                    <div className="row-main stack-xs">
+                      <div className="badge-row">
+                        <span className="strong">v{v.version} · {v.name || '未命名版本'}</span>
                         {isCurrent && <Badge tone="green">当前使用</Badge>}
                         {archived && <Badge tone="amber">已归档</Badge>}
                         {!isCurrent && !archived && <Badge tone="gray">历史版本</Badge>}
                       </div>
-                      <div className="text-slate-600">{formatDate(v.updatedAt)}</div>
-                      <div className="text-slate-600">{v.changeSummary || '初始版本'}</div>
+                      <div className="muted-xs">{formatDate(v.updatedAt)}</div>
+                      <div className="muted-xs">{v.changeSummary || '初始版本'}</div>
                     </div>
-                    <div className="flex flex-wrap gap-1.5">
+                    <div className="inline-actions">
                       <Button
                         variant="secondary"
                         onClick={() => setExpandedVersion((cur) => (cur === v.version ? null : v.version))}
@@ -597,15 +595,15 @@ function PersonaTab({
                     </div>
                   </div>
                   {expandedVersion === v.version && (
-                    <div className="mt-2 space-y-1 rounded-lg bg-slate-50 p-2.5 text-slate-700">
-                      <div><span className="text-slate-500">名称：</span>{v.name}</div>
-                      <div><span className="text-slate-500">一句话签名：</span>{v.tagline || '（空）'}</div>
-                      <div><span className="text-slate-500">角色背景：</span>{v.background || '（空）'}</div>
-                      <div><span className="text-slate-500">核心价值观：</span>{v.coreValues.join('、') || '（空）'}</div>
-                      <div><span className="text-slate-500">性格特征：</span>{v.personalityTraits.join('、') || '（空）'}</div>
-                      <div><span className="text-slate-500">自我概念：</span>{v.selfConcept.join('、') || '（空）'}</div>
-                      <div><span className="text-slate-500">边界与雷区：</span>{v.boundaries.join('、') || '（空）'}</div>
-                      <div className="text-slate-500">
+                    <div className="sub-card stack-xs mt-2">
+                      <div><span className="muted-xs">名称：</span>{v.name}</div>
+                      <div><span className="muted-xs">一句话签名：</span>{v.tagline || '（空）'}</div>
+                      <div><span className="muted-xs">角色背景：</span>{v.background || '（空）'}</div>
+                      <div><span className="muted-xs">核心价值观：</span>{v.coreValues.join('、') || '（空）'}</div>
+                      <div><span className="muted-xs">性格特征：</span>{v.personalityTraits.join('、') || '（空）'}</div>
+                      <div><span className="muted-xs">自我概念：</span>{v.selfConcept.join('、') || '（空）'}</div>
+                      <div><span className="muted-xs">边界与雷区：</span>{v.boundaries.join('、') || '（空）'}</div>
+                      <div className="muted-xs">
                         差异摘要：{v.changeSummary || '初始版本'}
                         {newer ? `；之后创建了 v${newer.version}` : '；当前为最新保留版本'}
                         {previous ? `；可与此前 v${previous.version} 对照` : ''}
@@ -617,7 +615,7 @@ function PersonaTab({
             })}
           </div>
         ) : (
-          <div className="text-xs text-slate-600">暂无历史版本</div>
+          <div className="empty-inline">暂无历史版本</div>
         )}
       </div>
     </div>
@@ -670,12 +668,12 @@ function MemoryItemCard({
   };
 
   return (
-    <div className="space-y-2 rounded-lg border border-slate-200 p-3">
+    <div className="sub-card stack-sm">
       <ErrorText error={error} />
       {editing ? (
-        <div className="space-y-2">
+        <div className="stack-sm">
           <Textarea value={content} onChange={(e) => setContent(e.target.value)} />
-          <div className="flex gap-2">
+          <div className="inline-actions">
             <Button
               loading={saving}
               disabled={readOnly}
@@ -701,9 +699,9 @@ function MemoryItemCard({
           </div>
         </div>
       ) : (
-        <div className="whitespace-pre-wrap text-sm text-slate-800">{item.content}</div>
+        <div className="prewrap">{item.content}</div>
       )}
-      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+      <div className="badge-row muted-xs">
         <Badge tone={item.source === 'manual' ? 'green' : 'gray'}>
           {item.source === 'manual' ? '手动' : item.provenanceLabel}
         </Badge>
@@ -711,13 +709,13 @@ function MemoryItemCard({
         <Badge tone={clarity.tone}>{clarity.label}</Badge>
         {item.status !== 'active' && <Badge tone="violet">{item.status}</Badge>}
         {item.conflicts.length > 0 && <Badge tone="red">冲突待确认</Badge>}
-        <span className="text-slate-600">
+        <span className="muted-xs">
           置信 {item.confidence.toFixed(2)} · 召回 {item.recallCount} 次
           {item.lastSeenAt ? ` · 最近 ${formatDate(item.lastSeenAt)}` : ''}
         </span>
       </div>
       {!editing && (
-        <div className="flex flex-wrap gap-2">
+        <div className="inline-actions">
           <Button variant="secondary" disabled={readOnly} onClick={() => patch({ pinned: !item.pinned, expectedVersion: item.version })}>
             {item.pinned ? '取消置顶' : '置顶'}
           </Button>
@@ -793,20 +791,20 @@ function MemoryCardTab({
   const groups = data?.groups;
 
   return (
-    <div className="space-y-4">
+    <div className="stack">
       <ErrorText error={error} />
       {notice && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+        <div className="notice green">
           {notice}
         </div>
       )}
 
       {readOnly ? (
-        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+        <div className="notice amber">
           记忆卡为只读状态：请先到「归档与删除」恢复该伙伴后再新增、编辑或删除记忆。
         </div>
       ) : (
-        <div className="grid gap-3 rounded-xl border border-slate-200 p-3 md:grid-cols-[180px_1fr_auto]">
+        <div className="sub-card add-memory-row">
           <Field label="分区">
             <Select value={section} onChange={(e) => setSection(e.target.value as MemoryCardSection)}>
               {SECTION_ORDER.map((s) => (
@@ -829,7 +827,7 @@ function MemoryCardTab({
               }}
             />
           </Field>
-          <div className="flex items-end">
+          <div className="inline-actions items-end">
             <Button onClick={add} loading={busy} disabled={!content.trim() || readOnly}>
               添加
             </Button>
@@ -845,7 +843,7 @@ function MemoryCardTab({
         <Empty text="暂无记忆" />
       ) : (
         <>
-          <div className="flex flex-wrap gap-3 text-xs text-slate-600">
+          <div className="badge-row muted-xs">
             <span>有效记忆 {data?.counts.total ?? 0}</span>
             <span>置顶 {data?.counts.pinned ?? 0}</span>
             <span>待确认候选 {data?.counts.pending ?? 0}</span>
@@ -859,13 +857,13 @@ function MemoryCardTab({
             const items = groups[sec] ?? [];
             return (
               <div key={sec} className="space-y-2">
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-semibold text-slate-800">{SECTION_META[sec].label}</span>
+                <div className="badge-row">
+                  <span className="subtitle">{SECTION_META[sec].label}</span>
                   <Badge>{items.length}</Badge>
-                  <span className="text-xs text-slate-600">{SECTION_META[sec].hint}</span>
+                  <span className="muted-xs">{SECTION_META[sec].hint}</span>
                 </div>
                 {items.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-slate-200 px-3 py-2 text-xs text-slate-600">
+                  <div className="dashed-empty">
                     这个分区还没有记忆
                   </div>
                 ) : (
@@ -947,14 +945,14 @@ function DangerTab({ detail }: { detail: AgentDetailDTO }) {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="stack">
       <ErrorText error={error} />
       {notice && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+        <div className="notice green">
           {notice}
         </div>
       )}
-      <div className="grid gap-2 text-sm text-slate-600 md:grid-cols-2">
+      <div className="summary-grid muted-sm">
         <div>记忆记录：{detail.counts.memories}</div>
         <div>会话数：{detail.counts.conversations}</div>
         <div>目标数：{detail.counts.goals}</div>
@@ -963,9 +961,9 @@ function DangerTab({ detail }: { detail: AgentDetailDTO }) {
         <div>关系状态：{detail.relationshipStatus ?? '尚未建立'}</div>
       </div>
 
-      <div className="rounded-xl border border-slate-200 p-3">
-        <div className="text-sm font-medium text-slate-700">归档 / 恢复</div>
-        <p className="mt-1 text-xs text-slate-600">
+      <div className="item-card">
+        <div className="subtitle">归档 / 恢复</div>
+        <p className="muted-xs">
           归档后该伙伴不再出现在聊天切换列表，数据保留；已绑定外部渠道的伙伴需先解除绑定。
         </p>
         <div className="mt-2">
@@ -981,13 +979,13 @@ function DangerTab({ detail }: { detail: AgentDetailDTO }) {
         </div>
       </div>
 
-      <div className="rounded-xl border border-rose-200 bg-rose-50/40 p-3">
-        <div className="text-sm font-medium text-rose-700">永久删除伙伴</div>
-        <p className="mt-1 text-xs text-rose-600/80">
+      <div className="notice red">
+        <div className="subtitle">永久删除伙伴</div>
+        <p className="muted-xs">
           将清除该伙伴的人设卡、记忆与向量、对话消息、目标、关系与上下文包，并生成删除回执。此操作不可恢复。
           {detail.channelBindingCount > 0 && ' 当前已绑定外部渠道，需先迁移绑定后再删除。'}
         </p>
-        <div className="mt-2 flex flex-wrap items-end gap-2">
+        <div className="inline-actions items-end mt-2">
           <Field label={`输入伙伴名称「${detail.name}」确认`}>
             <Input value={confirmName} onChange={(e) => setConfirmName(e.target.value)} placeholder={detail.name} />
           </Field>
@@ -1107,18 +1105,18 @@ export default function Partners() {
   const detailData = detail.data;
 
   return (
-    <div className="space-y-4">
+    <div className="stack">
       <PageHeader
         title="伙伴与人设卡"
         description="管理多个伙伴、版本化人设卡与记忆卡。切换当前伙伴后，聊天、认知与治理数据均按伙伴隔离。"
       />
       <ErrorText error={switchError} />
 
-      <div className="grid gap-4 lg:grid-cols-[270px_1fr]">
-        <div className="space-y-3">
-          <Card className="space-y-2 p-3">
-            <div className="flex items-center justify-between px-1">
-              <div className="text-sm font-semibold text-slate-800">我的伙伴</div>
+      <div className="partners-layout">
+        <div className="stack-sm">
+          <Card className="stack-xs panel-tight">
+            <div className="panel-head">
+              <div className="subtitle">我的伙伴</div>
               <Button variant="secondary" onClick={() => setCreateOpen(true)}>
                 + 新建
               </Button>
@@ -1127,34 +1125,30 @@ export default function Partners() {
               <div
                 key={a.id}
                 onClick={() => setSelectedId(a.id)}
-                className={`cursor-pointer rounded-xl border p-3 transition ${
-                  a.id === selectedId
-                    ? 'border-indigo-300 bg-indigo-50/60'
-                    : 'border-slate-200 hover:bg-slate-50'
-                }`}
+                className={`partner-card ${a.id === selectedId ? 'active' : ''}`}
               >
-                <div className="flex items-start gap-3">
+                <div className="partner-row">
                   {a.avatarUrl ? (
-                    <img src={a.avatarUrl} alt={a.name} className="h-11 w-11 rounded-full object-cover" />
+                    <img src={a.avatarUrl} alt={a.name} className="avatar-sm" />
                   ) : (
-                    <div className="flex h-11 w-11 items-center justify-center rounded-full bg-indigo-100 text-base font-semibold text-indigo-700">
+                    <div className="avatar-sm fallback">
                       {a.name.slice(0, 1)}
                     </div>
                   )}
                   <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="truncate text-sm font-semibold text-slate-800">{a.name}</span>
+                    <div className="badge-row">
+                      <span className="truncate subtitle">{a.name}</span>
                       {a.isActive && <Badge tone="green">当前</Badge>}
                       {a.isArchived && <Badge>已归档</Badge>}
                     </div>
-                    <div className="truncate text-xs text-slate-600">{a.tagline || '还没有签名'}</div>
-                    <div className="mt-1 text-xs text-slate-600">
+                    <div className="truncate muted-xs">{a.tagline || '还没有签名'}</div>
+                    <div className="muted-xs mt-1">
                       v{a.personaVersion} · 记忆 {a.memoryCount}
                     </div>
                   </div>
                 </div>
                 {!a.isActive && !a.isArchived && (
-                  <div className="mt-2 flex justify-end">
+                  <div className="inline-actions justify-end mt-2">
                     <Button
                       variant="secondary"
                       onClick={(e) => {
@@ -1170,13 +1164,13 @@ export default function Partners() {
             ))}
           </Card>
           {onboarding && (
-            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            <div className="notice amber">
               初始化完成！创建并选择伙伴后即可开始聊天。
             </div>
           )}
         </div>
 
-        <div className="min-w-0 space-y-3">
+        <div className="row-main stack-sm">
           {!selectedId ? (
             <Card>
               <Empty text="请选择或创建一个伙伴" />
@@ -1190,31 +1184,31 @@ export default function Partners() {
               <ErrorText error={detail.error} />
             </Card>
           ) : (
-            <Card className="space-y-4">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="flex items-center gap-3">
+            <Card className="stack">
+              <div className="panel-head">
+                <div className="partner-row">
                   {detailData.avatarUrl ? (
                     <img
                       src={detailData.avatarUrl}
                       alt={detailData.name}
-                      className="h-14 w-14 rounded-full object-cover"
+                      className="avatar-lg"
                     />
                   ) : (
-                    <div className="flex h-14 w-14 items-center justify-center rounded-full bg-indigo-100 text-xl font-semibold text-indigo-700">
+                    <div className="avatar-lg fallback">
                       {detailData.name.slice(0, 1)}
                     </div>
                   )}
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="text-lg font-semibold text-slate-800">{detailData.name}</h2>
+                      <h2 className="detail-title">{detailData.name}</h2>
                       {detailData.isActive ? <Badge tone="green">当前伙伴</Badge> : <Badge>未切换</Badge>}
                       {detailData.isArchived && <Badge>已归档</Badge>}
                     </div>
-                    <div className="text-xs text-slate-600">{detailData.tagline || '还没有签名'}</div>
+                    <div className="muted-xs">{detailData.tagline || '还没有签名'}</div>
                   </div>
                 </div>
                 <Button
-                  className="bg-indigo-600"
+
                   onClick={goChat}
                   loading={chatBusy}
                   disabled={detailData.isArchived || chatBusy}
@@ -1224,7 +1218,7 @@ export default function Partners() {
                 </Button>
               </div>
 
-              <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2">
+              <div className="detail-tabs" aria-label="伙伴详情分组">
                 {(
                   [
                     ['persona', '人设卡'],
@@ -1238,11 +1232,8 @@ export default function Partners() {
                     key={key}
                     type="button"
                     onClick={() => setTab(key)}
-                    className={`rounded-lg px-3 py-1.5 text-sm transition ${
-                      tab === key
-                        ? 'bg-slate-900 text-white'
-                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                    }`}
+                    className={`detail-tab ${tab === key ? 'active' : ''}`}
+                    aria-pressed={tab === key}
                   >
                     {label}
                   </button>
@@ -1250,7 +1241,7 @@ export default function Partners() {
               </div>
 
               {detailData.isArchived && tab !== 'settings' && (
-                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                <div className="notice amber">
                   该伙伴已归档，只读查看；请到「归档与删除」恢复后再编辑。
                 </div>
               )}
@@ -1265,7 +1256,7 @@ export default function Partners() {
                 <CharacterAppearancePanel agentId={detailData.id} avatarUrl={detailData.avatarUrl} name={detailData.name} />
               )}
               {tab === 'behavior' && (
-                <div className="space-y-4">
+                <div className="stack">
                   <CognitivePolicyCard />
                   <AutonomyPolicyCard />
                   <ProactiveSettingsCard />
@@ -1278,7 +1269,7 @@ export default function Partners() {
       </div>
 
       <Modal open={createOpen} title="创建新伙伴" onClose={() => setCreateOpen(false)}>
-        <div className="max-h-[70vh] overflow-y-auto pr-1">
+        <div className="modal-scroll">
           <CreateAgentForm
             compact
             onCreated={async (created) => {

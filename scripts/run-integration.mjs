@@ -578,7 +578,13 @@ async function main() {
     assert(reflProp.state === 'proposed', `反思提案状态应为 proposed，实际=${reflProp.state}`);
     assert(reflProp.evidenceRefs.length > 0 && reflProp.evidenceRefs.includes(goalId), `反思提案 evidenceRefs 应包含 goalId：${JSON.stringify(reflProp.evidenceRefs)}`);
     assert(typeof reflProp.proposedPatch?.content === 'string' && reflProp.proposedPatch.content.length > 0, '反思提案缺少 proposedPatch.content');
-    const idsBefore = props1.data.items.map((p) => p.id).sort();
+    // 只比较“反思提案”集合：后台 event.process 可能并发落地其他来源的候选提案，不应误判为重复反思。
+    const reflectionIds = (items) => items
+      .filter((p) => p.targetType === 'memory' && p.operation === 'add' && Array.isArray(p.evidenceRefs) && p.rationale?.includes('Fake Provider'))
+      .map((p) => p.id)
+      .sort();
+    const idsBefore = reflectionIds(props1.data.items);
+    assert(idsBefore.length === 1, `反思提案基线应唯一：${idsBefore.length}`);
 
     const gen2 = await apiCall('POST', '/reflections/generate', { trigger: 'manual' });
     assert(gen2.status === 202 && gen2.data?.jobId, `第二次反思请求失败：${gen2.status} ${JSON.stringify(gen2.data)}`);
@@ -590,7 +596,7 @@ async function main() {
     );
     assert(job2.data.status === 'succeeded', `第二次反思 Job 未成功：${JSON.stringify(job2.data)}`);
     const props2 = await apiCall('GET', '/proposals?state=proposed');
-    const idsAfter = props2.data.items.map((p) => p.id).sort();
+    const idsAfter = reflectionIds(props2.data.items);
     assert(JSON.stringify(idsAfter) === JSON.stringify(idsBefore), `重复反思生成了重复提案：before=${idsBefore.length} after=${idsAfter.length}`);
 
     // 4) Fake Provider 返回非法 JSON：不落提案、Job 进死信、审计记录失败。
@@ -621,8 +627,8 @@ async function main() {
     assert(badJob.data.lastErrorCode, '非法反思 Job 缺少 lastErrorCode');
     const propsBad = await apiCall('GET', '/proposals?state=proposed');
     assert(
-      JSON.stringify(propsBad.data.items.map((p) => p.id).sort()) === JSON.stringify(idsBefore),
-      '非法反思输出不应落任何提案',
+      JSON.stringify(reflectionIds(propsBad.data.items)) === JSON.stringify(idsBefore),
+      '非法反思输出不应落任何反思提案',
     );
     {
       const { default: pg } = await import('pg');

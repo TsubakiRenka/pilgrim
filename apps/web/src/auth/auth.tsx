@@ -3,6 +3,7 @@ import { Link, Navigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, setCsrfToken, setActiveAgentId } from '../api/client';
 import { Spinner } from '../components/ui';
+import { Icon } from '../components/icons';
 
 export interface Me {
   user: { id: string; username: string; role: string };
@@ -91,25 +92,30 @@ export function useAuth() {
 
 export function RequireOwner({ children }: { children: React.ReactNode }) {
   const { me, isLoading } = useAuth();
-  if (isLoading) return <Spinner text="正在验证账户权限…" />;
+  if (isLoading)
+    return (
+      <div className="center-state">
+        <Spinner text="正在验证账户权限…" />
+      </div>
+    );
   if (!me || me.user.role !== 'owner') {
     return (
-      <div
-        role="alert"
-        data-testid="owner-only-denied"
-        className="mx-auto max-w-lg rounded-2xl border border-amber-200 bg-amber-50/70 p-6 text-center"
-      >
-        <h1 className="text-base font-semibold text-slate-800">仅所有者可访问此页面</h1>
-        <p className="mt-2 text-sm leading-relaxed text-slate-600">
-          当前账户是普通成员，不能查看或修改仅所有者可配置的模型连接、伙伴管理、插件设备与运行设置。
-          你仍可使用对话、回忆、个人资料与已开放给你的授权只读页面。
-        </p>
-        <Link
-          to="/system"
-          className="mt-4 inline-flex min-h-[44px] items-center justify-center rounded-xl bg-sky-600 px-4 text-sm font-medium text-white hover:bg-sky-700"
-        >
-          返回设置首页
-        </Link>
+      <div className="center-state">
+        <div role="alert" data-testid="owner-only-denied" className="panel stack owner-denied">
+          <span className="state-icon" aria-hidden>
+            <Icon name="lock" className="glyph" />
+          </span>
+          <div>
+            <h1>仅所有者可访问此页面</h1>
+            <p className="muted">
+              当前账户是普通成员，不能查看或修改仅所有者可配置的模型连接、伙伴管理、插件设备与运行设置。
+              你仍可使用对话、回忆、个人资料与已开放给你的授权只读页面。
+            </p>
+          </div>
+          <Link to="/system" className="btn primary">
+            返回设置首页
+          </Link>
+        </div>
       </div>
     );
   }
@@ -118,7 +124,12 @@ export function RequireOwner({ children }: { children: React.ReactNode }) {
 
 export function RequireAuth({ children }: { children: React.ReactNode }) {
   const { me, isLoading } = useAuth();
-  if (isLoading) return <Spinner text="正在验证登录状态…" />;
+  if (isLoading)
+    return (
+      <div className="center-state">
+        <Spinner text="正在验证登录状态…" />
+      </div>
+    );
   if (!me) {
     // 用路由跳转回到登录页并保留来源（避免整页刷新导致重复探测）。
     const next = encodeURIComponent(window.location.pathname + window.location.search);

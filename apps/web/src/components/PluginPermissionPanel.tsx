@@ -271,14 +271,14 @@ function FriendEditor({
         <Status label={friend.relationship === 'owner' ? '主人' : '第三方'} tone={friend.relationship === 'owner' ? 'ok' : 'neutral'} />
         <Button variant="primary" busy={busy} onClick={() => void save()}>保存并重读</Button>
       </div>
-      <div className="grid gap-2 md:grid-cols-2">
+      <div className="form-grid">
         {FRIEND_FLAGS.map((f) => {
           const eff = friend.effective.find((e) => e.key === f.capability);
           const unsupported = f.unsupported || eff?.implementationStatus === 'unsupported';
           return (
-            <div key={f.key} className="rounded-lg border border-slate-200 p-2">
+            <div key={f.key} className="sub-card stack-xs">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-medium">{f.label}</span>
+                <span className="strong">{f.label}</span>
                 {unsupported ? <Status label="平台不支持 · 不可开启" tone="error" /> : eff ? (
                   <Status
                     label={eff.allowed ? (eff.requiresApproval ? '有效（需审批）' : '当前有效') : `不可用：${eff.reasonCode ?? '未授权'}`}
@@ -288,7 +288,7 @@ function FriendEditor({
               </div>
               <select
                 aria-label={`${friend.externalUserId} ${f.label}`}
-                className="mt-2 w-full rounded border border-slate-300 px-2 py-1 text-sm"
+                className="control"
                 value={unsupported ? 'inherit' : draft[f.key]}
                 disabled={unsupported || busy}
                 onChange={(e) => setDraft((cur) => ({ ...cur, [f.key]: e.target.value as Tri }))}
@@ -302,23 +302,23 @@ function FriendEditor({
           );
         })}
       </div>
-      <div className="row">
+      <div className="toolbar-row">
         <Button onClick={() => setProactiveOpen((v) => !v)} disabled={busy}>
           {proactiveOpen ? '收起主动私聊草稿' : '发起受控主动私聊草稿'}
         </Button>
-        <span className="muted">仅生成待审批草稿；审批通过后经 OneBot 真实派发，失败或未确认前不会显示已发送。</span>
+        <span className="muted-xs">仅生成待审批草稿；审批通过后经 OneBot 真实派发，失败或未确认前不会显示已发送。</span>
       </div>
       {proactiveOpen && (
         <div className="stack">
           <Field label="主动私聊内容" hint="1–2000 字；提交后进入待确认中心，审批绑定草稿版本与内容摘要。">
             <textarea rows={3} value={proactiveText} maxLength={2000} onChange={(e) => setProactiveText(e.target.value)} />
           </Field>
-          <div className="row end">
+          <div className="inline-actions justify-end">
             <Button busy={busy} variant="primary" disabled={!proactiveText.trim()} onClick={() => void createDraft()}>提交草稿审批</Button>
           </div>
         </div>
       )}
-      {notice && <div role="status" className="text-xs text-emerald-800">{notice}</div>}
+      {notice && <div role="status" className="success-inline">{notice}</div>}
       {err && <State kind="error" text={err} />}
     </Panel>
   );
@@ -400,7 +400,7 @@ function GroupRow({ instanceId, group, onSaved }: { instanceId: string; group: G
         </div>
         <Status label={group.enabled ? '已启用' : '已关闭'} tone={group.enabled ? 'ok' : 'neutral'} />
       </div>
-      <div className="grid gap-2 md:grid-cols-4">
+      <div className="form-grid">
         <Field label="参与模式">
           <select value={mode} disabled={busy} onChange={(e) => setMode(e.target.value as GroupObject['mode'])}>
             {Object.entries(GROUP_MODE_LABEL).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -434,10 +434,10 @@ function GroupRow({ instanceId, group, onSaved }: { instanceId: string; group: G
           <input type="number" min={0} value={budget} disabled={busy} onChange={(e) => setBudget(e.target.value)} />
         </Field>
       </div>
-      <div className="row end">
+      <div className="inline-actions justify-end">
         <Button variant="primary" busy={busy} onClick={() => void save()}>保存并重读</Button>
       </div>
-      {notice && <div role="status" className="text-xs text-emerald-800">{notice}</div>}
+      {notice && <div role="status" className="success-inline">{notice}</div>}
       {err && <State kind="error" text={err} />}
     </Panel>
   );
@@ -594,12 +594,12 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
       ? (c.requiresApproval ? '有效（需逐次审批）' : '当前有效')
       : (c.requiresApproval ? `需审批：${c.reasonCode ?? 'APPROVAL_REQUIRED'}` : `不可用：${c.reasonCode ?? '未授权'}`);
     return (
-      <div key={c.key} className="rounded-xl border border-slate-200 bg-white p-3">
+      <div key={c.key} className="item-card stack-xs">
         <div className="flex flex-wrap items-start gap-2">
           <div className="grow">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="font-medium text-slate-900">{c.title}</span>
-              <span className="font-mono text-xs text-slate-500">{c.key}</span>
+              <span className="strong">{c.title}</span>
+              <span className="mono muted-xs">{c.key}</span>
               <AccessBadge accessType={c.accessType} />
             </div>
             <p className="muted mt-1">{c.description}</p>
@@ -616,7 +616,7 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
           <span>实现：<b>{IMPL_LABEL[c.implementationStatus] ?? c.implementationStatus}</b></span>
           <span>平台支持：<b>{c.platformSupported ? '是' : '否'}</b></span>
           <span>用户配置：<b>{c.userConfigured ? '已有配置' : '默认/未配置'}</b>{c.policyVersion ? `（全局策略 v${c.policyVersion}）` : '（无显式策略）'}</span>
-          <span>当前有效：<b className={c.effectiveAllowed ? 'text-emerald-700' : 'text-rose-700'}>{effectiveText}</b></span>
+          <span>当前有效：<b className={c.effectiveAllowed ? 'success-inline' : 'error-inline'}>{effectiveText}</b></span>
           <span>真实环境：<b>{VERIFY_LABEL[c.verificationStatus] ?? c.verificationStatus}</b></span>
           {c.configSwitch && (
             <span>
@@ -624,14 +624,14 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
             </span>
           )}
         </div>
-        <div className="muted mt-1">验证说明：{c.verificationNote}</div>
-        {!c.effectiveAllowed && c.reason && <div className="mt-1 text-xs text-rose-700">拒绝原因：{c.reason}（{c.reasonCode}）</div>}
+        <div className="muted-xs mt-1">验证说明：{c.verificationNote}</div>
+        {!c.effectiveAllowed && c.reason && <div className="error-inline mt-1">拒绝原因：{c.reason}（{c.reasonCode}）</div>}
         {c.supportsObjectPermission && (
-          <div className="muted mt-1">支持对象级权限：{isQq || isBili ? '是（逐好友/逐群/对象策略）' : '是'}{c.supportsAutonomous ? ' · 支持自主发起' : ' · 不支持自主发起'}</div>
+          <div className="muted-xs mt-1">支持对象级权限：{isQq || isBili ? '是（逐好友/逐群/对象策略）' : '是'}{c.supportsAutonomous ? ' · 支持自主发起' : ' · 不支持自主发起'}</div>
         )}
         {editing === c.key && !unsupported && (
-          <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
-            <div className="grid gap-2 md:grid-cols-4">
+          <div className="sub-card mt-2">
+            <div className="form-grid">
               <Field label="全局默认策略" hint="默认拒绝；可设为逐次确认或允许（仅对已实现能力）">
                 <select value={policyDraft.mode} onChange={(e) => setPolicyDraft((d) => ({ ...d, mode: e.target.value }))}>
                   {Object.entries(MODE_LABEL).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
@@ -647,7 +647,7 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
                 <input type="number" min={0} max={86400} value={policyDraft.cooldownSeconds} onChange={(e) => setPolicyDraft((d) => ({ ...d, cooldownSeconds: e.target.value }))} />
               </Field>
             </div>
-            <div className="mt-2 flex flex-wrap items-center gap-2">
+            <div className="inline-actions mt-2">
               <Button variant="primary" busy={busy === `policy-${c.key}`} onClick={() => void savePolicy(c)}>保存默认策略</Button>
               <span className="muted">写入时携带服务端返回的策略版本 {c.policyVersion}；冲突会被拒绝并重新读取。资源消耗类能力仍需独立授权与逐次确认。</span>
             </div>
@@ -658,7 +658,7 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
   };
 
   return (
-    <div className="pui space-y-3">
+    <div className="stack">
       <Panel className="stack">
         <div className="row">
           <div className="grow">
@@ -676,7 +676,7 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
           ['信任级别', data.trustLevel === 'first_party' ? '第一方插件' : '第三方插件'],
         ]} />
         <p className="muted">全局自主策略复用设置中的原控制器，不是插件独立开关；第三方插件默认拒绝，未实现/平台不支持能力不能开启。</p>
-        {(notice || err) && (notice ? <div role="status" className="text-xs text-emerald-800">{notice}</div> : <State kind="error" text={err ?? ''} retry={() => void load()} />)}
+        { (notice || err) && (notice ? <div role="status" className="success-inline">{notice}</div> : <State kind="error" text={err ?? ''} retry={() => void load()} />)}
       </Panel>
 
       <Panel className="stack">

@@ -249,9 +249,9 @@ export function PluginSchemaForm({
   const unsupported = unsupportedSchemaReasons(schema);
   if (unsupported.length > 0) {
     return (
-      <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs leading-5 text-rose-800">
-        <div className="font-semibold">此插件配置 schema 使用了暂不支持的复杂结构，已停止编辑以避免丢失数据：</div>
-        <ul className="mt-1 list-disc pl-5">
+      <div role="alert" className="notice red">
+        <div className="subtitle">此插件配置 schema 使用了暂不支持的复杂结构，已停止编辑以避免丢失数据：</div>
+        <ul className="bullet-list mt-1">
           {unsupported.map((reason) => <li key={reason}>{reason}</li>)}
         </ul>
         <div className="mt-1">请修正 manifest 或联系插件作者；当前实例配置未被修改。</div>
@@ -268,9 +268,9 @@ export function PluginSchemaForm({
   };
 
   return (
-    <div className="space-y-4">
+    <div className="stack">
       {groups.sort((a, b) => Number(a.name === '高级设置') - Number(b.name === '高级设置')).map((group) => {
-        const fields = <div className="grid gap-3 md:grid-cols-2">
+        const fields = <div className="form-grid">
             {group.fields.map(([key, prop]) => {
               const label = prop.title || key;
               const required = Boolean(
@@ -281,7 +281,7 @@ export function PluginSchemaForm({
               const current = value[key];
               let control: ReactNode;
               if (sensitive) {
-                control = <div role="note" className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600">敏感凭据必须通过受支持的安全连接表单保存；此字段不回显、不写入普通插件配置。</div>;
+                control = <div role="note" className="sub-card muted-xs">敏感凭据必须通过受支持的安全连接表单保存；此字段不回显、不写入普通插件配置。</div>;
               } else if (Array.isArray(prop.enum)) {
                 control = (
                   <Select
@@ -308,7 +308,7 @@ export function PluginSchemaForm({
                 );
               } else if (prop.type === 'boolean') {
                 control = (
-                  <label className="flex min-h-[44px] items-center gap-2 text-sm text-slate-700">
+                  <label className="check-row">
                     <input
                       type="checkbox"
                       aria-label={label}
@@ -382,7 +382,7 @@ export function PluginSchemaForm({
                 );
               }
               return (
-                <div key={key} className={prop.type === 'object' || prop.properties ? 'md:col-span-2' : undefined}>
+                <div key={key} className={prop.type === 'object' || prop.properties ? 'span-all' : undefined}>
                   <Field label={label} hint={description} required={required}>
                     {control}
                   </Field>
@@ -392,8 +392,8 @@ export function PluginSchemaForm({
             })}
           </div>;
         return group.name === '高级设置' ? (
-          <details key={group.name} className="rounded-xl border border-slate-200 px-3"><summary className="cursor-pointer py-3 text-sm font-medium text-slate-600">高级配置</summary><div className="pb-3">{fields}</div></details>
-        ) : <fieldset key={group.name} className="space-y-3"><legend className="mb-2 text-sm font-semibold text-slate-700">{group.name}</legend>{fields}</fieldset>;
+          <details key={group.name} className="sub-card"><summary className="details-summary subtitle">高级配置</summary><div className="pb-3">{fields}</div></details>
+        ) : <fieldset key={group.name} className="stack-sm form-fieldset"><legend className="subtitle mb-2">{group.name}</legend>{fields}</fieldset>;
       })}
       {entries.some(([, prop]) => isSensitiveProperty(prop)) && (
         <InfoBanner tone="amber">

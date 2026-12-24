@@ -26,9 +26,11 @@ export function WeatherEntry({ connected, open }: { connected: boolean, open: ()
 ## 插件扩展
 能力目录驱动通用权限页，配置授权、有效权限、实现及实测状态分开。对象管理和策略使用宿主组件。缺失接口禁用，不允许前端绕过服务端权限。
 
-## M15.5.2 第三阶段正式宿主约定
+## M15.5.2 Stage 3.1 正式工程约定
 
-- 正式工程已在 `apps/web/src/design/` 落地公共组件与令牌（`.pui` 作用域），新功能页与 `components/PluginPermissionPanel.tsx`、`pages/GrowthMoments.tsx`、`pages/NetworkSettings.tsx` 均复用该体系；既有业务页保留原控制器与样式，不得以“统一 UI”为由删除功能或重写业务状态机。
-- 新增入口必须在 `navigation.ts` 登记并在 `App.tsx` 注册受守卫路由（owner 页使用 `OwnerShell`）；保留旧地址。`ui-preview` 的 fixtures/演示行为仅用于离线验证，禁止接入正式路由或作为生产数据回退。
-- 能力/权限界面严格区分实现、平台支持、用户配置、当前有效、真实环境验证五维状态；未实现能力禁用不可开启；写入必须带服务端版本（策略/好友/群/日记/审批）并在成功后重新读取真实状态，409 冲突显式提示并重读。
-- 具体宿主映射、真实接口清单、截图与验收证据见 `docs/m15.5.2-stage3/10-ui-design-spec-and-component-guide.md` 及同目录报告。
+- 正式工程全部用户可见页面已完成 Pilgrim UI v2 全量迁移：公共基础控件位于 `apps/web/src/design/`，宿主统一经 `apps/web/src/components/ui.tsx` 导入；语义类与 token 增量位于 `apps/web/src/host.css`；纯布局工具类位于 `apps/web/src/design/layout.css`。`design/tokens.css`、`design/design.css` 与交付 UI 包逐字节一致，不再写“新旧页面并存/待迁移”。
+- 禁止重新引入 Tailwind/PostCSS 或旧 utility 类；新功能直接复用 `design/kit.tsx`、`components/ui.tsx` 与 `host.css` 语义类；如公共组件不足，在 `design/` 或 facade 内扩展并记录，不可另起平行组件库。
+- 新增入口必须在 `navigation.ts` 登记并在 `App.tsx` 注册受守卫路由（owner 页使用 `OwnerShell` 或 ownerOnly 守卫）；保留旧地址。`ui-preview` 的 fixtures/演示行为仅用于离线验证，禁止接入正式路由或作为生产数据回退。
+- 能力/权限界面严格区分实现、平台支持、用户配置、当前有效、真实环境验证五维状态；未实现能力禁用不可开启且标 unsupported/未验证；写入必须带服务端版本（策略/好友/群/日记/审批）并在成功后重新读取真实状态，409 冲突显式提示并重读。
+- 验证：改正式页后运行 `npx tsc -p apps/web --noEmit`、`npm run build`、`npm test`、`npm run replay`、`npm run test:e2e` 及 `scripts/m15.5.2-stage3.1-ui-full-verify.mjs`（五视口/深色/状态审计）；离线预览另跑 `node ui-preview/contracts.mjs`、`node ui-preview/build.mjs`、`CHROME_BIN=... node ui-preview/verify.cjs`，其 252 视图/76 截图/24 交互与正式工程结果分开统计，未经评审不得 `--write` 覆盖基线。
+- 具体页面/路由迁移矩阵、截图与验收证据见 `docs/m15.5.2-stage3.1/`；Stage 3 报告仅作历史参考。

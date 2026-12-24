@@ -1913,7 +1913,7 @@ async function run() {
       await page.goto(`${webBase}/plugins`, { waitUntil: 'domcontentloaded' });
       await page.locator('summary').filter({ hasText: '开发者模式 · 诊断与维护' }).first().click();
       await page.getByText('A4 E2E 待确认实例', { exact: false }).first().waitFor({ timeout: 15_000 });
-      const card = page.locator('div.rounded-xl').filter({ hasText: 'A4 E2E 待确认实例' }).last();
+      const card = page.getByTestId('plugin-instance-card').filter({ hasText: 'A4 E2E 待确认实例' }).last();
       await card.waitFor({ timeout: 10_000 });
       const pendingText = await card.innerText();
       const pendingOk = pendingText.includes('待确认（旧空绑定，请选择）') || pendingText.includes('旧空绑定待所有者确认') || pendingText.includes('旧空绑定暂不允许调用');
@@ -2851,7 +2851,7 @@ async function run() {
       goalId = createdGoal?.id ?? null;
       if (!goalId) throw new Error('A2：界面创建目标后列表 API 未找到目标');
       const jobsAfterCreate = await getJobRows();
-      const uiGoalCardText = await page.getByLabel(`改期模式 ${title}`).locator('xpath=ancestor::div[contains(@class,"rounded-xl")][1]').innerText().catch(() => '');
+      const uiGoalCardText = await page.getByTestId('goal-card').filter({ hasText: title }).first().innerText().catch(() => '');
       check(
         'A2 浏览器：点击新建“只记录”目标入库且零规划任务、零 nextPlanAt、不误触发',
         createdGoal.state === 'active' && createdGoal.planningMode === 'record' &&

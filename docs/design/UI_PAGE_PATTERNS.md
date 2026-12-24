@@ -22,3 +22,17 @@
 | 组件样板 | ui-preview，#/guide | 新增插件的最小样例 | 仅供开发检查，不注册到正式路由 |
 
 保持一条主会话。导航层不创建会话，不合并第三方和主人的上下文。路由守卫与服务端权限分别生效。加载或刷新时如果伙伴变化，立即取消旧任务、回收旧媒体并清空旧视图。
+
+## Stage 3.1 正式宿主页面模板
+
+以下分组对应 `apps/web/src/App.tsx` 实际路由（27 条鉴权路由 + `/login`、`/setup`），所有页面统一使用 `.pui` 与 `host.css` 语义类，公共组件由 `components/ui.tsx` facade 提供：
+
+- **全局框架**：`Layout.tsx` 侧栏/移动底栏/移动头部、伙伴切换、全局待确认入口、账户菜单、主题切换；`AuthPages.tsx`（`/login`、`/setup`）。
+- **陪伴**：`/chat/:id?`（`Chat.tsx`、`ChatMessage.tsx`：主对话、附件、多媒体消息、历史筛选与采集面板）。
+- **她的世界**：`/growth`、`/growth/diary`、`/growth/moments`（`Growth.tsx`、`GrowthMoments.tsx`、`DiaryJournalPanel`）；`/knowledge`（`KnowledgeBase.tsx`）；`/companion`、`/goals`、`/interests`、`/relationship`（`Cognition.tsx`）。
+- **共同回忆**：`/memories`、`/memories/experiences`、`/memories/album`（`Cognition.tsx`、`SharedMemories.tsx`、`MediaManager.tsx`）。
+- **设置**：`/settings`、`/capabilities`、`/system`（`Settings.tsx`/`ModelCapabilities.tsx`/`SystemHub.tsx`/`System.tsx`）；`/settings/network`（`NetworkSettings.tsx`）；`/settings/media`（`MediaManager.tsx`）；`/plugins`、`/channels`（`Plugins.tsx`、`PluginSpecialPanels.tsx`、`PluginPermissionPanel.tsx`、`PluginSchemaForm.tsx`、`ChannelConnectionPanel.tsx`、`OperationCapabilities.tsx`）。
+- **伙伴与人格**：`/partners`（`Partners.tsx`、`CharacterAppearancePanel.tsx`）。
+- **全局待确认与治理**：`/proposals`（`Proposals.tsx`：审批、草稿派发、日记公开版本绑定）；`/consents`、`/actions`、`/privacy`、`/audit`、`/ops`、`/todos`（`Governance.tsx`）。
+
+各页面的加载/空/错误/禁用/权限不足状态模板统一由 `Empty`、`Spinner`、`ErrorText`、`StatusBadge`、`.notice` 呈现；`/plugins?plugin=...&tab=overview` 对 unsupported 能力展示禁用控件与说明。每新增页面须在该表与 `navigation.ts` 登记，并补齐五视口/双主题验证。

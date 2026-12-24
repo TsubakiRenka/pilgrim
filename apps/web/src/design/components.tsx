@@ -1,7 +1,11 @@
 import React, { useId, useRef, useEffect } from 'react';
 import './tokens.css';
-export function Panel({ children, className = '' }: { children: React.ReactNode; className?: string }) {
-  return <section className={'panel ' + className}>{children}</section>;
+export function Panel({ children, className = '', ...rest }: React.HTMLAttributes<HTMLElement> & { children: React.ReactNode; className?: string }) {
+  return (
+    <section {...rest} className={'panel ' + className}>
+      {children}
+    </section>
+  );
 }
 export function PageTitle({
   title,
@@ -29,7 +33,7 @@ export function Button({
   disabled,
   ...props
 }: React.ButtonHTMLAttributes<HTMLButtonElement> & {
-  variant?: 'primary' | 'secondary' | 'danger';
+  variant?: 'primary' | 'secondary' | 'danger' | 'ghost';
   busy?: boolean;
 }) {
   return (
@@ -48,22 +52,24 @@ export function Field({
   label,
   hint,
   children,
+  required,
+  className = '',
 }: {
   label: string;
   hint?: string;
-  children: React.ReactElement;
+  children: React.ReactElement | React.ReactNode;
+  required?: boolean;
+  className?: string;
 }) {
-  const id = useId();
   return (
-    <div className="field">
-      <label htmlFor={id}>{label}</label>
-      {React.cloneElement(children, { id, 'aria-describedby': hint ? id + '-hint' : undefined })}
-      {hint && (
-        <span id={id + '-hint'} className="muted">
-          {hint}
-        </span>
-      )}
-    </div>
+    <label className={'field ' + className}>
+      <span className="field-label">
+        {label}
+        {required && <span aria-hidden style={{ color: 'var(--danger)', marginLeft: 2 }}>*</span>}
+      </span>
+      {children}
+      {hint && <span className="muted">{hint}</span>}
+    </label>
   );
 }
 export function Status({

@@ -57,9 +57,9 @@ export function CharacterStage({
   if (hidden) return null;
   if (!appearance || failed) {
     return avatarUrl ? (
-      <img data-testid="character-fallback-avatar" src={avatarUrl} alt={name} className="h-20 w-20 rounded-full object-cover" />
+      <img data-testid="character-fallback-avatar" src={avatarUrl} alt={name} className="avatar-xl" />
     ) : (
-      <div data-testid="character-fallback-avatar" className="flex h-20 w-20 items-center justify-center rounded-full bg-indigo-100 text-lg font-semibold text-indigo-700">
+      <div data-testid="character-fallback-avatar" className="avatar-xl fallback">
         {name.slice(0, 1)}
       </div>
     );
@@ -72,9 +72,9 @@ export function CharacterStage({
   });
   if (!resolved.url) {
     return avatarUrl ? (
-      <img data-testid="character-fallback-avatar" src={avatarUrl} alt={name} className="h-20 w-20 rounded-full object-cover" />
+      <img data-testid="character-fallback-avatar" src={avatarUrl} alt={name} className="avatar-xl" />
     ) : (
-      <div className="text-xs text-slate-600">形象不可用，继续文字交流</div>
+      <div className="muted-xs">形象不可用，继续文字交流</div>
     );
   }
   const simulated = createSimulatedAdvancedRenderer('live2d');
@@ -86,7 +86,7 @@ export function CharacterStage({
       data-resolved-via={resolved.via}
       data-renderer={appearance.renderer}
       data-mouth-sync={supportsMouthSync(simulated) ? 'true' : 'false'}
-      className="relative flex flex-col items-center"
+      className="character-stage"
     >
       <img
         src={resolved.url}
@@ -98,14 +98,14 @@ export function CharacterStage({
           transition: reduceMotion ? 'none' : 'transform 160ms ease, opacity 160ms ease',
           opacity: speaking ? 1 : 0.97,
         }}
-        className="max-h-64 max-w-full rounded-2xl object-contain"
+        className="character-img"
       />
-      <div className="mt-1 text-xs text-slate-600" data-testid="character-state">
+      <div className="muted-xs mt-1" data-testid="character-state">
         {speaking ? '正在说话' : `表情：${expression}`}
         {resolved.via === 'base' || resolved.via === 'avatar' ? `（回退：${resolved.via}）` : ''}
         {reduceMotion ? ' · 已减少动态效果' : ''}
       </div>
-      {resolved.warning && <div className="text-[11px] text-amber-700">{resolved.warning}</div>}
+      {resolved.warning && <div className="warn-inline">{resolved.warning}</div>}
     </div>
   );
 }
@@ -217,13 +217,13 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
 
   if (appearance.isLoading) return <Spinner />;
   return (
-    <div className="character-panel space-y-4">
+    <div className="character-panel stack">
       <ErrorText error={error} />
-      {msg && <div className="rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">{msg}</div>}
-      <Card className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-sm font-semibold text-slate-800">形象与声音（仅外观，不改人格/记忆/关系/目标）</div>
-          <div className="flex flex-wrap gap-1">
+      {msg && <div className="notice green">{msg}</div>}
+      <Card className="stack-sm">
+        <div className="panel-head">
+          <div className="subtitle">形象与声音（仅外观，不改人格/记忆/关系/目标）</div>
+          <div className="expression-row">
             {EXPRESSIONS.map((e) => (
               <button
                 key={e}
@@ -233,7 +233,7 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
                   setExpression(e);
                   setSpeaking(false);
                 }}
-                className={`rounded px-2 py-1 text-xs ${expression === e ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700'}`}
+                className={`expression-pill ${expression === e ? 'active' : ''}`}
               >
                 {e}
               </button>
@@ -241,7 +241,7 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
             <Button variant="secondary" onClick={() => setSpeaking((v) => !v)}>
               {speaking ? '停止朗读' : '模拟朗读'}
             </Button>
-            <label className="flex items-center gap-1 text-xs">
+            <label className="check-row small">
               <input type="checkbox" checked={reduceMotion} onChange={(e) => setReduceMotion(e.target.checked)} /> 减少动态
             </label>
           </div>
@@ -257,7 +257,7 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
           reduceMotion={reduceMotion}
         />
         {current && (
-          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+          <div className="inline-actions muted-xs">
             <span>当前：{current.name} v{current.version}（{current.renderer}）</span>
             <Button variant="secondary" onClick={() => toggleDisplay(!current.display?.hidden, Number(current.display?.scale ?? 1))}>
               {current.display?.hidden ? '显示立绘' : '隐藏立绘'}
@@ -270,8 +270,8 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
         )}
       </Card>
       {isOwner && (
-        <Card className="space-y-3">
-          <div className="text-sm font-semibold text-slate-800">所有者管理：导入与预览形象包</div>
+        <Card className="stack-sm">
+          <div className="subtitle">所有者管理：导入与预览形象包</div>
           <input
             type="file"
             accept=".zip,application/zip"
@@ -282,35 +282,35 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
               setPreviewError(null);
             }}
           />
-          <div className="flex flex-wrap gap-2">
+          <div className="inline-actions">
             <Button variant="secondary" onClick={preview}>预览</Button>
             <Button onClick={importPack}>导入（不自动绑定）</Button>
           </div>
           {previewError?.errors?.length > 0 && (
-            <div className="rounded border border-rose-200 bg-rose-50 p-2 text-xs text-rose-800" data-testid="character-pack-errors">
+            <div className="notice red" data-testid="character-pack-errors">
               {previewError.errors.map((e: any, i: number) => (
                 <div key={i}>[{e.field}{e.file ? ` / ${e.file}` : ''}] {e.reason}；修复：{e.fix}</div>
               ))}
             </div>
           )}
           {previewManifest && (
-            <pre className="max-h-40 overflow-auto rounded bg-slate-50 p-2 text-xs">{JSON.stringify(previewManifest, null, 2)}</pre>
+            <pre className="code max-h-40">{JSON.stringify(previewManifest, null, 2)}</pre>
           )}
-          <div className="space-y-1">
+          <div className="stack-xs">
             {(packs.data?.items ?? []).map((p) => (
-              <label key={p.id} className="flex items-center justify-between rounded border border-slate-100 px-2 py-1 text-xs">
+              <label key={p.id} className="pack-row">
                 <span>
                   <input type="radio" name="pack" checked={selectedPackId === p.id} onChange={() => setSelectedPackId(p.id)} /> {p.name} v{p.version}（{p.renderer}，引用 {p.referenceCount}）
                 </span>
-                <button type="button" className="text-rose-600" onClick={() => removePack(p.id)}>卸载</button>
+                <button type="button" className="danger-link" onClick={() => removePack(p.id)}>卸载</button>
               </label>
             ))}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-actions">
             <Button onClick={bind} disabled={!selectedPackId}>应用到当前伙伴（{name}）</Button>
-            <span className="text-xs text-slate-600">可见范围：当前租户内该伙伴对话；默认不随私人对话导出。</span>
+            <span className="muted-xs">可见范围：当前租户内该伙伴对话；默认不随私人对话导出。</span>
           </div>
-          <div className="text-[11px] text-slate-500">
+          <div className="muted-xs">
             声音：形象包只声明音色别名，不修改模型连接/不上传声音/不触发后台合成；请在语音设置中显式选择本地已授权音色。
           </div>
         </Card>

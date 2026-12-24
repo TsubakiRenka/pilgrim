@@ -170,13 +170,13 @@ export default function OperationCapabilitiesPanel() {
 
   return (
     <Card>
-      <div className="mb-2 font-semibold">操作能力（op.*）</div>
+      <div className="section-title mb-2">操作能力（op.*）</div>
       <ErrorText error={err} />
-      {notice && <div className="mb-2 text-sm text-emerald-700">{notice}</div>}
-      <p className="mb-3 text-sm text-slate-600">
+      {notice && <div className="notice green mb-2">{notice}</div>}
+      <p className="muted-sm mb-2">
         操作能力只允许受限方法/路径模板/主机白名单与 JSON Schema，凭据由连接中心（http_operation）保存。R2+ 操作禁止经能力网关直调，需走 Action Gateway 与策略确认。
       </p>
-      <div className="mb-4 grid gap-3 md:grid-cols-2">
+      <div className="form-grid mb-4">
         <Field label="能力 key">
           <Input value={form.capabilityKey} disabled={!!editing} onChange={(e) => set('capabilityKey', e.target.value)} placeholder="op.example.read" />
         </Field>
@@ -218,52 +218,52 @@ export default function OperationCapabilitiesPanel() {
           <Input value={form.description} onChange={(e) => set('description', e.target.value)} />
         </Field>
         <Field label="queryTemplate（JSON）">
-          <textarea className="min-h-20 w-full rounded border p-2 font-mono text-xs" value={form.queryTemplate} onChange={(e) => set('queryTemplate', e.target.value)} />
+          <textarea className="code-area small-json" value={form.queryTemplate} onChange={(e) => set('queryTemplate', e.target.value)} />
         </Field>
         <Field label="bodyMapping（JSON，目标字段→输入字段）">
-          <textarea className="min-h-20 w-full rounded border p-2 font-mono text-xs" value={form.bodyMapping} onChange={(e) => set('bodyMapping', e.target.value)} />
+          <textarea className="code-area small-json" value={form.bodyMapping} onChange={(e) => set('bodyMapping', e.target.value)} />
         </Field>
         <Field label="inputSchema（JSON Schema）">
-          <textarea className="min-h-32 w-full rounded border p-2 font-mono text-xs" value={form.inputSchema} onChange={(e) => set('inputSchema', e.target.value)} />
+          <textarea className="code-area tall-json" value={form.inputSchema} onChange={(e) => set('inputSchema', e.target.value)} />
         </Field>
         <Field label="outputSchema（JSON Schema）">
-          <textarea className="min-h-32 w-full rounded border p-2 font-mono text-xs" value={form.outputSchema} onChange={(e) => set('outputSchema', e.target.value)} />
+          <textarea className="code-area tall-json" value={form.outputSchema} onChange={(e) => set('outputSchema', e.target.value)} />
         </Field>
         <Field label="responseMapping（JSON，可选：输出字段→响应路径）">
-          <textarea className="min-h-20 w-full rounded border p-2 font-mono text-xs" value={form.responseMapping} onChange={(e) => set('responseMapping', e.target.value)} />
+          <textarea className="code-area small-json" value={form.responseMapping} onChange={(e) => set('responseMapping', e.target.value)} />
         </Field>
-        <label className="flex items-center gap-2 text-sm">
+        <label className="check-row">
           <input type="checkbox" checked={form.enabled} onChange={(e) => set('enabled', e.target.checked)} /> 启用
         </label>
       </div>
-      <div className="mb-5 flex gap-2">
+      <div className="inline-actions mb-4">
         <Button onClick={save} disabled={busy}>{editing ? '保存修改' : '创建操作能力'}</Button>
         {editing && <Button variant="secondary" onClick={reset}>取消编辑</Button>}
       </div>
 
-      <div className="mb-4 space-y-2">
+      <div className="stack-sm mb-4">
         {items.map((op) => (
-          <div key={op.id} className="flex flex-wrap items-center justify-between gap-2 rounded border p-3 text-sm">
+          <div key={op.id} className="sub-card panel-head">
             <div>
-              <span className="font-mono font-medium">{op.capabilityKey}</span> · {op.title}{' '}
+              <span className="mono strong">{op.capabilityKey}</span> · {op.title}{' '}
               <Badge>{op.riskLevel}</Badge> <Badge>{op.method}</Badge>{' '}
               {op.enabled ? <Badge tone="green">启用</Badge> : <Badge>停用</Badge>}
-              <div className="text-xs text-slate-600">
+              <div className="muted-xs">
                 {op.pathTemplate} · 主机：{(op.allowedHosts ?? []).join(', ') || '未配置'} · 版本 {op.version}
               </div>
             </div>
-            <div className="flex gap-1">
+            <div className="inline-actions">
               <Button variant="secondary" onClick={() => edit(op)}>编辑</Button>
               <Button variant="danger" onClick={() => remove(op)}>删除</Button>
             </div>
           </div>
         ))}
-        {items.length === 0 && <div className="text-sm text-slate-600">尚未登记操作能力</div>}
+        {items.length === 0 && <div className="empty-inline">尚未登记操作能力</div>}
       </div>
 
-      <div className="rounded border p-3">
-        <div className="mb-2 font-medium">调用测试（owner；与插件宿主共用能力网关）</div>
-        <div className="mb-2 flex gap-2">
+      <div className="sub-card stack-sm">
+        <div className="subtitle">调用测试（owner；与插件宿主共用能力网关）</div>
+        <div className="inline-actions">
           <Select aria-label="选择要测试的操作能力" value={selected} onChange={(e) => setSelected(e.target.value)}>
             {items.map((op) => (
               <option key={op.capabilityKey} value={op.capabilityKey}>{op.capabilityKey}</option>
@@ -271,8 +271,8 @@ export default function OperationCapabilitiesPanel() {
           </Select>
           <Button onClick={invoke} disabled={!selected}>调用</Button>
         </div>
-        <textarea aria-label="操作调用测试输入 JSON" className="mb-2 min-h-20 w-full rounded border p-2 font-mono text-xs" value={testInput} onChange={(e) => setTestInput(e.target.value)} />
-        {testOutput && <pre className="max-h-60 overflow-auto rounded bg-slate-900 p-2 text-xs text-slate-100">{testOutput}</pre>}
+        <textarea aria-label="操作调用测试输入 JSON" className="code-area small-json mb-2" value={testInput} onChange={(e) => setTestInput(e.target.value)} />
+        {testOutput && <pre className="code dark-pre max-h-60">{testOutput}</pre>}
       </div>
     </Card>
   );

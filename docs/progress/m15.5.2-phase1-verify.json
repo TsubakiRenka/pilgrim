@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-24T19:16:38.840Z",
+  "generatedAt": "2026-12-24T21:03:05.467Z",
   "version": "M15.5.2-phase1",
   "environment": "真实 PostgreSQL + 真实 API/Worker 进程 + 本地受控模型/视觉/Mihomo 夹具；不代表真实外部平台/订阅/容器验收",
   "ok": true,

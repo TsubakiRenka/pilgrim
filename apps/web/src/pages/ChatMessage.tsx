@@ -109,7 +109,7 @@ function MessageAttachmentView({ attachment }: { attachment: MessageAttachment }
   const [unavailable, setUnavailable] = useState(false);
   if (unavailable) {
     return (
-      <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-500">
+      <div className="att-unavailable">
         附件已删除或不可访问
       </div>
     );
@@ -120,7 +120,7 @@ function MessageAttachmentView({ attachment }: { attachment: MessageAttachment }
         <img
           src={`/api/media/${attachment.mediaId}`}
           alt="用户上传的图片"
-          className="max-h-56 max-w-full rounded-lg border border-white/20 object-contain"
+          className="bubble-image"
           onError={() => setUnavailable(true)}
         />
       </a>
@@ -131,7 +131,7 @@ function MessageAttachmentView({ attachment }: { attachment: MessageAttachment }
       <audio
         controls
         src={`/api/media/${attachment.mediaId}`}
-        className="max-w-full"
+        className="bubble-audio"
         onError={() => setUnavailable(true)}
       />
     );
@@ -141,7 +141,7 @@ function MessageAttachmentView({ attachment }: { attachment: MessageAttachment }
       href={`/api/media/${attachment.mediaId}`}
       target="_blank"
       rel="noreferrer"
-      className="inline-link underline underline-offset-2"
+      className="inline-link"
     >
       📎 查看附件
     </a>
@@ -408,22 +408,16 @@ export function MessageBubble({
   };
 
   const preferenceFields = (
-    <div className="mt-1.5 space-y-1.5 rounded-lg border border-slate-200 bg-white p-2 text-xs">
+    <div className="mini-panel">
       <textarea
         aria-label="偏好内容"
-        className="min-h-[52px] w-full rounded border border-slate-300 px-2 py-1 text-slate-800"
         placeholder="例如：回答尽量简洁，先给结论"
         maxLength={600}
         value={prefStatement}
         onChange={(e) => setPrefStatement(e.target.value)}
       />
-      <div className="flex flex-wrap gap-1.5">
-        <select
-          aria-label="偏好类别"
-          className="rounded border border-slate-300 px-1.5 py-1"
-          value={prefCategory}
-          onChange={(e) => setPrefCategory(e.target.value)}
-        >
+      <div className="mini-row">
+        <select aria-label="偏好类别" value={prefCategory} onChange={(e) => setPrefCategory(e.target.value)}>
           <option value="tone">语气</option>
           <option value="format">格式</option>
           <option value="timing">时机</option>
@@ -434,7 +428,6 @@ export function MessageBubble({
         </select>
         <select
           aria-label="适用范围"
-          className="rounded border border-slate-300 px-1.5 py-1"
           value={scopeKind}
           onChange={(e) => setScopeKind(e.target.value as 'global' | 'conversation' | 'occasion')}
         >
@@ -445,7 +438,6 @@ export function MessageBubble({
         {scopeKind === 'occasion' && (
           <input
             aria-label="场合关键词"
-            className="w-28 rounded border border-slate-300 px-1.5 py-1"
             placeholder="场合关键词"
             maxLength={100}
             value={scopeKey}
@@ -453,7 +445,7 @@ export function MessageBubble({
           />
         )}
       </div>
-      <label className="flex items-center gap-1.5 text-slate-700">
+      <label className="check">
         <input
           type="checkbox"
           checked={explicitRequest}
@@ -464,137 +456,190 @@ export function MessageBubble({
     </div>
   );
 
+  const meInitial = (me?.agent?.name ?? 'P').slice(0, 1);
   return (
-    <div className={`pilgrim-message-row group flex ${isUser ? 'justify-end' : 'justify-start'}`}>
-      <div
-        className="min-w-0 max-w-[90%] sm:max-w-[76%]"
-      >
-        <div className={`min-w-0 rounded-2xl px-4 py-2.5 ${isUser ? 'rounded-br-md bg-brand-600 text-white' : 'rounded-bl-md border border-slate-200/70 bg-white text-slate-800'}`}>
-        {proactive && (
-          <div className="mb-1">
-            <Badge tone="violet">主动关心</Badge>
-          </div>
-        )}
-        {hasObservation && (
-          <div className="mb-1">
-            <Badge tone="amber">AI 识别结果，仅供参考</Badge>
-          </div>
-        )}
-        {attachments && attachments.length > 0 && (
-          <div className="mb-2 space-y-1.5">
-            {attachments.map((a) => (
-              <div key={a.mediaId}>
-                <MessageAttachmentView attachment={a} />
-              </div>
-            ))}
-          </div>
-        )}
-        <ChatBody content={displayContent} />
-        {streaming && <span className="ml-0.5 inline-block animate-pulse">▍</span>}
-        {!isUser && role === 'assistant' && citationInvalidated && !streaming && (
-          <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800">
-            参考来源已失效，原引用不再展示，请重新核验相关内容。
-          </div>
-        )}
-        {proactive && !isUser && !streaming && (
-          <div className="mt-2 rounded-lg border border-violet-200 bg-white/70 px-2.5 py-1.5 text-xs text-slate-700">
-            <details>
-              <summary className="cursor-pointer font-medium text-violet-700">为什么现在</summary>
-              <div className="mt-1 space-y-0.5">
-                <div>{proactiveContext?.whyNow ?? '基于当前关系与节奏的主动关心。'}</div>
-                {proactiveContext && (
-                  <div className="text-slate-500">
-                    来源：{proactiveContext.source.label} · 类别：{proactiveContext.topicLabel}
-                  </div>
-                )}
-              </div>
-            </details>
-            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-              {isOwner && (
-                <button
-                  type="button"
-                  disabled={contactBusy !== null}
-                  onClick={() => void submitContactControl('pause_all')}
-                  className="rounded border border-violet-300 px-1.5 py-0.5 text-violet-700 hover:bg-violet-50 disabled:opacity-50"
-                >
-                  {contactBusy === 'pause_all' ? '暂停中…' : '暂停主动提醒'}
-                </button>
-              )}
-              {isOwner && proactiveContext?.topicKey && (
-                <button
-                  type="button"
-                  disabled={contactBusy !== null}
-                  onClick={() => void submitContactControl('reduce_topic')}
-                  className="rounded border border-violet-300 px-1.5 py-0.5 text-violet-700 hover:bg-violet-50 disabled:opacity-50"
-                >
-                  {contactBusy === 'reduce_topic' ? '提交中…' : '减少这类提醒'}
-                </button>
-              )}
-              <button
-                type="button"
-                disabled={feedbackBusy || contactBusy !== null}
-                onClick={() => {
-                  setCorrectionTarget('memory');
-                  setPanel(panel === 'correction' ? null : 'correction');
-                  setFeedbackError(null);
-                }}
-                className="rounded border border-slate-300 px-1.5 py-0.5 text-slate-600 hover:bg-white disabled:opacity-50"
-              >
-                纠正一条记忆
-              </button>
+    <div className={'msg ' + (isUser ? 'mine' : 'assistant')}>
+      {!isUser && (
+        <span className="msg-face" aria-hidden>
+          {me?.agent?.avatarUrl ? <img src={me.agent.avatarUrl} alt="" /> : meInitial}
+        </span>
+      )}
+      <div className="body">
+        <div className={'bubble' + (isUser ? ' mine bubble-user' : ' assistant')}>
+          {proactive && (
+            <div className="msg-tag">
+              <Badge tone="violet">主动关心</Badge>
             </div>
-            {contactDone && <div className="mt-1 text-emerald-700">{contactDone}</div>}
-            {contactError && <div className="mt-1 text-rose-600">{contactError}</div>}
-          </div>
-        )}
-        {!isUser && role === 'assistant' && !citationInvalidated && citations && citations.length > 0 && !streaming && (
-          <details className="mt-2 rounded-lg border border-slate-200 bg-white/70 px-2.5 py-1.5 text-xs text-slate-700">
-            <summary className="cursor-pointer font-medium text-slate-700">参考来源（{citations.length}）</summary>
-            <ol className="mt-1.5 space-y-1.5">
-              {citations.map((c) => {
-                const safeUrl =
-                  c.sourceUrl && /^https?:\/\//i.test(c.sourceUrl) ? c.sourceUrl : null;
-                return (
-                  <li key={`${c.citationIndex}-${c.evidenceId}`} className="leading-snug">
-                    <span className="mr-1 text-slate-500">[{c.citationIndex}]</span>
-                    <Badge tone={c.role === 'support' ? 'green' : 'red'}>
-                      {c.role === 'support' ? '支持' : '反驳'}
-                    </Badge>{' '}
-                    <Badge tone={c.knowledgeStatus === 'conflicted' ? 'amber' : 'blue'}>{knowledgeStatusLabel[c.knowledgeStatus] ?? '证据状态未知'}</Badge>{' '}
-                    {safeUrl ? (
-                      <a href={safeUrl} target="_blank" rel="noreferrer noopener" className="inline-link text-indigo-600 underline">
-                        {c.sourceTitle || c.sourceType || '来源'}
-                      </a>
-                    ) : (
-                      <span className="font-medium">{c.sourceTitle || c.sourceType || '来源'}</span>
-                    )}
-                    {c.locator && <span className="ml-1 text-slate-500">（{c.locator}）</span>}
-                    <div className="mt-0.5 text-slate-600">{c.statement}</div>
-                  </li>
-                );
-              })}
-            </ol>
-          </details>
-        )}
+          )}
+          {hasObservation && (
+            <div className="msg-tag">
+              <Badge tone="amber">AI 识别结果，仅供参考</Badge>
+            </div>
+          )}
+          {attachments && attachments.length > 0 && (
+            <div className="bubble-files">
+              {attachments.map((a) => (
+                <div key={a.mediaId}>
+                  <MessageAttachmentView attachment={a} />
+                </div>
+              ))}
+            </div>
+          )}
+          <ChatBody content={displayContent} />
+          {streaming && <span className="ml-0.5 inline-block animate-pulse">▍</span>}
+          {!isUser && role === 'assistant' && citationInvalidated && !streaming && (
+            <div className="bubble-note warn">参考来源已失效，原引用不再展示，请重新核验相关内容。</div>
+          )}
+          {proactive && !isUser && !streaming && (
+            <div className="bubble-note">
+              <details>
+                <summary style={{ color: 'var(--accent)' }}>为什么现在</summary>
+                <div className="muted" style={{ marginTop: 4 }}>
+                  <div>{proactiveContext?.whyNow ?? '基于当前关系与节奏的主动关心。'}</div>
+                  {proactiveContext && (
+                    <div>
+                      来源：{proactiveContext.source.label} · 类别：{proactiveContext.topicLabel}
+                    </div>
+                  )}
+                </div>
+              </details>
+              <div className="cluster" style={{ marginTop: 6 }}>
+                {isOwner && (
+                  <button
+                    type="button"
+                    disabled={contactBusy !== null}
+                    onClick={() => void submitContactControl('pause_all')}
+                    className="tag violet"
+                  >
+                    {contactBusy === 'pause_all' ? '暂停中…' : '暂停主动提醒'}
+                  </button>
+                )}
+                {isOwner && proactiveContext?.topicKey && (
+                  <button
+                    type="button"
+                    disabled={contactBusy !== null}
+                    onClick={() => void submitContactControl('reduce_topic')}
+                    className="tag violet"
+                  >
+                    {contactBusy === 'reduce_topic' ? '提交中…' : '减少这类提醒'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={feedbackBusy || contactBusy !== null}
+                  onClick={() => {
+                    setCorrectionTarget('memory');
+                    setPanel(panel === 'correction' ? null : 'correction');
+                    setFeedbackError(null);
+                  }}
+                  className="tag"
+                >
+                  纠正一条记忆
+                </button>
+              </div>
+              {contactDone && <div className="tool-status ok" style={{ marginTop: 4 }}>{contactDone}</div>}
+              {contactError && <div className="tool-status err" style={{ marginTop: 4 }}>{contactError}</div>}
+            </div>
+          )}
+          {!isUser && role === 'assistant' && !citationInvalidated && citations && citations.length > 0 && !streaming && (
+            <details className="bubble-refs">
+              <summary>参考来源（{citations.length}）</summary>
+              <ol>
+                {citations.map((c) => {
+                  const safeUrl = c.sourceUrl && /^https?:\/\//i.test(c.sourceUrl) ? c.sourceUrl : null;
+                  return (
+                    <li key={`${c.citationIndex}-${c.evidenceId}`}>
+                      <span className="muted">[{c.citationIndex}]</span>{' '}
+                      <Badge tone={c.role === 'support' ? 'green' : 'red'}>
+                        {c.role === 'support' ? '支持' : '反驳'}
+                      </Badge>{' '}
+                      <Badge tone={c.knowledgeStatus === 'conflicted' ? 'amber' : 'blue'}>
+                        {knowledgeStatusLabel[c.knowledgeStatus] ?? '证据状态未知'}
+                      </Badge>{' '}
+                      {safeUrl ? (
+                        <a href={safeUrl} target="_blank" rel="noreferrer noopener" className="inline-link">
+                          {c.sourceTitle || c.sourceType || '来源'}
+                        </a>
+                      ) : (
+                        <strong>{c.sourceTitle || c.sourceType || '来源'}</strong>
+                      )}
+                      {c.locator && <span className="muted">（{c.locator}）</span>}
+                      <div className="muted" style={{ marginTop: 2 }}>{c.statement}</div>
+                    </li>
+                  );
+                })}
+              </ol>
+            </details>
+          )}
         </div>
+
         {id && !streaming && (
-          <div className="pilgrim-message-tools relative flex flex-wrap items-center gap-1 text-xs text-slate-500">
+          <div className="msg-tools pilgrim-message-tools">
             <details className="relative" data-testid="feedback-more-menu">
-              <summary aria-label="消息操作" title="消息操作" className="flex w-11 cursor-pointer list-none items-center justify-center rounded-full hover:bg-slate-200">
+              <summary aria-label="消息操作" title="消息操作" className="more list-none">
                 <Icon name="more" className="h-5 w-5" />
               </summary>
-              <div className={`absolute top-full z-30 mt-1 grid w-56 max-w-[min(18rem,calc(100vw-1.5rem))] gap-0.5 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg ${isUser ? 'right-0' : 'left-0'}`}>
-                <button type="button" data-testid="message-copy" onClick={() => void navigator.clipboard?.writeText(displayContent).catch(() => undefined)} className="rounded-lg px-3 text-left hover:bg-slate-50">复制</button>
-                {!isUser && role === 'assistant' && displayContent.trim() && <>
-                  <button type="button" disabled={ttsBusy} onClick={() => void speak()} className="rounded-lg px-3 text-left hover:bg-slate-50 disabled:opacity-50">{ttsBusy ? '生成语音…' : '朗读'}</button>
-                  <button type="button" disabled={feedbackBusy} onClick={() => void sendFeedback('positive')} className="rounded-lg px-3 text-left hover:bg-slate-50">正向反馈</button>
-                  <button type="button" disabled={feedbackBusy} onClick={() => { setPanel('negative'); setFeedbackError(null); }} className="rounded-lg px-3 text-left hover:bg-slate-50">负向反馈 / 这句话不准确</button>
-                  <button type="button" disabled={feedbackBusy} onClick={() => { setCorrectionTarget('memory'); setPanel('correction'); setFeedbackError(null); }} className="rounded-lg px-3 text-left hover:bg-slate-50">纠正一条记忆</button>
-                  <button type="button" disabled={feedbackBusy} onClick={() => { setPanel('preference'); setFeedbackError(null); }} className="rounded-lg px-3 text-left hover:bg-slate-50">表达偏好</button>
-                </>}
-                <details className="border-t border-slate-100 px-2">
-                  <summary className="cursor-pointer leading-[44px]">消息详情</summary>
-                  <div className="space-y-1 break-words pb-2 text-xs">
+              <div className={'pop-menu absolute ' + (isUser ? 'right' : 'left')}>
+                <button
+                  type="button"
+                  data-testid="message-copy"
+                  onClick={() => void navigator.clipboard?.writeText(displayContent).catch(() => undefined)}
+                  className="pop-item"
+                >
+                  复制
+                </button>
+                {!isUser && role === 'assistant' && displayContent.trim() && (
+                  <>
+                    <button type="button" disabled={ttsBusy} onClick={() => void speak()} className="pop-item">
+                      {ttsBusy ? '生成语音…' : '朗读'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={feedbackBusy}
+                      onClick={() => void sendFeedback('positive')}
+                      className="pop-item"
+                    >
+                      正向反馈
+                    </button>
+                    <button
+                      type="button"
+                      disabled={feedbackBusy}
+                      onClick={() => {
+                        setPanel('negative');
+                        setFeedbackError(null);
+                      }}
+                      className="pop-item"
+                    >
+                      负向反馈 / 这句话不准确
+                    </button>
+                    <button
+                      type="button"
+                      disabled={feedbackBusy}
+                      onClick={() => {
+                        setCorrectionTarget('memory');
+                        setPanel('correction');
+                        setFeedbackError(null);
+                      }}
+                      className="pop-item"
+                    >
+                      纠正一条记忆
+                    </button>
+                    <button
+                      type="button"
+                      disabled={feedbackBusy}
+                      onClick={() => {
+                        setPanel('preference');
+                        setFeedbackError(null);
+                      }}
+                      className="pop-item"
+                    >
+                      表达偏好
+                    </button>
+                  </>
+                )}
+                <details className="pop-detail">
+                  <summary>消息详情</summary>
+                  <div className="muted">
                     <div>消息 ID：{id}</div>
                     {createdAt && <div>时间：{new Date(createdAt).toLocaleString()}</div>}
                     {provenance && <div>{provenance}</div>}
@@ -602,9 +647,13 @@ export function MessageBubble({
                 </details>
               </div>
             </details>
-            {createdAt && <time className="text-[11px] text-slate-600" dateTime={createdAt}>{new Date(createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time>}
+            {createdAt && (
+              <time dateTime={createdAt}>
+                {new Date(createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+              </time>
+            )}
             {feedbackDone && (
-              <span className="text-emerald-700">
+              <span className="tool-status ok">
                 {feedbackDone.endsWith(':proposal')
                   ? '已生成等待确认的变更，请前往「等待确认」确认后生效'
                   : feedbackDone === 'positive'
@@ -612,22 +661,21 @@ export function MessageBubble({
                     : '反馈已提交'}
               </span>
             )}
-            {feedbackError && <span className="text-rose-600">{feedbackError}</span>}
-            {ttsError && <span className="text-rose-600">{ttsError}</span>}
-            {audioUrl && <audio controls autoPlay src={audioUrl} className="h-8 max-w-[220px]" />}
+            {feedbackError && <span className="tool-status err">{feedbackError}</span>}
+            {ttsError && <span className="tool-status err">{ttsError}</span>}
+            {audioUrl && <audio controls autoPlay src={audioUrl} />}
             {panel && (
-              <div className="w-full basis-full text-xs text-slate-700">
+              <div className="w-full basis-full">
                 {panel === 'negative' && (
-                  <div className="mt-1 rounded-lg border border-slate-200 bg-white p-2">
+                  <div className="mini-panel">
                     <textarea
                       aria-label="负反馈说明"
-                      className="min-h-[48px] w-full rounded border border-slate-300 px-2 py-1"
                       placeholder="可选：说明哪里不满意（最多 300 字；普通赞/踩不会自动变成事实）"
                       maxLength={300}
                       value={note}
                       onChange={(e) => setNote(e.target.value)}
                     />
-                    <div className="mt-1.5 flex gap-2">
+                    <div className="mini-row">
                       <Button loading={feedbackBusy} onClick={() => void sendFeedback('negative')}>
                         提交反馈
                       </Button>
@@ -638,17 +686,16 @@ export function MessageBubble({
                   </div>
                 )}
                 {panel === 'preference' && (
-                  <div>
+                  <div className="mini-panel">
                     {preferenceFields}
                     <textarea
                       aria-label="偏好补充说明"
-                      className="mt-1.5 min-h-[40px] w-full rounded border border-slate-300 px-2 py-1"
                       placeholder="补充说明（可选，不会覆盖上方偏好内容）"
                       maxLength={300}
                       value={note}
                       onChange={(e) => setNote(e.target.value)}
                     />
-                    <div className="mt-1.5 flex gap-2">
+                    <div className="mini-row">
                       <Button loading={feedbackBusy} onClick={() => void sendFeedback('preference')}>
                         提交偏好（待确认）
                       </Button>
@@ -659,11 +706,10 @@ export function MessageBubble({
                   </div>
                 )}
                 {panel === 'correction' && (
-                  <div>
-                    <div className="mt-1 flex flex-wrap gap-1.5">
+                  <div className="mini-panel">
+                    <div className="mini-row">
                       <select
                         aria-label="纠正目标"
-                        className="rounded border border-slate-300 px-1.5 py-1"
                         value={correctionTarget}
                         onChange={(e) => setCorrectionTarget(e.target.value as 'memory' | 'preference')}
                       >
@@ -672,19 +718,15 @@ export function MessageBubble({
                       </select>
                     </div>
                     {correctionTarget === 'memory' ? (
-                      <div className="mt-1.5 space-y-1.5 rounded-lg border border-slate-200 bg-white p-2">
-                        <div className="flex gap-1.5">
-                          <input
-                            aria-label="检索记忆"
-                            placeholder="检索记忆内容…"
-                            value={memorySearch}
-                            onChange={(e) => setMemorySearch(e.target.value)}
-                            className="min-h-[36px] flex-1 rounded border border-slate-300 px-2 py-1"
-                          />
-                        </div>
+                      <div className="mini-panel" style={{ marginTop: 0 }}>
+                        <input
+                          aria-label="检索记忆"
+                          placeholder="检索记忆内容…"
+                          value={memorySearch}
+                          onChange={(e) => setMemorySearch(e.target.value)}
+                        />
                         <select
                           aria-label="选择记忆"
-                          className="w-full rounded border border-slate-300 px-1.5 py-1"
                           value={memoryId}
                           onChange={(e) => {
                             setMemoryId(e.target.value);
@@ -700,13 +742,12 @@ export function MessageBubble({
                           ))}
                         </select>
                         {memoryCursor && (
-                          <button type="button" onClick={() => void loadMoreMemories()} className="min-h-[32px] rounded border border-slate-300 px-2 py-1 text-xs text-slate-600">
+                          <button type="button" onClick={() => void loadMoreMemories()} className="tag" style={{ justifySelf: 'start' }}>
                             加载更多记忆（已显示 {memoryOptions.length} 条）
                           </button>
                         )}
                         <textarea
                           aria-label="纠正后的记忆内容"
-                          className="min-h-[52px] w-full rounded border border-slate-300 px-2 py-1"
                           placeholder="填写纠正后的记忆内容（最多 4000 字）"
                           maxLength={4000}
                           value={correctedContent}
@@ -714,7 +755,6 @@ export function MessageBubble({
                         />
                         <textarea
                           aria-label="纠正说明"
-                          className="min-h-[36px] w-full rounded border border-slate-300 px-2 py-1"
                           placeholder="补充说明（可选）"
                           maxLength={300}
                           value={note}
@@ -726,7 +766,6 @@ export function MessageBubble({
                         {preferenceFields}
                         <textarea
                           aria-label="偏好纠正说明"
-                          className="mt-1.5 min-h-[36px] w-full rounded border border-slate-300 px-2 py-1"
                           placeholder="补充说明（可选）"
                           maxLength={300}
                           value={note}
@@ -734,7 +773,7 @@ export function MessageBubble({
                         />
                       </>
                     )}
-                    <div className="mt-1.5 flex gap-2">
+                    <div className="mini-row">
                       <Button loading={feedbackBusy} onClick={() => void sendFeedback('correction')}>
                         提交纠正（待确认）
                       </Button>

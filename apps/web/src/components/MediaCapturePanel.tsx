@@ -371,13 +371,13 @@ export function MediaCapturePanel({ conversationId, disabled, autoStartMicSignal
   const seconds = Math.min(60, Math.ceil(recordingMs / 1000));
 
   return (
-    <div className="mb-2 rounded-lg border border-slate-200 bg-slate-50/60 p-2">
-      <div className="flex flex-wrap items-center gap-2 text-xs">
-        <span className="font-medium text-slate-600">单次采集（预览确认后才上传，不自动发送）：</span>
+    <div className="capture-panel">
+      <div className="capture-bar">
+        <span className="muted-xs strong">单次采集（预览确认后才上传，不自动发送）：</span>
         <button
           type="button"
           data-testid="capture-camera"
-          className="rounded-md border border-slate-300 bg-white px-2 py-1 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          className="btn secondary small"
           disabled={off || busy || recording}
           onClick={() => void captureCamera()}
         >
@@ -386,7 +386,7 @@ export function MediaCapturePanel({ conversationId, disabled, autoStartMicSignal
         <button
           type="button"
           data-testid="capture-mic"
-          className="rounded-md border border-slate-300 bg-white px-2 py-1 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          className="btn secondary small"
           disabled={off || busy}
           onClick={() => void (recording ? stopMic(false) : startMic())}
         >
@@ -395,7 +395,7 @@ export function MediaCapturePanel({ conversationId, disabled, autoStartMicSignal
         <button
           type="button"
           data-testid="capture-screen"
-          className="rounded-md border border-slate-300 bg-white px-2 py-1 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          className="btn secondary small"
           disabled={off || busy || recording}
           onClick={() => void captureScreen()}
         >
@@ -403,28 +403,28 @@ export function MediaCapturePanel({ conversationId, disabled, autoStartMicSignal
         </button>
       </div>
       {recording && (
-        <div role="status" className="mt-2 flex items-center gap-2 rounded-md border border-rose-200 bg-rose-50 px-2 py-1.5 text-xs text-rose-700">
-          <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-rose-600" />
+        <div role="status" className="notice red capture-recording">
+          <span className="rec-dot" />
           <span className="font-medium">正在录音 {seconds}s / 60s</span>
-          <span className="text-rose-500">（到 60 秒自动停止并进入预览）</span>
+          <span className="muted-xs">（到 60 秒自动停止并进入预览）</span>
         </div>
       )}
       {pending && (
-        <div data-testid="capture-pending" className="mt-2 rounded-md border border-indigo-200 bg-white p-2 text-xs">
-          <div className="mb-1.5 text-slate-600">
-            <span className="font-medium">{captureLabel(pending.source, 'chat')}</span> · 同意范围{' '}
+        <div data-testid="capture-pending" className="capture-pending">
+          <div className="muted-xs mb-1">
+            <span className="strong">{captureLabel(pending.source, 'chat')}</span> · 同意范围{' '}
             {pending.kind === 'image' ? 'media.image' : 'media.audio'} · 保留期限 session 类（按媒体保留策略） · 尚未上传
           </div>
           {pending.kind === 'image' ? (
-            <img src={pending.url} alt="采集预览" className="max-h-48 max-w-full rounded border border-slate-200 object-contain" />
+            <img src={pending.url} alt="采集预览" className="capture-preview" />
           ) : (
             <audio controls src={pending.url} className="max-w-full" />
           )}
-          <div className="mt-2 flex flex-wrap items-center gap-2">
+          <div className="inline-actions mt-2">
             <button
               type="button"
               data-testid="capture-confirm"
-              className="rounded-md bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+              className="btn primary small"
               disabled={busy || off}
               onClick={() => void confirmUpload()}
             >
@@ -433,20 +433,20 @@ export function MediaCapturePanel({ conversationId, disabled, autoStartMicSignal
             <button
               type="button"
               data-testid="capture-cancel"
-              className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              className="btn secondary small"
               disabled={busy}
               onClick={cancelPending}
             >
               取消
             </button>
-            <span className="text-[11px] text-slate-500">
+            <span className="muted-xs">
               {pending.kind === 'image' ? '该画面来自摄像头/你的屏幕，' : '该录音来自麦克风，'}将按当前同意与保留规则处理；确认上传后仍需点击发送。
             </span>
           </div>
         </div>
       )}
-      {note && <div data-testid="capture-note" className="mt-1.5 text-xs text-slate-600">{note}</div>}
-      <div className="mt-1 text-[11px] text-slate-600">
+      {note && <div data-testid="capture-note" className="muted-xs mt-1">{note}</div>}
+      <div className="muted-xs mt-1">
         停止采集/取消/卸载时立即停掉媒体轨道并递增请求代际，旧回调结果不会上传；失败不会锁定文字聊天或文件上传。
       </div>
     </div>

@@ -57,7 +57,7 @@ function useAction() {
 
 function VersionLine({ version, updatedAt }: { version?: number; updatedAt?: string }) {
   return (
-    <span className="text-xs text-slate-600">
+    <span className="muted-xs">
       v{version ?? 0} · {formatDate(updatedAt)}
     </span>
   );
@@ -81,30 +81,30 @@ export function Companion() {
   const field = (label: string, key: string) =>
     cur?.[key] != null && renderValue(cur[key]) !== '' ? (
       <div>
-        <div className="mb-1 text-xs font-medium text-slate-600">{label}</div>
-        <div className="whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
+        <div className="muted-xs strong">{label}</div>
+        <div className="sub-card prewrap">
           {renderValue(cur[key])}
         </div>
       </div>
     ) : null;
 
   return (
-    <div>
+    <div className="stack">
       <PageHeader
         eyebrow="她的世界"
         title="人物资料"
         description="只读查看身份核心与人设信息；身份核心由所有者设定并版本化，模型提案不能直接修改核心不变量。资料编辑与版本差异回滚在伙伴与人格设置中完成。"
       />
-      <div className="mb-3 text-sm">
-        <Link to="/partners" className="font-medium text-brand-700 underline">前往伙伴与人格查看/编辑资料与版本差异</Link>
+      <div>
+        <Link to="/partners" className="link-inline">前往伙伴与人格查看/编辑资料与版本差异</Link>
       </div>
       {identity.isLoading ? (
         <Spinner />
       ) : (
-        <div className="grid gap-4 md:grid-cols-3">
-          <Card className="space-y-4 md:col-span-2">
-            <div className="flex items-center justify-between">
-              <div className="text-base font-semibold text-slate-800">
+        <div className="cols-main">
+          <Card className="stack">
+            <div className="panel-head">
+              <div className="section-title">
                 {cur?.displayName ?? '未命名伙伴'}
               </div>
               <VersionLine version={cur?.version} updatedAt={cur?.updatedAt} />
@@ -117,21 +117,21 @@ export function Companion() {
             {!cur && <Empty text="身份尚未初始化" />}
           </Card>
           <Card>
-            <div className="mb-3 text-sm font-semibold text-slate-700">历史版本</div>
+            <div className="subtitle">历史版本</div>
             {versions.isLoading ? (
               <Spinner />
             ) : versions.data?.items?.length ? (
-              <div className="space-y-2">
+              <div className="stack-sm">
                 {versions.data.items.map((v) => (
                   <div
                     key={v.id}
-                    className="flex items-center justify-between rounded-lg border border-slate-100 px-3 py-2 text-sm"
+                    className="sub-card panel-head"
                   >
                     <span>
                       版本 {v.version}
                       {v.displayName ? ` · ${v.displayName}` : ''}
                     </span>
-                    <span className="text-xs text-slate-600">{formatDate(v.createdAt)}</span>
+                    <span className="muted-xs">{formatDate(v.createdAt)}</span>
                   </div>
                 ))}
               </div>
@@ -267,7 +267,7 @@ export function Memories() {
     );
 
   return (
-    <div className="space-y-4">
+    <div className="stack">
       <PageHeader
         eyebrow="共同回忆"
         title="她的记忆"
@@ -277,13 +277,13 @@ export function Memories() {
 
       <ErrorText error={error} />
       {deleteReceipt && (
-        <div role="status" data-testid="delete-receipt" className="rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-sm text-sky-800">
+        <div role="status" data-testid="delete-receipt" className="notice blue">
           {deleteReceipt}
         </div>
       )}
 
-      <div className="space-y-3">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="stack-sm">
+        <div className="toolbar-row">
           <Input
             aria-label="按关键词筛选记忆"
             placeholder="搜索她记住的事…"
@@ -291,14 +291,12 @@ export function Memories() {
             onChange={(e) => setKeyword(e.target.value)}
             className="min-w-[180px] flex-1"
           />
-          <div role="group" aria-label="记忆类型快捷筛选" className="flex flex-wrap items-center gap-1.5">
+          <div role="group" aria-label="记忆类型快捷筛选" className="pills">
             <button
               type="button"
               aria-pressed={type === ''}
               onClick={() => setType('')}
-              className={`rounded-full border px-3 py-1.5 text-sm transition-colors ${
-                type === '' ? 'border-brand-200 bg-brand-50 font-medium text-brand-700' : 'border-slate-200 bg-white text-slate-600'
-              }`}
+
             >
               全部
             </button>
@@ -308,9 +306,7 @@ export function Memories() {
                 type="button"
                 aria-pressed={type === v}
                 onClick={() => setType(type === v ? '' : v)}
-                className={`rounded-full border px-3 py-1.5 text-sm transition-colors ${
-                  type === v ? 'border-brand-200 bg-brand-50 font-medium text-brand-700' : 'border-slate-200 bg-white text-slate-600'
-                }`}
+
               >
                 {l}
               </button>
@@ -327,7 +323,7 @@ export function Memories() {
         </div>
 
         {filtersOpen && (
-          <div className="flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-3">
+          <div className="filter-bar">
             <Field label="起始日期">
               <Input aria-label="记忆起始日期" type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="w-40" />
             </Field>
@@ -378,17 +374,17 @@ export function Memories() {
             ))}
           </Select>
         </Field>
-        <div className="flex justify-end gap-2 pt-1">
+        <div className="modal-foot">
           <Button variant="secondary" onClick={() => setCreateOpen(false)}>取消</Button>
           <Button onClick={() => void create()} loading={busy} disabled={!content.trim()}>保存记忆</Button>
         </div>
       </Modal>
 
       <Modal open={!!retractTarget} title="撤回这条记忆？" onClose={() => setRetractTarget(null)}>
-        <div className="space-y-3 text-sm text-slate-700">
+        <div className="stack-sm">
           <p>撤回后，这条记忆不再作为正常回忆使用，但仍保留记录；如需永久移除请使用「删除」。</p>
-          <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-600">{retractTarget?.content?.slice(0, 200)}</div>
-          <div className="flex justify-end gap-2">
+          <div className="sub-card muted-xs">{retractTarget?.content?.slice(0, 200)}</div>
+          <div className="modal-foot">
             <Button variant="secondary" onClick={() => setRetractTarget(null)}>取消</Button>
             <Button
               variant="secondary"
@@ -406,10 +402,10 @@ export function Memories() {
       </Modal>
 
       <Modal open={!!deleteTarget} title="确认删除这条记忆？" onClose={() => setDeleteTarget(null)}>
-        <div className="space-y-3 text-sm text-slate-700">
+        <div className="stack-sm">
           <p>删除后将移除记忆、其向量与可访问引用，相关聊天中的来源定位会显示为“内容已不可见”。删除在后台异步执行，完成后会保留最小处理回执。</p>
-          <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-600">{deleteTarget?.content?.slice(0, 200)}</div>
-          <div className="flex justify-end gap-2">
+          <div className="sub-card muted-xs">{deleteTarget?.content?.slice(0, 200)}</div>
+          <div className="modal-foot">
             <Button variant="secondary" onClick={() => setDeleteTarget(null)}>取消</Button>
             <Button variant="danger" data-testid="confirm-delete-memory" loading={busy} onClick={() => void requestMemoryDeletion()}>确认删除</Button>
           </div>
@@ -421,24 +417,24 @@ export function Memories() {
       ) : query.isError ? (
         <ErrorText error={query.error} />
       ) : visibleMemories.length ? (
-        <div className="space-y-5">
+        <div className="stack-lg">
           {grouped.map(([dayKey, rows]) => (
-            <section key={dayKey} className="space-y-1">
-              <h2 className="sticky top-0 z-10 bg-[#f3f5f9]/95 py-1 text-xs font-semibold text-slate-600 backdrop-blur">
+            <section key={dayKey} className="stack-xs">
+              <h2 className="day-head">
                 {dayLabel(dayKey)}
               </h2>
-              <div className="divide-y divide-slate-200/80 border-y border-slate-200/80 bg-white">
+              <div className="entry-list">
                 {rows.map((m) => {
                   const expanded = expandedId === String(m.id);
                   const sourceMsg = m.sourceMessageId ?? m.source_message_id;
                   const sourceConv = m.sourceConversationId ?? m.source_conversation_id;
                   const abnormal = ['retracted', 'superseded', 'conflicted'].includes(String(m.status));
                   return (
-                    <div key={m.id} className="min-w-0 px-3 py-3 sm:px-4">
-                      <div className="flex min-w-0 items-start justify-between gap-3">
-                        <div className="min-w-0 flex-1">
-                          <p className="whitespace-pre-wrap break-words text-[15px] leading-6 text-slate-800">{m.content}</p>
-                          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                    <div key={m.id} className="mem-row">
+                      <div className="panel-head">
+                        <div className="row-main">
+                          <p className="mem-content">{m.content}</p>
+                          <div className="badge-row muted-xs">
                             <Badge>{MEMORY_TYPES.find(([v]) => v === m.memoryType)?.[1] ?? '记忆'}</Badge>
                             {abnormal && <StatusBadge status={m.status} />}
                             <time dateTime={String(m.createdAt ?? m.updatedAt ?? '')}>{formatDate(m.createdAt ?? m.updatedAt)}</time>
@@ -447,12 +443,12 @@ export function Memories() {
                         <details className="relative shrink-0">
                           <summary
                             aria-label={`更多：记忆操作 ${String(m.content ?? '').slice(0, 12)}`}
-                            className="flex cursor-pointer list-none items-center rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
+                            className="btn secondary small"
                           >
                             更多
                           </summary>
                           <div
-                            className="absolute right-0 z-30 mt-1 grid w-48 max-w-[calc(100vw-2rem)] gap-0.5 rounded-xl border border-slate-200 bg-white p-1.5 text-sm shadow-lg"
+                            className="menu-list"
                             onClick={(e) => {
                               const target = e.target as HTMLElement;
                               if (target.closest('button, a')) {
@@ -463,7 +459,7 @@ export function Memories() {
                           >
                             <button
                               type="button"
-                              className="rounded-lg px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50"
+                              className="menu-item"
                               onClick={() => setExpandedId(expanded ? null : String(m.id))}
                             >
                               {expanded ? '收起详情' : '查看详情'}
@@ -471,7 +467,7 @@ export function Memories() {
                             {(sourceMsg || sourceConv) && (
                               <a
                                 href={`/chat${sourceMsg ? `?messageId=${encodeURIComponent(String(sourceMsg))}` : ''}`}
-                                className="rounded-lg px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50"
+                                className="menu-item"
                               >
                                 查看原对话
                               </a>
@@ -479,7 +475,7 @@ export function Memories() {
                             {m.status === 'candidate' && (
                               <button
                                 type="button"
-                                className="rounded-lg px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50"
+                                className="menu-item"
                                 onClick={() => void transition(m, 'validate')}
                               >
                                 校验
@@ -488,7 +484,7 @@ export function Memories() {
                             {['validated', 'conflicted'].includes(m.status) && (
                               <button
                                 type="button"
-                                className="rounded-lg px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50"
+                                className="menu-item"
                                 onClick={() => void transition(m, 'activate')}
                               >
                                 启用
@@ -497,7 +493,7 @@ export function Memories() {
                             {['candidate', 'validated', 'active', 'conflicted'].includes(m.status) && (
                               <button
                                 type="button"
-                                className="rounded-lg px-3 py-1.5 text-left text-amber-800 hover:bg-amber-50"
+                                className="warn"
                                 onClick={() => setRetractTarget(m)}
                               >
                                 撤回记忆
@@ -506,7 +502,7 @@ export function Memories() {
                             <button
                               type="button"
                               data-testid="delete-memory"
-                              className="rounded-lg px-3 py-1.5 text-left text-rose-700 hover:bg-rose-50"
+                              className="danger"
                               onClick={() => {
                                 setDeleteReceipt(null);
                                 setDeleteTarget(m);
@@ -518,22 +514,22 @@ export function Memories() {
                         </details>
                       </div>
                       {expanded && (
-                        <dl className="mt-2 grid gap-x-4 gap-y-1 rounded-lg bg-slate-50 p-2.5 text-xs text-slate-600 sm:grid-cols-2">
-                          <div><dt className="inline text-slate-500">版本：</dt><dd className="inline">v{m.version ?? 0}</dd></div>
-                          <div><dt className="inline text-slate-500">状态：</dt><dd className="inline">{<StatusBadge status={m.status} />}</dd></div>
+                        <dl className="facts-panel">
+                          <div><dt>版本：</dt><dd>v{m.version ?? 0}</dd></div>
+                          <div><dt>状态：</dt><dd>{<StatusBadge status={m.status} />}</dd></div>
                           {typeof m.confidence === 'number' && (
-                            <div><dt className="inline text-slate-500">置信度：</dt><dd className="inline">{Math.round(m.confidence * 100)}%</dd></div>
+                            <div><dt>置信度：</dt><dd>{Math.round(m.confidence * 100)}%</dd></div>
                           )}
                           {m.visibilityScope && (
-                            <div><dt className="inline text-slate-500">可见范围：</dt><dd className="inline">{m.visibilityScope === 'user' ? '仅你可见' : m.visibilityScope === 'agent' ? '她可用' : String(m.visibilityScope)}</dd></div>
+                            <div><dt>可见范围：</dt><dd>{m.visibilityScope === 'user' ? '仅你可见' : m.visibilityScope === 'agent' ? '她可用' : String(m.visibilityScope)}</dd></div>
                           )}
                           {m.provenance?.source && (
-                            <div><dt className="inline text-slate-500">来源：</dt><dd className="inline break-words">{String(m.provenance.source)}</dd></div>
+                            <div><dt>来源：</dt><dd>{String(m.provenance.source)}</dd></div>
                           )}
-                          <div><dt className="inline text-slate-500">更新时间：</dt><dd className="inline">{formatDate(m.updatedAt)}</dd></div>
-                          <div className="sm:col-span-2"><dt className="inline text-slate-500">记录标识：</dt><dd className="inline break-words">{String(m.id)}</dd></div>
-                          {sourceMsg && <div className="sm:col-span-2"><dt className="inline text-slate-500">来源消息：</dt><dd className="inline break-words">{String(sourceMsg)}</dd></div>}
-                          {sourceConv && <div className="sm:col-span-2"><dt className="inline text-slate-500">原对话：</dt><dd className="inline break-words">{String(sourceConv)}</dd></div>}
+                          <div><dt>更新时间：</dt><dd>{formatDate(m.updatedAt)}</dd></div>
+                          <div className="sm:col-span-2"><dt>记录标识：</dt><dd>{String(m.id)}</dd></div>
+                          {sourceMsg && <div className="sm:col-span-2"><dt>来源消息：</dt><dd>{String(sourceMsg)}</dd></div>}
+                          {sourceConv && <div className="sm:col-span-2"><dt>原对话：</dt><dd>{String(sourceConv)}</dd></div>}
                         </dl>
                       )}
                     </div>
@@ -543,7 +539,7 @@ export function Memories() {
             </section>
           ))}
           {query.hasNextPage && (
-            <div className="flex justify-center">
+            <div className="center-row">
               <Button
                 variant="secondary"
                 data-testid="memories-load-more"
@@ -559,7 +555,7 @@ export function Memories() {
         <Card>
           <Empty text={hasFilters ? '没有符合筛选条件的记忆' : '还没有记住任何事'} />
           {hasFilters && (
-            <div className="flex justify-center">
+            <div className="center-row">
               <Button variant="secondary" onClick={clearFilters}>清除筛选</Button>
             </div>
           )}
@@ -751,7 +747,7 @@ export function Goals() {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="stack">
       <PageHeader
         eyebrow="她的世界"
         title="目标与计划"
@@ -762,7 +758,7 @@ export function Goals() {
       <ErrorText error={error ?? (formError && !createOpen ? new Error(formError) : null)} />
 
       <Modal open={createOpen} title="新建目标" onClose={() => setCreateOpen(false)}>
-        <div className="space-y-3">
+        <div className="stack-sm">
           <ErrorText error={error ?? (formError ? new Error(formError) : null)} />
           <Field label="目标标题">
             <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="例如：完成本周胶片整理" />
@@ -782,7 +778,7 @@ export function Goals() {
               <option value="scheduled">指定时间规划一次</option>
             </Select>
           </Field>
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="form-grid">
             <Field label="首次规划时间（本地时区）">
               <Input
                 type="datetime-local"
@@ -803,7 +799,7 @@ export function Goals() {
               />
             </Field>
           </div>
-          <div data-testid="goal-planning-hint" className="rounded-lg border border-slate-100 bg-slate-50/70 px-3 py-2 text-xs leading-5 text-slate-600">
+          <div data-testid="goal-planning-hint" className="sub-card muted-xs">
             {planningMode === 'record'
               ? '“只记录”不会自行执行或进入定时规划；即使填写截止时间也不会触发模型调用。'
               : planningMode === 'now'
@@ -818,12 +814,12 @@ export function Goals() {
               max={100}
               value={priority}
               onChange={(e) => setPriority(Number(e.target.value))}
-              className="w-full"
+              className="range-full"
             />
           </Field>
-          <details className="rounded-lg border border-slate-100 bg-slate-50/60 p-3">
-            <summary className="cursor-pointer text-xs font-medium text-slate-600">资源预算（可选，高级）</summary>
-            <div className="mt-2 grid gap-3 sm:grid-cols-2">
+          <details className="sub-card">
+            <summary className="details-summary muted-xs strong">资源预算（可选，高级）</summary>
+            <div className="form-grid mt-2">
               <Field label="最大模型调用">
                 <Input type="number" min={0} value={maxCalls} onChange={(e) => setMaxCalls(e.target.value)} placeholder="默认 20" />
               </Field>
@@ -838,7 +834,7 @@ export function Goals() {
               </Field>
             </div>
           </details>
-          <div className="flex justify-end gap-2 pt-1">
+          <div className="modal-foot">
             <Button variant="secondary" onClick={() => setCreateOpen(false)}>取消</Button>
             <Button onClick={() => void create()} loading={busy} disabled={!title.trim()}>创建目标</Button>
           </div>
@@ -850,35 +846,35 @@ export function Goals() {
       ) : list.isError ? (
         <ErrorText error={list.error} />
       ) : list.data?.items?.length ? (
-        <div className="space-y-3">
+        <div className="stack-sm">
           {list.data.items.map((g) => (
-            <div key={g.id} className="rounded-xl border border-slate-200 bg-white p-4">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium text-slate-900">{g.title}</span>
+            <div key={g.id} className="item-card" data-testid="goal-card" data-goal-id={g.id}>
+              <div className="panel-head">
+                <div className="row-main">
+                  <div className="badge-row">
+                    <span className="strong">{g.title}</span>
                     <StatusBadge status={g.state ?? g.status} />
                     <Badge>优先级 {g.priority ?? '—'}</Badge>
                     {g.budgetExceeded && <Badge tone="red">预算超限</Badge>}
                   </div>
-                  {g.description && <p className="mt-1 break-words text-sm leading-6 text-slate-600">{g.description}</p>}
+                  {g.description && <p className="muted-sm">{g.description}</p>}
                   {g.nextPlanAt ? (
-                    <div data-testid="goal-next-plan" className="mt-1.5 text-xs text-slate-600">
+                    <div data-testid="goal-next-plan" className="muted-xs mt-1">
                       预计下次规划：{formatDate(g.nextPlanAt)}（{timezone}）
                     </div>
                   ) : (
-                    <div data-testid="goal-next-plan" className="mt-1.5 text-xs text-slate-600">
+                    <div data-testid="goal-next-plan" className="muted-xs mt-1">
                       下一步：{g.planningMode === 'record' ? '仅记录，不会自行规划或执行' : g.planningMode === 'now_once' || g.planningMode === 'scheduled_once' ? '单次规划已结束或尚未入队，不再自动重复；可在下方手动重试或改期' : '暂无下一触发时间'}
                     </div>
                   )}
-                  <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-500">
+                  <div className="badge-row muted-xs mt-1">
                     <span>规划时机：{PLANNING_MODE_LABEL[String(g.planningMode ?? 'legacy')] ?? '只记录'}</span>
                     <span>计划版本：v{g.planVersion ?? 1}</span>
                     {g.firstPlanAt && <span>首次计划：{formatDate(g.firstPlanAt)}</span>}
                     {g.dueAt && <span>截止：{formatDate(g.dueAt)}</span>}
                   </div>
                   {(g.lastPlanStatus || g.lastPlanAt) && (
-                    <div data-testid="goal-last-plan" className="mt-1.5 rounded-lg border border-slate-100 bg-slate-50/60 px-2.5 py-1.5 text-xs text-slate-600">
+                    <div data-testid="goal-last-plan" className="sub-card muted-xs mt-1">
                       最近结果：{PLAN_STATUS_LABEL[String(g.lastPlanStatus)] ?? (g.lastPlanStatus ? '已有结果' : '尚未规划')}
                       {g.lastPlanReason ? ` · 受阻/原因：${g.lastPlanReason}` : ''}
                       {g.lastPlanSummary ? ` · ${g.lastPlanSummary}` : ''}
@@ -886,7 +882,7 @@ export function Goals() {
                     </div>
                   )}
                   {g.state === 'active' && (
-                    <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
+                    <div className="inline-actions mt-2">
                       <Select
                         aria-label={`改期模式 ${g.title ?? g.id}`}
                         className="w-36"
@@ -916,11 +912,11 @@ export function Goals() {
                       <Button variant="secondary" loading={busy} onClick={() => retryPlan(g)}>手动重试规划</Button>
                     </div>
                   )}
-                  <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <div className="inline-actions mt-2">
                     <VersionLine version={g.version} updatedAt={g.updatedAt} />
-                    <details className="text-xs text-slate-500">
-                      <summary className="cursor-pointer">更多信息</summary>
-                      <div className="mt-1 space-y-1 rounded-lg bg-slate-50 px-2.5 py-2">
+                    <details className="muted-xs">
+                      <summary className="details-summary">更多信息</summary>
+                      <div className="sub-card stack-xs mt-1">
                         {g.source && <div>来源：{String(g.source)}</div>}
                         {g.budget && g.usage && (
                           <>
@@ -935,7 +931,7 @@ export function Goals() {
                     </details>
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="inline-actions">
                   <Select
                     aria-label={`迁移目标状态 ${g.title ?? g.id}`}
                     className="w-36"
@@ -1024,7 +1020,7 @@ export function Interests() {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="stack">
       <PageHeader
         eyebrow="她的世界"
         title="兴趣"
@@ -1034,18 +1030,18 @@ export function Interests() {
       <ErrorText error={error ?? (createOpen ? null : createError)} />
 
       <Modal open={createOpen} title="添加一项兴趣" onClose={() => setCreateOpen(false)}>
-        <div className="space-y-3">
+        <div className="stack-sm">
           <ErrorText error={createError ?? error} />
           <Field label="兴趣名称">
             <Input value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="例如：胶片摄影" />
           </Field>
-          <details className="rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-600">
-            <summary className="cursor-pointer select-none py-1 font-medium text-slate-700">高级：主题标识（留空自动生成）</summary>
+          <details className="sub-card">
+            <summary className="details-summary muted-xs strong">高级：主题标识（留空自动生成）</summary>
             <Field label="主题标识" hint="仅用于稳定关联，平时无需填写">
               <Input value={topicKey} onChange={(e) => setTopicKey(e.target.value)} placeholder="留空将自动生成" />
             </Field>
           </details>
-          <div className="flex justify-end gap-2 pt-1">
+          <div className="modal-foot">
             <Button variant="secondary" onClick={() => setCreateOpen(false)}>取消</Button>
             <Button onClick={() => void create()} loading={busy} disabled={!displayName.trim()}>保存兴趣</Button>
           </div>
@@ -1057,23 +1053,23 @@ export function Interests() {
       ) : list.isError ? (
         <ErrorText error={list.error} />
       ) : list.data?.items?.length ? (
-        <div className="feature-grid">
+        <div className="card-grid">
           {list.data.items.map((it) => (
-            <article key={it.id} className="feature-card">
+            <article key={it.id} className="item-card stack-sm">
               <div className="flex items-start justify-between gap-2">
-                <h2 className="feature-card-title">{it.displayName ?? it.topicKey ?? '未命名兴趣'}</h2>
+                <h2 className="subtitle">{it.displayName ?? it.topicKey ?? '未命名兴趣'}</h2>
                 <StatusBadge status={it.state ?? it.status} />
               </div>
-              <p className="feature-card-desc">
+              <p className="muted-sm">
                 {it.explorationCount
                   ? `已经探索过 ${it.explorationCount} 次`
                   : '还没有开始探索'}
                 {it.lastExploredAt ? ` · 上次探索 ${formatDate(it.lastExploredAt)}` : ''}
               </p>
               {it.nextReviewAt && (
-                <p className="text-xs text-slate-500">下次一起看看：{formatDate(it.nextReviewAt)}</p>
+                <p className="muted-xs">下次一起看看：{formatDate(it.nextReviewAt)}</p>
               )}
-              <div className="mt-2 flex flex-wrap items-center gap-2">
+              <div className="inline-actions mt-2">
                 <Select
                   aria-label={`迁移兴趣状态 ${it.displayName ?? it.topicKey ?? it.id}`}
                   className="w-32 flex-1"
@@ -1093,9 +1089,9 @@ export function Interests() {
                   应用
                 </Button>
               </div>
-              <details className="mt-1 text-xs text-slate-500">
-                <summary className="cursor-pointer">更多信息</summary>
-                <div className="mt-1 space-y-1 break-words rounded-lg bg-slate-50 px-2.5 py-2">
+              <details className="muted-xs mt-1">
+                <summary className="details-summary">更多信息</summary>
+                <div className="sub-card stack-xs mt-1">
                   {it.topicKey && <div>主题标识：{String(it.topicKey)}</div>}
                   {it.source && <div>来源：{String(it.source)}</div>}
                   {Array.isArray(it.evidenceRefs) && <div>相关证据：{it.evidenceRefs.length} 条</div>}
@@ -1189,7 +1185,7 @@ export function Relationship() {
   const curText = REL_STATE_TEXT[curState] ?? { label: curState, impact: '' };
   const nextText = REL_STATE_TEXT[toState];
   return (
-    <div className="space-y-5">
+    <div className="stack-lg">
       <PageHeader
         eyebrow="共同回忆"
         title="关系与约定"
@@ -1198,16 +1194,16 @@ export function Relationship() {
       {rel.isLoading ? (
         <Spinner />
       ) : (
-        <Card className="max-w-2xl space-y-4">
+        <Card className="max-w-2xl stack">
           <ErrorText error={error} />
-          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="text-sm font-medium text-slate-700">当前状态</span>
+          <div className="sub-card">
+            <div className="badge-row">
+              <span className="subtitle">当前状态</span>
               <StatusBadge status={curState} />
-              <span className="text-sm font-semibold text-slate-900">{curText.label}</span>
+              <span className="strong">{curText.label}</span>
               <VersionLine version={r?.version} updatedAt={r?.updatedAt} />
             </div>
-            <p className="mt-2 text-sm leading-6 text-slate-600">{curText.impact}</p>
+            <p className="muted-sm mt-2">{curText.impact}</p>
           </div>
           <Field label="调整关系状态" hint={nextText ? `影响：${nextText.impact}` : undefined}>
             <Select value={toState} onChange={(e) => setToState(e.target.value)}>
@@ -1227,28 +1223,28 @@ export function Relationship() {
       {isOwner && <ContactControlsCard />}
 
       {isOwner && (
-        <Card className="max-w-2xl space-y-2.5">
-          <h2 className="text-base font-semibold text-slate-900">关系变化历史</h2>
+        <Card className="max-w-2xl stack-sm">
+          <h2 className="section-title">关系变化历史</h2>
           {history.isLoading ? (
             <Spinner text="正在读取关系历史…" />
           ) : history.isError ? (
             <ErrorText error={history.error} />
           ) : history.data?.items?.length ? (
-            <ol className="divide-y divide-slate-100 text-sm">
+            <ol className="rows">
               {history.data.items.map((item) => (
-                <li key={item.id} className="flex min-w-0 flex-wrap items-start justify-between gap-2 py-2.5">
-                  <div className="min-w-0 flex-1">
-                    <div className="break-words text-slate-700">{item.title}</div>
-                    {item.summary && <p className="mt-0.5 break-words text-xs text-slate-500">{item.summary}</p>}
+                <li key={item.id} className="row-item panel-head">
+                  <div className="row-main">
+                    <div>{item.title}</div>
+                    {item.summary && <p className="muted-xs">{item.summary}</p>}
                   </div>
-                  <time className="shrink-0 text-xs text-slate-500" dateTime={item.occurredAt}>
+                  <time className="muted-xs nowrap" dateTime={item.occurredAt}>
                     {formatDate(item.occurredAt)}
                   </time>
                 </li>
               ))}
             </ol>
           ) : (
-            <p className="text-sm text-slate-500">还没有关系变化记录。</p>
+            <p className="empty-inline">还没有关系变化记录。</p>
           )}
         </Card>
       )}
@@ -1268,11 +1264,11 @@ export function Relationship() {
           </>
         }
       >
-        <p className="text-sm leading-6 text-slate-700">
+        <p>
           即将把关系调整为「{nextText?.label ?? toState}」。
         </p>
-        <p className="text-sm leading-6 text-slate-600">{nextText?.impact}</p>
-        <p className="text-xs text-slate-500">你可以之后由自己明确变更回其他状态；历史记录会保留在审计中。</p>
+        <p className="muted-sm">{nextText?.impact}</p>
+        <p className="muted-xs">你可以之后由自己明确变更回其他状态；历史记录会保留在审计中。</p>
       </Modal>
     </div>
   );

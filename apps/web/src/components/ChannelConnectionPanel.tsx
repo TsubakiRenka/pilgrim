@@ -107,50 +107,50 @@ function ChannelEditor({ inst, data, versioned, agents, connections, hideCredent
     setNotice(inst.enabled ? '连接已保存并绑定。请重启插件应用新的凭据，然后实际测试。' : '连接已保存并绑定。启用前仍需通过预检。');
   });
   const identities = data.identities.filter((i) => i.plugin_instance_id === inst.id);
-  return <div className="space-y-4">
+  return <div className="stack">
     <ErrorText error={err ? new Error(err) : null} />
-    {notice && <p role="status" className="rounded-lg bg-emerald-50 p-3 text-sm text-emerald-800">{notice}</p>}
-    {isQQ && !hideCredentials && <Card className="space-y-3">
-      <div className="flex items-center justify-between gap-2"><h3 className="font-semibold">OneBot 连接</h3><Badge tone={existing ? 'green' : 'amber'}>{existing ? '凭据已绑定' : '待连接'}</Badge></div>
+    {notice && <p role="status" className="notice green">{notice}</p>}
+    {isQQ && !hideCredentials && <Card className="stack-sm">
+      <div className="panel-head"><h3 className="section-title">OneBot 连接</h3><Badge tone={existing ? 'green' : 'amber'}>{existing ? '凭据已绑定' : '待连接'}</Badge></div>
       {available.length > 0 && <Field label="连接凭据"><Select value={connectionId} onChange={(e) => select(e.target.value)} disabled={!!busy}>
         <option value="">新建连接</option>{available.map(c => <option key={c.id} value={c.id}>{c.displayName}</option>)}
       </Select></Field>}
       <Field label="OneBot HTTP 地址" hint="用于发送消息。填写 OneBot 服务在 pilgrim 宿主网络中实际可达的地址。"><Input value={http} onChange={(e) => setHttp(e.target.value)} placeholder="http://127.0.0.1:3000" disabled={!!busy} /></Field>
       <Field label="Access Token" hint={selected?.hasSecret ? '已保存，留空保持不变' : '如 OneBot 配置了令牌，请填写相同的值'}><Input type="password" autoComplete="new-password" value={token} onChange={(e) => setToken(e.target.value)} disabled={!!busy} /></Field>
-      {selected?.hasSecret && <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={clearToken} onChange={(e) => setClearToken(e.target.checked)} disabled={!!busy}/>清除已保存令牌</label>}
-      <div className="rounded-xl bg-slate-50 p-3 text-xs leading-6 text-slate-700">
-        <div className="font-medium">在 OneBot 中配置反向 WebSocket</div>
+      {selected?.hasSecret && <label className="check-row small"><input type="checkbox" checked={clearToken} onChange={(e) => setClearToken(e.target.checked)} disabled={!!busy}/>清除已保存令牌</label>}
+      <div className="sub-card muted-xs">
+        <div className="strong">在 OneBot 中配置反向 WebSocket</div>
         <div>连接 pilgrim 的实际可达主机，端口 <strong>{listenPort}</strong>，路径 <code>{reversePath}</code>。</div>
         <div>当前监听地址：{listenHost}。如跨容器或跨设备，请在下方插件高级配置及部署网络中正确映射端口。</div>
-        <details><summary className="cursor-pointer">反向地址参考（可选）</summary><Input aria-label="反向 WebSocket 地址参考" value={ws} onChange={(e) => setWs(e.target.value)} placeholder={`ws://pilgrim-host:${listenPort}${reversePath}`} disabled={!!busy}/><p>此字段是连接参考；实际监听由插件端口和路径决定。</p></details>
+        <details className="details-inline"><summary className="details-summary">反向地址参考（可选）</summary><Input aria-label="反向 WebSocket 地址参考" value={ws} onChange={(e) => setWs(e.target.value)} placeholder={`ws://pilgrim-host:${listenPort}${reversePath}`} disabled={!!busy}/><p>此字段是连接参考；实际监听由插件端口和路径决定。</p></details>
       </div>
       <Button loading={busy === 'credential'} disabled={!!busy || !http.trim()} onClick={() => void saveCredential()}>保存并绑定连接</Button>
     </Card>}
     {channel === 'bilibili' && <InfoBanner tone="amber">B站扫码登录已迁移到插件中心「B站」插件详情；此处保留的是旧渠道连接兼容入口，不代表真实平台写入能力。</InfoBanner>}
-    <Card className="space-y-3">
-      <h3 className="font-semibold">绑定伙伴与账号</h3>
-      {currentBinding && <div className="text-xs text-emerald-700">当前已绑定伙伴：{agents.find((a) => a.id === currentBinding.agent_id)?.name ?? agents.find((a) => a.id === currentBinding.agent_id)?.displayName ?? '已绑定'}</div>}
+    <Card className="stack-sm">
+      <h3 className="section-title">绑定伙伴与账号</h3>
+      {currentBinding && <div className="success-inline">当前已绑定伙伴：{agents.find((a) => a.id === currentBinding.agent_id)?.name ?? agents.find((a) => a.id === currentBinding.agent_id)?.displayName ?? '已绑定'}</div>}
       <Field label="选择伙伴"><Select value={agentId} onChange={(e) => setAgentId(e.target.value)} disabled={!!busy}><option value="">请选择</option>{agents.map(a => <option key={a.id} value={a.id}>{a.displayName ?? a.display_name ?? a.name ?? a.id}</option>)}</Select></Field>
-      <details><summary className="cursor-pointer text-sm text-slate-600">高级：渠道标识</summary><Field label="渠道标识"><Input value={channelKey} onChange={(e) => setChannelKey(e.target.value)} disabled={!!busy}/></Field></details>
+      <details className="details-inline"><summary className="details-summary subtitle">高级：渠道标识</summary><Field label="渠道标识"><Input value={channelKey} onChange={(e) => setChannelKey(e.target.value)} disabled={!!busy}/></Field></details>
       <Button loading={busy === 'binding'} disabled={!!busy || !agentId || !channelKey.trim()} onClick={() => {
         if (data.bindings.some(b => b.channel_key === channelKey.trim() && b.plugin_instance_id !== inst.id) && !window.confirm('此渠道标识已被其他实例使用，确认重新绑定？')) return;
         void run('binding', async () => { await api.put('/channels/bindings', { pluginInstanceId: inst.id, agentId, channelKey: channelKey.trim(), enabled: true }); setNotice('伙伴绑定已保存'); });
       }}>保存伙伴绑定</Button>
-      <div className="border-t border-slate-100 pt-3">
+      <div className="panel-section-border stack-sm">
         <Field label={isQQ ? '你的 QQ 号' : '你的平台用户 ID'} hint="绑定到当前登录用户，并沿用同一条长期主对话。"><Input value={externalUser} onChange={(e) => setExternalUser(e.target.value)} inputMode={isQQ ? 'numeric' : 'text'} placeholder={isQQ ? '请输入自己的 QQ 号' : '请输入用户 ID'} disabled={!!busy}/></Field>
         <div className="mt-2"><Button loading={busy === 'identity'} disabled={!!busy || !externalUser.trim() || (isQQ && !/^\d+$/.test(externalUser.trim()))} onClick={() => void run('identity', async () => {
           await api.post('/channels/identities', { pluginInstanceId: inst.id, externalUserId: externalUser.trim() });
           setExternalUser(''); setNotice('账号已绑定');
         })}>绑定我的账号</Button></div>
       </div>
-      {identities.map(i => <div key={i.id} className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 p-2 text-sm"><span className="break-all">{i.external_user_id} · {i.user_name ?? '已绑定用户'}</span><Button variant="secondary" disabled={!!busy} onClick={() => {
+      {identities.map(i => <div key={i.id} className="sub-card panel-head muted-sm"><span className="break-text">{i.external_user_id} · {i.user_name ?? '已绑定用户'}</span><Button variant="secondary" disabled={!!busy} onClick={() => {
         if (window.confirm('确认解除该账号绑定？')) void run('unbind', async () => { await api.del(`/channels/identities/${i.id}`); setNotice('已解除绑定'); });
       }}>解除</Button></div>)}
     </Card>
-    <details className="rounded-xl border border-slate-200 bg-white p-3 space-y-3">
-      <summary className="cursor-pointer font-medium text-slate-700">连接诊断与测试</summary>
-      <p className="text-xs text-slate-600">配置保存不等于平台已连接。真实测试发送可能触发外部消息，仍由服务端权限检查。</p>
-      {isQQ && <div className="space-y-2">
+    <details className="sub-card stack-sm">
+      <summary className="details-summary subtitle">连接诊断与测试</summary>
+      <p className="muted-xs">配置保存不等于平台已连接。真实测试发送可能触发外部消息，仍由服务端权限检查。</p>
+      {isQQ && <div className="stack-sm">
         <Field label="会话类型"><Select value={testType} onChange={e => setTestType(e.target.value)}><option value="private">私聊</option><option value="group">群聊</option></Select></Field>
         <Field label="目标 QQ 号或群号"><Input value={testTarget} onChange={e => setTestTarget(e.target.value)} placeholder="请输入目标号码"/></Field>
         <Field label="测试消息"><Input value={testText} onChange={e => setTestText(e.target.value)}/></Field>
@@ -163,10 +163,10 @@ function ChannelEditor({ inst, data, versioned, agents, connections, hideCredent
           });
         }}>测试发送</Button>
       </div>}
-      <h4 className="text-sm font-medium">外部线程引用</h4>
-      {data.references.filter(r => r.plugin_instance_id === inst.id).map(r => <div key={r.id} className="break-all text-xs">{r.external_conversation_id} · {r.last_seen_at ?? '—'}</div>)}
-      <h4 className="text-sm font-medium">投递回执</h4>
-      {data.receipts.filter(r => r.plugin_instance_id === inst.id).map(r => <div key={r.id} className="break-all text-xs"><Badge tone={r.status === 'sent' ? 'green' : r.status === 'failed' || r.status === 'unknown' ? 'red' : 'gray'}>{r.status}</Badge> {r.external_conversation_id} · {r.error_code ?? r.updated_at}{r.status === 'unknown' && ' · 结果未知，请人工核实'}</div>)}
+      <h4 className="subtitle">外部线程引用</h4>
+      {data.references.filter(r => r.plugin_instance_id === inst.id).map(r => <div key={r.id} className="muted-xs break-text">{r.external_conversation_id} · {r.last_seen_at ?? '—'}</div>)}
+      <h4 className="subtitle">投递回执</h4>
+      {data.receipts.filter(r => r.plugin_instance_id === inst.id).map(r => <div key={r.id} className="muted-xs break-text"><Badge tone={r.status === 'sent' ? 'green' : r.status === 'failed' || r.status === 'unknown' ? 'red' : 'gray'}>{r.status}</Badge> {r.external_conversation_id} · {r.error_code ?? r.updated_at}{r.status === 'unknown' && ' · 结果未知，请人工核实'}</div>)}
     </details>
   </div>;
 }
@@ -187,7 +187,7 @@ export function ChannelConnectionPanel({ pluginId, hideCredentials = false }: { 
   if (!list.length) return <InfoBanner tone="gray">请先安装插件并创建实例。</InfoBanner>;
   const inst = list.find(i => i.id === id);
   const versioned = plugins.data?.instances.find(i => i.id === id);
-  return <div className="space-y-3">
+  return <div className="stack-sm">
     {list.length > 1 && <Field label="选择插件实例"><Select value={id} onChange={e => setId(e.target.value)}>{list.map(i => <option key={i.id} value={i.id}>{i.display_name}</option>)}</Select></Field>}
     {inst && versioned && overview.data && <ChannelEditor key={id} inst={inst} versioned={versioned} data={overview.data} agents={(agents.data?.items ?? []).filter(a => !a.isArchived)} connections={connections.data?.items ?? []} hideCredentials={hideCredentials} reload={reload}/>}
   </div>;

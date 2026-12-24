@@ -358,62 +358,62 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
   };
 
   return (
-    <div className="space-y-4" data-testid="qq-group-panel">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <div className="text-sm font-semibold text-slate-900">QQ 连接与群聊</div>
-          <div className="text-xs text-slate-500">先连接 OneBot、绑定主人与伙伴，再选择她可以参与的群聊。群聊与私聊相互隔离。</div>
+    <div className="stack" data-testid="qq-group-panel">
+      <div className="panel-head">
+        <div className="row-main">
+          <div className="section-title">QQ 连接与群聊</div>
+          <div className="muted-xs">先连接 OneBot、绑定主人与伙伴，再选择她可以参与的群聊。群聊与私聊相互隔离。</div>
         </div>
         <Badge tone={connected ? 'green' : status?.enabled ? 'amber' : 'gray'}>
           {connected ? '已连接 OneBot' : status?.enabled ? '等待 OneBot 连接' : '插件未启用'}
         </Badge>
       </div>
 
-      <div className="grid gap-2 text-xs text-slate-600 md:grid-cols-2">
+      <div className="meta-grid">
         <div>账号：{connection.configuredSelfId ? `机器人 QQ ${String(connection.configuredSelfId)}` : '未填写机器人 QQ 号'} · 真实账号未端到端验证（以 OneBot 实际回执为准）</div>
         <div>真实文字/引用收发：依赖真实 OneBot 网关与回执，当前环境未验证</div>
         <div>QQ 空间/语音：仅草稿或未开放，不显示为已实现能力</div>
         <div>主人绑定：{boundOwner ? `${boundOwner.external_user_id}（${boundOwner.user_name ?? '已绑定'}）` : '未绑定'} · 伙伴：{boundCompanion ? (agents.find((a) => a.id === boundCompanion.agent_id)?.name ?? boundCompanion.agent_id.slice(0, 8)) : '未绑定'}</div>
       </div>
       <InfoBanner tone="amber">未授权群不接收、不落库、不下载媒体、不调用模型；真实平台端到端未验证前不能把本地测试当真实成功。</InfoBanner>
-      {err && <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">{err}</div>}
-      {notice && <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">{notice}</div>}
+      {err && <div role="alert" className="notice red">{err}</div>}
+      {notice && <div role="status" className="notice green">{notice}</div>}
 
-      <details open={!connected || !boundOwner || !boundCompanion} className="rounded-lg border border-slate-200 p-3" data-testid="qq-connection-wizard">
-        <summary className="cursor-pointer text-sm font-semibold text-slate-800">首次连接向导（OneBot 地址、认证、机器人、主人与伙伴）</summary>
-        <div className="mt-3 space-y-4">
+      <details open={!connected || !boundOwner || !boundCompanion} className="sub-card stack-sm" data-testid="qq-connection-wizard">
+        <summary className="details-summary subtitle">首次连接向导（OneBot 地址、认证、机器人、主人与伙伴）</summary>
+        <div className="stack">
 
-          <section className="space-y-2" aria-label="第一步 OneBot 反向连接地址">
-            <div className="text-xs font-semibold text-slate-800">1. 在 OneBot 端配置反向 WebSocket</div>
-            <div className="rounded-lg bg-slate-50 p-2.5 text-xs leading-6 text-slate-700">
+          <section className="stack-sm" aria-label="第一步 OneBot 反向连接地址">
+            <div className="subtitle">1. 在 OneBot 端配置反向 WebSocket</div>
+            <div className="sub-card muted-xs">
               <div>
                 {status
                   ? `连接方向：由 OneBot 主动连接到 pilgrim 的反向 WebSocket。监听：${String(conn.listenHost ?? '127.0.0.1')}:${String(conn.listenPort ?? 8090)} · 路径 ${String(conn.wsPath ?? '/onebot/v11/ws')}`
                   : '正在读取当前监听配置与真实连接状态…'}
               </div>
-              <div className="mt-1 font-medium text-slate-800">可复制的实际地址（按当前监听配置生成）</div>
+              <div className="strong mt-1">可复制的实际地址（按当前监听配置生成）</div>
               {!status ? (
-                <div className="text-slate-600">正在加载连接地址…</div>
+                <div className="muted-xs">正在加载连接地址…</div>
               ) : candidates.length === 0 ? (
-                <div className="text-amber-800">尚无可复制地址，请先在下方保存监听地址与端口。</div>
+                <div className="warn-inline">尚无可复制地址，请先在下方保存监听地址与端口。</div>
               ) : (
-                <ul className="mt-1 space-y-1.5">
+                <ul className="stack-xs mt-1">
                   {candidates.map((c) => (
                     <li key={c.url} className="flex flex-wrap items-center gap-2">
-                      <span className="shrink-0 text-slate-500">{c.label}：</span>
-                      <code className="min-w-0 break-all rounded bg-white px-1.5 py-0.5 text-[11px] text-slate-800">{c.url}</code>
-                      <button type="button" className="shrink-0 text-brand-700 underline" onClick={() => void copyText(c.url, '反向 WebSocket 地址')}>复制</button>
+                      <span className="muted-xs nowrap">{c.label}：</span>
+                      <code className="inline-code">{c.url}</code>
+                      <button type="button" className="link-inline nowrap" onClick={() => void copyText(c.url, '反向 WebSocket 地址')}>复制</button>
                     </li>
                   ))}
                 </ul>
               )}
               <div className="mt-1">令牌认证：{conn.tokenConfigured ? '已保存访问令牌（OneBot 端需填相同值）' : '尚未保存访问令牌；插件拒绝无令牌启动反向 WS'}</div>
-              <div className="mt-1 text-amber-800">{guide?.note ?? '当前仅监听本机回环地址时，外部 OneBot 无法直接连接；跨容器/跨设备需使用可达监听地址并发布端口。'}</div>
+              <div className="warn-inline mt-1">{guide?.note ?? '当前仅监听本机回环地址时，外部 OneBot 无法直接连接；跨容器/跨设备需使用可达监听地址并发布端口。'}</div>
               <div className="mt-1">{guide?.tls?.note ?? '直接连接为 ws://；公网 wss:// 需由反向代理/隧道终止 TLS 并转发到本端口。'}</div>
             </div>
-            <details className="rounded-lg border border-slate-200 p-2.5 text-xs">
-              <summary className="cursor-pointer font-medium text-slate-700">调整监听地址与机器人 QQ 号</summary>
-              <div className="mt-2 grid gap-2 md:grid-cols-2">
+            <details className="sub-card muted-xs">
+              <summary className="details-summary strong">调整监听地址与机器人 QQ 号</summary>
+              <div className="form-grid mt-2">
                 <Field label="监听地址"><Input aria-label="OneBot 反向监听地址" value={wsHost} onChange={(e) => setWsHost(e.target.value)} placeholder="127.0.0.1 或 0.0.0.0" /></Field>
                 <Field label="监听端口"><Input aria-label="反向监听端口" inputMode="numeric" value={wsPort} onChange={(e) => setWsPort(e.target.value)} /></Field>
                 <Field label="路径"><Input aria-label="反向连接路径" value={wsPath} onChange={(e) => setWsPath(e.target.value)} /></Field>
@@ -423,9 +423,9 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
             </details>
           </section>
 
-          <section className="space-y-2" aria-label="第二步 OneBot 访问连接与验证">
-            <div className="text-xs font-semibold text-slate-800">2. 保存 OneBot 访问连接并验证机器人账号</div>
-            <div className="grid gap-2 md:grid-cols-2">
+          <section className="stack-sm" aria-label="第二步 OneBot 访问连接与验证">
+            <div className="subtitle">2. 保存 OneBot 访问连接并验证机器人账号</div>
+            <div className="form-grid">
               {connectionChoices.length > 0 && (
                 <Field label="复用已有连接">
                   <Select aria-label="复用已有 OneBot 连接" value={selectedConnId} onChange={(e) => selectConnection(e.target.value)} disabled={!!busy}>
@@ -444,23 +444,23 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
                 <Input aria-label="反向地址参考" value={wsUrl} onChange={(e) => setWsUrl(e.target.value)} placeholder="wss://your-domain/onebot/v11/ws" disabled={!!busy} />
               </Field>
             </div>
-            <div className="flex flex-wrap gap-2">
+            <div className="inline-actions">
               <Button loading={busy === 'credential'} disabled={!!busy} onClick={() => void saveCredentialAndTest()}>保存并测试连接</Button>
               <Button variant="secondary" loading={busy === 'test'} disabled={!!busy || !conn.credentialBound} onClick={() => void testConnection()}>测试已保存连接</Button>
             </div>
             {testResult && (
-              <div role="status" data-testid="qq-connection-test-result" className={`rounded-lg border px-3 py-2 text-xs ${testResult.ok ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-rose-200 bg-rose-50 text-rose-800'}`}>
+              <div role="status" data-testid="qq-connection-test-result" className={`notice ${testResult.ok ? 'green' : 'red'}`}>
                 {testResult.ok ? (
                   <>
                     <div>OneBot 已响应：机器人 {String(((testResult.bot as Record<string, unknown> | undefined)?.nickname) ?? '')}（{String(((testResult.bot as Record<string, unknown> | undefined)?.userId) ?? '')}）</div>
                     {testResult.selfIdMatches === false && (
-                      <div className="mt-1 flex flex-wrap items-center gap-2 text-amber-800">
+                      <div className="inline-actions mt-1">
                         <span>与已配置的机器人 QQ {String(testResult.configuredSelfId ?? '')} 不一致。</span>
                         <Button variant="secondary" loading={busy === 'self-id'} onClick={() => void applyBotSelfId()}>使用实际机器人 QQ</Button>
                       </div>
                     )}
                     {testResult.selfIdMatches === null && (
-                      <div className="mt-1 flex flex-wrap items-center gap-2">
+                      <div className="inline-actions mt-1">
                         <span>尚未填写机器人 QQ 号。</span>
                         <Button variant="secondary" loading={busy === 'self-id'} onClick={() => void applyBotSelfId()}>设为机器人 QQ</Button>
                       </div>
@@ -473,37 +473,37 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
             )}
           </section>
 
-          <section className="space-y-2" aria-label="第三步 绑定伙伴与主人 QQ">
-            <div className="text-xs font-semibold text-slate-800">3. 绑定伙伴与主人 QQ</div>
-            <div className="grid gap-2 md:grid-cols-2">
+          <section className="stack-sm" aria-label="第三步 绑定伙伴与主人 QQ">
+            <div className="subtitle">3. 绑定伙伴与主人 QQ</div>
+            <div className="form-grid">
               <Field label="伙伴" hint="私聊与群聊只绑定给所选伙伴；群聊内容不会自动进入主人私聊。">
                 <Select aria-label="绑定伙伴" value={companionId} onChange={(e) => setCompanionId(e.target.value)} disabled={!!busy}>
                   <option value="">请选择伙伴</option>
                   {agents.map((a) => <option key={a.id} value={a.id}>{a.displayName ?? a.display_name ?? a.name ?? a.id}</option>)}
                 </Select>
               </Field>
-              <div className="flex flex-wrap items-end gap-2">
+              <div className="inline-actions items-end">
                 <div className="min-w-[180px] flex-1"><Field label="主人 QQ 号" hint="只绑定你自己的 QQ 号；未绑定账号默认拒绝进入长期主对话。"><Input aria-label="主人 QQ 号" value={ownerQq} onChange={(e) => setOwnerQq(e.target.value)} inputMode="numeric" placeholder="例如 123456789" disabled={!!busy} /></Field></div>
                 <Button variant="secondary" loading={busy === 'friends'} disabled={!!busy || !conn.credentialBound} onClick={() => void fetchFriends()}>从 OneBot 读取好友</Button>
               </div>
             </div>
-            {friendsError && <div role="alert" className="text-xs text-amber-800">{friendsError}；仍可在上方手动填写主人 QQ。</div>}
+            {friendsError && <div role="alert" className="notice amber">{friendsError}；仍可在上方手动填写主人 QQ。</div>}
             {friends !== null && friends.length > 0 && (
-              <div className="rounded-lg border border-slate-200 p-2.5 text-xs">
-                <div className="mb-1 font-medium text-slate-800">OneBot 返回的真实好友列表（选择后填入主人 QQ）</div>
+              <div className="sub-card">
+                <div className="subtitle mb-1">OneBot 返回的真实好友列表（选择后填入主人 QQ）</div>
                 <Select aria-label="从 OneBot 好友选择主人 QQ" value="" onChange={(e) => { const f = friends.find((x) => x.userId === e.target.value); if (f) setOwnerQq(f.userId); }}>
                   <option value="">选择好友…</option>
                   {friends.map((f) => <option key={f.userId} value={f.userId}>{f.remark ? `${f.remark}（${f.nickname}）` : f.nickname} · {f.userId}</option>)}
                 </Select>
               </div>
             )}
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-actions">
               <Button variant="secondary" loading={busy === 'binding'} disabled={!!busy || !companionId} onClick={() => void saveCompanionBinding()}>保存伙伴绑定</Button>
               <Button variant="secondary" loading={busy === 'identity'} disabled={!!busy || !ownerQq.trim()} onClick={() => void bindOwner()}>绑定主人 QQ</Button>
             </div>
             {(overview?.identities ?? []).filter((i) => i.plugin_instance_id === instanceId).map((i) => (
-              <div key={i.id} className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 p-2 text-xs">
-                <span className="break-all">已绑定主人：{i.external_user_id} · {i.user_name ?? '当前账户'}</span>
+              <div key={i.id} className="sub-card panel-head muted-xs">
+                <span className="break-text">已绑定主人：{i.external_user_id} · {i.user_name ?? '当前账户'}</span>
                 <Button variant="secondary" loading={busy === `unbind-${i.id}`} onClick={() => void unbindIdentity(i.id)}>解除</Button>
               </div>
             ))}
@@ -511,16 +511,16 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
         </div>
       </details>
 
-      <section className="rounded-lg border border-slate-200 p-2.5" aria-label="授权 QQ 群">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-xs font-semibold text-slate-800">4. 授权新的 QQ 群（默认自然参与，可随时关闭）</div>
+      <section className="sub-card stack-sm" aria-label="授权 QQ 群">
+        <div className="panel-head">
+          <div className="subtitle">4. 授权新的 QQ 群（默认自然参与，可随时关闭）</div>
           <Button variant="secondary" loading={busy === 'fetch-groups'} disabled={!!busy || !conn.credentialBound} onClick={() => void fetchAvailableGroups()}>从 OneBot 获取群列表</Button>
         </div>
-        {groupsFetchError && <div role="alert" className="mt-2 text-xs text-amber-800">{groupsFetchError}；可在下方手动填写群号与备注。</div>}
+        {groupsFetchError && <div role="alert" className="notice amber">{groupsFetchError}；可在下方手动填写群号与备注。</div>}
         {availableGroups !== null && (
           availableGroups.length > 0 ? (
-            <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs">
-              <div className="mb-1 font-medium text-slate-800">OneBot 返回的真实群列表</div>
+            <div className="sub-card mt-2">
+              <div className="subtitle mb-1">OneBot 返回的真实群列表</div>
               <Select aria-label="从 OneBot 群列表选择群" value="" onChange={(e) => pickAvailableGroup(e.target.value)}>
                 <option value="">选择群并填入下方…</option>
                 {availableGroups.map((g) => (
@@ -531,37 +531,37 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
               </Select>
             </div>
           ) : (
-            <div className="mt-2 text-xs text-slate-500">OneBot 没有返回可用群列表，请手动填写群号。</div>
+            <div className="empty-inline mt-2">OneBot 没有返回可用群列表，请手动填写群号。</div>
           )
         )}
-        <div className="mt-2 grid gap-2 md:grid-cols-2">
+        <div className="form-grid mt-2">
           <Field label="QQ 群号"><Input aria-label="新授权 QQ 群号" value={groupId} onChange={(e) => setGroupId(e.target.value)} placeholder="例如 123456789" /></Field>
           <Field label="群备注（可选）"><Input aria-label="QQ 群备注" value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="例如 摄影交流群" /></Field>
           <Field label="群模式"><Select aria-label="新授权群模式" value={mode} onChange={(e) => setMode(e.target.value)}>{MODE_OPTIONS.filter((m) => m.value !== 'close').map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}</Select></Field>
-          <div className="flex flex-wrap items-end gap-3 text-xs text-slate-700">
-            <label className="inline-flex items-center gap-1"><input type="checkbox" checked={allowContinuation} onChange={(e) => setAllowContinuation(e.target.checked)} /> 允许自然接续</label>
-            <label className="inline-flex items-center gap-1"><input type="checkbox" checked={allowProactive} onChange={(e) => setAllowProactive(e.target.checked)} /> 主动开新话题（默认关）</label>
-            <label className="inline-flex items-center gap-1 text-slate-500"><input type="checkbox" disabled checked={false} /> 群语音（暂未开放）</label>
+          <div className="inline-actions items-end check-group">
+            <label className="check-row small"><input type="checkbox" checked={allowContinuation} onChange={(e) => setAllowContinuation(e.target.checked)} /> 允许自然接续</label>
+            <label className="check-row small"><input type="checkbox" checked={allowProactive} onChange={(e) => setAllowProactive(e.target.checked)} /> 主动开新话题（默认关）</label>
+            <label className="check-row small muted-xs"><input type="checkbox" disabled checked={false} /> 群语音（暂未开放）</label>
           </div>
         </div>
         <Button className="mt-2" loading={busy === 'add-group'} onClick={() => void addNewGroup()}>授权并保存群设置</Button>
       </section>
 
       {groups.length === 0 ? (
-        <div className="text-xs text-slate-500">尚未授权任何群。未授权群默认全部关闭。</div>
+        <div className="empty-inline">尚未授权任何群。未授权群默认全部关闭。</div>
       ) : (
-        <div className="space-y-2">
+        <div className="stack-sm">
           {groups.map((g) => {
             const gid = String(g.groupId ?? '');
             const current = String(g.mode ?? 'natural');
             return (
-              <div key={gid} className="rounded-lg border border-slate-200 p-2.5" data-testid={`qq-group-${gid}`}>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs font-medium text-slate-900">{String(g.displayName ?? '')} {gid}</div>
+              <div key={gid} className="sub-card stack-sm" data-testid={`qq-group-${gid}`}>
+                <div className="panel-head">
+                  <div className="subtitle">{String(g.displayName ?? '')} {gid}</div>
                   <Badge tone={g.enabled && current !== 'close' ? 'green' : 'gray'}>{g.enabled && current !== 'close' ? '已授权' : '已关闭'}</Badge>
                 </div>
-                <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <Select aria-label={`群 ${gid} 模式`} className="w-auto" defaultValue={current} id={`qq-mode-${gid}`}>
+                <div className="inline-actions mt-1">
+                  <Select aria-label={`群 ${gid} 模式`} className="filter-select" defaultValue={current} id={`qq-mode-${gid}`}>
                     {MODE_OPTIONS.map((m) => <option key={m.value} value={m.value}>{m.label} · {m.hint}</option>)}
                   </Select>
                   <Button variant="secondary" loading={busy === `save-${gid}`} onClick={() => {
@@ -579,9 +579,9 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
           })}
         </div>
       )}
-      <details className="rounded-lg border border-slate-200 p-2.5 text-xs">
-        <summary className="cursor-pointer font-medium text-slate-700">拉黑用户（冷处理，不落库）</summary>
-        <div className="mt-2 flex flex-wrap items-end gap-2">
+      <details className="sub-card muted-xs">
+        <summary className="details-summary strong">拉黑用户（冷处理，不落库）</summary>
+        <div className="inline-actions items-end mt-2">
           <Field label="QQ 号"><Input aria-label="拉黑 QQ 号" value={blockUser} onChange={(e) => setBlockUser(e.target.value)} placeholder="例如 10001" /></Field>
           <Field label="原因（可选）"><Input aria-label="拉黑原因" value={blockReason} onChange={(e) => setBlockReason(e.target.value)} /></Field>
           <Button variant="secondary" onClick={() => void run('add-block', async () => {
@@ -592,7 +592,7 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
         {blocks.map((b) => (
           <div key={String(b.external_user_id ?? b.id)} className="mt-1 flex items-center justify-between gap-2">
             <span>{String(b.external_user_id ?? '')} {String(b.reason ?? '')}</span>
-            <button type="button" className="text-rose-600 underline" onClick={() => void run(`rm-block-${String(b.external_user_id)}`, async () => {
+            <button type="button" className="danger-link" onClick={() => void run(`rm-block-${String(b.external_user_id)}`, async () => {
               await api.del(`/plugins/instances/${instanceId}/qq/blocks/${encodeURIComponent(String(b.external_user_id ?? ''))}`);
             })}>移除</button>
           </div>
@@ -881,16 +881,16 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
   });
 
   const toggle = (key: string, label: string, hint?: string) => (
-    <label key={key} className="flex items-start gap-2 rounded-lg border border-slate-200 px-2.5 py-2 text-xs text-slate-700">
+    <label key={key} className="toggle-card">
       <input type="checkbox" aria-label={label} checked={form[key] === true} onChange={(e) => applyFormPatch({ [key]: e.target.checked })} />
-      <span><span className="font-medium">{label}</span>{hint && <span className="block text-[11px] text-slate-500">{hint}</span>}</span>
+      <span><span className="strong">{label}</span>{hint && <span className="block muted-xs">{hint}</span>}</span>
     </label>
   );
   const unsupportedToggle = (key: string, label: string, hint: string) => (
-    <label key={key} className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs text-slate-500">
+    <label key={key} className="toggle-card disabled">
       <input type="checkbox" aria-label={label} disabled checked={form[key] === true} />
       <span>
-        <span className="font-medium">{label}（暂未开放）</span>
+        <span className="strong">{label}（暂未开放）</span>
         <span className="block text-[11px]">{hint}</span>
       </span>
     </label>
@@ -912,15 +912,15 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
   };
 
   return (
-    <div className="space-y-4" data-testid="bilibili-panel">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <div className="text-sm font-semibold text-slate-900">账号与活动</div>
-          <div className="text-xs text-slate-500">连接账号，选择她可以进行的活动；对外发布必须经过确认，默认全部关闭。</div>
+    <div className="stack" data-testid="bilibili-panel">
+      <div className="panel-head">
+        <div className="row-main">
+          <div className="section-title">账号与活动</div>
+          <div className="muted-xs">连接账号，选择她可以进行的活动；对外发布必须经过确认，默认全部关闭。</div>
         </div>
         <Badge tone={loginState === 'valid' ? 'green' : loginState === 'verification_required' ? 'amber' : 'gray'}>{loginLabel[loginState] ?? loginState}</Badge>
       </div>
-      <div className="grid gap-2 text-xs text-slate-600 md:grid-cols-2">
+      <div className="meta-grid">
         <div>账号：{status?.uid ? `${String(status.uname ?? '')}（UID ${String(status.uid)}）` : '未登录'} · 凭据{status?.credentialBound ? '已加密绑定' : '未绑定'}</div>
         <div>真实平台状态：公开读取/登录/写入尚未在真实账号 E2E 验收；本页如实显示未验证</div>
         <div>评论写入：{String(caps.commentWrite ?? '未验证')}</div>
@@ -931,30 +931,30 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
         <div>外部写入：{String(caps.externalWrite ?? '默认关闭，需显式开关与逐稿审批')}</div>
       </div>
       <InfoBanner tone="amber">真实 QQ/B站平台端到端与真实模型/TTS 未在当前环境验证；页面上的登录态与错误均来自服务端真实请求，网络失败不会伪装成功。</InfoBanner>
-      {err && <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">{err}</div>}
-      {notice && <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">{notice}</div>}
+      {err && <div role="alert" className="notice red">{err}</div>}
+      {notice && <div role="status" className="notice green">{notice}</div>}
 
-      <div className="rounded-lg border border-slate-200 p-2.5">
-        <div className="text-xs font-semibold text-slate-800">账号连接</div>
-        <div className="mt-2 flex flex-wrap gap-2">
+      <div className="sub-card stack-sm">
+        <div className="subtitle">账号连接</div>
+        <div className="inline-actions">
           <Button loading={busy === 'qr'} disabled={busy === 'logout'} onClick={() => void startQr()}>扫码登录</Button>
           {qrActive && <Button variant="secondary" loading={pollingQr} onClick={() => void pollQr()}>检查扫码结果</Button>}
           {qrActive && <Button variant="secondary" loading={busy === 'cancel'} onClick={() => void cancelQr()}>取消登录</Button>}
           <Button variant="secondary" loading={busy === 'logout'} disabled={busy === 'logout'} onClick={() => void logout()}>退出登录</Button>
         </div>
         {qrActive && qr?.qrUrl ? (
-          <div className="space-y-3 py-4 text-center" data-testid="bilibili-login-qr">
+          <div className="qr-box" data-testid="bilibili-login-qr">
             <LoginQr value={String(qr.qrUrl)} />
-            <p className="text-sm font-medium">请使用手机上的哔哩哔哩 App 扫码并确认登录</p>
-            <p role="status" className="text-xs text-slate-500">
+            <p className="subtitle">请使用手机上的哔哩哔哩 App 扫码并确认登录</p>
+            <p role="status" className="muted-xs">
               {qr.status === 'qr_scanned' ? '已扫码，请在手机上确认登录。' : '等待扫码确认，无需下载应用。'}
               {qr.expiresAt ? ` 二维码有效期至 ${new Date(String(qr.expiresAt)).toLocaleTimeString('zh-CN', { hour12: false })}。` : ''}
             </p>
-            <p className="text-[11px] text-slate-500">二维码仅在本页本地编码显示，不通过第三方二维码服务，也不会打开外部链接。</p>
+            <p className="muted-xs">二维码仅在本页本地编码显示，不通过第三方二维码服务，也不会打开外部链接。</p>
           </div>
         ) : null}
-        <details className="mt-2 text-xs">
-          <summary className="cursor-pointer text-slate-600">手工导入登录凭据（可选，仅在需要时使用）</summary>
+        <details className="details-inline mt-2">
+          <summary className="details-summary">手工导入登录凭据（可选，仅在需要时使用）</summary>
           <Input aria-label="B站 Cookie 凭据" type="password" className="mt-2" value={cookie} onChange={(e) => setCookie(e.target.value)} placeholder="仅保存在服务端加密连接中，页面不回显" />
           <Button className="mt-2" variant="secondary" loading={busy === 'cookie'} onClick={() => void run('cookie', async () => {
             const res = await api.post<Record<string, unknown>>(`/plugins/instances/${instance.id}/bilibili/login/cookie`, { cookie });
@@ -965,9 +965,9 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
         </details>
       </div>
 
-      <div className="rounded-lg border border-slate-200 p-2.5 space-y-2">
-        <div className="text-xs font-semibold text-slate-800">活动模式与内容理解</div>
-        <div className="grid gap-2 md:grid-cols-2">
+      <div className="sub-card stack-sm">
+        <div className="subtitle">活动模式与内容理解</div>
+        <div className="form-grid">
           <Field label="活动模式">
             <Select aria-label="B站活动模式" value={String(form.activityMode ?? 'manual')} onChange={(e) => applyFormPatch({ activityMode: e.target.value })}>
               <option value="manual">手动</option>
@@ -978,22 +978,22 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
           <Field label="自主唤醒间隔（分钟，5–1440）">
             <Input aria-label="B站自主唤醒间隔分钟" type="number" min={5} max={1440} value={Number(form.wakeIntervalMinutes ?? 30)} onChange={(e) => applyFormPatch({ wakeIntervalMinutes: Number(e.target.value) })} />
           </Field>
-          <div className="text-xs text-slate-600 md:col-span-2">
-            <span className="font-medium">发现模式轮换</span>（默认仅热门；推荐失败会明确降级，不绕过风控；搜索失败进入冷却）
-            <div className="mt-1 flex flex-wrap gap-3">
+          <div className="muted-xs span-all">
+            <span className="strong">发现模式轮换</span>（默认仅热门；推荐失败会明确降级，不绕过风控；搜索失败进入冷却）
+            <div className="inline-actions check-group mt-1">
               {[['popular', '热门'], ['search', '关键词搜索'], ['following', '关注动态'], ['recommend', '个性化推荐']].map(([mode, label]) => (
-                <label key={mode} className="flex items-center gap-1.5">
+                <label key={mode} className="check-row small">
                   <input type="checkbox" aria-label={`发现模式-${label}`} checked={discoveryModes.includes(mode)} onChange={() => toggleDiscoveryMode(mode)} />
                   {label}
                 </label>
               ))}
             </div>
           </div>
-          <details><summary className="cursor-pointer text-sm">高级 · 补充兴趣词</summary><Field label="兴趣词（可选）">
+          <details className="details-inline"><summary className="details-summary subtitle">高级 · 补充兴趣词</summary><Field label="兴趣词（可选）">
             <Input aria-label="B站兴趣词" value={Array.isArray(form.interestTerms) ? (form.interestTerms as string[]).join(', ') : String(form.interestTerms ?? '')} onChange={(e) => applyFormPatch({ interestTerms: e.target.value })} placeholder="摄影, 胶片, 天文" />
           </Field></details>
         </div>
-        <details><summary className="cursor-pointer text-sm">高级 · 内容理解</summary><div className="grid gap-2 md:grid-cols-2">
+        <details className="details-inline"><summary className="details-summary subtitle">高级 · 内容理解</summary><div className="form-grid">
           {toggle('allowSubtitles', '读取字幕', '无字幕与接口失败会明确区分')}
           {toggle('allowVision', '视觉抽帧分析', '复用核心视觉路由，不新建模型配置')}
           {toggle('allowAudio', '音频转写', '默认关闭；关闭时不启动 ASR')}
@@ -1001,9 +1001,9 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
         </div></details>
       </div>
 
-      <div className="rounded-lg border border-slate-200 p-2.5 space-y-2">
-        <div className="text-xs font-semibold text-slate-800">社交权限（默认全部关闭，开启也需逐稿审批）</div>
-        <div className="grid gap-2 md:grid-cols-2">
+      <div className="sub-card stack-sm">
+        <div className="subtitle">社交权限（默认全部关闭，开启也需逐稿审批）</div>
+        <div className="form-grid">
           {toggle('allowComment', '允许评论/回复', '仅已批准草稿可写入并只读回查可见性')}
           {toggle('allowQqShare', '允许分享到已授权 QQ 群', '只创建审批草稿，不直接发送')}
           {toggle('allowLike', '允许点赞', '真实平台写入尚未完成账号验收；默认关闭')}
@@ -1013,7 +1013,7 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
           {unsupportedToggle('allowDm', '允许私信', '真实平台私信接口未验收，当前不支持')}
           {unsupportedToggle('allowHistorySync', '同步官方观看历史', '平台接口未验收，当前不支持')}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="inline-actions">
           <Button loading={busy === 'settings'} onClick={() => void saveSettings()}>保存 B站设置</Button>
           <Button variant="secondary" loading={busy === 'reload-settings'} onClick={() => void run('reload-settings', async () => {
             setFormDirty(false);
@@ -1033,9 +1033,9 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
         </div>
       </div>
 
-      <details className="rounded-lg border border-slate-200 p-2.5">
-        <summary className="cursor-pointer text-sm font-medium">高级 · 连接与功能测试</summary>
-        <div className="mt-2 flex flex-wrap items-end gap-2">
+      <details className="sub-card">
+        <summary className="details-summary subtitle">高级 · 连接与功能测试</summary>
+        <div className="inline-actions items-end mt-2">
           <Button variant="secondary" loading={busy === 'discover'} onClick={() => void run('discover', async () => {
             const res = await api.get<Record<string, unknown>>(`/plugins/instances/${instance.id}/bilibili/discover?mode=popular`);
             setResult(res);
@@ -1054,9 +1054,9 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
           })}>预览字幕读取（只读，不写证据）</Button>
         </div>
         {result && (
-          <details className="mt-2 rounded-md border border-slate-200 p-2 text-xs text-slate-600">
-            <summary className="cursor-pointer font-medium text-slate-700">查看本次读取诊断结果（技术信息）</summary>
-            <pre className="mt-2 max-h-48 overflow-auto break-words whitespace-pre-wrap rounded-md bg-slate-50 p-2 text-[11px] text-slate-700">{JSON.stringify(result, null, 2)}</pre>
+          <details className="sub-card mt-2">
+            <summary className="details-summary strong">查看本次读取诊断结果（技术信息）</summary>
+            <pre className="code max-h-48 mt-2">{JSON.stringify(result, null, 2)}</pre>
           </details>
         )}
       </details>

@@ -6,6 +6,8 @@ import App from './App';
 import './styles.css';
 import './design/tokens.css';
 import './design/design.css';
+import './design/layout.css';
+import './host.css';
 
 const queryClient = new QueryClient({
   defaultOptions: {

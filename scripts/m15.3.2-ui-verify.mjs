@@ -581,7 +581,7 @@ async function main() {
     await page.getByText('高级路由 · 任务覆盖、回退与参数', { exact: true }).click();
     await page.waitForTimeout(250);
     const advanced = page.locator('#model-routes');
-    const routeRowLoc = advanced.locator('div.rounded-lg').filter({ hasText: routeRow.route_name }).filter({ has: page.getByRole('button', { name: '编辑', exact: true }) }).last();
+    const routeRowLoc = advanced.getByTestId('model-route-row').filter({ hasText: routeRow.route_name }).filter({ has: page.getByRole('button', { name: '编辑', exact: true }) }).last();
     await routeRowLoc.getByRole('button', { name: '编辑', exact: true }).click();
     const newName = `${routeRow.route_name}（保留）`;
     const routeNameInput = advanced.getByLabel('路由名称');

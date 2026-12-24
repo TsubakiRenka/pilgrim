@@ -164,31 +164,31 @@ export function Privacy() {
   };
 
   return (
-    <div>
+    <div className="stack">
       <PageHeader title="隐私与数据" description="数据导出为 JSON；删除采用立即墓碑 + 异步传播，保证可审计。" />
       <ErrorText error={error} />
 
-      <div className="grid gap-4 md:grid-cols-2">
-        <Card className="space-y-3">
-          <div className="text-base font-semibold text-slate-800">导出我的数据</div>
-          <p className="text-sm text-slate-600">
+      <div className="cols-2">
+        <Card className="stack-sm">
+          <div className="section-title">导出我的数据</div>
+          <p className="muted-sm">
             后台任务生成包含资料、记忆与对话的 JSON 文件，完成后可在此下载；导出文件到期会自动清理。
           </p>
           <Button onClick={createExport} loading={busy}>
             请求导出
           </Button>
-          <div className="space-y-2">
+          <div className="stack-sm">
             {exports.isLoading ? (
               <Spinner />
             ) : exports.data?.items?.length ? (
               exports.data.items.map((x) => (
                 <div
                   key={x.id}
-                  className="flex items-center justify-between rounded-lg border border-slate-100 px-3 py-2 text-sm"
+                  className="sub-card panel-head"
                 >
                   <div>
                     <StatusBadge status={x.status} />
-                    <span className="ml-2 text-xs text-slate-600">
+                    <span className="muted-xs ml-1">
                       {formatDate(x.requestedAt ?? x.createdAt)}
                       {x.expiresAt ? ` · 到期 ${formatDate(x.expiresAt)}` : ''}
                     </span>
@@ -206,9 +206,9 @@ export function Privacy() {
           </div>
         </Card>
 
-        <Card className="space-y-3 border-rose-100">
-          <div className="text-base font-semibold text-rose-700">删除数据</div>
-          <p className="text-sm text-slate-600">
+        <Card className="stack-sm danger-panel">
+          <div className="section-title danger-text">删除数据</div>
+          <p className="muted-sm">
             删除请求会立即对应用不可见，并生成传播任务清理向量与派生数据；完成后才会标记 completed。
           </p>
           <Field label="删除范围">
@@ -225,13 +225,13 @@ export function Privacy() {
           <Button variant="danger" onClick={requestDeletion} loading={busy}>
             请求删除
           </Button>
-          <div className="space-y-2">
+          <div className="stack-sm">
             {deletions.data?.items?.map((d) => (
               <div
                 key={d.id}
-                className="flex items-center justify-between rounded-lg border border-slate-100 px-3 py-2 text-sm"
+                className="sub-card panel-head"
               >
-                <span className="text-slate-600">
+                <span className="muted-sm">
                   {d.scope?.all ? '全部数据' : (d.scope?.types ?? []).join('、')}
                 </span>
                 <StatusBadge status={d.status} />
@@ -262,15 +262,15 @@ interface AuditItem {
 function DeveloperModeCard() {
   const [enabled, setEnabled] = useDeveloperMode();
   return (
-    <Card className="mb-4" data-testid="developer-mode-card">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0">
-          <div className="text-base font-semibold text-slate-900">开发者模式</div>
-          <p className="mt-1 max-w-2xl text-sm leading-6 text-slate-600">
+    <Card className="panel-tight" data-testid="developer-mode-card">
+      <div className="panel-head">
+        <div className="row-main">
+          <div className="section-title">开发者模式</div>
+          <p className="muted-sm">
             仅在当前浏览器显示插件 manifest、实例标识、原始配置 JSON、版本与诊断维护入口。开启不会提升或降低任何账号权限，也不会开启对外发送或平台写入。
           </p>
         </div>
-        <label className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-700">
+        <label className="switch-card">
           <input
             type="checkbox"
             role="switch"
@@ -296,11 +296,11 @@ export function Audit() {
   });
 
   return (
-    <div>
+    <div className="stack">
       <PageHeader title="审计日志" description="记录认证、授权、等待确认、操作执行与删除等关键操作（仅所有者可见）。" />
       <DeveloperModeCard />
       <DeveloperCognitiveTracesCard />
-      <div className="mb-4">
+      <div>
         <Input
           className="max-w-xs"
           placeholder="按动作类型过滤，如 memory.approved"
@@ -308,33 +308,33 @@ export function Audit() {
           onChange={(e) => setAction(e.target.value)}
         />
       </div>
-      <Card className="overflow-x-auto p-0">
+      <Card className="panel-flush">
         {list.isLoading ? (
           <Spinner />
         ) : list.data?.items?.length ? (
-          <table className="w-full text-sm">
-            <thead className="border-b border-slate-100 text-left text-xs text-slate-600">
+          <table className="data-table audit-table">
+            <thead>
               <tr>
-                <th className="px-4 py-3">时间</th>
-                <th className="px-4 py-3">动作</th>
-                <th className="px-4 py-3">操作者</th>
-                <th className="px-4 py-3">详情</th>
+                <th>时间</th>
+                <th>动作</th>
+                <th>操作者</th>
+                <th>详情</th>
               </tr>
             </thead>
             <tbody>
               {list.data.items.map((r) => (
-                <tr key={r.id} className="border-b border-slate-50 align-top">
-                  <td className="whitespace-nowrap px-4 py-3 text-xs text-slate-600">
+                <tr key={r.id}>
+                  <td className="muted-xs nowrap">
                     {formatDate(r.createdAt)}
                   </td>
-                  <td className="px-4 py-3">
+                  <td>
                     <Badge>{r.action}</Badge>
                   </td>
-                  <td className="px-4 py-3 text-xs text-slate-600">
+                  <td className="muted-xs">
                     {r.actorId ? String(r.actorId).slice(0, 8) : r.actorType ?? '系统'}
                   </td>
-                  <td className="max-w-md px-4 py-3">
-                    <pre className="whitespace-pre-wrap break-all text-xs text-slate-600">
+                  <td className="max-w-md">
+                    <pre className="audit-pre">
                       {JSON.stringify(
                         {
                           target: r.targetType ? `${r.targetType}:${r.targetId ?? ''}` : undefined,
@@ -423,11 +423,11 @@ function OpsHardeningPanel() {
   };
 
   return (
-    <Card className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <Card className="stack-sm">
+      <div className="panel-head">
         <div>
-          <div className="text-base font-semibold text-slate-800">健康摘要与保留期</div>
-          <p className="mt-1 text-xs text-slate-600">DB 连通性、24h 失败任务/用量；保留期支持先 dry-run 演练再执行，执行会写回执与审计。</p>
+          <div className="section-title">健康摘要与保留期</div>
+          <p className="muted-xs">DB 连通性、24h 失败任务/用量；保留期支持先 dry-run 演练再执行，执行会写回执与审计。</p>
         </div>
         {health.data && (
           <Badge tone={health.data.status === 'ok' ? 'green' : 'red'}>
@@ -437,16 +437,16 @@ function OpsHardeningPanel() {
       </div>
       <ErrorText error={msg} />
       {health.data && (
-        <div className="grid gap-2 text-xs sm:grid-cols-3">
-          <div className="rounded-lg bg-slate-50 p-2">待处理 Job：{String(health.data.pendingJobs ?? 0)}</div>
-          <div className="rounded-lg bg-slate-50 p-2">24h 失败任务：{String(health.data.failedJobs24h ?? 0)}</div>
-          <div className="rounded-lg bg-slate-50 p-2">
+        <div className="summary-grid">
+          <div className="sub-card muted-xs">待处理 Job：{String(health.data.pendingJobs ?? 0)}</div>
+          <div className="sub-card muted-xs">24h 失败任务：{String(health.data.failedJobs24h ?? 0)}</div>
+          <div className="sub-card muted-xs">
             24h 用量：{String((health.data.usage24h as { requests?: number } | undefined)?.requests ?? 0)} 次 / ¥
             {Number((health.data.usage24h as { cost?: number } | undefined)?.cost ?? 0).toFixed(4)}
           </div>
         </div>
       )}
-      <div className="flex flex-wrap gap-2">
+      <div className="inline-actions">
         <Button variant="secondary" loading={busy} onClick={() => void runRetention(true)}>
           保留期演练（dry-run）
         </Button>
@@ -455,25 +455,25 @@ function OpsHardeningPanel() {
         </Button>
       </div>
       {retention.data?.rules?.length ? (
-        <div className="flex flex-wrap gap-1.5 text-xs text-slate-600">
+        <div className="badge-row muted-xs">
           {retention.data.rules.map((r) => (
-            <span key={r.id} className="rounded bg-slate-100 px-2 py-0.5">
+            <span key={r.id} className="tag-inline">
               {r.label} {r.days} 天
             </span>
           ))}
         </div>
       ) : null}
       {runResult && (
-        <pre className="max-h-48 overflow-auto rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
+        <pre className="code max-h-48">
           {JSON.stringify(runResult, null, 2)}
         </pre>
       )}
-      <div className="text-xs text-slate-600">
+      <div className="muted-xs">
         删除对账残留：{reconcile.isLoading ? '检查中…' : String(reconcile.data?.residualCount ?? 0)}
         {reconcile.data?.findings?.filter((f) => f.count > 0).map((f) => (
           <span
             key={f.id}
-            className={`ml-2 ${f.severity === 'info' ? 'text-slate-600' : 'text-rose-600'}`}
+            className={`ml-1 ${f.severity === 'info' ? 'muted-xs' : 'error-inline'}`}
           >
             {f.id}={f.count}{f.severity === 'info' ? '（信息/设计保留）' : ''}
           </span>
@@ -547,10 +547,10 @@ function CostCenterCard() {
   };
   return (
     <Card>
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <div className="panel-head mb-2">
         <div>
-          <div className="text-base font-semibold text-slate-800">费用中心 · 近 30 天</div>
-          <div className="text-xs text-slate-600">已用、有效预留、待对账、未知价格与按伙伴/模型/插件明细；普通成员不可见。</div>
+          <div className="section-title">费用中心 · 近 30 天</div>
+          <div className="muted-xs">已用、有效预留、待对账、未知价格与按伙伴/模型/插件明细；普通成员不可见。</div>
         </div>
         <Button onClick={() => qc.invalidateQueries({ queryKey: ['usage'] })}>刷新</Button>
       </div>
@@ -558,63 +558,63 @@ function CostCenterCard() {
       {usage.isLoading ? (
         <Spinner />
       ) : (
-        <div className="space-y-4">
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="stack">
+          <div className="summary-grid">
             {cards.map(([label, value]) => (
-              <div key={label} className="rounded-xl border border-slate-100 bg-slate-50/60 p-3">
-                <div className="text-xs text-slate-600">{label}</div>
-                <div className="mt-1 text-xl font-semibold text-slate-800">{value}</div>
+              <div key={label} className="summary-tile">
+                <div className="k">{label}</div>
+                <div className="v">{value}</div>
               </div>
             ))}
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="text-slate-600">
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
                 <tr>
-                  <th className="py-1 pr-3">模型 / 能力</th>
-                  <th className="py-1 pr-3">调用</th>
-                  <th className="py-1 pr-3">费用</th>
-                  <th className="py-1 pr-3">未知价格</th>
+                  <th>模型 / 能力</th>
+                  <th>调用</th>
+                  <th>费用</th>
+                  <th>未知价格</th>
                 </tr>
               </thead>
               <tbody>
                 {(data.byModel ?? []).map((m: any, i: number) => (
-                  <tr key={`${m.model}-${i}`} className="border-t border-slate-50">
-                    <td className="py-1 pr-3">{m.model} · {m.capabilityKey}</td>
-                    <td className="py-1 pr-3">{m.calls}</td>
-                    <td className="py-1 pr-3">${Number(m.cost ?? 0).toFixed(4)}</td>
-                    <td className="py-1 pr-3">{m.unknownCostCalls}</td>
+                  <tr key={`${m.model}-${i}`}>
+                    <td>{m.model} · {m.capabilityKey}</td>
+                    <td>{m.calls}</td>
+                    <td>${Number(m.cost ?? 0).toFixed(4)}</td>
+                    <td>{m.unknownCostCalls}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-          <div className="grid gap-3 md:grid-cols-2">
+          <div className="cols-2">
             <div>
-              <div className="mb-1 text-sm font-semibold text-slate-700">按伙伴</div>
+              <div className="subtitle mb-1">按伙伴</div>
               {(data.byAgent ?? []).map((a: any, i: number) => (
-                <div key={i} className="flex justify-between border-b border-slate-50 py-1 text-xs">
+                <div key={i} className="cost-line">
                   <span>{a.agentId ?? '未归属'} · {a.calls} 次</span>
                   <span>${Number(a.cost ?? 0).toFixed(4)} · 未知 {a.unknownCostCalls}</span>
                 </div>
               ))}
             </div>
             <div>
-              <div className="mb-1 text-sm font-semibold text-slate-700">按插件实例</div>
+              <div className="subtitle mb-1">按插件实例</div>
               {(data.byPluginInstance ?? []).map((p: any, i: number) => (
-                <div key={i} className="flex justify-between border-b border-slate-50 py-1 text-xs">
+                <div key={i} className="cost-line">
                   <span>{p.pluginInstanceId} · {p.calls} 次</span>
                   <span>${Number(p.cost ?? 0).toFixed(4)} · 未知 {p.unknownCostCalls}</span>
                 </div>
               ))}
-              {(data.byPluginInstance ?? []).length === 0 && <div className="text-xs text-slate-500">暂无插件调用</div>}
+              {(data.byPluginInstance ?? []).length === 0 && <div className="empty-inline">暂无插件调用</div>}
             </div>
           </div>
           <div>
-            <div className="mb-1 text-sm font-semibold text-slate-700">每日明细</div>
-            <div className="max-h-48 overflow-auto text-xs">
+            <div className="subtitle mb-1">每日明细</div>
+            <div className="max-h-48 overflow-auto muted-xs">
               {(data.daily ?? []).map((d: any) => (
-                <div key={d.day} className="flex justify-between border-b border-slate-50 py-1">
+                <div key={d.day} className="cost-line">
                   <span>{d.day}</span>
                   <span>{d.calls} 次 · 输入 {d.inputTokens} · 输出 {d.outputTokens} · ${Number(d.estimatedCost ?? 0).toFixed(4)}</span>
                 </div>
@@ -622,23 +622,23 @@ function CostCenterCard() {
             </div>
           </div>
           <div>
-            <div className="mb-1 text-sm font-semibold text-slate-700">受阻/待配置事件</div>
+            <div className="subtitle mb-1">受阻/待配置事件</div>
             {(data.incidents ?? []).length === 0 ? (
-              <div className="text-xs text-slate-500">暂无受阻或待配置价格事件</div>
+              <div className="empty-inline">暂无受阻或待配置价格事件</div>
             ) : (
               (data.incidents ?? []).map((inc: any) => (
-                <div key={inc.id} className="border-b border-slate-50 py-1 text-xs">
-                  <Badge>{inc.kind}</Badge> <span className="text-slate-600">{formatDate(inc.createdAt)}</span>
-                  <span className="ml-2 text-slate-700">{JSON.stringify(inc.details)}</span>
+                <div key={inc.id} className="cost-line">
+                  <Badge>{inc.kind}</Badge> <span className="muted-xs">{formatDate(inc.createdAt)}</span>
+                  <span className="ml-1">{JSON.stringify(inc.details)}</span>
                 </div>
               ))
             )}
           </div>
         </div>
       )}
-      <div className="mt-5 border-t border-slate-100 pt-4">
-        <div className="mb-2 text-sm font-semibold text-slate-700">额度设置（所有调用共用 B1/B2 预算账本）</div>
-        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-6">
+      <div className="panel-section-border">
+        <div className="subtitle mb-2">额度设置（所有调用共用 B1/B2 预算账本）</div>
+        <div className="form-grid cost-form">
           <Select aria-label="作用域" value={scopeType} onChange={(e) => setScopeType(e.target.value)}>
             <option value="tenant">租户</option>
             <option value="agent">伙伴</option>
@@ -657,22 +657,22 @@ function CostCenterCard() {
           </Select>
           <Input aria-label="美元限额" placeholder="限额 USD" value={limitUsd} onChange={(e) => setLimitUsd(e.target.value)} />
           <Input aria-label="时区" placeholder="时区" value={timezone} onChange={(e) => setTimezone(e.target.value)} />
-          <div className="flex items-center gap-2">
-            <label className="flex items-center gap-1 text-xs">
+          <div className="inline-actions">
+            <label className="check-row small">
               <input type="checkbox" checked={hardCap} onChange={(e) => setHardCap(e.target.checked)} /> 硬上限
             </label>
             <Button onClick={saveBudget}>保存</Button>
           </div>
         </div>
-        {saved && <div className="mt-1 text-xs text-emerald-700">{saved}</div>}
-        <div className="mt-3 space-y-1">
+        {saved && <div className="success-inline mt-1">{saved}</div>}
+        <div className="stack-xs mt-2">
           {(budgets.data?.items ?? []).map((b: any) => (
-            <div key={b.id} className="flex items-center justify-between rounded border border-slate-100 px-2 py-1 text-xs">
+            <div key={b.id} className="sub-card panel-head muted-xs">
               <span>{b.scopeType}:{b.scopeId} · {b.period} · ${Number(b.limitUsd).toFixed(2)} {b.currency} · {b.timezone} {b.hardCap ? '硬上限' : '软限额'}</span>
-              <button className="text-rose-600" onClick={() => removeBudget(b.id)}>删除</button>
+              <button className="danger-link" onClick={() => removeBudget(b.id)}>删除</button>
             </div>
           ))}
-          {(budgets.data?.items ?? []).length === 0 && <div className="text-xs text-slate-500">尚未设置额度限额</div>}
+          {(budgets.data?.items ?? []).length === 0 && <div className="empty-inline">尚未设置额度限额</div>}
         </div>
       </div>
     </Card>
@@ -734,20 +734,20 @@ export function Ops() {
   }
 
   return (
-    <div className="space-y-5">
+    <div className="stack">
       <PageHeader title="运行与用量" description="后台任务、死信队列与模型 Token 用量。" />
       <ErrorText error={error} />
       <OpsHardeningPanel />
 
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="summary-grid">
         {stats.isLoading ? (
           <Spinner />
         ) : (
           flatStats.map(([k, v]) => (
-            <Card key={k}>
-              <div className="text-xs text-slate-600">{k}</div>
-              <div className="mt-1 text-2xl font-semibold text-slate-800">{v}</div>
-            </Card>
+            <div key={k} className="summary-tile">
+              <div className="k">{k}</div>
+              <div className="v">{v}</div>
+            </div>
           ))
         )}
       </div>
@@ -755,44 +755,44 @@ export function Ops() {
       <CostCenterCard />
       <BudgetDefaultsCard />
 
-      <Card className="overflow-x-auto p-0">
-        <div className="px-5 pt-5 text-base font-semibold text-slate-800">任务队列</div>
-        <p className="px-5 pt-1 text-xs text-slate-600">等待中的后台任务可暂停、恢复或取消；运行中的任务可请求取消，取消后的迟到结果不会触发消息或外部动作。主人实时对话与系统关键任务优先处理。</p>
-        <div className="px-5 pt-2">
+      <Card className="panel-flush">
+        <div className="panel-flush-head">任务队列</div>
+        <p className="panel-flush-sub">等待中的后台任务可暂停、恢复或取消；运行中的任务可请求取消，取消后的迟到结果不会触发消息或外部动作。主人实时对话与系统关键任务优先处理。</p>
+        <div className="panel-flush-tools">
           <ErrorText error={jobError} />
-          {jobNotice && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700">{jobNotice}</div>}
+          {jobNotice && <div className="notice green">{jobNotice}</div>}
         </div>
         {jobs.data?.items?.length ? (
-          <table className="w-full text-sm">
-            <thead className="text-left text-xs text-slate-600">
+          <table className="data-table audit-table">
+            <thead>
               <tr>
-                <th className="px-5 py-2">类型</th>
-                <th className="px-5 py-2">状态</th>
-                <th className="px-5 py-2">尝试</th>
-                <th className="px-5 py-2">错误码</th>
-                <th className="px-5 py-2">时间</th>
-                <th className="px-5 py-2">操作</th>
+                <th>类型</th>
+                <th>状态</th>
+                <th>尝试</th>
+                <th>错误码</th>
+                <th>时间</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>
               {jobs.data.items.map((j) => (
-                <tr key={j.id} className="border-t border-slate-50">
-                  <td className="px-5 py-2 font-mono text-xs">{j.jobType}</td>
-                  <td className="px-5 py-2">
+                <tr key={j.id}>
+                  <td className="mono">{j.jobType}</td>
+                  <td>
                     <StatusBadge status={j.status} />
                   </td>
-                  <td className="px-5 py-2 text-xs">
+                  <td className="muted-xs">
                     {j.attempts}
                     {j.maxAttempts ? ` / ${j.maxAttempts}` : ''}
                   </td>
-                  <td className="max-w-xs truncate px-5 py-2 text-xs text-rose-700">
+                  <td className="max-w-xs truncate error-inline">
                     {j.lastErrorCode ?? '—'}
                   </td>
-                  <td className="whitespace-nowrap px-5 py-2 text-xs text-slate-600">
+                  <td className="muted-xs nowrap">
                     {formatDate(j.updatedAt)}
                   </td>
-                  <td className="px-5 py-2">
-                    <div className="flex flex-wrap gap-1.5">
+                  <td>
+                    <div className="inline-actions">
                       {j.status === 'pending' && (
                         <Button variant="secondary" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={jobBusy === `${j.id}:pause`} onClick={() => void jobAction(j.id, 'pause', '暂停')}>
                           暂停
@@ -808,7 +808,7 @@ export function Ops() {
                           取消
                         </Button>
                       )}
-                      {!['pending', 'paused', 'running'].includes(j.status) && <span className="text-xs text-slate-400">—</span>}
+                      {!['pending', 'paused', 'running'].includes(j.status) && <span className="muted-xs">—</span>}
                     </div>
                   </td>
                 </tr>
@@ -820,31 +820,31 @@ export function Ops() {
         )}
       </Card>
 
-      <Card className="overflow-x-auto p-0">
-        <div className="px-5 pt-5 text-base font-semibold text-rose-700">死信队列</div>
+      <Card className="panel-flush">
+        <div className="panel-flush-head danger-text">死信队列</div>
         {dead.data?.items?.length ? (
-          <table className="w-full text-sm">
-            <thead className="text-left text-xs text-slate-600">
+          <table className="data-table audit-table">
+            <thead>
               <tr>
-                <th className="px-5 py-2">消费者 / 类型</th>
-                <th className="px-5 py-2">失败原因</th>
-                <th className="px-5 py-2">时间</th>
-                <th className="px-5 py-2"></th>
+                <th>消费者 / 类型</th>
+                <th>失败原因</th>
+                <th>时间</th>
+                <th></th>
               </tr>
             </thead>
             <tbody>
               {dead.data.items.map((d) => (
-                <tr key={d.id} className="border-t border-slate-50">
-                  <td className="px-5 py-2 font-mono text-xs">
+                <tr key={d.id}>
+                  <td className="mono">
                     {d.consumerName ?? d.jobType ?? 'outbox'}
                   </td>
-                  <td className="max-w-md truncate px-5 py-2 text-xs text-rose-700">
+                  <td className="max-w-md truncate error-inline">
                     {[d.errorCode, d.errorDetail].filter(Boolean).join('：') || '—'}
                   </td>
-                  <td className="whitespace-nowrap px-5 py-2 text-xs text-slate-600">
+                  <td className="muted-xs nowrap">
                     {formatDate(d.createdAt)}
                   </td>
-                  <td className="px-5 py-2">
+                  <td>
                     {d.requeuedAt ? (
                       <Badge>已重新入队</Badge>
                     ) : (
@@ -907,22 +907,22 @@ export function ProactiveSettingsCard() {
   };
 
   return (
-    <Card className="space-y-3">
+    <Card className="stack-sm">
       <div>
-        <div className="text-base font-semibold text-slate-800">主动行为设置</div>
-        <p className="mt-1 text-xs text-slate-600">
+        <div className="section-title">主动行为设置</div>
+        <p className="muted-xs">
           默认关闭。开启后调度器会按关系状态与频控生成主动消息（静默时段内不发送；关系暂停/结束时自动跳过）。
         </p>
       </div>
       <ErrorText error={msg} />
       {saved && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+        <div className="notice green">
           已保存主动行为设置
         </div>
       )}
-      <div className="grid gap-3 md:grid-cols-2">
+      <div className="cols-2">
         <Field label="启用主动消息">
-          <label className="flex h-[38px] items-center gap-2 text-sm text-slate-600">
+          <label className="check-row small">
             <input
               type="checkbox"
               checked={form.enabled}
@@ -1030,20 +1030,20 @@ export function BudgetDefaultsCard() {
   };
 
   return (
-    <Card className="space-y-3">
+    <Card className="stack-sm">
       <div>
-        <div className="text-base font-semibold text-slate-800">目标默认预算</div>
-        <p className="mt-1 text-xs text-slate-600">
+        <div className="section-title">目标默认预算</div>
+        <p className="muted-xs">
           目标未指定 resourceBudget 的字段会套用这里的默认上限；超限自动将目标置为 blocked（需人工恢复）。
         </p>
       </div>
       <ErrorText error={msg} />
       {saved && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+        <div className="notice green">
           已保存默认预算
         </div>
       )}
-      <div className="grid gap-3 md:grid-cols-4">
+      <div className="form-grid">
         <Field label="最大模型调用">
           <Input
             type="number"
@@ -1117,22 +1117,22 @@ export function CognitivePolicyCard() {
     } catch (e) { setMsg(e); } finally { setBusy(false); }
   };
   return (
-    <Card className="space-y-3">
+    <Card className="stack-sm">
       <div>
-        <div className="text-base font-semibold text-slate-800">认知策略与资源预算</div>
-        <p className="mt-1 text-xs leading-5 text-slate-600">日常陪伴始终由主体模型承担，不会因消息简短而交给轻量模型。这里只控制深度协作与专业能力的额外模型调用、时长和输出上限；未单独配置路由时沿用通用模型。</p>
+        <div className="section-title">认知策略与资源预算</div>
+        <p className="muted-xs">日常陪伴始终由主体模型承担，不会因消息简短而交给轻量模型。这里只控制深度协作与专业能力的额外模型调用、时长和输出上限；未单独配置路由时沿用通用模型。</p>
       </div>
       <ErrorText error={msg} />
-      {saved && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">已保存认知策略与资源预算</div>}
-      <div className="grid gap-3 md:grid-cols-2">
+      {saved && <div className="notice green">已保存认知策略与资源预算</div>}
+      <div className="cols-2">
         <Field label="允许深度认知协作（L3）" hint="关闭后复杂问题直接由主体模型处理，不调用深度协作者">
-          <label className="flex min-h-[44px] items-center gap-2 text-sm text-slate-600">
+          <label className="check-row min-h-[44px]">
             <input type="checkbox" checked={form.allowL3} onChange={(e) => setForm({ ...form, allowL3: e.target.checked })} />
             {form.allowL3 ? '已开启' : '已关闭（降级为主体处理）'}
           </label>
         </Field>
         <Field label="允许主体按需调用专业能力（L1）" hint="用于摘要、整理、提取等明确专业子任务">
-          <label className="flex min-h-[44px] items-center gap-2 text-sm text-slate-600">
+          <label className="check-row min-h-[44px]">
             <input type="checkbox" checked={form.allowL1Consultation} onChange={(e) => setForm({ ...form, allowL1Consultation: e.target.checked })} />
             {form.allowL1Consultation ? '已开启' : '已关闭'}
           </label>
@@ -1183,22 +1183,22 @@ export function AutonomyPolicyCard() {
     } catch (e) { setMsg(e); } finally { setBusy(false); }
   };
   return (
-    <Card className="space-y-3">
+    <Card className="stack-sm">
       <div>
-        <div className="text-base font-semibold text-slate-800">自主活动、主动联系与休眠</div>
-        <p className="mt-1 text-xs leading-5 text-slate-600">控制她是否可以自主探索、根据真实经历主动分享，以及是否进入休眠。休眠时后台认知与主动行为暂缓，主人实时对话仍优先处理；关闭自主探索后不会以自动化名义调用模型。</p>
+        <div className="section-title">自主活动、主动联系与休眠</div>
+        <p className="muted-xs">控制她是否可以自主探索、根据真实经历主动分享，以及是否进入休眠。休眠时后台认知与主动行为暂缓，主人实时对话仍优先处理；关闭自主探索后不会以自动化名义调用模型。</p>
       </div>
       <ErrorText error={msg} />
-      {saved && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">已保存自主活动与主动联系偏好</div>}
-      <div className="grid gap-3 md:grid-cols-2">
+      {saved && <div className="notice green">已保存自主活动与主动联系偏好</div>}
+      <div className="cols-2">
         <Field label="允许自主探索与活动">
-          <label className="flex min-h-[44px] items-center gap-2 text-sm text-slate-600">
+          <label className="check-row min-h-[44px]">
             <input type="checkbox" checked={form.autonomousActivityEnabled} onChange={(e) => setForm({ ...form, autonomousActivityEnabled: e.target.checked })} />
             {form.autonomousActivityEnabled ? '已开启' : '已关闭（不发起自主活动）'}
           </label>
         </Field>
         <Field label="允许基于真实经历主动分享" hint="仍受关系状态、联系控制与主动消息频控约束">
-          <label className="flex min-h-[44px] items-center gap-2 text-sm text-slate-600">
+          <label className="check-row min-h-[44px]">
             <input type="checkbox" checked={form.allowProactiveShare} onChange={(e) => setForm({ ...form, allowProactiveShare: e.target.checked })} />
             {form.allowProactiveShare ? '已开启' : '已关闭'}
           </label>
@@ -1211,7 +1211,7 @@ export function AutonomyPolicyCard() {
           </Select>
         </Field>
         <Field label="休眠模式" hint="暂停后台认知/主动行为，保留主人实时对话与关键维护">
-          <label className="flex min-h-[44px] items-center gap-2 text-sm text-slate-600">
+          <label className="check-row min-h-[44px]">
             <input type="checkbox" checked={form.sleepMode} onChange={(e) => setForm({ ...form, sleepMode: e.target.checked })} />
             {form.sleepMode ? '休眠中（后台延后）' : '正常运行'}
           </label>
@@ -1232,31 +1232,31 @@ function DeveloperCognitiveTracesCard() {
   if (!enabled) return null;
   const items = traces.data?.traces ?? [];
   return (
-    <Card className="mb-4 space-y-3" data-testid="developer-cognitive-traces">
+    <Card className="stack-sm panel-tight" data-testid="developer-cognitive-traces">
       <div>
-        <div className="text-base font-semibold text-slate-900">认知调用链（开发者模式）</div>
-        <p className="mt-1 text-xs leading-5 text-slate-600">只展示调用等级、用途、模型、状态、Token 与耗时等脱敏结构，不包含提示词、消息正文或隐私引用。</p>
+        <div className="section-title">认知调用链（开发者模式）</div>
+        <p className="muted-xs">只展示调用等级、用途、模型、状态、Token 与耗时等脱敏结构，不包含提示词、消息正文或隐私引用。</p>
       </div>
       {traces.isLoading ? <Spinner text="加载认知调用链…" /> : traces.isError ? <ErrorText error={traces.error} /> : items.length === 0 ? (
         <Empty text="暂无认知调用记录" />
       ) : (
-        <div className="space-y-2">
+        <div className="stack-sm">
           {items.map((t) => (
-            <details key={t.id} className="rounded-lg border border-slate-200 px-3 py-2">
-              <summary className="cursor-pointer text-sm text-slate-700">
-                <span className="font-medium">{t.finalTier ?? '—'} · {t.mode}</span>
-                <span className="ml-2 text-xs text-slate-500">{t.status} · {t.durationMs ?? 0}ms · {formatDate(t.createdAt)}</span>
+            <details key={t.id} className="trace-item">
+              <summary className="details-summary">
+                <span className="strong">{t.finalTier ?? '—'} · {t.mode}</span>
+                <span className="ml-1 muted-xs">{t.status} · {t.durationMs ?? 0}ms · {formatDate(t.createdAt)}</span>
               </summary>
-              <div className="mt-2 space-y-1 text-xs text-slate-600">
-                <div className="flex flex-wrap gap-1.5">
+              <div className="muted-xs stack-xs mt-2">
+                <div className="inline-actions">
                   <Badge>{t.decision?.tier ? String(t.decision.tier) : '—'}</Badge>
                   {t.decision?.taskPurpose ? <Badge>{String(t.decision.taskPurpose)}</Badge> : null}
                   {t.decision?.reasonCode ? <Badge>{String(t.decision.reasonCode)}</Badge> : null}
-                  <span className="font-mono text-[11px] text-slate-400">{t.traceId.slice(0, 8)}</span>
+                  <span className="mono muted-xs">{t.traceId.slice(0, 8)}</span>
                 </div>
-                {(t.steps ?? []).length === 0 ? <div className="text-slate-500">无模型调用（本地规则处理）</div> : (t.steps ?? []).map((s) => (
-                  <div key={`${t.id}-${s.index}`} className="flex flex-wrap gap-x-3 gap-y-1 rounded bg-slate-50 px-2 py-1.5">
-                    <span className="font-medium">{s.tier} · {s.role} · {s.taskType}</span>
+                {(t.steps ?? []).length === 0 ? <div className="empty-inline">无模型调用（本地规则处理）</div> : (t.steps ?? []).map((s) => (
+                  <div key={`${t.id}-${s.index}`} className="trace-step">
+                    <span className="strong">{s.tier} · {s.role} · {s.taskType}</span>
                     <span>{s.status}</span>
                     {s.model ? <span>模型：{s.model}</span> : null}
                     {s.inputTokens !== undefined ? <span>{s.inputTokens}+{s.outputTokens ?? 0} Token</span> : null}
@@ -1404,13 +1404,13 @@ export function Settings() {
   };
 
   return (
-    <div className="space-y-5">
+    <div className="stack">
       <PageHeader
         title="模型与能力设置"
         description="通过连接中心与能力路由管理模型服务、密钥（AES-256-GCM + AAD 加密，仅显示掩码）与数据策略。"
       />
 
-      <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2">
+      <div className="detail-tabs">
         {(
           [
             ['models', '模型与能力'],
@@ -1423,11 +1423,7 @@ export function Settings() {
             key={key}
             type="button"
             onClick={() => setTab(key)}
-            className={`rounded-lg px-3 py-1.5 text-sm transition ${
-              tab === key
-                ? 'bg-slate-900 text-white'
-                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-            }`}
+            className={`detail-tab ${tab === key ? 'active' : ''}`}
           >
             {label}
           </button>
@@ -1446,9 +1442,9 @@ export function Settings() {
       )}
 
       {tab === 'plugins' && (
-        <Card className="space-y-2">
-          <div className="text-base font-semibold text-slate-800">插件与通道</div>
-          <p className="text-sm text-slate-600">
+        <Card className="stack-sm">
+          <div className="section-title">插件与通道</div>
+          <p className="muted-sm">
             插件宿主、沙箱、声明式工具接入与第三方 IM 通道将在后续阶段提供。当前版本已固化插件清单/输入信封/观察候选/输出调用契约，并预留连接类型与路由。
           </p>
         </Card>
@@ -1456,21 +1452,21 @@ export function Settings() {
 
       {tab === 'account' && (
         <>
-      <Card className="space-y-4">
+      <Card className="stack">
         <ErrorText error={error} />
         {saved && (
-          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+          <div className="notice green">
             已保存 Provider（设为当前需要对应的 cloud.llm 授权）
           </div>
         )}
 
-        <div className="text-sm font-medium text-slate-700">
+        <div className="subtitle">
             Provider 配置
-            <span className="ml-2 text-xs font-normal text-slate-600">
+            <span className="ml-1 muted-xs">
               {isEditingExisting ? '编辑已有 Provider（表单已回填已保存配置）' : '新增 Provider（保存后创建）'}
             </span>
           </div>
-          <div className="grid gap-3 md:grid-cols-2">
+          <div className="cols-2">
           <Field label="Provider 标识">
             <Select
               value={providerId}
@@ -1520,7 +1516,7 @@ export function Settings() {
             />
           </Field>
           <Field label="启用">
-            <label className="flex h-[38px] items-center gap-2 text-sm text-slate-600">
+            <label className="check-row small">
               <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
               启用该 Provider
             </label>
@@ -1530,19 +1526,19 @@ export function Settings() {
           保存并设为当前
         </Button>
 
-        <div className="space-y-2 border-t border-slate-100 pt-4">
-          <div className="text-sm font-medium text-slate-700">已配置</div>
+        <div className="panel-section-border stack-sm">
+          <div className="subtitle">已配置</div>
           {providers.data?.items?.length ? (
             providers.data.items.map((p) => (
               <div
                 key={p.id}
-                className="flex items-center justify-between rounded-lg border border-slate-100 px-3 py-2 text-sm"
+                className="sub-card panel-head"
               >
                 <span>
                   {p.displayName}
-                  <span className="ml-2 font-mono text-xs text-slate-600">{p.providerId}</span>
+                  <span className="ml-1 mono muted-xs">{p.providerId}</span>
                 </span>
-                <span className="flex items-center gap-2">
+                <span className="inline-actions">
                   {p.keyHint && <Badge>{p.keyHint}</Badge>}
                   {!p.hasApiKey && p.kind !== 'fake' && <Badge tone="amber">未绑定密钥</Badge>}
                   {activeId === p.providerId ? <Badge tone="green">当前</Badge> : null}
@@ -1550,15 +1546,15 @@ export function Settings() {
               </div>
             ))
           ) : (
-            <span className="text-xs text-slate-600">尚未配置</span>
+            <span className="empty-inline">尚未配置</span>
           )}
         </div>
       </Card>
 
-      <Card className="max-w-md space-y-3">
-        <div className="text-base font-semibold text-slate-800">修改密码</div>
+      <Card className="max-w-md stack-sm">
+        <div className="section-title">修改密码</div>
         {typeof pwMsg === 'string' ? (
-          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+          <div className="notice green">
             {pwMsg}
           </div>
         ) : (
@@ -1591,7 +1587,7 @@ export function Settings() {
         <Button variant="secondary" onClick={changePassword} loading={pwBusy}>
           更新密码
         </Button>
-        <div className="text-xs text-slate-600">当前登录用户：{me?.user.username}</div>
+        <div className="muted-xs">当前登录用户：{me?.user.username}</div>
       </Card>
         </>
       )}

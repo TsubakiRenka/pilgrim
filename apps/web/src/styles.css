@@ -1,88 +1,44 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
-
-:root {
-  color-scheme: light;
-  /* M15.3.3 UI_STANDARD v1.2 语义 token：亮色主题 */
-  --pilgrim-bg: #f4f6f9;
-  --pilgrim-surface: #ffffff;
-  --pilgrim-surface-muted: #f8fafc;
-  --pilgrim-text: #172033;
-  --pilgrim-text-secondary: #475569;
-  --pilgrim-muted: #5b6b80;
-  --pilgrim-accent: #2563eb;
-  --pilgrim-accent-strong: #1d4ed8;
-  --pilgrim-accent-soft: #eef6ff;
-  --pilgrim-danger: #b91c1c;
-  --pilgrim-border: #e2e8f0;
-  --pilgrim-border-strong: #cbd5e1;
-  --pilgrim-shadow: 0 1px 2px rgb(15 23 42 / 0.04);
-  --pilgrim-radius-sm: 8px;
-  --pilgrim-radius-md: 12px;
-  --pilgrim-radius-lg: 16px;
-  --pilgrim-font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Hiragino Sans GB', sans-serif;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --pilgrim-bg: #0f1622;
-    --pilgrim-surface: #182231;
-    --pilgrim-surface-muted: #202c3d;
-    --pilgrim-text: #e8eef7;
-    --pilgrim-text-secondary: #c2cddc;
-    --pilgrim-muted: #a8b6c8;
-    --pilgrim-accent: #7fb0ff;
-    --pilgrim-accent-strong: #a9c9ff;
-    --pilgrim-accent-soft: #172b4d;
-    --pilgrim-danger: #fca5a5;
-    --pilgrim-border: #304055;
-    --pilgrim-border-strong: #40536b;
-    --pilgrim-shadow: none;
-  }
-}
-
+/*
+ * Global document defaults only. Visual tokens, components, page patterns and
+ * host layout helpers live in apps/web/src/design/* and are scoped under `.pui`.
+ */
 html,
 body,
 #root {
   height: 100%;
 }
-
 html {
   -webkit-text-size-adjust: 100%;
 }
-
 body {
   margin: 0;
-  font-family: var(--pilgrim-font-sans);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Hiragino Sans GB', sans-serif;
   font-size: 15px;
   line-height: 1.6;
-  background: var(--pilgrim-bg);
-  color: var(--pilgrim-text);
+  background: #f4f5f8;
+  color: #202938;
   -webkit-font-smoothing: antialiased;
   overflow-wrap: break-word;
 }
-
+@media (prefers-color-scheme: dark) {
+  body {
+    background: #101722;
+    color: #e8edf5;
+  }
+}
 * {
   box-sizing: border-box;
 }
-
 ::selection {
-  background: #dbeafe;
-  color: #172033;
+  background: #dbe6ff;
+  color: #202938;
 }
-
-/* 键盘可达：统一可见焦点环，不依赖 hover。 */
 :focus-visible {
-  outline: 2px solid var(--pilgrim-accent);
+  outline: 2px solid var(--accent, #365fd5);
   outline-offset: 2px;
 }
 
-/*
- * M15.3.3：默认桌面控件保持紧凑（36-40px），不再用全局 44px 撑大主界面；
- * 移动端/触控环境保持 ≥44px 命中区域。导航与主操作仍保持足够命中面积。
- */
+/* Touch target floors shared by native controls and host icons. */
 button,
 [role='button'],
 summary,
@@ -100,7 +56,6 @@ nav a,
 [role='menuitemradio'] {
   min-height: 44px;
 }
-
 @media (max-width: 767px), (pointer: coarse) {
   button,
   [role='button'],
@@ -115,8 +70,6 @@ nav a,
     min-width: 44px;
   }
 }
-
-/* 正文/引用/表格中的内联链接遵循内联例外，避免撑高行距或撑破表格。 */
 a.inline-link,
 p a[href],
 li a[href],
@@ -126,8 +79,6 @@ th a[href] {
   min-height: 0 !important;
   min-width: 0 !important;
 }
-
-/* 形象与声音面板保留五视口 ≥44px 触控命中区（含桌面与 200% 等效），不靠全局撑大其他页面。 */
 .character-panel button,
 .character-panel label {
   min-height: 44px;
@@ -135,25 +86,11 @@ th a[href] {
 .character-panel button {
   min-width: 44px;
 }
-
-/* 工具条/消息操作等小图标按钮扩展命中区，不靠全局撑大正文。 */
 .pilgrim-message-tools > details > summary,
 .icon-hit {
   min-width: 44px;
   min-height: 44px;
 }
-
-/* 横向滚动导航条隐藏滚动条但保留滑动能力，并保证页面本身不横向溢出。 */
-.pilgrim-scroll-x {
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: none;
-}
-.pilgrim-scroll-x::-webkit-scrollbar {
-  display: none;
-}
-
-/* 默认样式与减少动效：尊重系统偏好，关闭非必要动画/过渡。 */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -164,137 +101,61 @@ th a[href] {
     scroll-behavior: auto !important;
   }
 }
-
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--pilgrim-border-strong);
+  background: var(--line, #dce1e9);
   border-radius: 8px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 
-/* M15.3.3 语义结构类：卡片按内容自然高度，标题在上说明在下，不横向争抢宽度。 */
-.pilgrim-surface {
-  background: var(--pilgrim-surface);
-  color: var(--pilgrim-text);
-  border-color: var(--pilgrim-border);
+/* Markdown-safe message body used by Chat and Growth summaries. */
+.pilgrim-message-tools {
+  min-height: 44px;
 }
-.pilgrim-card {
-  min-width: 0;
-  border: 1px solid var(--pilgrim-border);
-  border-radius: var(--pilgrim-radius-md);
-  background: var(--pilgrim-surface);
-  color: var(--pilgrim-text);
-  box-shadow: var(--pilgrim-shadow);
+.pilgrim-message-tools summary::-webkit-details-marker {
+  display: none;
 }
-.feature-grid {
-  display: grid;
-  gap: 16px;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
-}
-.feature-card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-  padding: 16px;
-  border: 1px solid var(--pilgrim-border);
-  border-radius: var(--pilgrim-radius-md);
-  background: var(--pilgrim-surface);
-  color: var(--pilgrim-text);
-  text-align: left;
-  transition: border-color 120ms ease, background-color 120ms ease;
-}
-.feature-card:hover {
-  border-color: var(--pilgrim-border-strong);
-  background: var(--pilgrim-surface-muted);
-}
-.feature-card-title {
-  display: block;
-  min-width: 0;
-  font-size: 16px;
-  font-weight: 600;
-  line-height: 1.5;
-  color: var(--pilgrim-text);
-}
-.feature-card-desc {
-  display: block;
-  min-width: 0;
-  font-size: 14px;
-  line-height: 1.6;
-  color: var(--pilgrim-text-secondary);
-}
-
-/* 内容区顶部二级 tabs：支持横向滚动与清晰当前态，不作为侧栏重复菜单。 */
-.pilgrim-content-tabs {
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-  overflow-x: auto;
-  border-bottom: 1px solid var(--pilgrim-border);
-  padding-bottom: 4px;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: none;
-}
-.pilgrim-content-tabs::-webkit-scrollbar { display: none; }
-.pilgrim-content-tab {
-  display: inline-flex;
-  flex-shrink: 0;
-  align-items: center;
-  min-height: 40px;
-  padding: 6px 12px;
-  border-radius: 8px;
-  font-size: 14px;
-  line-height: 1.4;
-  color: var(--pilgrim-text-secondary);
-  white-space: nowrap;
-  text-decoration: none;
-}
-.pilgrim-content-tab:hover { background: var(--pilgrim-surface-muted); color: var(--pilgrim-text); }
-.pilgrim-content-tab[aria-current='page'] {
-  background: var(--pilgrim-accent-soft);
-  color: var(--pilgrim-accent-strong);
-  font-weight: 600;
-}
-@media (max-width: 767px), (pointer: coarse) {
-  .pilgrim-content-tab { min-height: 44px; padding-inline: 14px; }
-}
-
-/* M15.3.2/3 companion conversation: message text and occasional actions are separate. */
-.pilgrim-chat-thread { background: #f6f8fb; }
-.pilgrim-chat-thread > div:not([role="alert"]) { width: min(100%, 760px); margin-inline: auto; }
-.pilgrim-message-row { align-items: flex-start; }
-.pilgrim-message-tools { min-height: 44px; }
-.pilgrim-message-tools summary::-webkit-details-marker { display: none; }
 @media (hover: hover) and (pointer: fine) and (min-width: 768px) {
-  .pilgrim-message-tools:not(:has(details[open])) > details { opacity: 0; }
+  .pilgrim-message-tools:not(:has(details[open])) > details {
+    opacity: 0;
+  }
   .pilgrim-message-row:hover .pilgrim-message-tools > details,
-  .pilgrim-message-row:focus-within .pilgrim-message-tools > details { opacity: 1; }
+  .pilgrim-message-row:focus-within .pilgrim-message-tools > details {
+    opacity: 1;
+  }
 }
-
-/* 主对话正文：15.5px / 行高 1.6 / 段落间距 4-6px；首尾无多余 margin。 */
 .chat-body {
   min-width: 0;
   font-size: 15.5px;
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
-.chat-body > :first-child { margin-top: 0; }
-.chat-body > :last-child { margin-bottom: 0; }
-.chat-body p { margin: 0 0 5px; white-space: pre-wrap; }
-.chat-body p:last-child { margin-bottom: 0; }
+.chat-body > :first-child {
+  margin-top: 0;
+}
+.chat-body > :last-child {
+  margin-bottom: 0;
+}
+.chat-body p {
+  margin: 0 0 5px;
+  white-space: pre-wrap;
+}
+.chat-body p:last-child {
+  margin-bottom: 0;
+}
 .chat-body pre {
   margin: 6px 0;
   padding: 10px 12px;
   max-width: 100%;
   overflow-x: auto;
   border-radius: 8px;
-  background: rgb(15 23 42 / 0.86);
-  color: #e2e8f0;
+  background: #182231;
+  color: #e8edf5;
   font-size: 12.5px;
   line-height: 1.55;
   white-space: pre;
@@ -302,31 +163,20 @@ th a[href] {
 .chat-body .chat-blockquote {
   margin: 4px 0;
   padding-left: 10px;
-  border-left: 3px solid var(--pilgrim-border-strong);
+  border-left: 3px solid var(--line);
 }
 
-/* 暗色系统主题：对现存语义色实用类做统一降噪映射，确保所有页面可用且对比度不降低。 */
-@media (prefers-color-scheme: dark) {
-  body { background: var(--pilgrim-bg); color: var(--pilgrim-text); }
-  .pilgrim-chat-thread { background: #111a27; }
-  .bg-\[\#f3f5f9\] { background-color: var(--pilgrim-bg) !important; }
-  .bg-white, .bg-white\/90, .bg-white\/95 { background-color: var(--pilgrim-surface) !important; }
-  .bg-slate-50, .bg-slate-50\/60, .bg-slate-50\/70, .bg-slate-50\/80, .bg-slate-100 { background-color: var(--pilgrim-surface-muted) !important; }
-  .bg-brand-50, .bg-brand-50\/30 { background-color: var(--pilgrim-accent-soft) !important; }
-  .bg-rose-50, .bg-rose-50\/50 { background-color: #3a1d22 !important; }
-  .bg-amber-50, .bg-amber-50\/50, .bg-amber-50\/60, .bg-amber-100 { background-color: #3a2e16 !important; }
-  .bg-emerald-50, .bg-emerald-50\/50 { background-color: #133127 !important; }
-  .bg-sky-50, .bg-blue-50, .bg-indigo-50, .bg-violet-50 { background-color: #1b2b45 !important; }
-  .text-slate-900, .text-slate-800, .text-slate-700, .text-gray-900 { color: var(--pilgrim-text) !important; }
-  .text-slate-600, .text-slate-500, .text-gray-400, .text-slate-400 { color: var(--pilgrim-text-secondary) !important; }
-  .text-brand-700 { color: var(--pilgrim-accent-strong) !important; }
-  .text-brand-600 { color: var(--pilgrim-accent) !important; }
-  .text-rose-700, .text-rose-600, .text-rose-800 { color: #fca5a5 !important; }
-  .text-amber-800, .text-amber-900, .text-amber-700 { color: #fcd34d !important; }
-  .text-emerald-600, .text-emerald-700, .text-emerald-800 { color: #86efac !important; }
-  .text-blue-700, .text-sky-700, .text-indigo-600, .text-indigo-700, .text-violet-700 { color: #93c5fd !important; }
-  .border-slate-100, .border-slate-200, .border-slate-200\/70, .border-slate-200\/80, .border-slate-200\/90, .border-slate-300 { border-color: var(--pilgrim-border) !important; }
-  .border-brand-100, .border-brand-200, .border-brand-300 { border-color: #355a92 !important; }
-  .bg-brand-600 { background-color: #2f6fe0 !important; }
-  .bg-brand-600:hover, .hover\:bg-brand-700:hover { background-color: #2459bb !important; }
+/* Host reset equivalent to the historical Tailwind preflight; kept out of the
+ * shared design.css so the offline preview baseline remains unchanged. */
+.pui h1, .pui h2, .pui h3, .pui h4, .pui h5, .pui h6 {
+  margin: 0;
+  font-size: inherit;
+  font-weight: inherit;
 }
+.pui p { margin: 0; }
+.pui ul, .pui ol { margin: 0; padding: 0; list-style: none; }
+.pui dl { margin: 0; }
+.pui table { border-collapse: collapse; border-spacing: 0; }
+.pui img, .pui svg, .pui video, .pui canvas { display: block; max-width: 100%; }
+.pui a { text-decoration: none; }
+.pui [hidden] { display: none; }

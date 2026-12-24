@@ -20,15 +20,15 @@ import { Icon } from '../components/icons';
 
 export default function Settings() {
   return (
-    <div className="space-y-5">
+    <div className="stack">
       <PageHeader title="模型与能力" description="添加模型服务商，选择她在不同场合使用的能力。" />
       <ModelCapabilitiesPanel />
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-200 pt-3 text-sm text-brand-700">
-        <span className="text-xs text-slate-500">相关设置：</span>
-        <Link to="/plugins" className="underline-offset-2 hover:underline">插件能力</Link>
-        <Link to="/consents" className="underline-offset-2 hover:underline">授权与隐私</Link>
-        <Link to="/ops" className="underline-offset-2 hover:underline">运行与费用</Link>
-        <Link to="/audit" className="underline-offset-2 hover:underline">操作记录</Link>
+      <div className="links-row">
+        <span className="muted-xs">相关设置：</span>
+        <Link to="/plugins" className="link-inline">插件能力</Link>
+        <Link to="/consents" className="link-inline">授权与隐私</Link>
+        <Link to="/ops" className="link-inline">运行与费用</Link>
+        <Link to="/audit" className="link-inline">操作记录</Link>
       </div>
     </div>
   );
@@ -67,20 +67,20 @@ export function AccountSecurityCard() {
   };
 
   return (
-    <Card className="space-y-3">
+    <Card className="stack-sm">
       <SectionHeader
         icon="lock"
         title="账户与安全"
         description="定期更新密码，保护你的账户安全。"
       />
       {typeof pwMsg === 'string' ? (
-        <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
+        <div role="status" className="notice green">
           {pwMsg}
         </div>
       ) : (
         <ErrorText error={pwMsg} />
       )}
-      <div className="grid gap-3 md:grid-cols-3">
+      <div className="form-grid">
         <Field label="当前密码">
           <Input
             type="password"
@@ -106,11 +106,11 @@ export function AccountSecurityCard() {
           />
         </Field>
       </div>
-      <div className="flex flex-wrap items-center gap-3">
+      <div className="inline-actions">
         <Button variant="secondary" onClick={changePassword} loading={pwBusy}>
           更新密码
         </Button>
-        <span className="text-xs text-slate-500">当前登录账户：{me?.user.username}</span>
+        <span className="muted-xs">当前登录账户：{me?.user.username}</span>
       </div>
     </Card>
   );
@@ -119,7 +119,7 @@ export function AccountSecurityCard() {
 
 export function SettingsMedia() {
   return (
-    <div className="space-y-4">
+    <div className="stack">
       <PageHeader
         eyebrow="设置"
         title="媒体与设备"

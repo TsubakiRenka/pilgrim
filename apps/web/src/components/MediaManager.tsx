@@ -109,56 +109,56 @@ function MediaCard({ item, onDeleted }: { item: MediaItem; onDeleted: () => void
     }
   };
   return (
-    <div data-testid="media-card" data-media-id={item.mediaId} className="rounded-xl border border-slate-200 bg-white p-3 text-sm">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
+    <div data-testid="media-card" data-media-id={item.mediaId} className="item-card">
+      <div className="panel-head">
+        <div className="badge-row">
           <Badge tone="blue">{item.kind}</Badge>
-          <span className="font-medium text-slate-800">{captureLabel(item.captureSource ?? 'file', item.capturePurpose ?? 'chat')}</span>
-          <span className="text-xs text-slate-500">{item.mimeType} · {(item.sizeBytes / 1024).toFixed(1)} KB</span>
+          <span className="strong">{captureLabel(item.captureSource ?? 'file', item.capturePurpose ?? 'chat')}</span>
+          <span className="muted-xs">{item.mimeType} · {(item.sizeBytes / 1024).toFixed(1)} KB</span>
         </div>
         <Button variant="danger" onClick={() => void previewImpact()}>
           删除（先看影响）
         </Button>
       </div>
-      {note && <div className="mt-2 rounded-lg bg-slate-50 px-2 py-1.5 text-xs text-slate-700">{note}</div>}
+      {note && <div className="sub-card muted-xs mt-2">{note}</div>}
       {meta.isLoading ? (
         <Spinner />
       ) : meta.data ? (
-        <div className="mt-2 grid gap-2 md:grid-cols-2">
-          <div className="rounded-lg border border-emerald-100 bg-emerald-50/50 p-2">
-            <div className="text-xs font-semibold text-emerald-800">你提供的说明（已确认 · 用户输入）</div>
+        <div className="cols-2 mt-2">
+          <div className="sub-card">
+            <div className="verify-ok strong">你提供的说明（已确认 · 用户输入）</div>
             {meta.data.claims.length === 0 ? (
-              <div className="mt-1 text-xs text-slate-500">暂无说明。</div>
+              <div className="empty-inline">暂无说明。</div>
             ) : (
-              <ul className="mt-1 space-y-1 text-xs text-slate-700">
+              <ul className="bullet-list mt-1">
                 {meta.data.claims.map((c) => (
                   <li key={c.id}>• {c.text}</li>
                 ))}
               </ul>
             )}
-            <div className="mt-2 flex gap-1.5">
+            <div className="inline-actions mt-2">
               <input
-                className="min-w-0 flex-1 rounded border border-slate-300 px-2 py-1 text-xs"
+                className="control flex-1 min-w-0"
                 placeholder="补充这张媒体是什么（≤500 字）"
                 maxLength={500}
                 value={claimText}
                 onChange={(e) => setClaimText(e.target.value)}
               />
-              <button type="button" className="rounded bg-emerald-600 px-2 py-1 text-xs text-white" onClick={() => void addClaim()}>
+              <button type="button" className="btn primary small" onClick={() => void addClaim()}>
                 添加说明
               </button>
             </div>
           </div>
-          <div className="rounded-lg border border-amber-100 bg-amber-50/50 p-2">
-            <div className="text-xs font-semibold text-amber-800">模型自动生成（推断 · 可能出错）</div>
+          <div className="sub-card">
+            <div className="warn-inline strong">模型自动生成（推断 · 可能出错）</div>
             {meta.data.inferences.length === 0 ? (
-              <div className="mt-1 text-xs text-slate-500">暂无模型推断结果。</div>
+              <div className="empty-inline">暂无模型推断结果。</div>
             ) : (
-              <ul className="mt-1 space-y-1 text-xs text-slate-700">
+              <ul className="bullet-list mt-1">
                 {meta.data.inferences.map((inf) => (
                   <li key={inf.id}>
                     • {inf.text}
-                    <span className="ml-1 text-[11px] text-amber-700">（模型推断{inf.model ? ` · ${inf.model}` : ''}）</span>
+                    <span className="warn-inline ml-1">（模型推断{inf.model ? ` · ${inf.model}` : ''}）</span>
                   </li>
                 ))}
               </ul>
@@ -167,23 +167,23 @@ function MediaCard({ item, onDeleted }: { item: MediaItem; onDeleted: () => void
         </div>
       ) : null}
       {impact && (
-        <div className="mt-2 rounded-lg border border-rose-200 bg-rose-50 p-2 text-xs">
-          <div className="font-semibold text-rose-800">删除影响预览（不可逆）</div>
+        <div className="notice red mt-2">
+          <div className="subtitle">删除影响预览（不可逆）</div>
           <div className="mt-1 flex flex-wrap gap-1.5">
             {Object.entries(impact)
               .filter(([k, v]) => (k in IMPACT_LABEL) && typeof v === 'number' && v > 0)
               .map(([k, n]) => (
-                <span key={k} className="rounded bg-white px-1.5 py-0.5 text-rose-700">
+                <span key={k} className="tag-inline">
                   {IMPACT_LABEL[k] ?? k}: {n}
                 </span>
               ))}
           </div>
           {impact.notes?.map((n) => (
-            <div key={n} className="mt-1 text-slate-600">
+            <div key={n} className="muted-xs mt-1">
               • {n}
             </div>
           ))}
-          <div className="mt-2 flex gap-2">
+          <div className="inline-actions mt-2">
             <Button variant="danger" onClick={() => void confirmDelete()}>
               确认删除并传播
             </Button>
@@ -231,16 +231,16 @@ function DeviceSimulatorPanel() {
     }
   };
   return (
-    <Card className="space-y-3">
+    <Card className="stack-sm">
       <div>
-        <div className="text-base font-semibold text-slate-800">设备模拟器（仅模拟）</div>
-        <p className="mt-1 text-xs text-slate-600">
+        <div className="section-title">设备模拟器（仅模拟）</div>
+        <p className="muted-xs">
           只维护本地模拟状态与命令记录；不接入真实设备，不调用 device.control 工具，执行器仍默认拒绝。
         </p>
       </div>
-      <div className="flex flex-wrap gap-2 text-sm">
+      <div className="inline-actions">
         <select
-          className="rounded-lg border border-slate-300 px-2 py-1.5"
+          className="control node-select"
           value={deviceType}
           onChange={(e) => setDeviceType(e.target.value)}
         >
@@ -251,7 +251,7 @@ function DeviceSimulatorPanel() {
           <option value="generic">通用</option>
         </select>
         <input
-          className="rounded-lg border border-slate-300 px-2 py-1.5"
+          className="control"
           placeholder="设备名称"
           maxLength={80}
           value={name}
@@ -259,36 +259,36 @@ function DeviceSimulatorPanel() {
         />
         <Button onClick={() => void create()}>创建模拟器</Button>
       </div>
-      {note && <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">{note}</div>}
+      {note && <div className="sub-card muted-xs">{note}</div>}
       {sims.isLoading ? (
         <Spinner />
       ) : sims.data?.items?.length ? (
-        <div className="space-y-2">
+        <div className="stack-sm">
           {sims.data.items.map((s) => (
-            <div key={s.id} className="rounded-xl border border-slate-200 bg-white p-3 text-sm">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
+            <div key={s.id} className="item-card">
+              <div className="panel-head">
+                <div className="badge-row">
                   <Badge tone="amber">模拟</Badge>
-                  <span className="font-medium text-slate-800">{s.name}</span>
-                  <span className="text-xs text-slate-500">
+                  <span className="strong">{s.name}</span>
+                  <span className="muted-xs">
                     {s.deviceType} · v{s.version} · 电源 {s.state.power ? '开' : '关'} · 音量 {s.state.volume ?? '-'} · 灯 {s.state.led ?? 'off'}
                   </span>
                 </div>
-                <div className="flex flex-wrap gap-1.5">
-                  <button type="button" className="rounded border border-slate-300 px-2 py-1 text-xs" onClick={() => void command(s, 'set_power', { on: !s.state.power })}>
+                <div className="inline-actions">
+                  <button type="button" className="btn secondary small" onClick={() => void command(s, 'set_power', { on: !s.state.power })}>
                     {s.state.power ? '关闭电源' : '打开电源'}
                   </button>
-                  <button type="button" className="rounded border border-slate-300 px-2 py-1 text-xs" onClick={() => void command(s, 'set_led', { color: s.state.led === 'green' ? 'off' : 'green' })}>
+                  <button type="button" className="btn secondary small" onClick={() => void command(s, 'set_led', { color: s.state.led === 'green' ? 'off' : 'green' })}>
                     切换绿灯
                   </button>
                 </div>
               </div>
-              <div className="mt-1 text-[11px] text-slate-600">{s.disclaimer ?? '设备模拟器（仅模拟，不会控制真实设备）'}</div>
+              <div className="muted-xs mt-1">{s.disclaimer ?? '设备模拟器（仅模拟，不会控制真实设备）'}</div>
             </div>
           ))}
         </div>
       ) : (
-        <div className="text-xs text-slate-500">还没有模拟器。</div>
+        <div className="empty-inline">还没有模拟器。</div>
       )}
     </Card>
   );
@@ -314,36 +314,36 @@ export function MediaManager() {
     }
   };
   return (
-    <div className="space-y-4">
-      <Card className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className="stack">
+      <Card className="stack-sm">
+        <div className="panel-head">
           <div>
-            <div className="text-base font-semibold text-slate-800">媒体库与声明/推断</div>
-            <p className="mt-1 text-xs text-slate-600">
+            <div className="section-title">媒体库与声明/推断</div>
+            <p className="muted-xs">
               区分「你提供的说明」与「模型自动推断」；删除前展示影响范围，确认后级联清理派生数据并删除物理文件。
             </p>
           </div>
-          <label className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-50">
+          <label className="btn secondary file-btn">
             上传到媒体库
             <input
               type="file"
-              className="hidden"
+              className="input-hidden"
               accept="image/jpeg,image/png,image/webp,image/gif,audio/mpeg,audio/wav,audio/mp4,audio/ogg,application/pdf,text/plain,text/markdown,.docx"
               onChange={(e) => void upload(e.target.files?.[0])}
             />
           </label>
         </div>
-        {note && <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">{note}</div>}
+        {note && <div className="sub-card muted-xs">{note}</div>}
         {list.isLoading ? (
           <Spinner />
         ) : list.data?.items?.length ? (
-          <div className="space-y-2">
+          <div className="stack-sm">
             {list.data.items.map((m) => (
               <MediaCard key={m.mediaId} item={m} onDeleted={() => setNote('已删除并触达传播；物理文件清理任务已入队/执行。')} />
             ))}
           </div>
         ) : (
-          <div className="text-xs text-slate-500">媒体库为空。</div>
+          <div className="empty-inline">媒体库为空。</div>
         )}
       </Card>
       <DeviceSimulatorPanel />

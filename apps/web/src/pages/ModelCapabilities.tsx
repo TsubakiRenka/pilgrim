@@ -502,44 +502,44 @@ export function ModelCapabilitiesPanel() {
   const connById = useMemo(() => new Map(connItems.map((c) => [c.id, c])), [connItems]);
 
   return (
-    <div className="flex flex-col gap-5">
-      <div className="order-0 space-y-3">
+    <div className="stack">
+      <div className="stack-sm">
         <ErrorText error={typeof notice === 'string' ? null : notice} />
         <ErrorText error={connections.error ?? routes.error ?? capabilities.error} />
         {typeof notice === 'string' && (
-          <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
+          <div role="status" className="notice green">
             {notice}
           </div>
         )}
       </div>
 
       {/* 能力状态 */}
-      <Card id="model-capabilities" className="order-4 space-y-4">
-        <details open={showDiagnostics} onToggle={(e) => setShowDiagnostics(e.currentTarget.open)}><summary className="cursor-pointer py-3 font-semibold text-slate-800">高级能力诊断</summary>
+      <Card id="model-capabilities" className="stack">
+        <details open={showDiagnostics} onToggle={(e) => setShowDiagnostics(e.currentTarget.open)}><summary className="details-summary section-title">高级能力诊断</summary>
         <div>
-          <div className="text-base font-semibold text-slate-800">能力中心</div>
-          <p className="mt-1 text-xs text-slate-600">
+          <div className="section-title">能力中心</div>
+          <p className="muted-xs">
             首版内置 5 项能力。每项能力通过默认能力路由选择主连接与回退连接；云端能力调用需在「授权同意」中授予对应 scope。
           </p>
         </div>
         {capabilities.isLoading ? (
           <Spinner text="加载能力状态…" />
         ) : (
-          <div className="grid gap-3 lg:grid-cols-2">
+          <div className="cols-2">
             {(capabilities.data?.items ?? []).map((cap) => {
               const result = invokeResults[cap.capabilityKey];
               return (
-                <div key={cap.capabilityKey} className="space-y-2 rounded-xl border border-slate-200 p-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-semibold text-slate-800">{cap.title}</span>
-                    <span className="font-mono text-xs text-slate-500">{cap.capabilityKey}</span>
+                <div key={cap.capabilityKey} className="item-card stack-sm">
+                  <div className="badge-row">
+                    <span className="strong">{cap.title}</span>
+                    <span className="muted-xs mono">{cap.capabilityKey}</span>
                     <Badge tone={cap.available ? 'green' : cap.configured ? 'amber' : 'gray'}>
                       {cap.available ? '可用' : cap.configured ? '已配置不可用' : '未配置'}
                     </Badge>
                     <Badge>scope: {cap.consentScope}</Badge>
                   </div>
-                  <p className="text-xs text-slate-600">{cap.description}</p>
-                  <div className="text-xs text-slate-600">
+                  <p className="muted-xs">{cap.description}</p>
+                  <div className="muted-xs">
                     {cap.defaultRoute ? (
                       <>
                         默认路由：{cap.defaultRoute.routeName} →{' '}
@@ -555,15 +555,15 @@ export function ModelCapabilitiesPanel() {
                       '尚未配置默认路由'
                     )}
                   </div>
-                  <div className="text-xs text-slate-600">
+                  <div className="muted-xs">
                     允许适配器：{cap.allowedAdapters.join('、')} · 计费单位：{cap.costUnit}
                   </div>
-                  <details className="text-xs">
-                    <summary className="cursor-pointer text-slate-600">测试调用（同步）</summary>
-                    <div className="mt-2 space-y-2">
+                  <details className="muted-xs">
+                    <summary className="details-summary">测试调用（同步）</summary>
+                    <div className="stack-sm mt-2">
                       <textarea
                         aria-label={`${cap.capabilityKey} 测试调用输入 JSON`}
-                        className="h-28 w-full rounded-lg border border-slate-200 p-2 font-mono text-xs"
+                        className="code-area test-json"
                         value={invokeInputs[cap.capabilityKey] ?? ''}
                         onChange={(e) =>
                           setInvokeInputs((prev) => ({ ...prev, [cap.capabilityKey]: e.target.value }))
@@ -578,11 +578,7 @@ export function ModelCapabilitiesPanel() {
                       </Button>
                       {result && (
                         <pre
-                          className={`max-h-48 overflow-auto whitespace-pre-wrap rounded-lg border p-2 text-xs ${
-                            result.ok
-                              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                              : 'border-rose-200 bg-rose-50 text-rose-700'
-                          }`}
+                          className={`code max-h-48 ${result.ok ? 'result-ok' : 'result-error'}`}
                         >
                           {result.text}
                         </pre>
@@ -598,19 +594,19 @@ export function ModelCapabilitiesPanel() {
       </Card>
 
       {/* 连接管理 */}
-      <Card id="model-connections" className="order-1 space-y-4">
+      <Card id="model-connections" className="stack">
         <div>
-          <div className="flex flex-wrap items-center justify-between gap-2"><div className="text-base font-semibold text-slate-800">模型服务商</div><Button onClick={() => { setEditingConn(null); setConnForm(EMPTY_CONNECTION); setShowConnectionForm(true); }}>添加服务商</Button></div>
-          <p className="mt-1 text-xs text-slate-600">
+          <div className="panel-head"><div className="section-title">模型服务商</div><Button onClick={() => { setEditingConn(null); setConnForm(EMPTY_CONNECTION); setShowConnectionForm(true); }}>添加服务商</Button></div>
+          <p className="muted-xs">
             每个服务商只配置一次 API 地址、密钥和模型名称。密钥会加密保存，不会在页面中明文显示；连接测试只检查服务是否能用，不代表回答质量。
           </p>
         </div>
 
-        {showConnectionForm && <div className="space-y-3 rounded-xl border border-slate-200 p-4">
-          <div className="text-sm font-medium text-slate-700">
+        {showConnectionForm && <div className="item-card stack-sm">
+          <div className="subtitle">
             {editingConn ? `编辑连接：${editingConn.displayName}` : '新建连接'}
           </div>
-          <div className="grid gap-3 md:grid-cols-2">
+          <div className="form-grid">
             <Field label="显示名称">
               <Input
                 value={connForm.displayName}
@@ -659,14 +655,14 @@ export function ModelCapabilitiesPanel() {
               </Select>
             </Field>
           </div>
-          <div className="space-y-2">
+          <div className="stack-sm">
           <div className="space-y-1">
-            <div className="text-sm font-medium text-slate-700">这个服务支持哪些用途？</div>
-            <div className="flex flex-wrap gap-3">
+            <div className="subtitle">这个服务支持哪些用途？</div>
+            <div className="inline-actions">
               {capabilityKeys
                 .filter((key) => allowedCapabilitiesForAdapter(connForm.adapter).includes(key))
                 .map((key) => (
-                <label key={key} className="flex items-center gap-1.5 text-sm text-slate-600">
+                <label key={key} className="check-row small">
                   <input
                     type="checkbox"
                     checked={connForm.declaredCapabilities.includes(key)}
@@ -695,8 +691,8 @@ export function ModelCapabilitiesPanel() {
               />
             </Field>}
           </div>
-          <div className="flex flex-wrap gap-5 text-sm text-slate-600">
-            <label className="flex items-center gap-2">
+          <div className="inline-actions check-group">
+            <label className="check-row">
               <input
                 type="checkbox"
                 checked={connForm.allowPrivateNetwork}
@@ -704,7 +700,7 @@ export function ModelCapabilitiesPanel() {
               />
               允许私有网络地址（需 local_only）
             </label>
-            <label className="flex items-center gap-2">
+            <label className="check-row">
               <input
                 type="checkbox"
                 checked={connForm.enabled}
@@ -713,7 +709,7 @@ export function ModelCapabilitiesPanel() {
               启用
             </label>
             {editingConn && (
-              <label className="flex items-center gap-2">
+              <label className="check-row">
                 <input
                   type="checkbox"
                   checked={connForm.clearSecret}
@@ -724,7 +720,7 @@ export function ModelCapabilitiesPanel() {
             )}
           </div>
 
-          <details className="rounded-lg border border-slate-200 px-3"><summary className="cursor-pointer py-3 text-sm font-medium text-slate-600">高级连接设置（代理 · 计费 · 本地资源限制）</summary><div className="grid gap-3 pb-3 md:grid-cols-2">
+          <details className="sub-card"><summary className="details-summary subtitle">高级连接设置（代理 · 计费 · 本地资源限制）</summary><div className="form-grid pb-3">
             <Field label="网络代理" hint={connForm.processingLocation === 'local_only' ? '仅本地处理连接不使用远程代理' : '继承全局代理、直连或仅对此模型连接指定代理'}>
               <Select
                 value={connForm.processingLocation === 'local_only' ? 'inherit' : connForm.proxyMode}
@@ -855,7 +851,7 @@ export function ModelCapabilitiesPanel() {
               </Select>
             </Field>
           </div></details>
-          <div className="flex gap-2">
+          <div className="inline-actions">
             <Button onClick={submitConnection} loading={connBusy}>
               {editingConn ? '保存连接' : '创建连接'}
             </Button>
@@ -866,19 +862,19 @@ export function ModelCapabilitiesPanel() {
         {connections.isLoading ? (
           <Spinner text="加载连接…" />
         ) : connItems.length === 0 ? (
-          <div className="text-xs text-slate-600">尚未创建连接</div>
+          <div className="muted-xs">尚未创建连接</div>
         ) : (
-          <div className="space-y-2">
+          <div className="stack-sm">
             {connItems.map((c) => {
               const tr = testResults[c.id];
               return (
                 <div
                   key={c.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-100 px-3 py-2 text-sm"
+                  className="sub-card panel-head"
                 >
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium text-slate-800">{c.displayName}</span>
+                  <div className="row-main stack-xs">
+                    <div className="badge-row">
+                      <span className="strong">{c.displayName}</span>
 
                       <Badge tone={c.adapter === 'fake' ? 'amber' : 'blue'}>
                         {c.adapter === 'fake' ? '离线测试提供方' : c.dataPolicy.processingLocation === 'local_only' ? '本地处理' : '云端处理'}
@@ -886,19 +882,19 @@ export function ModelCapabilitiesPanel() {
                       <Badge tone={c.enabled ? 'green' : 'gray'}>{c.enabled ? '启用' : '停用'}</Badge>
                       {c.hasSecret ? <Badge tone="green">密钥已保存</Badge> : <Badge>无密钥</Badge>}
                     </div>
-                    <div className="text-xs text-slate-600">
+                    <div className="muted-xs">
                       {c.declaredCapabilities.length ? c.declaredCapabilities.map(k => CAPABILITY_LABELS[k as CapabilityKey] ?? '其他用途').join('、') : '尚未声明用途'}
                       {typeof c.config.chatModel === 'string' && c.config.chatModel ? ` · ${c.config.chatModel}` : ''}
                     </div>
                     {tr && (
-                      <div className={`text-xs ${tr.ok ? 'text-emerald-600' : 'text-rose-600'}`}>
+                      <div className={`muted-xs ${tr.ok ? 'verify-ok' : 'error-inline'}`}>
                         测试结果：{tr.ok ? (c.adapter === 'fake' ? '离线测试通过（未连接真实服务）' : '连接正常') : '连接失败，请检查服务地址与密钥'}
                         {!tr.ok && tr.errorCode ? `（${tr.errorCode}）` : ''} · {tr.latencyMs}ms
                       </div>
                     )}
-                    <details className="text-xs text-slate-500">
-                      <summary className="cursor-pointer">连接详情</summary>
-                      <div className="mt-1 space-y-0.5 break-words rounded bg-slate-50 px-2 py-1.5">
+                    <details className="muted-xs">
+                      <summary className="details-summary">连接详情</summary>
+                      <div className="sub-card stack-xs mt-1">
                         <div>接口地址：{c.baseUrl ?? '本地离线/无外部地址'}</div>
                         <div>
                           {c.pricing
@@ -913,7 +909,7 @@ export function ModelCapabilitiesPanel() {
                       </div>
                     </details>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="inline-actions">
                     <Button variant="secondary" onClick={() => testConnection(c)}>
                       测试
                     </Button>
@@ -939,38 +935,38 @@ export function ModelCapabilitiesPanel() {
         )}
       </Card>
 
-      <Card className="order-2 space-y-4">
-        <div><h2 className="text-base font-semibold text-slate-900">模型用途</h2><p className="mt-1 text-xs text-slate-600">选择日常对话、记忆、图片与语音所使用的默认服务。单独的任务路由和插件权限仍按原规则生效。</p></div>
-        <div className="divide-y divide-slate-100">
+      <Card className="stack">
+        <div><h2 className="section-title">模型用途</h2><p className="muted-xs">选择日常对话、记忆、图片与语音所使用的默认服务。单独的任务路由和插件权限仍按原规则生效。</p></div>
+        <div className="rows">
           {capabilityKeys.map(key => {
             const route = defaultRoutes.find(r => r.capabilityKey === key);
             const provider = route && connById.get(route.primaryConnectionId);
             const cap = capabilities.data?.items.find(c => c.capabilityKey === key);
-            return <div key={key} className="flex min-h-16 flex-wrap items-center justify-between gap-2 py-3">
-              <div className="min-w-0"><div className="text-sm font-medium">{CAPABILITY_LABELS[key]}</div><div className="break-words text-xs text-slate-500">{route ? `${provider?.displayName ?? '连接不可用'}${route.primaryModel ? ' / ' + route.primaryModel : ''}` : '尚未配置默认服务'}</div></div>
-              <div className="flex items-center gap-2"><Badge tone={cap?.available ? 'green' : route ? 'amber' : 'gray'}>{capabilities.isError ? '状态未知' : cap?.available ? '可用' : route ? '待检查' : '未配置'}</Badge><Button variant="secondary" onClick={() => { setQuickCapability(key); setQuickConnection(route?.primaryConnectionId ?? ''); document.getElementById('quick-model-use')?.scrollIntoView({block: 'nearest'}); }}>设置</Button></div>
+            return <div key={key} className="row-item panel-head">
+              <div className="row-main"><div className="strong">{CAPABILITY_LABELS[key]}</div><div className="muted-xs">{route ? `${provider?.displayName ?? '连接不可用'}${route.primaryModel ? ' / ' + route.primaryModel : ''}` : '尚未配置默认服务'}</div></div>
+              <div className="inline-actions"><Badge tone={cap?.available ? 'green' : route ? 'amber' : 'gray'}>{capabilities.isError ? '状态未知' : cap?.available ? '可用' : route ? '待检查' : '未配置'}</Badge><Button variant="secondary" onClick={() => { setQuickCapability(key); setQuickConnection(route?.primaryConnectionId ?? ''); document.getElementById('quick-model-use')?.scrollIntoView({block: 'nearest'}); }}>设置</Button></div>
             </div>;
           })}
         </div>
-        <div id="quick-model-use" className="grid gap-3 rounded-xl bg-slate-50 p-3 md:grid-cols-2">
+        <div id="quick-model-use" className="sub-card form-grid">
           <Field label="设置用途"><Select value={quickCapability} onChange={e => { setQuickCapability(e.target.value as CapabilityKey); setQuickConnection(''); }}>{capabilityKeys.map(k => <option key={k} value={k}>{CAPABILITY_LABELS[k]}</option>)}</Select></Field>
           <Field label="选择服务商"><Select value={quickConnection} onChange={e => setQuickConnection(e.target.value)}><option value="">请选择</option>{connItems.filter(c => c.enabled && c.declaredCapabilities.includes(quickCapability)).map(c => <option key={c.id} value={c.id}>{c.displayName}{c.adapter === 'fake' ? '（离线测试）' : ''}</option>)}</Select></Field>
-          <div className="md:col-span-2"><Button loading={quickBusy} disabled={!quickConnection || routes.isError || routes.isLoading} onClick={() => void saveQuickRoute()}>保存默认服务</Button></div>
+          <div><Button loading={quickBusy} disabled={!quickConnection || routes.isError || routes.isLoading} onClick={() => void saveQuickRoute()}>保存默认服务</Button></div>
         </div>
         <InfoBanner tone="gray">不是所有能力都共用同一个模型：语音、图片与检索需要各自可用的服务；未配置的能力会显示为未配置。</InfoBanner>
       </Card>
 
       {/* 路由管理 */}
-      <Card id="model-routes" className="order-3 space-y-4">
-        <details open={showRouteForm} onToggle={e => setShowRouteForm(e.currentTarget.open)}><summary className="cursor-pointer py-3 font-semibold text-slate-800">高级路由 · 任务覆盖、回退与参数</summary>
+      <Card id="model-routes" className="stack">
+        <details open={showRouteForm} onToggle={e => setShowRouteForm(e.currentTarget.open)}><summary className="details-summary section-title">高级路由 · 任务覆盖、回退与参数</summary>
         <div>
-          <div className="text-base font-semibold text-slate-800">模型与默认路由</div>
-          <p className="mt-1 text-xs text-slate-600">
+          <div className="section-title">模型与默认路由</div>
+          <p className="muted-xs">
             路由把能力绑定到主连接与回退链，并可设置该能力的默认路由。llm.chat 支持按任务类型细分：日常陪伴（conversation）由主模型承担，L1 专业任务（summarization）与 L3 深度认知（planning / research_answer）可单独选择模型；未单独配置时继承通用默认路由，不会任取第一条启用路由。
           </p>
         </div>
 
-        <div className="grid gap-3 rounded-xl border border-slate-200 p-3 md:grid-cols-3">
+        <div className="sub-card form-grid">
           <Field label="路由名称">
             <Input value={routeName} onChange={(e) => setRouteName(e.target.value)} placeholder="默认对话路由" />
           </Field>
@@ -1056,8 +1052,8 @@ export function ModelCapabilitiesPanel() {
           <Field label="温度（可选，0-2）">
             <Input value={routeTemperature} onChange={(e) => setRouteTemperature(e.target.value)} placeholder="0.7" />
           </Field>
-          <div className="flex flex-wrap items-center gap-5 md:col-span-3">
-            <label className="flex items-center gap-2 text-sm text-slate-600">
+          <div className="inline-actions check-group">
+            <label className="check-row">
               <input
                 type="checkbox"
                 checked={routeIsDefault}
@@ -1065,7 +1061,7 @@ export function ModelCapabilitiesPanel() {
               />
               设为该能力默认路由
             </label>
-            <label className="flex items-center gap-2 text-sm text-slate-600">
+            <label className="check-row">
               <input
                 type="checkbox"
                 checked={routeEnabled}
@@ -1074,7 +1070,7 @@ export function ModelCapabilitiesPanel() {
               启用
             </label>
           </div>
-          <div className="flex gap-2 md:col-span-3">
+          <div className="inline-actions">
             <Button onClick={submitRoute} loading={routeBusy} disabled={!routeName.trim() || !routePrimary}>
               {editingRoute ? '保存路由' : '创建路由'}
             </Button>
@@ -1101,25 +1097,27 @@ export function ModelCapabilitiesPanel() {
         {routes.isLoading ? (
           <Spinner text="加载能力路由…" />
         ) : routeItems.length === 0 ? (
-          <div className="text-xs text-slate-600">尚未配置能力路由</div>
+          <div className="muted-xs">尚未配置能力路由</div>
         ) : (
-          <div className="space-y-2">
+          <div className="stack-sm">
             {routeItems.map((r) => {
               const primary = connById.get(r.primaryConnectionId);
               return (
                 <div
                   key={r.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-100 px-3 py-2 text-sm"
+                  data-testid="model-route-row"
+                  data-route-id={r.id}
+                  className="sub-card panel-head"
                 >
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium text-slate-800">{r.routeName}</span>
+                  <div className="row-main stack-xs">
+                    <div className="badge-row">
+                      <span className="strong">{r.routeName}</span>
                       <Badge>{r.capabilityKey}</Badge>
                       {r.taskType ? <Badge tone="amber">{TASK_TYPE_LABELS[r.taskType] ?? r.taskType}</Badge> : <Badge>通用</Badge>}
                       {r.isDefault && <Badge tone="green">默认</Badge>}
                       <Badge tone={r.enabled ? 'green' : 'gray'}>{r.enabled ? '启用' : '停用'}</Badge>
                     </div>
-                    <div className="text-xs text-slate-600">
+                    <div className="muted-xs">
                       主连接：{primary ? `${primary.displayName}（${primary.connectionKey}）` : r.primaryConnectionKey ?? r.primaryConnectionId}
                       {r.primaryModel ? ` / ${r.primaryModel}` : ''}
                       {primary?.adapter === 'fake' && <Badge tone="amber">测试提供方</Badge>} · 回退 {r.fallbackChain.length} 个
@@ -1129,14 +1127,14 @@ export function ModelCapabilitiesPanel() {
                           .join(' → ')}）`}
                     </div>
                     {r.constraints && Object.keys(r.constraints).length > 0 && (
-                      <div className="text-xs text-slate-600">
+                      <div className="muted-xs">
                         约束：{Object.entries(r.constraints)
                           .map(([k, v]) => `${k}=${Array.isArray(v) ? v.join('/') : String(v)}`)
                           .join(' · ')}
                       </div>
                     )}
                   </div>
-                  <div className="flex gap-2">
+                  <div className="inline-actions">
                     {!r.isDefault && (
                       <Button variant="secondary" onClick={() => setDefaultRoute(r)}>
                         设为默认
@@ -1177,7 +1175,7 @@ export function ModelCapabilitiesPanel() {
         )}
         </details>
       </Card>
-      <details id="model-operations" open={window.location.hash === '#model-operations' || undefined} className="order-5 rounded-xl border border-slate-200 bg-white p-4"><summary className="cursor-pointer font-semibold text-slate-800">高级操作能力</summary><OperationCapabilitiesPanel /></details>
+      <details id="model-operations" open={window.location.hash === '#model-operations' || undefined} className="item-card"><summary className="details-summary section-title">高级操作能力</summary><OperationCapabilitiesPanel /></details>
     </div>
   );
 }

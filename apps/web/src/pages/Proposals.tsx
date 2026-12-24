@@ -217,16 +217,30 @@ export default function Proposals() {
         throw new Error('当前审批状态不可确认，请刷新后重试');
       }
       const res = await api.post<{
-        result?: { status?: string; outputSummary?: { summary?: { delivered?: boolean; simulated?: boolean } } };
+        result?: {
+          status?: string;
+          outputSummary?: Record<string, any>;
+        };
       }>(`/actions/${actionId}/execute`, {}, { 'Idempotency-Key': `social-draft-web:${actionId}` });
-      const output = res.result?.outputSummary as { delivered?: boolean; simulated?: boolean; unsupported?: boolean; externalMessageId?: string } | undefined;
-      const delivered = output?.delivered === true && !!output?.externalMessageId;
-      const unsupported = output?.unsupported === true;
+      type ReceiptSummary = {
+        delivered?: boolean;
+        simulated?: boolean;
+        unsupported?: boolean;
+        externalMessageId?: string;
+        note?: string;
+        outputSummary?: ReceiptSummary;
+        summary?: ReceiptSummary;
+      };
+      const output = res.result?.outputSummary as ReceiptSummary | undefined;
+      const summary: ReceiptSummary = output?.summary?.outputSummary ?? output?.outputSummary ?? output?.summary ?? output ?? {};
+      const delivered = summary.delivered === true && !!summary.externalMessageId;
+      const simulated = summary.simulated === true;
+      const unsupported = summary.unsupported === true;
       setDraftApprovalNote(
         delivered
-          ? `已通过真实平台派发并收到消息回执（${output?.externalMessageId}）。`
-          : unsupported
-            ? '该平台/动作在本版本尚未接入真实写入接口：未发送，不会把草稿标记为已发送。'
+          ? `已通过真实平台派发并收到消息回执（${summary.externalMessageId}）。`
+          : simulated || unsupported
+            ? `已确认执行：仅生成模拟回执（${summary.note ?? '该平台/动作尚未接入真实写入接口'}），未实际发送，草稿不会标记为已发送。`
             : '已确认执行，但未收到真实外发回执：草稿不会标记为已发送，请检查运行状态或平台连接。',
       );
       invalidateAll();
@@ -405,7 +419,7 @@ export default function Proposals() {
   );
 
   return (
-    <div className="space-y-5">
+    <div className="stack">
       <PageHeader
         eyebrow="待确认"
         title="待确认中心"
@@ -418,12 +432,12 @@ export default function Proposals() {
       />
 
       {genMsg && (
-        <div role="status" className="rounded-xl border border-brand-100 bg-brand-50 px-3.5 py-2.5 text-sm text-brand-700">
+        <div role="status" className="notice blue">
           {genMsg}
         </div>
       )}
       {notice && (
-        <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm text-emerald-800">
+        <div role="status" className="notice green">
           {notice}
         </div>
       )}
@@ -440,35 +454,27 @@ export default function Proposals() {
         </InfoBanner>
       )}
 
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <Card>
-          <div className="text-xs text-slate-600">成长提案（待处理）</div>
-          <div className="mt-1 text-2xl font-semibold text-slate-900">
-            {center.data ? center.data.proposals.length : center.isError ? '—' : '…'}
-          </div>
-        </Card>
-        <Card>
-          <div className="text-xs text-slate-600">操作请求（待处理）</div>
-          <div className="mt-1 text-2xl font-semibold text-slate-900">
-            {center.data ? center.data.actions.length : center.isError ? '—' : '…'}
-          </div>
-        </Card>
-        <Card>
-          <div className="text-xs text-slate-600">社交草稿（需关注）</div>
-          <div className="mt-1 text-2xl font-semibold text-slate-900">
-            {center.data ? pendingDraftCount : center.isError ? '—' : '…'}
-          </div>
-        </Card>
-        <Card>
-          <div className="text-xs text-slate-600">统一铃铛计数</div>
-          <div className="mt-1 text-2xl font-semibold text-slate-900">
-            {center.data ? center.data.total : center.isError ? '读取失败' : '…'}
-          </div>
-          <div className="mt-1 text-[11px] text-slate-500">提案 + 操作；读取失败不显示为 0</div>
-        </Card>
+      <div className="summary-grid">
+        <div className="summary-tile">
+          <div className="k">成长提案（待处理）</div>
+          <div className="v">{center.data ? center.data.proposals.length : center.isError ? '—' : '…'}</div>
+        </div>
+        <div className="summary-tile">
+          <div className="k">操作请求（待处理）</div>
+          <div className="v">{center.data ? center.data.actions.length : center.isError ? '—' : '…'}</div>
+        </div>
+        <div className="summary-tile">
+          <div className="k">社交草稿（需关注）</div>
+          <div className="v">{center.data ? pendingDraftCount : center.isError ? '—' : '…'}</div>
+        </div>
+        <div className="summary-tile">
+          <div className="k">统一铃铛计数</div>
+          <div className="v">{center.data ? center.data.total : center.isError ? '读取失败' : '…'}</div>
+          <div className="sub">提案 + 操作；读取失败不显示为 0</div>
+        </div>
       </div>
 
-      <Card className="space-y-3">
+      <Card className="stack-sm">
         <SectionHeader
           icon="sliders"
           title="筛选"
@@ -479,10 +485,10 @@ export default function Proposals() {
             </Button>
           }
         />
-        <div className="flex flex-wrap gap-2">
+        <div className="toolbar-row">
           <Select
             aria-label="按来源筛选待确认事项"
-            className="w-auto min-w-[140px]"
+            className="filter-select"
             value={sourceFilter}
             onChange={(e) => setSourceFilter(e.target.value as typeof sourceFilter)}
           >
@@ -494,7 +500,7 @@ export default function Proposals() {
           </Select>
           <Select
             aria-label="按状态筛选提案"
-            className="w-auto min-w-[160px]"
+            className="filter-select"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
           >
@@ -508,7 +514,7 @@ export default function Proposals() {
           </Select>
           <Select
             aria-label="按风险筛选待确认事项"
-            className="w-auto min-w-[120px]"
+            className="filter-select"
             value={riskFilter}
             onChange={(e) => setRiskFilter(e.target.value)}
           >
@@ -519,7 +525,7 @@ export default function Proposals() {
           </Select>
           <Select
             aria-label="按时间筛选待确认事项"
-            className="w-auto min-w-[140px]"
+            className="filter-select"
             value={timeFilter}
             onChange={(e) => setTimeFilter(e.target.value)}
           >
@@ -530,7 +536,7 @@ export default function Proposals() {
           </Select>
           <Select
             aria-label="按类型筛选提案"
-            className="w-auto min-w-[140px]"
+            className="filter-select"
             value={targetType}
             onChange={(e) => setTargetType(e.target.value)}
           >
@@ -548,14 +554,14 @@ export default function Proposals() {
         <div
           role="status"
           data-testid="draft-approval-note"
-          className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-700"
+          className="notice"
         >
           {draftApprovalNote}
         </div>
       )}
 
       {historyStatus ? (
-        <section className="space-y-3">
+        <section className="stack-sm">
           <SectionHeader icon="clock" title={`历史提案 · ${stateLabel(historyStatus)}`} description="历史提案只读展示；待处理提案请切回「待处理」。" />
           {history.isLoading ? (
             <Spinner text="加载历史提案…" />
@@ -574,7 +580,7 @@ export default function Proposals() {
           <Empty text="当前筛选下没有待确认事项；可尝试切换筛选条件或刷新。" />
         </Card>
       ) : (
-        <div className="space-y-3">
+        <div className="stack-sm">
           {filtered.map((item) => {
             if (item.source === 'proposal') {
               const p = item.raw;
@@ -584,8 +590,8 @@ export default function Proposals() {
             }
             if (item.source === 'action') {
               return (
-                <div key={item.key} data-pending-source="action">
-                  <div className="mb-1 flex items-center gap-2 text-xs text-slate-500">
+                <div key={item.key} data-pending-source="action" className="stack-xs">
+                  <div className="badge-row muted-xs">
                     <Badge tone="blue">操作请求</Badge>
                     <Badge tone={riskTone(item.risk)}>{RISK_LABELS[item.risk]}</Badge>
                   </div>
@@ -603,39 +609,39 @@ export default function Proposals() {
               const contentMatches = !journal || (Number(journal.version) === Number(j.journalVersion) && String(journal.id) === String(j.journalId));
               return (
                 <Card key={item.key} data-testid={`journal-approval-${String(j.id)}`}>
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="mb-1 flex flex-wrap items-center gap-2">
+                  <div className="panel-head">
+                    <div className="row-main">
+                      <div className="badge-row mb-1">
                         <Badge tone="violet">日记公开审批</Badge>
                         <Badge tone={riskTone(item.risk)}>{RISK_LABELS[item.risk]}</Badge>
                         <StatusBadge status="pending" />
                       </div>
-                      <p className="mb-2 text-xs text-slate-600">
+                      <p className="muted-xs mb-2">
                         审批绑定日记版本 v{String(j.journalVersion)} 与内容摘要 {String(j.contentHash ?? '').slice(0, 16)}…；内容或版本变化后原审批失效，必须重新申请。
                       </p>
                       {journal ? (
-                        <div className="space-y-2">
-                          <div className="text-xs text-slate-600">
+                        <div className="stack-sm">
+                          <div className="muted-xs">
                             日记日期 {String(journal.localDate ?? '—')} · 当前服务端版本 v{String(journal.version ?? '—')} · 当前可见范围 {String(journal.visibility ?? 'private')} ·
                             {contentMatches ? ' 与审批绑定一致' : ' 已与审批绑定不一致（批准将被服务端拒绝）'}
                           </div>
-                          <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs text-slate-700">{String(journal.content ?? '')}</pre>
+                          <pre className="code max-h-48">{String(journal.content ?? '')}</pre>
                         </div>
                       ) : (
-                        <div className="text-xs text-amber-800">未能读取对应日记（ID {String(j.journalId).slice(0, 8)}…）；仍可由服务端独立校验后决定。</div>
+                        <div className="notice amber">未能读取对应日记（ID {String(j.journalId).slice(0, 8)}…）；仍可由服务端独立校验后决定。</div>
                       )}
-                      <div className="mt-2 text-xs text-slate-500">申请原因：{String(j.reason ?? '（未填写）')} · 申请人：{String(j.requestedByActor ?? '—')} · {formatDate(j.createdAt)}</div>
+                      <div className="muted-xs mt-2">申请原因：{String(j.reason ?? '（未填写）')} · 申请人：{String(j.requestedByActor ?? '—')} · {formatDate(j.createdAt)}</div>
                       {journalRejectId === String(j.id) && (
-                        <div className="mt-2 rounded-lg border border-rose-200 bg-rose-50 p-2.5">
+                        <div className="notice red mt-2">
                           <Textarea aria-label="拒绝日记公开申请原因" rows={2} placeholder="可选：填写拒绝原因" value={journalRejectReason} onChange={(e) => setJournalRejectReason(e.target.value)} />
-                          <div className="mt-2 flex gap-2">
+                          <div className="inline-actions mt-2">
                             <Button variant="danger" loading={journalBusyId === `${String(j.id)}-reject`} onClick={() => void actJournal(j, 'reject')}>确认拒绝</Button>
                             <Button onClick={() => { setJournalRejectId(null); setJournalRejectReason(''); }}>取消</Button>
                           </div>
                         </div>
                       )}
                     </div>
-                    <div className="flex shrink-0 flex-col gap-2">
+                    <div className="action-buttons">
                       <Button
                         variant="primary"
                         loading={journalBusyId === `${String(j.id)}-approve`}
@@ -668,24 +674,24 @@ export default function Proposals() {
               (!approvalAction || ['proposed', 'authorized'].includes(approvalActionState));
             return (
               <Card key={item.key} data-testid={`draft-approval-${String(d.id)}`}>
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="mb-1 flex flex-wrap items-center gap-2">
+                <div className="panel-head">
+                  <div className="row-main">
+                    <div className="badge-row mb-1">
                       <Badge tone="violet">社交草稿</Badge>
                       <Badge tone="blue">{d.platform === 'bilibili' ? 'B站' : d.platform === 'qq' ? 'QQ' : String(d.platform ?? '平台')}</Badge>
-                      <span className="text-sm font-medium text-slate-800">
+                      <span className="strong">
                         {DRAFT_ACTION_LABELS[String(d.action)] ?? String(d.action ?? '操作')}
                       </span>
                       <StatusBadge status={state} />
                       <Badge tone={riskTone(item.risk)}>{RISK_LABELS[item.risk]}</Badge>
                     </div>
-                    <p className="mb-2 text-xs text-slate-600">原因/用途：公开内容草稿，需逐稿审阅；QQ 主动私聊在审批后经 OneBot 真实派发并返回回执，其余未接入平台不会外发，也不会标记为已发送。</p>
-                    <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
+                    <p className="muted-xs mb-2">原因/用途：公开内容草稿，需逐稿审阅；QQ 主动私聊在审批后经 OneBot 真实派发并返回回执，其余未接入平台不会外发，也不会标记为已发送。</p>
+                    <pre className="code max-h-48">
                       {String(d.content ?? '')}
                     </pre>
-                    <details className="mt-2 text-xs text-slate-600">
+                    <details className="muted-xs mt-2">
                       <summary className="cursor-pointer">查看草稿详情</summary>
-                      <div className="mt-1 space-y-1 rounded-lg bg-slate-50 p-2">
+                      <div className="sub-card stack-xs mt-1">
                         <div>可见范围：{Object.keys(d.audience ?? {}).length ? Object.entries(d.audience as Record<string, unknown>).map(([k, v]) => `${k}=${String(v)}`).join('、') : '默认'}</div>
                         <div>目标：{Object.keys(d.target_ref ?? {}).length ? Object.keys(d.target_ref as Record<string, unknown>).join('、') : '未指定'}</div>
                         <div>版本 v{String(d.version ?? '—')} · 更新 {formatDate(d.updated_at ?? d.created_at)} · 过期 {formatDate(d.expires_at)}</div>
@@ -693,7 +699,7 @@ export default function Proposals() {
                       </div>
                     </details>
                     {state === 'pending_confirmation' && (
-                      <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50/60 p-2.5 text-xs text-amber-900">
+                      <div className="notice amber mt-2">
                         <div>请确认最终文案后再执行；修改草稿会使旧审批失效，需要重新提交。</div>
                         {canApprove ? (
                           <Button
@@ -711,7 +717,7 @@ export default function Proposals() {
                       </div>
                     )}
                   </div>
-                  <div className="flex shrink-0 flex-col gap-2">
+                  <div className="action-buttons">
                     {canSubmit && (
                       <Button
                         loading={busyId === `draft-submit-${String(d.id)}`}
@@ -743,11 +749,11 @@ export default function Proposals() {
         </div>
       )}
 
-      <section className="space-y-2">
+      <section className="stack-xs">
         <SectionHeader icon="lock" title="权限申请" description="权限申请审批入口待接入；当前授权统一在「权限与隐私」中查看与调整。" />
         <InfoBanner tone="gray">
           本区域不会伪造权限申请数据。涉及云端模型、媒体处理、网页抓取等授权，请前往「权限与隐私」页面查看和授予；未获项目负责人明确授权的真实外发、发帖、评论与私信不会开启。
-          <Link to="/consents" className="ml-1 font-medium text-brand-700 underline underline-offset-2">
+          <Link to="/consents" className="link-inline ml-1">
             前往权限与隐私
           </Link>
         </InfoBanner>
@@ -807,7 +813,7 @@ export default function Proposals() {
           </>
         }
       >
-        <div className="space-y-3">
+        <div className="stack-sm">
           <ErrorText error={error} />
           {!draftEdit?.canSubmit && (
             <InfoBanner tone="amber">
@@ -816,7 +822,7 @@ export default function Proposals() {
           )}
           <Textarea
             aria-label="草稿内容"
-            className="min-h-[160px]"
+            className="code-area"
             value={draftEdit?.content ?? ''}
             onChange={(e) => setDraftEdit((cur) => (cur ? { ...cur, content: e.target.value } : cur))}
           />
@@ -851,39 +857,39 @@ function ProposalCard({
 }) {
   return (
     <Card>
-      <div className="flex flex-wrap items-start justify-between gap-3" data-pending-source="proposal">
-        <div className="min-w-0 flex-1">
-          <div className="mb-1 flex flex-wrap items-center gap-2">
+      <div className="panel-head" data-pending-source="proposal">
+        <div className="row-main">
+          <div className="badge-row mb-1">
             <Badge tone="violet">{TARGET_LABELS[p.targetType] ?? p.targetType}</Badge>
             <Badge>{p.operation}</Badge>
             <StatusBadge status={p.state} />
             <Badge tone={riskTone(proposalRisk(p))}>{RISK_LABELS[proposalRisk(p)]}</Badge>
             {typeof p.confidence === 'number' && (
-              <span className="text-xs text-slate-600">置信度 {Math.round(p.confidence * 100)}%</span>
+              <span className="muted-xs">置信度 {Math.round(p.confidence * 100)}%</span>
             )}
           </div>
-          {p.rationale && <p className="mb-2 text-sm leading-6 text-slate-600">理由：{p.rationale}</p>}
+          {p.rationale && <p className="muted-sm mb-2">理由：{p.rationale}</p>}
           {Array.isArray(p.evidenceRefs) && p.evidenceRefs.length > 0 && (
-            <div className="mb-2 flex flex-wrap items-center gap-1 text-xs text-slate-600">
+            <div className="badge-row muted-xs mb-1">
               <span>证据引用：</span>
               {p.evidenceRefs.map((ref: unknown) => (
-                <code key={String(ref)} title={String(ref)} className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600">
+                <code key={String(ref)} title={String(ref)} className="tag-inline mono">
                   {String(ref).slice(0, 8)}
                 </code>
               ))}
             </div>
           )}
-          <div className="mb-1 text-xs text-slate-600">目标对象：{TARGET_LABELS[p.targetType] ?? p.targetType} · 操作：{p.operation}</div>
-          <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
+          <div className="muted-xs mb-1">目标对象：{TARGET_LABELS[p.targetType] ?? p.targetType} · 操作：{p.operation}</div>
+          <pre className="code max-h-48">
             {JSON.stringify(p.proposedPatch, null, 2)}
           </pre>
           {(p.targetType === 'preference' || p.proposedPatch?.correction) && (
-            <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs text-slate-700">
-              <div className="mb-1 font-medium text-amber-800">
+            <div className="notice amber mt-2">
+              <div className="strong mb-1">
                 纠正对比（{p.targetType === 'memory' ? '记忆' : '偏好'}）
               </div>
               <div className="whitespace-pre-wrap">
-                <span className="text-slate-500">原：</span>
+                <span className="muted-xs">原：</span>
                 {(p.proposedPatch?.correction?.before ??
                   p.proposedPatch?.correction?.oldContent) ||
                   p.proposedPatch?.previousStatement ||
@@ -891,7 +897,7 @@ function ProposalCard({
                   '（见目标记忆/偏好原内容）'}
               </div>
               <div className="mt-1 whitespace-pre-wrap">
-                <span className="text-slate-500">改：</span>
+                <span className="muted-xs">改：</span>
                 {(p.proposedPatch?.correction?.after ??
                   p.proposedPatch?.correction?.correctedContent) ||
                   p.proposedPatch?.correctedContent ||
@@ -900,10 +906,10 @@ function ProposalCard({
               </div>
             </div>
           )}
-          <div className="mt-2 text-xs text-slate-600">{formatDate(p.createdAt)}</div>
+          <div className="muted-xs mt-2">{formatDate(p.createdAt)}</div>
         </div>
         {p.state === 'proposed' && (
-          <div className="flex shrink-0 gap-2">
+          <div className="inline-actions action-buttons">
             <Button loading={busyId === String(p.id)} onClick={() => void onAct(String(p.id), 'approve')}>
               批准并应用
             </Button>

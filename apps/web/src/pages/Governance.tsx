@@ -126,34 +126,30 @@ export function Consents() {
   };
 
   return (
-    <div>
+    <div className="stack">
       <PageHeader
         title="授权同意"
         description="所有涉及云端模型、联网抓取与数据导出的处理都需要你明确授权，可随时撤销。"
       />
 
       {isOwner ? (
-        <Card className="mb-5 space-y-4">
+        <Card className="stack">
         <ErrorText error={error} />
-        <div className="grid gap-3 md:grid-cols-2">
+        <div className="form-grid">
           {SCOPES.map((s) => (
             <label
               key={s.value}
-              className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 ${
-                scopes.includes(s.value)
-                  ? 'border-indigo-400 bg-indigo-50'
-                  : 'border-slate-200 hover:bg-slate-50'
-              }`}
+              className={`check-card ${scopes.includes(s.value) ? 'active' : ''}`}
             >
               <input
                 type="checkbox"
-                className="mt-1"
+                className="check-input"
                 checked={scopes.includes(s.value)}
                 onChange={() => toggle(s.value)}
               />
               <span>
-                <span className="block text-sm font-medium text-slate-800">{s.label}</span>
-                <span className="block text-xs text-slate-600">{s.hint}</span>
+                <span className="block strong">{s.label}</span>
+                <span className="block muted-xs">{s.hint}</span>
               </span>
             </label>
           ))}
@@ -165,7 +161,7 @@ export function Consents() {
             placeholder="例如：用于日常对话回复与记忆整理"
           />
         </Field>
-        <div className="grid gap-3 md:grid-cols-3">
+        <div className="form-grid">
           <Field label="处理位置">
             <Select value={location} onChange={(e) => setLocation(e.target.value)}>
               <option value="local_only">仅本地</option>
@@ -197,7 +193,7 @@ export function Consents() {
         </Button>
       </Card>
       ) : (
-        <Card className="mb-5 text-sm text-slate-600">
+        <Card>
           <span data-testid="consents-readonly">成员只读：可查看当前授权状态，授予与撤回授权仅所有者可操作。</span>
         </Card>
       )}
@@ -205,12 +201,12 @@ export function Consents() {
       {list.isLoading ? (
         <Spinner />
       ) : list.data?.items?.length ? (
-        <div className="space-y-3">
+        <div className="stack-sm">
           {list.data.items.map((c) => (
             <Card key={c.id}>
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <div className="mb-1 flex flex-wrap gap-2">
+              <div className="panel-head">
+                <div className="row-main">
+                  <div className="badge-row mb-1">
                     {c.scopes.map((s) => (
                       <Badge key={s} tone="blue">
                         {SCOPES.find((x) => x.value === s)?.label ?? s}
@@ -218,8 +214,8 @@ export function Consents() {
                     ))}
                     <StatusBadge status={c.active ? 'active' : 'revoked'} />
                   </div>
-                  <p className="text-sm text-slate-600">{c.purpose}</p>
-                  <div className="mt-1 text-xs text-slate-600">
+                  <p className="muted-sm">{c.purpose}</p>
+                  <div className="muted-xs mt-1">
                     {c.processingLocation}
                     {c.providerId ? ` · Provider：${c.providerId}` : ''} · 授权于{' '}
                     {formatDate(c.grantedAt)}
@@ -253,18 +249,18 @@ export type ActionOp = 'confirm' | 'authorize' | 'execute' | 'cancel';
 
 export function ResultBlock({ result }: { result: ActionResultDTO }) {
   return (
-    <div className="mt-2 rounded-lg border border-slate-100 bg-slate-50 p-3 text-xs">
-      <div className="mb-1 flex flex-wrap items-center gap-2">
+    <div className="sub-card">
+      <div className="badge-row mb-1">
         <StatusBadge status={result.status} />
         {result.errorCode && <Badge tone="red">{result.errorCode}</Badge>}
         {result.retryable && <Badge tone="amber">可重试</Badge>}
-        <span className="text-slate-600">{formatDate(result.completedAt ?? result.startedAt)}</span>
+        <span className="muted-xs">{formatDate(result.completedAt ?? result.startedAt)}</span>
       </div>
       {result.errorCode && (
-        <div className="text-rose-600">错误码：{result.errorCode}</div>
+        <div className="error-inline">错误码：{result.errorCode}</div>
       )}
       {Object.keys(result.outputSummary ?? {}).length > 0 && (
-        <pre tabIndex={0} aria-label="执行输出摘要" className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap text-slate-700">
+        <pre tabIndex={0} aria-label="执行输出摘要" className="code mt-1 max-h-40">
           {JSON.stringify(result.outputSummary, null, 2)}
         </pre>
       )}
@@ -290,29 +286,29 @@ export function ActionCard({
 
   return (
     <Card>
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
-          <div className="mb-1 flex flex-wrap items-center gap-2">
-            <span className="font-medium text-slate-800">{a.toolName}</span>
+      <div className="panel-head">
+        <div className="row-main">
+          <div className="badge-row mb-1">
+            <span className="strong">{a.toolName}</span>
             <StatusBadge status={a.state} />
             {decision && <Badge tone={decisionTone(decision)}>策略：{decision}</Badge>}
             <Badge>{a.impactLevel}</Badge>
           </div>
-          {a.rationale && <p className="mb-1 text-sm text-slate-600">理由：{a.rationale}</p>}
-          <pre tabIndex={0} aria-label="行动提案参数" className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
+          {a.rationale && <p className="muted-sm mb-1">理由：{a.rationale}</p>}
+          <pre tabIndex={0} aria-label="行动提案参数" className="code max-h-40">
             {JSON.stringify(a.arguments ?? {}, null, 2)}
           </pre>
           {a.decision && (
-            <div className="mt-2 text-xs text-slate-600">
+            <div className="muted-xs mt-2">
               <div>
                 策略版本：{a.decision.policyVersion} · 参数哈希：
-                <span className="font-mono">{a.argsHash?.slice(0, 12)}…</span>
+                <span className="mono">{a.argsHash?.slice(0, 12)}…</span>
               </div>
               {a.decision.reasons.length > 0 && (
-                <ul className="mt-1 list-disc pl-4">
+                <ul className="bullet-list mt-1">
                   {a.decision.reasons.map((r, i) => (
                     <li key={i}>
-                      <span className="font-mono">{r.code}</span>：{r.message}
+                      <span className="mono">{r.code}</span>：{r.message}
                     </li>
                   ))}
                 </ul>
@@ -322,20 +318,20 @@ export function ActionCard({
           )}
           {a.latestResult && <ResultBlock result={a.latestResult} />}
           {a.results && a.results.length > 1 && (
-            <details className="mt-2 text-xs text-slate-600">
+            <details className="muted-xs mt-2">
               <summary className="cursor-pointer">全部执行结果（{a.results.length}）</summary>
-              <div className="mt-1 space-y-1">
+              <div className="stack-xs mt-1">
                 {a.results.map((r) => (
                   <ResultBlock key={r.id} result={r} />
                 ))}
               </div>
             </details>
           )}
-          <div className="mt-2 text-xs text-slate-600">
+          <div className="muted-xs mt-2">
             v{a.version} · {formatDate(a.createdAt)}
           </div>
         </div>
-        <div className="flex shrink-0 flex-col gap-2">
+        <div className="action-buttons">
           {canConfirm && (
             <Button
               variant="secondary"
@@ -442,15 +438,15 @@ export function Actions() {
   };
 
   return (
-    <div>
+    <div className="stack">
       <PageHeader
         title="操作与授权"
         description="所有外部工具调用先经策略评估；高风险动作需确认参数哈希与版本，执行结果可审计、可幂等回放。"
       />
 
-      <Card className="mb-5 space-y-3">
+      <Card className="stack-sm">
         <ErrorText error={error} />
-        <div className="grid gap-3 md:grid-cols-2">
+        <div className="form-grid">
           <Field label="工具">
             <Select value={toolName} onChange={(e) => setToolName(e.target.value)}>
               <option value="web.fetch_readonly">web.fetch_readonly（只读网页抓取）</option>
@@ -462,7 +458,7 @@ export function Actions() {
         </div>
         <Field label="参数（JSON）">
           <Textarea
-            className="min-h-[120px] font-mono text-xs"
+            className="code-area"
             value={argsText}
             onChange={(e) => setArgsText(e.target.value)}
           />
@@ -475,7 +471,7 @@ export function Actions() {
       {list.isLoading ? (
         <Spinner />
       ) : list.data?.items?.length ? (
-        <div className="space-y-3">
+        <div className="stack-sm">
           {list.data.items.map((a) => (
             <ActionCard key={a.id} action={a} busyId={busyId} onAct={act} />
           ))}
