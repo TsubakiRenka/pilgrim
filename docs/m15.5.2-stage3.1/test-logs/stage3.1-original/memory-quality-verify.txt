@@ -1,0 +1,79 @@
+[PASS] MQ-MODEL 本地受控模型连接与默认 llm.chat 路由就绪
+[PASS] MQ-REL-INIT 关系状态存在且可读取
+{"time":"2026-12-24T21:03:32.813Z","level":"info","msg":"记忆候选已生成","accepted":0,"raw":0,"conflicted":0,"qualityRejected":{},"actions":[],"jobId":"a46eace8-b2cf-4991-b26e-ac4e3a04aa5d"}
+[PASS] MQ-050-daily-zero 大量普通日常对话→0 条记忆且无质量噪声入库
+{"time":"2026-12-24T21:03:32.850Z","level":"info","msg":"记忆候选已生成","accepted":0,"raw":1,"conflicted":0,"qualityRejected":{"joke_or_hypothetical_not_long_term":1},"actions":[],"jobId":"028f64a4-ae8e-419a-a5cb-8917d1607bfa"}
+[PASS] MQ-050-joke-filter 玩笑式约会/恋爱邀请被质量闸门拒绝，不写入正式或候选记忆
+[PASS] MQ-050-audit 质量闸门拒绝写入审计 memory.extract.quality_filtered
+{"time":"2026-12-24T21:03:32.889Z","level":"info","msg":"记忆候选已生成","accepted":1,"raw":1,"conflicted":0,"qualityRejected":{},"actions":["created"],"jobId":"f0a808f1-e6ca-4bb0-bb2c-799cec9e7cfb"}
+[PASS] MQ-050-single-pref-formal 单次清晰表达的稳定偏好可直接成为正式记忆（无机械最低出现次数）
+[PASS] MQ-055-first-person 记忆详情提供第一人称表达、语义标签与状态，不暴露第三方观察者口吻
+{"time":"2026-12-24T21:03:32.934Z","level":"info","msg":"记忆候选已生成","accepted":1,"raw":1,"conflicted":0,"qualityRejected":{},"actions":["created"],"jobId":"335ca722-03e1-4c66-b8bf-e1a834b89b10"}
+[PASS] MQ-050-single-fact-formal 单次可靠身份事实（有逐字引文）写入正式客观事实
+{"time":"2026-12-24T21:03:32.957Z","level":"info","msg":"记忆候选已生成","accepted":1,"raw":1,"conflicted":0,"qualityRejected":{},"actions":["created"],"jobId":"6cb5ca05-6fea-4563-beda-f72a27c6c2dc"}
+[PASS] MQ-052-054-agreement 双方明确约定写入正式 mutual_agreement，且获得逐字引文验证
+{"time":"2026-12-24T21:03:32.981Z","level":"info","msg":"记忆候选已生成","accepted":1,"raw":1,"conflicted":0,"qualityRejected":{},"actions":["created"],"jobId":"d8dca681-9d5f-4935-8735-6ee12127d362"}
+[PASS] MQ-052-053-one-sided-candidate 单方面关系表达仅保存为候选，不得自动成为 mutual_agreement 或正式关系事实
+[PASS] MQ-053-view-separation API 列表区分 confirmed 与 candidate，候选不混入已确认视图
+[PASS] MQ-053-card-separation 记忆卡接口分区 confirmedItems / pendingItems，候选与正式展示隔离
+[PASS] MQ-053-candidate-uncertainty 候选记忆详情标注未确认不确定性，第一人称表达带“待确认”不冒充事实
+{"time":"2026-12-24T21:03:33.029Z","level":"info","msg":"记忆候选已生成","accepted":2,"raw":1,"conflicted":0,"qualityRejected":{},"actions":["created","created"],"jobId":"417d71ff-a7f2-4f53-a4ad-3988e23b9834"}
+[PASS] MQ-052-mixed-split 混合记录被拆分为客观陈述与主体推断；推断单列为 agent_inference 候选，不进入正式记忆
+[PASS] MQ-052-inference-perspective 推断型候选第一人称表达含不确定性措辞（我推测/尚未确认），不把推断写成事实
+{"time":"2026-12-24T21:03:33.077Z","level":"info","msg":"记忆候选已生成","accepted":0,"raw":1,"conflicted":0,"qualityRejected":{},"actions":["ignored_unverified_duplicate"],"jobId":"4c5917fe-3b0b-41af-a390-d28f23c423ea"}
+[PASS] MQ-051-unverified-no-pollution 引文不在本轮用户原文中→不成为正式记忆，也不向既有正式偏好追加未经证实证据
+{"time":"2026-12-24T21:03:33.105Z","level":"info","msg":"记忆候选已生成","accepted":1,"raw":1,"conflicted":0,"qualityRejected":{},"actions":["evidence_appended"],"jobId":"026e6cfc-e173-4300-a870-43270cdcc24c"}
+[PASS] MQ-051-dedupe-append-evidence 重复表达相同偏好→仅 1 条记忆，evidence_count 与证据引用递增（无重复行）
+{"time":"2026-12-24T21:03:33.128Z","level":"info","msg":"记忆候选已生成","accepted":1,"raw":1,"conflicted":0,"qualityRejected":{},"actions":["created"],"jobId":"6dffc902-1b98-468e-83c2-d03d0fb9a6eb"}
+{"time":"2026-12-24T21:03:33.151Z","level":"info","msg":"记忆候选已生成","accepted":1,"raw":1,"conflicted":0,"qualityRejected":{},"actions":["created"],"jobId":"b93b2e3f-5e30-4df9-ad5d-872c546fc050"}
+[PASS] MQ-051-numeric-conflict-distinct 数字不同的冲突记忆（2只/3只橘猫）不合并，各自保留为独立正式记忆
+[PASS] MQ-053-user-promotion 候选记忆只能经用户显式 validate→activate 晋升；晋升后 provenance 记为用户确认，推断型语义改为用户陈述
+[PASS] MQ-054-candidate-cannot-drive-relationship 仅凭候选/推断记忆提案关系状态变更被拒绝（RELATIONSHIP_EVIDENCE_UNCONFIRMED），关系版本/状态不变
+[PASS] MQ-054-no-numeric-relationship-patch 关系提案禁止好感/亲密/信任/等级等数值字段注入，审批被拒绝
+[PASS] MQ-054-confirmed-evidence-only-transition 有已确认正式 mutual_agreement 记忆证据且无非法字段时，关系状态按既有状态机正常迁移并递增版本
+[PASS] MQ-053-reflection-context 统一反思上下文：候选记忆以 tentative=true 单独标注，正式记忆为已确认，已撤回记忆不再注入
+[PASS] MQ-053-054-prompt-guards 反思提示词明确要求候选不得当事实/关系依据、关系提案仅可基于已确认正式记忆、禁止按频率/亲昵/玩笑改关系
+[PASS] MQ-053-main-context-tentative-limited 主对话候选注入仅限私聊、关键词相关、最多 2 条且带未确认标记；群聊不注入
+[PASS] MQ-051-merge-provenance 显式合并保留 merged_from 内容快照/来源，来源记忆转 superseded 并记录 merged_into，目标仍 active
+[PASS] MQ-051-merge-scope-guard 跨隐私可见域（private↔group）合并被拒绝 MEMORY_MERGE_SCOPE_MISMATCH，源/目标均不改动
+[PASS] MQ-051-delete-cascade 生产隐私删除 API + Worker 删除合并目标后，合并来源前缀记忆一并 tombstoned 且正文清空
+[PASS] MQ-050-055-readonly-audit GET /memories/quality/audit 只读输出治理建议（dryRun=true/mutations=0），运行前后记录数与更新时间不变
+[PASS] MQ-056-retrieval-quality 长期运行后关键词检索相关记忆排首位，无关查询不误命中稳定偏好/身份事实
+[PASS] MQ-056-no-wrong-fact-injection 正式记忆集合中不存在玩笑、心理推断或引文不实内容；正式记忆无 agent_inference 类型
+[PASS] MQ-056-budget-usage-recorded 记忆提取模型调用全部经过既有预算/用量记录（task_type=memory_extraction），Token 计量可审计
+[PASS] MQ-SUMMARY 全部记忆质量治理断言通过
+
+[m15.5.2-mq] PASS · 报告: /home/user/pilgrim-m1532/docs/progress/m15.5.2-memory-quality-verify.json
+  - PASS MQ-MODEL 本地受控模型连接与默认 llm.chat 路由就绪
+  - PASS MQ-REL-INIT 关系状态存在且可读取
+  - PASS MQ-050-daily-zero 大量普通日常对话→0 条记忆且无质量噪声入库
+  - PASS MQ-050-joke-filter 玩笑式约会/恋爱邀请被质量闸门拒绝，不写入正式或候选记忆
+  - PASS MQ-050-audit 质量闸门拒绝写入审计 memory.extract.quality_filtered
+  - PASS MQ-050-single-pref-formal 单次清晰表达的稳定偏好可直接成为正式记忆（无机械最低出现次数）
+  - PASS MQ-055-first-person 记忆详情提供第一人称表达、语义标签与状态，不暴露第三方观察者口吻
+  - PASS MQ-050-single-fact-formal 单次可靠身份事实（有逐字引文）写入正式客观事实
+  - PASS MQ-052-054-agreement 双方明确约定写入正式 mutual_agreement，且获得逐字引文验证
+  - PASS MQ-052-053-one-sided-candidate 单方面关系表达仅保存为候选，不得自动成为 mutual_agreement 或正式关系事实
+  - PASS MQ-053-view-separation API 列表区分 confirmed 与 candidate，候选不混入已确认视图
+  - PASS MQ-053-card-separation 记忆卡接口分区 confirmedItems / pendingItems，候选与正式展示隔离
+  - PASS MQ-053-candidate-uncertainty 候选记忆详情标注未确认不确定性，第一人称表达带“待确认”不冒充事实
+  - PASS MQ-052-mixed-split 混合记录被拆分为客观陈述与主体推断；推断单列为 agent_inference 候选，不进入正式记忆
+  - PASS MQ-052-inference-perspective 推断型候选第一人称表达含不确定性措辞（我推测/尚未确认），不把推断写成事实
+  - PASS MQ-051-unverified-no-pollution 引文不在本轮用户原文中→不成为正式记忆，也不向既有正式偏好追加未经证实证据
+  - PASS MQ-051-dedupe-append-evidence 重复表达相同偏好→仅 1 条记忆，evidence_count 与证据引用递增（无重复行）
+  - PASS MQ-051-numeric-conflict-distinct 数字不同的冲突记忆（2只/3只橘猫）不合并，各自保留为独立正式记忆
+  - PASS MQ-053-user-promotion 候选记忆只能经用户显式 validate→activate 晋升；晋升后 provenance 记为用户确认，推断型语义改为用户陈述
+  - PASS MQ-054-candidate-cannot-drive-relationship 仅凭候选/推断记忆提案关系状态变更被拒绝（RELATIONSHIP_EVIDENCE_UNCONFIRMED），关系版本/状态不变
+  - PASS MQ-054-no-numeric-relationship-patch 关系提案禁止好感/亲密/信任/等级等数值字段注入，审批被拒绝
+  - PASS MQ-054-confirmed-evidence-only-transition 有已确认正式 mutual_agreement 记忆证据且无非法字段时，关系状态按既有状态机正常迁移并递增版本
+  - PASS MQ-053-reflection-context 统一反思上下文：候选记忆以 tentative=true 单独标注，正式记忆为已确认，已撤回记忆不再注入
+  - PASS MQ-053-054-prompt-guards 反思提示词明确要求候选不得当事实/关系依据、关系提案仅可基于已确认正式记忆、禁止按频率/亲昵/玩笑改关系
+  - PASS MQ-053-main-context-tentative-limited 主对话候选注入仅限私聊、关键词相关、最多 2 条且带未确认标记；群聊不注入
+  - PASS MQ-051-merge-provenance 显式合并保留 merged_from 内容快照/来源，来源记忆转 superseded 并记录 merged_into，目标仍 active
+  - PASS MQ-051-merge-scope-guard 跨隐私可见域（private↔group）合并被拒绝 MEMORY_MERGE_SCOPE_MISMATCH，源/目标均不改动
+  - PASS MQ-051-delete-cascade 生产隐私删除 API + Worker 删除合并目标后，合并来源前缀记忆一并 tombstoned 且正文清空
+  - PASS MQ-050-055-readonly-audit GET /memories/quality/audit 只读输出治理建议（dryRun=true/mutations=0），运行前后记录数与更新时间不变
+  - PASS MQ-056-retrieval-quality 长期运行后关键词检索相关记忆排首位，无关查询不误命中稳定偏好/身份事实
+  - PASS MQ-056-no-wrong-fact-injection 正式记忆集合中不存在玩笑、心理推断或引文不实内容；正式记忆无 agent_inference 类型
+  - PASS MQ-056-budget-usage-recorded 记忆提取模型调用全部经过既有预算/用量记录（task_type=memory_extraction），Token 计量可审计
+  - PASS MQ-SUMMARY 全部记忆质量治理断言通过

@@ -1,0 +1,10 @@
+[PASS] UI31-ROUTES 全部正式路由完成 189 次多视口/主题截图（27 路由 × 7 组合）
+[PASS] UI31-OVERFLOW 所有正式路由/视口/主题无横向溢出
+[PASS] UI31-ERRORS 所有正式路由无页面异常/白屏/错误边界
+[PASS] UI31-LEGACY-VISUAL 所有正式路由无旧 Tailwind 视觉类残留（背景/文字/边框/阴影）
+[PASS] UI31-STATE-PERMISSION 成员访问 owner-only 页面显示无权限说明
+[PASS] UI31-STATE-DISABLED 插件页存在真实禁用控件并明确标注未实现/不支持
+[PASS] UI31-STATE-ERROR API 失败时页面显示错误状态而非白屏
+[PASS] UI31-STATE-LOADING API 延迟时页面显示加载状态
+[PASS] UI31-PAGEERRORS 全流程无未捕获前端异常
+[m1552-stage3.1-ui] PASS · checks=9 failed=0 shots=202 report=/home/user/pilgrim-m1532/docs/progress/m15.5.2-stage3.1-ui-full.json

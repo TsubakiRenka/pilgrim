@@ -1,0 +1,6 @@
+[PASS] S3-policy-read-and-config-preserve 精确策略读取接口、版本/配置回显、未提供 config 时保留配置字段
+[PASS] S3-friend-restore-inherit QQ 逐好友权限 null 恢复继承：false ≠ 继承，局部允许/拒绝均带版本冲突
+[PASS] S3-autonomy-legacy-no-expand 旧存储自治策略缺字段不扩大授权：回退 confirm_each_write 且低风险清单为空
+[PASS] S3-diary-visibility-atomic-version 日记可见范围修改原子版本校验、冲突 409，并使绑定旧版本的待审批失效
+[PASS] S3-qq-private-dispatch-closure QQ 主动私聊审批后派发闭环：权限撤销阻断；未配置 OneBot 真实失败且绝不标记已发送
+[m15.5.2-stage3] PASS · 5/5 · 报告: /home/user/pilgrim-m1532/docs/progress/m15.5.2-stage3-integration-verify.json

@@ -1,0 +1,609 @@
+{
+  "base": {
+    "webPort": 45723,
+    "apiPort": 41815
+  },
+  "routes": [
+    "/chat",
+    "/growth",
+    "/memories",
+    "/system",
+    "/partners",
+    "/settings",
+    "/capabilities",
+    "/channels",
+    "/plugins",
+    "/companion",
+    "/interests",
+    "/goals",
+    "/knowledge",
+    "/proposals",
+    "/todos",
+    "/relationship",
+    "/consents",
+    "/actions",
+    "/privacy",
+    "/audit",
+    "/ops"
+  ],
+  "results": [
+    {
+      "name": "API /healthz 就绪",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "登录页显示 pilgrim",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI 登录进入应用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "网页标题和导航显示 pilgrim",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "PWA manifest 与图标可用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "Service Worker 已就绪并接管页面",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "缓存仅包含应用壳/静态资源且无 /api/*",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "四区主导航为 陪伴/她的世界/共同回忆/设置 且顺序正确",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "全部四区与旧地址深链路由正常渲染且 pathname 保持预期",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "axe 桌面扫描 21 个路由 0 违规",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "聊天真实发送成功并收到回复",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "/chat/:id 保持路径并通过会话消息接口发送成功",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "待办角标按真实 proposed 状态查询（不再查询不存在的 pending/pending_approval）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "移动端显示伙伴切换与四区底栏",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "导航链接保持≥44px 且正文/引用内联链接不撑高行距",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "375px 移动端无横向溢出且输入框在视口内",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "axe 375px 聊天页 0 违规",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "U1-A 移动端不再悬浮“退出登录”遮挡输入区",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "U1-A 375×667/375×812/390×844/430×932/768×1024/1366×768/1440×900 输入区与发送按钮不被遮挡且触控≥44px、页面无横向溢出",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "U1-A 真实触控发送只发出 1 次请求、未触发 logout、会话仍有效且移动账户菜单在视口内可操作，点击外部可关闭",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "离线导航返回已缓存应用壳",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15 浏览器：摄像头/麦克风权限拒绝明确提示且文件上传/文字聊天仍可用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15 浏览器：单次采集预览后取消不产生任何上传请求",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15 浏览器：媒体上传失败后文字消息仍可发送",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "U1 浏览器：单次采集面板与实时会话面板互斥",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15 浏览器：会话暂停/恢复/结束/断线/重连控件行为与停止采集不再发送新分片",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15 浏览器：TTS 播放保持现有表情不强制 happy/calm（暂停/打断/结束立即停播）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15 浏览器：删除媒体的影响预览与确认传播",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15 浏览器：TTS 播放中撤销媒体同意立即停播",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "T03 浏览器：235 条同时间戳消息分页、上翻保位、新消息缺口桥接与自动滚动",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "U1-U7 浏览器：成员角色 owner-only 页面/入口被隐藏或拒绝，授权与知识库只读",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "U1-U7 浏览器：无伙伴成员登录落到 /system 而非 owner-only /partners",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A4 浏览器：待确认提示可见，未确认前调用被拒且零模型请求零预留",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A4 浏览器：点击 deny 保存后展示不可用原因，调用零模型请求零预留",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A4 浏览器：点击 default 保存后展示解析到的路由/连接/模型/处理地点/价格，并实际走默认路由",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A4 浏览器：点击 fixed+指定路由保存后展示指定路由解析结果，并实际走指定路由",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A4 浏览器：真实点击 deny/default/fixed 三态、指定路由解析展示、待确认提示、零模型请求/零预留",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A3 浏览器：上传 ZIP 后先展示预览（包名/版本/作者/来源/校验/能力），预览阶段不创建安装记录",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A3 浏览器：确认安装后创建上传记录且仍待审批（未自动批准/启用）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A3 浏览器：重复版本预览提示并定位已有安装，不创建重复记录",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A3 浏览器：点击批准后权限落库且未创建/启用实例",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A3 浏览器：创建实例后页面定位到实例卡片，默认停用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A3 浏览器：缺容器运行环境时预检禁止启动并展示处理建议",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A3 浏览器：点击启用被预检拦住并显示原因，实例保持停用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A3 浏览器：额度表单保存并在数据库区分设置值与未设置",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A3 浏览器：删除前展示依赖与数据处理选项，取消后实例保留",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A3 浏览器：取消删除后实例仍存在",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A3 浏览器：ZIP 预览/审批/重复版本定位/创建实例/预检阻止/额度/删除依赖预览",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 无授权时未点击不请求设备权限、零媒体上传",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 文件选择仅本地预览、未索取设备权限零上传",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 缺 media.image 授权时显示处理方/用途/保留范围/到期时间/撤销入口与操作",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 拒绝授权零上传、保留草稿与待上传预览、不请求设备权限",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 界面授权 media.image（仅本地）后回到原会话并继续上传",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 仅在明确点击录音后请求设备权限",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 采集确认上传缺 media.audio 授权时保留预览并显示聊天内授权",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 界面授权 media.audio 后自动完成采集上传，无需重录",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 缺 cloud.llm 时显示云端处理方/用途/撤销入口且未发送",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 界面授权 cloud.llm 后回到原伙伴原草稿/附件并继续发送",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 撤销 cloud.llm 后再次发送被拦截并重新显示授权卡",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 已过期授权不被视为有效（仍要求重新授权）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 授权后切换伙伴仍保留账号级有效同意",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 浏览器：零预置授权→上传/录音/云端聊天内授权、拒绝保留草稿、撤权重拦、无授权零采集",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D 浏览器：导入前当前伙伴显示默认头像回退",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D 浏览器：点击预览通过且仍为默认头像（不自动绑定/导入）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D 浏览器：点击导入后数据库有形象包记录且未绑定到伙伴",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D 浏览器：点击绑定后数据库/接口/页面立绘一致且 previous_pack_id 为空",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D 浏览器：绑定外观不改人格版本/记忆数/目标数/关系版本",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D 浏览器：聊天页点击立绘开关后显示已绑定形象而非默认头像",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D 浏览器：点击恢复默认头像后绑定行删除、接口为空且页面回退默认头像",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D 浏览器：恢复默认后聊天页回退头像且人格/记忆/目标/关系仍不变",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D 浏览器：形象包预览/导入不自动绑定/点击绑定立绘/切回默认头像",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D 五视口 375×667：形象与声音面板无横向溢出、关键操作可达、触控≥44px、立绘正常",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D 五视口 390×844：形象与声音面板无横向溢出、关键操作可达、触控≥44px、立绘正常",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D 五视口 768×1024：形象与声音面板无横向溢出、关键操作可达、触控≥44px、立绘正常",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D 五视口 1366×768：形象与声音面板无横向溢出、关键操作可达、触控≥44px、立绘正常",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D 五视口 1440×900：形象与声音面板无横向溢出、关键操作可达、触控≥44px、立绘正常",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "D 浏览器：形象与声音面板五视口单独重测（无横向溢出/关键操作可达/触控≥44px）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A2 浏览器：创建表单选择只记录时提示不自行执行（即使填写截止时间）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A2 浏览器：点击新建“只记录”目标入库且零规划任务、零 nextPlanAt、不误触发",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A2 浏览器：点击保存改期后生成 v2 规划任务与 goal.schedule.update 审计，页面刷新为现在规划一次",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A2 浏览器：点击手动重试规划生成 manualRetry 重试任务、目标 planAttempt 递增并写审计",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A2 浏览器：目标创建只记录不误触发/界面改期立即规划/手动重试",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 浏览器：点击侧栏伙伴菜单切到新伙伴后活跃会话切换、原草稿/附件不串、账号级授权保留并写激活审计",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 浏览器：点击伙伴菜单切回原伙伴后活跃会话恢复，且按伙伴隔离的草稿/附件在 A 槽位保留",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 浏览器：伙伴菜单真实点击切换（授权保留、草稿/附件不串伙伴）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 本地失败：界面明确提示部分附件未能理解且含云端同意要求，消息未卡死",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 本地失败：网关先记录本地 CONNECTION_DISABLED，再对云端候选以 CONSENT_REQUIRED 拦截，零云端用量/零观测/无 cloud.vision 授权",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A1 浏览器：本地视觉不可用不静默迁云端（云端同意拦截/零云端调用/零推断）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "S1 浏览器：她的今天展示真实日程与日记入口，不在世界页重复审批按钮",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "S1/S6/S7 浏览器：她的今天展开/草稿审批卡真实点击确认/仅模拟回执不标记已发送/单一入口导航",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R09 浏览器：Chat 输入框草稿跨页面切换/重载保留、按用户+伙伴隔离、退出登录清理",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "账户菜单退出入口可正常退出到 /login",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "无未捕获前端异常（pageerror）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "无 API 5xx 响应",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "axeViolations": [],
+  "mobileAxe": [],
+  "pageErrors": [],
+  "serverErrors": [],
+  "m15": {
+    "scenarios": [
+      {
+        "name": "M15 浏览器：摄像头/麦克风权限拒绝明确提示且文件上传/文字聊天仍可用",
+        "ok": true,
+        "detail": "{\"cameraNote\":\"采集权限被取消或拒绝，未上传任何内容。\",\"micNote\":\"采集权限被取消或拒绝，未上传任何内容。\",\"pendingAfterDeny\":0,\"previewVisible\":true,\"uploadsBeforeCancel\":0,\"uploadsAfterCancel\":0,\"fileAttached\":true,\"uploadsAfterConfirm\":1,\"textVisible\":true}"
+      },
+      {
+        "name": "M15 浏览器：单次采集预览后取消不产生任何上传请求",
+        "ok": true,
+        "detail": "{\"beforeCancel\":0,\"uploadRequests\":0,\"cancelNote\":\"已取消预览，未上传任何内容。\"}"
+      },
+      {
+        "name": "M15 浏览器：媒体上传失败后文字消息仍可发送",
+        "ok": true,
+        "detail": "{\"failNote\":\"上传失败：Failed to fetch（可重试确认上传或取消，不影响文字聊天）。\",\"visible\":true}"
+      },
+      {
+        "name": "U1 浏览器：单次采集面板与实时会话面板互斥",
+        "ok": true,
+        "detail": "{\"captureOpen\":true,\"captureHidden\":true,\"captureBack\":true,\"captureHiddenAgain\":true}"
+      },
+      {
+        "name": "M15 浏览器：会话暂停/恢复/结束/断线/重连控件行为与停止采集不再发送新分片",
+        "ok": true,
+        "detail": "{\"timerStartSec\":0,\"timerAfterSec\":1,\"timerAppearedAndAdvanced\":true,\"pausedTimerVisible\":true,\"pausedTimerStartSec\":3,\"pausedTimerEndSec\":7,\"pausedTimerContinued\":true,\"disconnectedTimerVisible\":true,\"disconnectedTimerStillVisible\":true,\"timerVisibleAfterReconnect\":true,\"afterPauseSnap\":1,\"afterPauseWait\":1,\"captureStopped\":true,\"stillDisconnected\":true,\"reconnectVisible\":true,\"chunkRequests\":1,\"m15SessionId\":\"01a2a9ec-dad9-7880-915b-c3c354bdc453\"}"
+      },
+      {
+        "name": "M15 浏览器：TTS 播放保持现有表情不强制 happy/calm（暂停/打断/结束立即停播）",
+        "ok": true,
+        "detail": "{\"autoPlayedBeforeClick\":0,\"playing1\":true,\"happyUi\":false,\"happyBackend\":false,\"playKeptExpression\":true,\"exprBefore\":\"\",\"exprAfterPlay\":\"\",\"pauseStopped\":true,\"calmUiPause\":false,\"calmBackendPause\":false,\"pauseKeptExpression\":true,\"pauseAudio404\":true,\"playing2\":true,\"interruptStopped\":true,\"calmUiInterrupt\":false,\"calmBackendInterrupt\":false,\"interruptKeptExpression\":true,\"interruptAudio404\":true,\"interruptActive\":true,\"playing3\":true,\"endStopped\":true,\"calmUiEnd\":false,\"calmBackendEnd\":false,\"endAudio404\":true,\"startButtonBack\":true,\"timerHiddenAfterEnd\":true,\"timerStaysHiddenAfterEnd\":true,\"timerGoneAfterUnmount\":true,\"timerAbsentAfterRemount\":true}"
+      },
+      {
+        "name": "M15 浏览器：删除媒体的影响预览与确认传播",
+        "ok": true,
+        "detail": "{\"deleteMediaId\":\"b015d008-e236-4c06-afd8-ffeac82defe8\",\"stillExists\":true,\"metaAfter\":404,\"fileAfter\":404}"
+      },
+      {
+        "name": "M15 浏览器：TTS 播放中撤销媒体同意立即停播",
+        "ok": true,
+        "detail": "{\"playing\":true,\"stopped\":true,\"revokeKeptExpression\":true,\"exprBeforeRevokePlay\":\"\",\"exprAfterRevoke\":\"\",\"calmBackend\":false,\"audio404\":true,\"revokedNote\":true}"
+      },
+      {
+        "name": "T03 浏览器：235 条同时间戳消息分页、上翻保位、新消息缺口桥接与自动滚动",
+        "ok": true,
+        "detail": "{\"t03Id\":\"01a2a9ec-48a8-7880-9157-954f562382aa\",\"initialWindowOk\":true,\"initial\":{\"count\":100,\"bubbleCount\":100,\"first\":136,\"last\":235,\"has135\":false,\"nearBottom\":true},\"olderLoaded\":true,\"afterOlder\":{\"count\":200,\"bubbleCount\":200,\"first\":36,\"last\":235,\"has136\":true},\"scrollPreserved\":true,\"scrollBefore\":{\"top\":10029,\"height\":10740},\"scrollAfter\":{\"top\":20708,\"height\":21419},\"bridgeOk\":true,\"afterSend\":{\"count\":235,\"bubbleCount\":253,\"first\":1,\"last\":235,\"missingBridge\":[],\"strictlyAscendingAfterSend\":true,\"nearBottom\":true},\"fullHistoryOk\":true,\"afterAllOlder\":{\"count\":235,\"bubbleCount\":253,\"first\":1,\"last\":235,\"missingAll\":[],\"strictlyAscendingAll\":true}}"
+      },
+      {
+        "name": "U1-U7 浏览器：成员角色 owner-only 页面/入口被隐藏或拒绝，授权与知识库只读",
+        "ok": true,
+        "detail": "{\"memberNote\":true,\"memberLandingPath\":\"/chat\",\"ownerLinks\":0,\"settingsDenied\":true,\"partnersDenied\":true,\"consentsReadonly\":true,\"knowledgeReadonly\":true,\"todosPath\":\"/todos\"}"
+      },
+      {
+        "name": "A4 浏览器：真实点击 deny/default/fixed 三态、指定路由解析展示、待确认提示、零模型请求/零预留",
+        "ok": true,
+        "detail": "三态真实点击、解析展示、待确认提示、零模型请求零预留均通过"
+      },
+      {
+        "name": "A3 浏览器：ZIP 预览/审批/重复版本定位/创建实例/预检阻止/额度/删除依赖预览",
+        "ok": true,
+        "detail": "ZIP 预览/安装/重复定位/审批/创建实例/预检阻止/额度/删除依赖预览均通过"
+      },
+      {
+        "name": "A1 浏览器：零预置授权→上传/录音/云端聊天内授权、拒绝保留草稿、撤权重拦、无授权零采集",
+        "ok": true,
+        "detail": "零预置授权、拒绝保留、授权续传、撤权重拦、过期拒绝与账号级同意均通过（fake 模型/假媒体设备，非真实模型效果）"
+      },
+      {
+        "name": "D 浏览器：形象包预览/导入不自动绑定/点击绑定立绘/切回默认头像",
+        "ok": true,
+        "detail": "预览不绑定、导入入库、单选绑定显示立绘、聊天页展示、恢复默认头像与元数据不变均通过（本地示例包/Chromium 真实点击，非真实模型/TTS）"
+      },
+      {
+        "name": "D 浏览器：形象与声音面板五视口单独重测（无横向溢出/关键操作可达/触控≥44px）",
+        "ok": true,
+        "detail": "五视口真实 Chromium 实测（本地示例包/合成素材，非真实模型/TTS）：375×667:overflow=0px/body=0px,min=44×44,hit=4/4,expr=8,stage=true；390×844:overflow=0px/body=0px,min=44×44,hit=4/4,expr=8,stage=true；768×1024:overflow=0px/body=0px,min=44×44,hit=4/4,expr=8,stage=true；1366×768:overflow=0px/body=0px,min=44×44,hit=4/4,expr=8,stage=true；1440×900:overflow=0px/body=0px,min=44×44,hit=4/4,expr=8,stage=true"
+      },
+      {
+        "name": "A2 浏览器：目标创建只记录不误触发/界面改期立即规划/手动重试",
+        "ok": true,
+        "detail": "只记录零任务；改期 v2 任务 status=succeeded；重试 attempt=2 manualRetry=true 任务 status=succeeded；目标 planVersion=2 planAttempt=2（fake 模型，非真实模型效果）"
+      },
+      {
+        "name": "A1 浏览器：伙伴菜单真实点击切换（授权保留、草稿/附件不串伙伴）",
+        "ok": true,
+        "detail": "真实点击伙伴菜单双向切换、用户偏好活跃伙伴、授权保留、草稿/附件不串 B 且切回 A 恢复、激活审计均通过（本地 fake 模型/假媒体，非真实模型效果）"
+      },
+      {
+        "name": "A1 浏览器：本地视觉不可用不静默迁云端（云端同意拦截/零云端调用/零推断）",
+        "ok": true,
+        "detail": "本地视觉候选不可用后尝试云端候选时被 cloud.vision 同意校验拦截（本地 CONNECTION_DISABLED；云端 CONSENT_REQUIRED；usage 云端增量 0；观察 0）；仅本地 fake/夹具连接，不代表真实视觉模型效果"
+      },
+      {
+        "name": "S1/S6/S7 浏览器：她的今天展开/草稿审批卡真实点击确认/仅模拟回执不标记已发送/单一入口导航",
+        "ok": true,
+        "detail": "{\"draftId\":\"01a2a9ed-e1c7-7880-9166-bd9f3a918f7e\",\"todayOk\":true,\"noteText\":\"已确认执行：仅生成模拟回执（该平台/动作在本版本尚未接入真实写入接口；未发送，不宣称成功。），未实际发送，草稿不会标记为已发送。\",\"stateAfter\":\"approved\",\"platform\":\"qq\"}"
+      },
+      {
+        "name": "R09 浏览器：Chat 输入框草稿跨页面切换/重载保留、按用户+伙伴隔离、退出登录清理",
+        "ok": true,
+        "detail": "{\"afterPageSwitch\":\"R09 对话输入框跨页草稿 1798147269913\",\"afterReload\":\"R09 对话输入框跨页草稿 1798147269913\",\"draftOnSecondPartner\":\"\",\"restoredOwnerDraft\":\"R09 对话输入框跨页草稿 1798147269913\",\"restoredSecondDraft\":\"R09 第二伙伴草稿 1798147269913\",\"restoredOwnerAgain\":\"R09 对话输入框跨页草稿 1798147269913\",\"ownerKeyHasUserAndAgent\":true,\"secondKeyHasUserAndAgent\":true,\"keysBeforeLogout\":[\"pilgrim:chat-draft:v1:01a2a9ec-47d0-7880-9157-2102af4f2358:01a2a9ed-e51d-7880-9167-4dd29a4b2ec5\",\"pilgrim:chat-draft:v1:01a2a9ec-47d0-7880-9157-2102af4f2358:01a2a9ec-4854-7880-9157-5c8ada39553b\"],\"keysAfterLogout\":[],\"afterOwnerRelogin\":\"\",\"memberUserIdMatched\":true,\"memberKeyHasUserAndAgent\":true,\"keysAfterMemberLogout\":[]}"
+      }
+    ]
+  }
+}

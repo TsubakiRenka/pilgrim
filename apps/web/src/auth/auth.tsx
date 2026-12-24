@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, setCsrfToken, setActiveAgentId } from '../api/client';
 import { Spinner } from '../components/ui';
 import { Icon } from '../components/icons';
+import { clearAllChatDrafts } from '../lib/chat-drafts';
 
 export interface Me {
   user: { id: string; username: string; role: string };
@@ -46,6 +47,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       void qc.cancelQueries();
       qc.clear();
       qc.setQueryData(['me'], null);
+      clearAllChatDrafts();
     };
     window.addEventListener('companion:unauthorized', onUnauth);
     return () => window.removeEventListener('companion:unauthorized', onUnauth);
@@ -66,6 +68,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setCsrfToken(null);
     setActiveAgentId(null);
     qc.clear();
+    clearAllChatDrafts();
     window.location.href = '/login';
   };
 

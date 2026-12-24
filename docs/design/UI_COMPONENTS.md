@@ -17,6 +17,8 @@
 | Life / Journal / Memories | Topic、Diary、Memory | 数据映射在外部完成。禁止将原始日志直接用作正文。 |
 | Plugins / Privacy / Preferences / NetworkPage | PageData、Port | 账号表单、安装、扫码、渠道、权限审批等由真实宿主提供。 |
 
+纯布局工具与跨页布局原语（`split`/`grid2`/`grid3`/`cols-main`/`cols-2`/`cols-3`/`card-grid`/`cluster`/`between`/`inline-actions`/`panel-head`/`stack-*`/`span-all`）统一在 `apps/web/src/design/layout.css` 定义，新页面直接复用，不在 `host.css` 重复定义；宿主语义外观在 `host.css` 内按 `.pui` 作用域覆盖。
+
 尺寸与颜色遵循 tokens.css、design.css，宿主增量在 host.css 内按 `.pui` 作用域覆盖：主色 #365fd5，正文 15px，消息 16px，手机消息 15px，辅助文字 13px，时间 12px。所有辅助信息必须有中文含义。Stage 3.1 已移除 Tailwind/PostCSS：不要再写旧 utility 视觉类，也不要新增第二套样式作用域。
 
 ### 宿主 facade 与共享状态（Stage 3.1 落地）

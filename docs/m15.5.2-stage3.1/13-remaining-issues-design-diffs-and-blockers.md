@@ -18,8 +18,10 @@
 
 | 差异/扩展 | 原因 | 处理与约束 |
 |---|---|---|
-| 宿主增量样式放 `apps/web/src/host.css`，而非直接改 `design/design.css` | 交付 UI 包的 `design/tokens.css`、`design/design.css` 需保持逐字节一致以冻结 `ui-preview` 76 张像素基线；正式宿主 27 个页面需要大量语义类与少量对比度修复 | `host.css` 在 `main.tsx` 最后加载、全部规则限定 `.pui`；新增 token（`--warn: #7a5200` 及 RGB 三元组）仅宿主生效；如后续设计系统升版，应把通用部分回迁官方包并由评审更新预览基线。 |
-| 新增 `apps/web/src/design/layout.css` | Tailwind 已彻底移除，但宿主页面仍需无视觉含义的布局工具（间距/弹性/网格/换行等） | 只允许布局属性，不得包含颜色/圆角/阴影/表面；避免形成第二套视觉系统；后续新页面复用该文件而非重写独立样式。 |
+| 宿主增量样式放 `apps/web/src/host.css`，而非直接改 `design/design.css` | 交付 UI 包的 `design/tokens.css`、`design/design.css` 需保持逐字节一致以冻结 `ui-preview` 76 张像素基线；正式宿主 27 个页面需要大量语义类与少量对比度修复 | `host.css` 在 `main.tsx` 最后加载、全部规则限定 `.pui`；新增 token（`--warn: #7a5200` 及 RGB 三元组）仅宿主生效；收尾已清理其中重复 layout utility、与 `layout.css` 重叠的声明及重复规则，通用布局原语只保留在 `design/layout.css`；后续新语义类应优先组合设计令牌/原语，不形成第二套视觉/布局体系；如设计系统升版，应把通用部分回迁官方包并由评审更新预览基线。 |
+| 新增 `apps/web/src/design/layout.css` | Tailwind 已彻底移除，但宿主页面仍需无视觉含义的布局工具/原语（间距/弹性/网格/换行及 split/grid/cols/stack/panel-head 等） | 只允许布局属性，不得包含颜色/圆角/阴影/表面；收尾把散落 `host.css` 的通用布局原语迁入此处并验证交付离线基线零漂移；后续新页面复用该文件而非重写独立样式。 |
+| 插件卡片简明描述与高级说明分层 | 普通用户不需要在卡片上先读 OneBot/WebSocket/宿主适配器/媒体证据等实现术语；但技术实现与未验证边界又不能丢失 | `Plugins.tsx` 仅对 QQ/B 站第一方插件提供展示层简明摘要；技术边界与 manifest 原始 `description` 放入可展开“高级说明 · 技术实现与验证边界”；API/manifest/权限判定未改，未实现能力仍 disabled/unsupported。 |
+| Chat 输入草稿持久化到 `localStorage` | 原先草稿仅存在页面内存，页面切换/组件卸载/重载即丢失；附件 File/objectURL 无法安全跨页恢复 | 新增 `apps/web/src/lib/chat-drafts.ts`，键为 `pilgrim:chat-draft:v1:<userId>:<agentId>`，仅保存文字草稿，退出登录/401 清理全部草稿键并保留主题/侧栏偏好；Storage 不可用/配额异常时降级为页面内存；不持久化附件/待上传列表，避免恢复失效预览。 |
 | `styles.css` 保留宿主 preflight 等价 reset 与触控地板 | 移除 Tailwind preflight 后，原生 h1/p/list/button/input 需统一行为；触控目标需满足 44px | reset 限定 `.pui`，仅宿主加载；不改动设计包文件；离线预览不加载 `styles.css`/`host.css`，故基线无漂移。 |
 | `Modal` 增加 `button.modal-backdrop-hit` | 移动端 Chrome touch adjustment 下，外部点击会误命中弹窗卡片导致账户菜单无法点外关闭 | 背景热区按钮位于 `.modal-card` 之下、`tabIndex=-1`、`aria-label="关闭弹窗"`；保留原 Esc 与遮罩点击逻辑；已用 e2e 复测。 |
 | `.expression-pill` / `.compose .send` / `.tag` 对比度与触控修正 | axe/触控目标检查发现表情按钮 34px、发送按钮圆角命中失败、muted tag 对比度不足 | 触控目标 ≥44px；发送按钮圆角 12px；标签使用 muted/text `color-mix`；axe 桌面 21 路由 + 375px 聊天页 0 违规。 |
@@ -34,7 +36,7 @@
 
 1. **公开日记审批旧调用兼容**：`PATCH /life/diary/:id/visibility` 对不传 `expectedJournalVersion` 的旧调用仍按既有服务端锁行兼容处理；正式 UI 始终携带版本并处理 409，不会用仅刷新掩盖并发。
 2. **B 站只读兼容默认**：旧实例的只读兼容默认开启，新实例/策略默认拒绝；以服务端 `capabilities` 与 `policy` 返回的实际有效权限为准，不以前端开关代替判定。
-3. **源码包尺寸**：Stage 3.1 全页面截图与前后对照共约 26MB（`docs/screenshots/m15.5.2-stage3.1*`），源码 ZIP 包含文档与截图；不含 `node_modules`、`dist`、密钥或用户数据。
+3. **源码包尺寸**：Stage 3.1 全页面截图（295 张）与前后对照共约 30MB（`docs/screenshots/m15.5.2-stage3.1*`），源码 ZIP 包含文档、原始测试日志、截图与离线预览；不含 `node_modules`、`dist`、密钥或用户数据。
 4. **M15.6 / onebot-qzone / B 站新能力**：按授权冻结，本阶段未接入、未启动；不得把本次提交解释为这些功能已实现。
 5. **GitHub Actions**：未推送/合并，Actions 未运行，不将本地通过写成 CI 通过。
 6. **最终复审**：交付物交 ChatGPT 做源码、功能及视觉复审后，再决定是否推送/合并/部署；本报告不代替复审结论。

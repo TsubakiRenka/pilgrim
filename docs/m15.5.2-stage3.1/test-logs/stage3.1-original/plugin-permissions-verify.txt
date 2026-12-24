@@ -1,0 +1,42 @@
+[PASS] FIX064-contract-schema 能力声明契约 schema：合法声明通过，重复 key / 写能力免审批 / 资源能力默认允许被拒
+[PASS] FIX064-catalog-api 能力目录 / 有效权限 / 运行时接口可用，并区分目录、配置、实现状态与验证状态
+[PASS] FIX057-third-party-default-deny 第三方插件声明 defaultPermission=allow 也不能自动获得授权；全局/对象策略可显式授权
+[PASS] FIX057-main-tool-unified-gate 主对话工具调用统一权限门：全局拒绝在配额预留与执行前拦截并记录 plugin_call_logs
+[PASS] FIX058-friend-defaults-and-api QQ 逐好友：主人/第三方区分、默认拒绝、逐项授权、版本冲突、qzone 不支持拒绝、initiate 仍需审批
+[PASS] FIX058-private-initiate-draft-api 主动私聊仅生成待审批草稿（delivered=false），不直接外发
+[PASS] FIX065-third-party-isolation 第三方私聊隔离：仅在 receive 允许时落隔离事件，不写 canonical messages/observations/memory，不触发关系变化
+[PASS] FIX065-queued-and-retry-recheck 已排队任务与重试入口在权限撤销后重新校验并静默丢弃；权限恢复/版本升级不覆盖撤销
+[PASS] FIX058-owner-private-path 主人 QQ 私聊仍写 canonical 消息并入队回复；未绑定第三方不会走 canonical 路径
+[PASS] FIX057-global-deny-priority 全局禁止优先：局部允许/主人/对象策略不可突破；局部 false 可覆盖 global allow
+[PASS] FIX059-group-five-modes 逐群五种参与模式：关闭不入库、仅观察不发言、仅提及不插话、自然/主动由主体判断
+[PASS] FIX059-group-media-filter 逐群媒体感知权限：未授权媒体在落库/模型前剥离；无允许内容仅观察
+[PASS] FIX059-group-rate-and-budget 逐群主动频率/冷却/每日 Token 预算在入队与模型调用前生效；入站点名不被误伤
+[PASS] FIX065-group-queued-revoke 群聊排队任务在权限撤销后丢弃，不写发送回执/不调用外部平台
+[PASS] FIX063-autonomy-modes 自主行动策略：只读、逐次确认、低风险清单、敏感内容与安静时段/休眠不越权，主人实时交互不受影响
+[PASS] FIX063-resource-and-approval-binding 资源消耗独立授权（unsupported 不可伪装）与社交草稿审批内容/对象变化失效
+[PASS] FIX063-action-frequency 按插件/能力与对象配置行动频率/冷却：非交互任务达到上限时拒绝，且不生成审批或外发
+[PASS] FIX061-062-bilibili-capabilities B站：旧实例只读默认开启、关注/登录要求、私信 unsupported 不伪造、能力状态真实区分
+[PASS] EXTRA-diary-approval-version-http 日记发布审批 HTTP：预期版本冲突/最新版本变化/内容变化均原子拒绝 409，合法版本审批通过并可撤回
+[PASS] FIX065-group-isolation-and-freeze 群聊第三方数据不进入 canonical/主人记忆与关系状态；记忆/关系表无新增
+
+[m15.5.2-plugin-permissions] PASS · 20/20 · 报告: /home/user/pilgrim-m1532/docs/progress/m15.5.2-plugin-permissions-verify.json
+  - PASS FIX064-contract-schema 能力声明契约 schema：合法声明通过，重复 key / 写能力免审批 / 资源能力默认允许被拒
+  - PASS FIX064-catalog-api 能力目录 / 有效权限 / 运行时接口可用，并区分目录、配置、实现状态与验证状态
+  - PASS FIX057-third-party-default-deny 第三方插件声明 defaultPermission=allow 也不能自动获得授权；全局/对象策略可显式授权
+  - PASS FIX057-main-tool-unified-gate 主对话工具调用统一权限门：全局拒绝在配额预留与执行前拦截并记录 plugin_call_logs
+  - PASS FIX058-friend-defaults-and-api QQ 逐好友：主人/第三方区分、默认拒绝、逐项授权、版本冲突、qzone 不支持拒绝、initiate 仍需审批
+  - PASS FIX058-private-initiate-draft-api 主动私聊仅生成待审批草稿（delivered=false），不直接外发
+  - PASS FIX065-third-party-isolation 第三方私聊隔离：仅在 receive 允许时落隔离事件，不写 canonical messages/observations/memory，不触发关系变化
+  - PASS FIX065-queued-and-retry-recheck 已排队任务与重试入口在权限撤销后重新校验并静默丢弃；权限恢复/版本升级不覆盖撤销
+  - PASS FIX058-owner-private-path 主人 QQ 私聊仍写 canonical 消息并入队回复；未绑定第三方不会走 canonical 路径
+  - PASS FIX057-global-deny-priority 全局禁止优先：局部允许/主人/对象策略不可突破；局部 false 可覆盖 global allow
+  - PASS FIX059-group-five-modes 逐群五种参与模式：关闭不入库、仅观察不发言、仅提及不插话、自然/主动由主体判断
+  - PASS FIX059-group-media-filter 逐群媒体感知权限：未授权媒体在落库/模型前剥离；无允许内容仅观察
+  - PASS FIX059-group-rate-and-budget 逐群主动频率/冷却/每日 Token 预算在入队与模型调用前生效；入站点名不被误伤
+  - PASS FIX065-group-queued-revoke 群聊排队任务在权限撤销后丢弃，不写发送回执/不调用外部平台
+  - PASS FIX063-autonomy-modes 自主行动策略：只读、逐次确认、低风险清单、敏感内容与安静时段/休眠不越权，主人实时交互不受影响
+  - PASS FIX063-resource-and-approval-binding 资源消耗独立授权（unsupported 不可伪装）与社交草稿审批内容/对象变化失效
+  - PASS FIX063-action-frequency 按插件/能力与对象配置行动频率/冷却：非交互任务达到上限时拒绝，且不生成审批或外发
+  - PASS FIX061-062-bilibili-capabilities B站：旧实例只读默认开启、关注/登录要求、私信 unsupported 不伪造、能力状态真实区分
+  - PASS EXTRA-diary-approval-version-http 日记发布审批 HTTP：预期版本冲突/最新版本变化/内容变化均原子拒绝 409，合法版本审批通过并可撤回
+  - PASS FIX065-group-isolation-and-freeze 群聊第三方数据不进入 canonical/主人记忆与关系状态；记忆/关系表无新增

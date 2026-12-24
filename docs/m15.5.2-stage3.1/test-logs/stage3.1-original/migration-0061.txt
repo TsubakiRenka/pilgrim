@@ -1,0 +1,10 @@
+{
+  "ok": true,
+  "migration": "0061_m15_5_2_stage3_group_budget.sql",
+  "legacyInserted": true,
+  "index": "usage_records_social_group_day_idx",
+  "preserved": {
+    "rows": 5,
+    "tokens": 3634
+  }
+}

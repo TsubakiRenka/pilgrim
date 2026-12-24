@@ -12,6 +12,7 @@ import { CharacterStage } from '../components/CharacterAppearancePanel';
 import { MessageBubble, newClientMessageId, type MessageAttachment } from './ChatMessage';
 import { writeProactiveSeen } from '../lib/proactive-seen';
 import { stripMessageProvenance } from '../lib/message-presentation';
+import { readChatDraft, writeChatDraft } from '../lib/chat-drafts';
 
 interface Conversation {
   id: string;
@@ -127,15 +128,54 @@ export default function Chat() {
   const { id: routeConversationId } = useParams<{ id?: string }>();
   const isOwner = me?.user.role === 'owner';
 
-  // U1-B：草稿与附件按 用户+伙伴 隔离保存在当前页面内存；切换伙伴不会把 A 的草稿/附件/幂等键带到 B。
+  // U1-B + Stage 3.1 收尾：草稿与附件按 用户+伙伴 隔离；文字草稿持久化到 localStorage，附件仍只保存在当前页面内存。
+  // 草稿槽位键使用 userId:agentId，确保同一浏览器切换账户/伙伴不会串草稿；退出登录由 auth 统一清理。
+  const draftKey = userId && agentId ? `${userId}:${agentId}` : '';
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const draft = agentId ? drafts[agentId] ?? '' : '';
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
+  const draft = draftKey ? drafts[draftKey] ?? '' : '';
+  const writeDraftFor = useCallback(
+    (targetAgent: string, value: string) => {
+      if (!userId || !targetAgent) return;
+      const key = `${userId}:${targetAgent}`;
+      writeChatDraft(userId, targetAgent, value);
+      setDrafts((cur) => ({ ...cur, [key]: value }));
+    },
+    [userId],
+  );
+  // 中止/失败恢复：只回填目标伙伴槽位中仍为空白/不存在的内容，不覆盖用户后来新输入的文字。
+  const restoreDraftFor = useCallback(
+    (targetAgent: string, value: string) => {
+      if (!userId || !targetAgent || !value) return;
+      const key = `${userId}:${targetAgent}`;
+      if ((draftsRef.current[key] ?? '').trim().length > 0) return;
+      writeChatDraft(userId, targetAgent, value);
+      setDrafts((cur) => {
+        const current = cur[key] ?? '';
+        if (current.trim().length > 0) return cur;
+        return { ...cur, [key]: value };
+      });
+    },
+    [userId],
+  );
+  // 首次挂载或切换伙伴后读取该 用户+伙伴 的本地草稿；layout effect 避免首帧闪烁。
+  useLayoutEffect(() => {
+    if (!draftKey || !userId || !agentId) return;
+    if (Object.prototype.hasOwnProperty.call(draftsRef.current, draftKey)) return;
+    const saved = readChatDraft(userId, agentId);
+    if (!saved) return;
+    setDrafts((cur) => {
+      if (Object.prototype.hasOwnProperty.call(cur, draftKey)) return cur;
+      return { ...cur, [draftKey]: saved };
+    });
+  }, [draftKey, userId, agentId]);
   const setDraft = useCallback(
     (value: string) => {
       if (!agentId) return;
-      setDrafts((cur) => ({ ...cur, [agentId]: value }));
+      writeDraftFor(agentId, value);
     },
-    [agentId],
+    [agentId, writeDraftFor],
   );
   const [attachedByAgent, setAttachedByAgent] = useState<Record<string, UploadedMedia[]>>({});
   const attached = agentId ? attachedByAgent[agentId] ?? EMPTY_ATTACHED : EMPTY_ATTACHED;
@@ -692,11 +732,7 @@ export default function Chat() {
     if (agentRef.current !== targetAgent || convRef.current !== targetConv) return;
     // 被中止/切换伙伴时恢复 A 的草稿，但不覆盖 A 槽位中用户已经新输入的内容。
     const restoreDraft = () => {
-      setDrafts((cur) => {
-        const current = cur[targetAgent] ?? '';
-        if (current.trim().length > 0) return cur;
-        return { ...cur, [targetAgent]: content };
-      });
+      restoreDraftFor(targetAgent, content);
     };
     // 幂等键按 用户+伙伴+规范对话 隔离；A 的待发 retry 键不会带到 B。
     const scopeKey = `${userId}:${targetAgent}:${targetConv}`;
@@ -832,7 +868,7 @@ export default function Chat() {
       const pending = interruptPendingRef.current;
       if (pending && pending.conversationId === targetConv) {
         interruptPendingRef.current = null;
-        setDrafts((cur) => ({ ...cur, [pending.agentId]: cur[pending.agentId]?.trim() ? cur[pending.agentId] : pending.content }));
+        restoreDraftFor(pending.agentId, pending.content);
       }
       setSendError(err instanceof Error ? err.message : '停止生成失败');
       setStopping(false);

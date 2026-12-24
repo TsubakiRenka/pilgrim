@@ -1,0 +1,96 @@
+[PASS] P0-AUTH 真实 API 完成初始化、owner 登录并创建伙伴
+[PASS] FIX-001-install 通过正式 API 安装第一方 fake-device / web-expression 插件
+[PASS] FIX-001-create-enabled 创建 enabled=true 实例后持久化 desired_enabled 并启动
+[PASS] FIX-001-enable-expr 启用 web-expression 实例成功并返回健康状态
+[PASS] FIX-001-list-visible 插件列表可见实例与 desiredEnabled 状态
+[PASS] FIX-001-disable 停用实例先落库 desired_enabled=false
+[PASS] FIX-001-restart-disabled API 重启后已停用实例保持 disabled，不因启动对账而复活
+[PASS] FIX-001-restart-enabled API 重启后 enabled 期望态实例自动恢复启动
+[PASS] FIX-001-reenable 停用实例可再次启用并回到健康状态
+[PASS] MODEL-CONN 创建本地受控 OpenAI 兼容连接（仅测试夹具）
+[PASS] MODEL-ROUTES 默认 llm.chat 与 vision.analyze 路由指向受控连接
+[PASS] DIARY-SEED-CHAT 正常对话经 Web 生产入口完成（用户消息与助手回复入库）
+[PASS] FIX-011-web-expression Web 聊天确定性命令触发 expression.play，真实调用插件并落 tool_result/tool 消息
+[PASS] FIX-011-web-device-plugin Web 聊天设备状态意图经统一插件动作网关调用 fake-device 并记录 plugin_call_logs
+[PASS] FIX-011-catalog 主体工具目录包含白名单工具及可用状态
+[PASS] FIX-011-qq-group-denied QQ 群聊可见域调用主体工具被明确拒绝（VISIBILITY_SCOPE_DENIED）
+[PASS] FIX-029-scan 污染扫描只读识别错误码/failed voice 技术文本与 tool 来源记忆，不误伤正常经历
+[PASS] FIX-029-guards 无 confirm 或夹带未命中 ID 时整体拒绝隔离，不静默扩大
+[PASS] FIX-029-quarantine 显式确认仅隔离点名记忆：retracted/删向量/保留 backup，不触碰其他记忆
+[PASS] DIARY-gen 日记生成默认 L0 零模型，包含当天正常对话且不把 tool 技术消息写成个人经历
+[PASS] DIARY-list 日记契约列表默认返回 private 可见性且记录类型为 diary
+[PASS] DIARY-visibility private→shared 可修改；直接 public 被 APPROVAL_REQUIRED 拒绝
+[PASS] DIARY-publish-request 创建公开审批申请并出现在待审批列表
+[PASS] DIARY-publish-approve owner 审批通过后日记公开可见且带版本化审批关联
+[PASS] DIARY-publish-revoke 撤回公开审批后公开视图不再暴露该日记
+[PASS] LIFE-shared-growth 共同经历与成长瞬间创建/查询契约可用，默认来源明确为用户记录
+[PASS] EXPLORATION-findings 探索发现接口区分问题/未验证主张/支持证据/冲突证据/已核实事实分类
+[PASS] MEDIA-ffmpeg 测试夹具视频生成（ffmpeg 可用）
+[PASS] MEDIA-upload-video 通过正式上传接口保存视频媒体并识别为 video
+[PASS] MEDIA-meta-description 媒体元数据与用户说明可读可改
+[PASS] FIX-012-video-understanding 非实时视频理解复用关键帧+视觉能力，明确限制“仅关键帧、未分析音频/连续动作”，不等同完整观看
+[PASS] FIX-012-media-delete 删除媒体需 confirm+fingerprint；确认后删除成功
+[PASS] MEDIA-upload-consent-contract 上传能力与中文授权范围目录接口可用
+[PASS] FIX-032-proxy-create 创建代理返回脱敏视图，不回传密码/凭据密文
+[PASS] FIX-032-proxy-crud 代理列表/更新/停用契约可用
+[PASS] FIX-033-local-policy local_only+allowPrivateNetwork 的本地模型连接禁止分配代理（不被绕过）
+[PASS] FIX-034-assignment 连接代理分配支持 proxy/direct/移除并持久化
+[PASS] FIX-034-legacy-migrate 旧连接代理预览→确认迁移为独立代理+分配；旧列保留以支持回滚
+[PASS] FIX-034-legacy-rollback 旧代理迁移回滚移除新分配并保留旧配置，可重复回滚幂等
+[PASS] FIX-036-subscription-url-guard 订阅 URL 拒绝 http/私网地址
+[PASS] FIX-037-subscription-parser 兼容订阅解析支持 clash_yaml/vmess_base64/nodes_json；仅 HTTP/SOCKS5 可导入，拒绝私网/元数据，vmess/ss/trojan 仅摘要
+[PASS] FIX-039-mihomo-guard Mihomo 默认关闭，控制器地址仅允许本机/内网，拒绝公网地址
+[PASS] FIX-039-mihomo-enable 控制器探测 /version 成功后启用，响应不回传 secret 明文
+[PASS] FIX-040-mihomo-select 仅允许在 allowedGroups 内且节点位于候选集合时切换
+[PASS] FIX-039-mihomo-disable 可显式停用并清除 secret
+[PASS] FIX-018-interest-schedule 兴趣复审区分有证据产出(7d)/零证据产出(14d)/无产出退避(14→28→30d 封顶)
+
+[m15.5.2-child] 46/46 通过
+
+[m15.5.2] PASS · 报告: /home/user/pilgrim-m1532/docs/progress/m15.5.2-phase1-verify.json
+  - PASS P0-AUTH 真实 API 完成初始化、owner 登录并创建伙伴
+  - PASS FIX-001-install 通过正式 API 安装第一方 fake-device / web-expression 插件
+  - PASS FIX-001-create-enabled 创建 enabled=true 实例后持久化 desired_enabled 并启动
+  - PASS FIX-001-enable-expr 启用 web-expression 实例成功并返回健康状态
+  - PASS FIX-001-list-visible 插件列表可见实例与 desiredEnabled 状态
+  - PASS FIX-001-disable 停用实例先落库 desired_enabled=false
+  - PASS FIX-001-restart-disabled API 重启后已停用实例保持 disabled，不因启动对账而复活
+  - PASS FIX-001-restart-enabled API 重启后 enabled 期望态实例自动恢复启动
+  - PASS FIX-001-reenable 停用实例可再次启用并回到健康状态
+  - PASS MODEL-CONN 创建本地受控 OpenAI 兼容连接（仅测试夹具）
+  - PASS MODEL-ROUTES 默认 llm.chat 与 vision.analyze 路由指向受控连接
+  - PASS DIARY-SEED-CHAT 正常对话经 Web 生产入口完成（用户消息与助手回复入库）
+  - PASS FIX-011-web-expression Web 聊天确定性命令触发 expression.play，真实调用插件并落 tool_result/tool 消息
+  - PASS FIX-011-web-device-plugin Web 聊天设备状态意图经统一插件动作网关调用 fake-device 并记录 plugin_call_logs
+  - PASS FIX-011-catalog 主体工具目录包含白名单工具及可用状态
+  - PASS FIX-011-qq-group-denied QQ 群聊可见域调用主体工具被明确拒绝（VISIBILITY_SCOPE_DENIED）
+  - PASS FIX-029-scan 污染扫描只读识别错误码/failed voice 技术文本与 tool 来源记忆，不误伤正常经历
+  - PASS FIX-029-guards 无 confirm 或夹带未命中 ID 时整体拒绝隔离，不静默扩大
+  - PASS FIX-029-quarantine 显式确认仅隔离点名记忆：retracted/删向量/保留 backup，不触碰其他记忆
+  - PASS DIARY-gen 日记生成默认 L0 零模型，包含当天正常对话且不把 tool 技术消息写成个人经历
+  - PASS DIARY-list 日记契约列表默认返回 private 可见性且记录类型为 diary
+  - PASS DIARY-visibility private→shared 可修改；直接 public 被 APPROVAL_REQUIRED 拒绝
+  - PASS DIARY-publish-request 创建公开审批申请并出现在待审批列表
+  - PASS DIARY-publish-approve owner 审批通过后日记公开可见且带版本化审批关联
+  - PASS DIARY-publish-revoke 撤回公开审批后公开视图不再暴露该日记
+  - PASS LIFE-shared-growth 共同经历与成长瞬间创建/查询契约可用，默认来源明确为用户记录
+  - PASS EXPLORATION-findings 探索发现接口区分问题/未验证主张/支持证据/冲突证据/已核实事实分类
+  - PASS MEDIA-ffmpeg 测试夹具视频生成（ffmpeg 可用）
+  - PASS MEDIA-upload-video 通过正式上传接口保存视频媒体并识别为 video
+  - PASS MEDIA-meta-description 媒体元数据与用户说明可读可改
+  - PASS FIX-012-video-understanding 非实时视频理解复用关键帧+视觉能力，明确限制“仅关键帧、未分析音频/连续动作”，不等同完整观看
+  - PASS FIX-012-media-delete 删除媒体需 confirm+fingerprint；确认后删除成功
+  - PASS MEDIA-upload-consent-contract 上传能力与中文授权范围目录接口可用
+  - PASS FIX-032-proxy-create 创建代理返回脱敏视图，不回传密码/凭据密文
+  - PASS FIX-032-proxy-crud 代理列表/更新/停用契约可用
+  - PASS FIX-033-local-policy local_only+allowPrivateNetwork 的本地模型连接禁止分配代理（不被绕过）
+  - PASS FIX-034-assignment 连接代理分配支持 proxy/direct/移除并持久化
+  - PASS FIX-034-legacy-migrate 旧连接代理预览→确认迁移为独立代理+分配；旧列保留以支持回滚
+  - PASS FIX-034-legacy-rollback 旧代理迁移回滚移除新分配并保留旧配置，可重复回滚幂等
+  - PASS FIX-036-subscription-url-guard 订阅 URL 拒绝 http/私网地址
+  - PASS FIX-037-subscription-parser 兼容订阅解析支持 clash_yaml/vmess_base64/nodes_json；仅 HTTP/SOCKS5 可导入，拒绝私网/元数据，vmess/ss/trojan 仅摘要
+  - PASS FIX-039-mihomo-guard Mihomo 默认关闭，控制器地址仅允许本机/内网，拒绝公网地址
+  - PASS FIX-039-mihomo-enable 控制器探测 /version 成功后启用，响应不回传 secret 明文
+  - PASS FIX-040-mihomo-select 仅允许在 allowedGroups 内且节点位于候选集合时切换
+  - PASS FIX-039-mihomo-disable 可显式停用并清除 secret
+  - PASS FIX-018-interest-schedule 兴趣复审区分有证据产出(7d)/零证据产出(14d)/无产出退避(14→28→30d 封顶)

@@ -32,6 +32,31 @@ import { BilibiliPanel, QqGroupPanel } from '../components/PluginSpecialPanels';
 import { PluginPermissionPanel } from '../components/PluginPermissionPanel';
 import { useDeveloperMode } from '../lib/developer-mode';
 
+// 普通用户卡片只展示目标与边界；协议、网关、适配器等实现细节放在可展开的“高级说明”，
+// 原始 manifest 描述同时保留在开发者信息中，避免丢失能力声明或把未验证能力写成已可用。
+const PLUGIN_PRESENTATIONS: Record<string, { summary: string; advanced: string }> = {
+  'qq-onebot': {
+    summary: '连接 QQ 账号，让她在你授权的范围内接收并回复私聊、参与群聊。',
+    advanced:
+      '通过 OneBot v11 反向 WebSocket 接收私聊/群聊消息，由宿主统一完成群授权、去重、消息分类与社交隔离。QQ 空间相关能力尚未接入，界面中保持禁用或“平台不支持”状态；真实 QQ 平台收发尚未在当前环境验证，默认关闭平台写入并受逐次审批约束。',
+  },
+  bilibili: {
+    summary: '连接 B 站账号，让她在你授权的范围内发现和观看感兴趣的内容，并按需互动。',
+    advanced:
+      '由宿主受控适配器处理扫码登录与凭据隔离、内容发现与规则粗排、字幕/媒体证据、分段观看恢复、评论读取、通知游标与逐稿审批写入。私信、动态发布、投币等未实现的平台能力保持禁用；真实平台读写默认关闭，尚未完成真实账号验收，不模拟成功。',
+  },
+};
+
+function pluginPresentation(p: { pluginId: string; description?: string | null }): { summary: string; advanced: string | null } {
+  const guide = PLUGIN_PRESENTATIONS[p.pluginId];
+  const manifestText = (p.description ?? '').trim();
+  if (!guide) return { summary: manifestText || '暂无描述', advanced: null };
+  return {
+    summary: guide.summary,
+    advanced: manifestText ? `${guide.advanced}\n\nmanifest 技术说明：${manifestText}` : guide.advanced,
+  };
+}
+
 interface PluginManifestShape {
   id: string;
   name: string;
@@ -1081,7 +1106,7 @@ export default function Plugins() {
     if (scopeFilter === 'installed' && p.installations.length === 0) return false;
     if (scopeFilter === 'available' && p.installations.length > 0) return false;
     if (query) {
-      const haystack = `${p.name} ${p.pluginId} ${p.description} ${p.author}`.toLowerCase();
+      const haystack = `${p.name} ${p.pluginId} ${p.description} ${pluginPresentation(p).summary} ${p.author}`.toLowerCase();
       if (!haystack.includes(query)) return false;
     }
     return true;
@@ -1300,7 +1325,7 @@ export default function Plugins() {
                     </div>
                     <Badge tone={status.tone}>{status.label}</Badge>
                   </div>
-                  <p className="muted-sm row-main">{p.description || '暂无描述'}</p>
+                  <p className="muted-sm row-main">{pluginPresentation(p).summary}</p>
                   <div className="inline-actions mt-2">
                     {primaryAction()}
                   </div>
@@ -1917,7 +1942,13 @@ export default function Plugins() {
             />
             {activeTab === 'overview' && (
               <div className="stack">
-                <p className="muted-sm">{p.description || '暂无描述'}</p>
+                <p className="muted-sm">{pluginPresentation(p).summary}</p>
+                {pluginPresentation(p).advanced && (
+                  <details className="sub-card muted-xs">
+                    <summary className="details-summary">高级说明 · 技术实现与验证边界</summary>
+                    <p className="mt-1 break-text prewrap">{pluginPresentation(p).advanced}</p>
+                  </details>
+                )}
                 {developerMode && (
                   <details className="sub-card muted-xs"><summary className="details-summary">开发者信息 · manifest 与安装记录</summary><div className="form-grid p-2">
                     <div>类型：{KIND_LABEL[p.kind] ?? p.kind}（{p.kind}）</div>
@@ -2033,7 +2064,7 @@ export default function Plugins() {
 
             {activeTab === 'behavior' && (
               <div className="stack-sm muted-sm">
-                <p>类型：{KIND_LABEL[p.kind] ?? p.kind}（{p.kind}）。{p.description}</p>
+                <p>类型：{KIND_LABEL[p.kind] ?? p.kind}（{p.kind}）。{pluginPresentation(p).summary}</p>
                 <div className="sub-card">
                   <div className="subtitle">提供能力</div>
                   <ul className="bullet-list mt-1">

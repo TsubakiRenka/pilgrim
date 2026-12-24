@@ -1,0 +1,20 @@
+==> 1. 备份源库（逻辑 dump）
+==> 2. 创建隔离恢复库 pilgrim_stage31_restore_drill
+NOTICE:  database "pilgrim_stage31_restore_drill" does not exist, skipping
+==> 3. 恢复到隔离库
+drill.dump: OK
+恢复完成：pilgrim_stage31_restore_drill（请运行 node scripts/run-integration.mjs 做完整性校验）
+==> 4. 关键表计数校验（源库 vs 恢复库，至少覆盖核心表）
+  tenants: source=24 restored=24
+  users: source=54 restored=54
+  agents: source=46 restored=46
+  conversations: source=35 restored=35
+  messages: source=101 restored=101
+  memory_records: source=103 restored=103
+  goals: source=166 restored=166
+  relationship_states: source=38 restored=38
+  outbox: source=1347 restored=1347
+  jobs: source=2067 restored=2067
+==> 5. 迁移台账校验
+  恢复库 public 表数量：133
+备份恢复演练通过（隔离库 pilgrim_stage31_restore_drill；已清理）。

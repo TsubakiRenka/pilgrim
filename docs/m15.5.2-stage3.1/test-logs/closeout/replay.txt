@@ -1,0 +1,36 @@
+
+> pilgrim@0.1.0 replay
+> node scripts/replay.mjs
+
+{
+  "replay": "v03-phase6",
+  "fakeClock": "2026-01-01T00:05:15.000Z",
+  "passed": 5,
+  "results": [
+    {
+      "id": "GS-001-identity-memory-goal",
+      "ok": true,
+      "clock": "2026-01-01T00:01:07.000Z"
+    },
+    {
+      "id": "GS-014-relationship-invariants",
+      "ok": true,
+      "clock": "2026-01-01T00:02:07.000Z"
+    },
+    {
+      "id": "GS-018-020-channel-and-cost",
+      "ok": true,
+      "clock": "2026-01-01T00:03:13.000Z"
+    },
+    {
+      "id": "GS-021-operation-r2-and-ssrf",
+      "ok": true,
+      "clock": "2026-01-01T00:04:13.000Z"
+    },
+    {
+      "id": "GS-022-deletion-retention",
+      "ok": true,
+      "clock": "2026-01-01T00:05:15.000Z"
+    }
+  ]
+}

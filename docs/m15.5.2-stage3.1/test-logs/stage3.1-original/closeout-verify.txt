@@ -1,0 +1,86 @@
+[PASS] CLOSEOUT-AUTH 完成真实 API 登录、伙伴初始化与 tenant/user/agent 上下文
+[PASS] CLOSEOUT-CONN 创建受控 OpenAI 兼容连接（真实进程经网关调用；仅本地夹具）
+[PASS] CLOSEOUT-ROUTES 默认 llm.chat / vision.analyze / embedding 路由指向受控连接
+[PASS] CLOSEOUT-REL-BASE 关系基线为 active（通过真实 API 初始化）
+[PASS] CLOSEOUT-CHAT-SEED 真实 Web 对话完成：用户与助手消息均入库且默认 private 可见域
+[PASS] CLOSEOUT-GOAL-CREATE 通过正式 API 创建 active 目标（稍后完成并触发 goal.completed）
+[PASS] CLOSEOUT-DIARY-AUTO-L2 每日流水线自动触发：日记经 L1 素材提炼 → L2 主体反思（两次模型调用、l1_material 留痕、引用受控）
+[PASS] CLOSEOUT-DIARY-API GET /life/diary 向后兼容返回原有字段并新增 l1Material、tier=L2/generationStatus
+[PASS] CLOSEOUT-SHARED-AUTO 共同经历自动提炼：真实私聊一来一回经模型提炼生成 derived/private 记录，保留来源、证据与不确定性
+[PASS] CLOSEOUT-SHARED-DTO 共同经历 DTO 向后兼容新增 mergedFrom/derivation/uncertainty
+[PASS] CLOSEOUT-EXCLUDE-NOISE 失败任务/技术日志/取消活动/重复寒暄不产生成长或额外共同经历（不强制每日生成）
+[PASS] CLOSEOUT-SHARED-MERGE 同日新增对话证据再次派生时合并证据到既有记录：不新增重复行，merged_from 历史与来源追踪保留
+[PASS] CLOSEOUT-GROWTH-GOAL 真实目标完成事件经事件总线/worker 自动触发成长提炼：生成 derived/private 成长瞬间（保留来源、证据、不确定性、模型精炼）
+[PASS] CLOSEOUT-GROWTH-DTO 成长瞬间 DTO 向后兼容新增 mergedFrom/derivation/uncertainty
+[PASS] CLOSEOUT-REL-GUARD 生活数据自动闭环与模型派生不自动修改关系状态/数值（记忆/兴趣未因派生被绕过改写）
+[PASS] CLOSEOUT-EXPLORE-SETUP 授予 web.fetch 同意、开启主动设置并创建 active 探索目标
+[PASS] CLOSEOUT-EXPLORE-RUN 自主只读探索经行动网关真实执行（受控替身写入真实 external_sources/observations/episodic memory 并入队 knowledge.extract）
+[PASS] CLOSEOUT-EXPLORE-KNOWLEDGE 探索来源自动完成 knowledge.extract → 逐字证据校验 → candidate→supported → knowledge.supported 事件
+[PASS] CLOSEOUT-KNOWLEDGE-GROWTH knowledge.supported 事件自动触发成长提炼：新知识进入 growth_moments（sourceKind=knowledge、derivation 标记不确定性、非每日强制）
+[PASS] CLOSEOUT-MIHOMO-CLASSIFY 订阅解析保持旧 summary.supported/unsupported 语义，新增区分 direct_proxy 与 mihomo_node（vmess/vless/trojan/ss）；私网/元数据仍拒绝
+[PASS] CLOSEOUT-MIHOMO-ENABLE Mihomo 控制器探测成功启用（仅本地 mock；secret 不回传；初始不启用自动巡检）
+[PASS] CLOSEOUT-MIHOMO-LATENCY 延迟检测调用控制器 /proxies/:node/delay，返回健康/故障状态与最佳节点，并持久化 mihomo_node_health
+[PASS] CLOSEOUT-MIHOMO-GUARD-HEALTH 延迟检测仍受 allowedGroups/候选节点约束；GET /network/mihomo/proxies 兼容返回 groups 并新增 nodeHealth/health
+[PASS] CLOSEOUT-MIHOMO-FAILOVER 当前节点不健康时自动故障转移到同分组健康候选（NodeA→NodeB），不跨 allowedGroups，不修改全局模式
+[PASS] CLOSEOUT-MIHOMO-DEGRADED 全部候选不健康时进入 degraded（MIHOMO_NO_HEALTHY_NODE），不选中不健康节点，状态可观测且保持 fail-closed
+[PASS] CLOSEOUT-MIHOMO-SCHED 调度器按 failoverIntervalSec 自动入队 mihomo.failover，worker 巡检后从 NodeB 切回健康 NodeA 并恢复 reachable
+[PASS] CLOSEOUT-SUB-CREATE 订阅创建接受 refreshIntervalMinutes 并返回 nextRefreshAt/consecutiveFailures/节点分类计数字段
+[PASS] CLOSEOUT-SUB-SCHED-BACKOFF 调度器到期自动入队 network.subscription.refresh；失败保留旧状态并指数退避（consecutiveFailures+1、nextRefreshAt 后移、worker 消费）
+[PASS] CLOSEOUT-OPENAI-TOOLS OpenAI 兼容 llm.chat 支持 tools/tool_choice/developer 消息并返回结构化 toolCalls（不泄漏上游原始体）
+[PASS] CLOSEOUT-OPENAI-STRUCTURED OpenAI 兼容支持 response_format json_schema 结构化输出并正确解析文本 JSON
+[PASS] CLOSEOUT-OPENAI-VISION 支持视觉的模型路由调用 vision.analyze：真实请求到受控视觉端点（model=mock-vision、image_url）并返回描述
+[PASS] CLOSEOUT-OPENAI-STREAM OpenAI 兼容流式输出：SSE delta 聚合、stream_options.include_usage、done 返回真实 token usage 与 toolCalls
+[PASS] CLOSEOUT-OPENAI-HOST-CONTRACT 官方 api.openai.com 默认使用 max_completion_tokens；其他兼容端点保持 max_tokens；连接 config 可显式覆盖；developer/tool/tool_calls/response_format 序列化正确
+[PASS] CLOSEOUT-OPENAI-USAGE Token 与费用统计：usage_records 落库真实 usage、缓存输入、价格版本、成本（LLM/视觉/嵌入均 costKnown 且 >0）
+[PASS] CLOSEOUT-OPENAI-SWITCH 主体模型切换（mock-m1552→mock-m1552-alt）生效，且身份/关系/记忆/兴趣/目标保持完全一致
+[PASS] CLOSEOUT-OPENAI-PROVIDER OpenAI 官方 Provider 可通过兼容 API 配置并激活：Base URL 校验为 https://api.openai.com/v1、默认路由指向官方连接，模型切换不改身份/关系/记忆/兴趣/目标；非法/私网地址被拒绝
+[PASS] CLOSEOUT-PROXY-ASSIGN 按模型连接分配指定代理可用；local_only+allowPrivateNetwork 的本地模型连接禁止分配代理（不绕过策略）
+[PASS] CLOSEOUT-PROXY-FAILCLOSED 指定代理连接生效且失败时 fail-closed：模型调用与连接测试端点均经连接分配代理并返回 PROXY_UNAVAILABLE，不静默直连外部端点
+[PASS] CLOSEOUT-PROXY-MODEL-ROUTE 按模型路由分配代理优先于连接 direct 并 fail-closed；本地/私网连接所在路由禁止分配代理
+[PASS] CLOSEOUT-AUDIT 关键链路审计齐备（生活流水线/共同经历派生与合并/成长派生/Mihomo 延迟与故障转移/Provider 更新切换）且包含每日流水线摘要
+[PASS] CLOSEOUT-BUDGET-TRACE 生活闭环新增模型调用全部纳入 usage_records 预算/资源统计（含 diary L1/L2、life refine、knowledge_extract）
+
+[m15.5.2-closeout-child] 41/41 通过
+
+[m15.5.2-closeout] PASS · 报告: /home/user/pilgrim-m1532/docs/progress/m15.5.2-closeout-verify.json
+  - PASS CLOSEOUT-AUTH 完成真实 API 登录、伙伴初始化与 tenant/user/agent 上下文
+  - PASS CLOSEOUT-CONN 创建受控 OpenAI 兼容连接（真实进程经网关调用；仅本地夹具）
+  - PASS CLOSEOUT-ROUTES 默认 llm.chat / vision.analyze / embedding 路由指向受控连接
+  - PASS CLOSEOUT-REL-BASE 关系基线为 active（通过真实 API 初始化）
+  - PASS CLOSEOUT-CHAT-SEED 真实 Web 对话完成：用户与助手消息均入库且默认 private 可见域
+  - PASS CLOSEOUT-GOAL-CREATE 通过正式 API 创建 active 目标（稍后完成并触发 goal.completed）
+  - PASS CLOSEOUT-DIARY-AUTO-L2 每日流水线自动触发：日记经 L1 素材提炼 → L2 主体反思（两次模型调用、l1_material 留痕、引用受控）
+  - PASS CLOSEOUT-DIARY-API GET /life/diary 向后兼容返回原有字段并新增 l1Material、tier=L2/generationStatus
+  - PASS CLOSEOUT-SHARED-AUTO 共同经历自动提炼：真实私聊一来一回经模型提炼生成 derived/private 记录，保留来源、证据与不确定性
+  - PASS CLOSEOUT-SHARED-DTO 共同经历 DTO 向后兼容新增 mergedFrom/derivation/uncertainty
+  - PASS CLOSEOUT-EXCLUDE-NOISE 失败任务/技术日志/取消活动/重复寒暄不产生成长或额外共同经历（不强制每日生成）
+  - PASS CLOSEOUT-SHARED-MERGE 同日新增对话证据再次派生时合并证据到既有记录：不新增重复行，merged_from 历史与来源追踪保留
+  - PASS CLOSEOUT-GROWTH-GOAL 真实目标完成事件经事件总线/worker 自动触发成长提炼：生成 derived/private 成长瞬间（保留来源、证据、不确定性、模型精炼）
+  - PASS CLOSEOUT-GROWTH-DTO 成长瞬间 DTO 向后兼容新增 mergedFrom/derivation/uncertainty
+  - PASS CLOSEOUT-REL-GUARD 生活数据自动闭环与模型派生不自动修改关系状态/数值（记忆/兴趣未因派生被绕过改写）
+  - PASS CLOSEOUT-EXPLORE-SETUP 授予 web.fetch 同意、开启主动设置并创建 active 探索目标
+  - PASS CLOSEOUT-EXPLORE-RUN 自主只读探索经行动网关真实执行（受控替身写入真实 external_sources/observations/episodic memory 并入队 knowledge.extract）
+  - PASS CLOSEOUT-EXPLORE-KNOWLEDGE 探索来源自动完成 knowledge.extract → 逐字证据校验 → candidate→supported → knowledge.supported 事件
+  - PASS CLOSEOUT-KNOWLEDGE-GROWTH knowledge.supported 事件自动触发成长提炼：新知识进入 growth_moments（sourceKind=knowledge、derivation 标记不确定性、非每日强制）
+  - PASS CLOSEOUT-MIHOMO-CLASSIFY 订阅解析保持旧 summary.supported/unsupported 语义，新增区分 direct_proxy 与 mihomo_node（vmess/vless/trojan/ss）；私网/元数据仍拒绝
+  - PASS CLOSEOUT-MIHOMO-ENABLE Mihomo 控制器探测成功启用（仅本地 mock；secret 不回传；初始不启用自动巡检）
+  - PASS CLOSEOUT-MIHOMO-LATENCY 延迟检测调用控制器 /proxies/:node/delay，返回健康/故障状态与最佳节点，并持久化 mihomo_node_health
+  - PASS CLOSEOUT-MIHOMO-GUARD-HEALTH 延迟检测仍受 allowedGroups/候选节点约束；GET /network/mihomo/proxies 兼容返回 groups 并新增 nodeHealth/health
+  - PASS CLOSEOUT-MIHOMO-FAILOVER 当前节点不健康时自动故障转移到同分组健康候选（NodeA→NodeB），不跨 allowedGroups，不修改全局模式
+  - PASS CLOSEOUT-MIHOMO-DEGRADED 全部候选不健康时进入 degraded（MIHOMO_NO_HEALTHY_NODE），不选中不健康节点，状态可观测且保持 fail-closed
+  - PASS CLOSEOUT-MIHOMO-SCHED 调度器按 failoverIntervalSec 自动入队 mihomo.failover，worker 巡检后从 NodeB 切回健康 NodeA 并恢复 reachable
+  - PASS CLOSEOUT-SUB-CREATE 订阅创建接受 refreshIntervalMinutes 并返回 nextRefreshAt/consecutiveFailures/节点分类计数字段
+  - PASS CLOSEOUT-SUB-SCHED-BACKOFF 调度器到期自动入队 network.subscription.refresh；失败保留旧状态并指数退避（consecutiveFailures+1、nextRefreshAt 后移、worker 消费）
+  - PASS CLOSEOUT-OPENAI-TOOLS OpenAI 兼容 llm.chat 支持 tools/tool_choice/developer 消息并返回结构化 toolCalls（不泄漏上游原始体）
+  - PASS CLOSEOUT-OPENAI-STRUCTURED OpenAI 兼容支持 response_format json_schema 结构化输出并正确解析文本 JSON
+  - PASS CLOSEOUT-OPENAI-VISION 支持视觉的模型路由调用 vision.analyze：真实请求到受控视觉端点（model=mock-vision、image_url）并返回描述
+  - PASS CLOSEOUT-OPENAI-STREAM OpenAI 兼容流式输出：SSE delta 聚合、stream_options.include_usage、done 返回真实 token usage 与 toolCalls
+  - PASS CLOSEOUT-OPENAI-HOST-CONTRACT 官方 api.openai.com 默认使用 max_completion_tokens；其他兼容端点保持 max_tokens；连接 config 可显式覆盖；developer/tool/tool_calls/response_format 序列化正确
+  - PASS CLOSEOUT-OPENAI-USAGE Token 与费用统计：usage_records 落库真实 usage、缓存输入、价格版本、成本（LLM/视觉/嵌入均 costKnown 且 >0）
+  - PASS CLOSEOUT-OPENAI-SWITCH 主体模型切换（mock-m1552→mock-m1552-alt）生效，且身份/关系/记忆/兴趣/目标保持完全一致
+  - PASS CLOSEOUT-OPENAI-PROVIDER OpenAI 官方 Provider 可通过兼容 API 配置并激活：Base URL 校验为 https://api.openai.com/v1、默认路由指向官方连接，模型切换不改身份/关系/记忆/兴趣/目标；非法/私网地址被拒绝
+  - PASS CLOSEOUT-PROXY-ASSIGN 按模型连接分配指定代理可用；local_only+allowPrivateNetwork 的本地模型连接禁止分配代理（不绕过策略）
+  - PASS CLOSEOUT-PROXY-FAILCLOSED 指定代理连接生效且失败时 fail-closed：模型调用与连接测试端点均经连接分配代理并返回 PROXY_UNAVAILABLE，不静默直连外部端点
+  - PASS CLOSEOUT-PROXY-MODEL-ROUTE 按模型路由分配代理优先于连接 direct 并 fail-closed；本地/私网连接所在路由禁止分配代理
+  - PASS CLOSEOUT-AUDIT 关键链路审计齐备（生活流水线/共同经历派生与合并/成长派生/Mihomo 延迟与故障转移/Provider 更新切换）且包含每日流水线摘要
+  - PASS CLOSEOUT-BUDGET-TRACE 生活闭环新增模型调用全部纳入 usage_records 预算/资源统计（含 diary L1/L2、life refine、knowledge_extract）

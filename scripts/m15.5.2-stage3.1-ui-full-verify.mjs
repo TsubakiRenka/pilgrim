@@ -36,10 +36,11 @@ const ROUTES = [
 const VIEWPORTS = [
   { width: 1440, height: 900, light: true, dark: true, key: '1440' },
   { width: 390, height: 844, light: true, dark: true, key: '390' },
-  { width: 1024, height: 768, light: true, dark: false, key: '1024' },
-  { width: 768, height: 1024, light: true, dark: false, key: '768' },
-  { width: 320, height: 720, light: true, dark: false, key: '320' },
+  { width: 1024, height: 768, light: true, dark: true, key: '1024' },
+  { width: 768, height: 1024, light: true, dark: true, key: '768' },
+  { width: 320, height: 720, light: true, dark: true, key: '320' },
 ];
+const THEME_COMBINATIONS = VIEWPORTS.reduce((n, vp) => n + Number(vp.light) + Number(vp.dark), 0);
 const checks = [], pageErrors = [], routeAudit = [];
 const check = (id, name, ok, detail = '') => { checks.push({ id, name, ok: Boolean(ok), detail: ok ? '' : String(detail).slice(0, 1800) }); console.log(`${ok ? '[PASS]' : '[FAIL]'} ${id} ${name}${ok ? '' : `: ${String(detail).slice(0, 700)}`}`); };
 const EXE = existsSync('/usr/local/bin/chromium') ? '/usr/local/bin/chromium' : undefined;
@@ -218,7 +219,16 @@ try {
   const overflowRoutes = mainAudit.filter((r) => (r.docOverflow ?? 0) > 1 || (r.bodyOverflow ?? 0) > 1);
   const errorRoutes = mainAudit.filter((r) => r.hasError || r.length === 0 || (r.pageErrors || []).length);
   const legacyClassRoutes = mainAudit.filter((r) => (r.badClasses ?? 0) > 0);
-  check('UI31-ROUTES', `全部正式路由完成 ${mainAudit.length} 次多视口/主题截图（${ROUTES.length} 路由 × 7 组合）`, mainAudit.length === ROUTES.length * 7, `actual=${mainAudit.length}`);
+  const auditedKeys = new Set(mainAudit.map((r) => r.key));
+  const expectedKeys = VIEWPORTS.flatMap((vp) => [
+    ...(vp.light ? [`light-${vp.key}`] : []),
+    ...(vp.dark ? [`dark-${vp.key}`] : []),
+  ]);
+  const missingThemeViews = expectedKeys.filter((key) => !auditedKeys.has(key));
+  check('UI31-ROUTES', `全部正式路由完成 ${mainAudit.length} 次多视口/主题截图（${ROUTES.length} 路由 × ${THEME_COMBINATIONS} 组合，含 1024/768/320 深色）`, mainAudit.length === ROUTES.length * THEME_COMBINATIONS && missingThemeViews.length === 0, `actual=${mainAudit.length} missing=${missingThemeViews.join(',')}`);
+  const darkSmallRoutes = mainAudit.filter((r) => ['dark-1024', 'dark-768', 'dark-320'].includes(r.key));
+  const darkSmallErrors = darkSmallRoutes.filter((r) => (r.docOverflow ?? 0) > 1 || (r.bodyOverflow ?? 0) > 1 || r.hasError || r.length === 0 || (r.pageErrors || []).length);
+  check('UI31-DARK-SMALL', `1024/768/320px 深色正式路由完成 ${darkSmallRoutes.length} 次截图且无溢出/异常（期望 ${ROUTES.length * 3}）`, darkSmallRoutes.length === ROUTES.length * 3 && darkSmallErrors.length === 0, JSON.stringify(darkSmallErrors.slice(0, 10).map((r) => ({ route: r.route, key: r.key, doc: r.docOverflow, body: r.bodyOverflow }))));
   check('UI31-OVERFLOW', '所有正式路由/视口/主题无横向溢出', overflowRoutes.length === 0, JSON.stringify(overflowRoutes.slice(0, 12).map((r) => ({ route: r.route, key: r.key, doc: r.docOverflow, body: r.bodyOverflow }))));
   check('UI31-ERRORS', '所有正式路由无页面异常/白屏/错误边界', errorRoutes.length === 0, JSON.stringify(errorRoutes.slice(0, 10).map((r) => ({ route: r.route, key: r.key, length: r.length, err: r.text, pe: r.pageErrors }))));
   check('UI31-LEGACY-VISUAL', '所有正式路由无旧 Tailwind 视觉类残留（背景/文字/边框/阴影）', legacyClassRoutes.length === 0, JSON.stringify(legacyClassRoutes.slice(0, 8).map((r) => ({ route: r.route, key: r.key, bad: r.badClasses }))));
@@ -229,7 +239,7 @@ try {
     await ctx.addInitScript((t) => { try { window.localStorage.setItem('pilgrim:theme', t); } catch { /* ignore */ } }, theme);
     const pg = await ctx.newPage(); pg.on('pageerror', (e) => pageErrors.push(String(e)));
     for (const [route, slug] of [['/login', 'login'], ['/setup', 'setup']]) {
-      for (const vp of [{ width: 1440, height: 900, key: '1440' }, { width: 390, height: 844, key: '390' }]) {
+      for (const vp of VIEWPORTS) {
         await pg.setViewportSize({ width: vp.width, height: vp.height });
         const r = await capture(pg, route, `${theme}-${vp.key}`, `auth-${slug}`);
         if ((r.docOverflow ?? 0) > 1) check(`UI31-AUTH-OVERFLOW-${theme}-${vp.key}-${slug}`, `认证页 ${route} ${theme} ${vp.key} 无横向溢出`, false, JSON.stringify(r));
@@ -248,6 +258,19 @@ try {
     states.emptyAlbum = { checked: true, path: await pg.evaluate(() => location.pathname), shot: await capture(pg, '/memories/album', 'state-empty', 'album') };
     await pg.goto(`${WEB}/settings/media`, { waitUntil: 'domcontentloaded' }); await sleep(550);
     states.emptyMedia = await pg.evaluate(() => ({ text: (document.querySelector('main')?.innerText || '').slice(0, 300), buttons: document.querySelectorAll('main button').length }));
+    // QQ/B站插件卡片普通用户描述：卡片只显示简明目标，不暴露 OneBot/WebSocket/适配器等实现细节
+    await pg.goto(`${WEB}/plugins`, { waitUntil: 'domcontentloaded' }); await sleep(900);
+    states.pluginCopy = await pg.evaluate(() => {
+      const cards = [...document.querySelectorAll('main .item-card')];
+      const cardText = (name) => cards.find((el) => (el.innerText || '').includes(name))?.innerText || '';
+      const qq = cardText('QQ插件');
+      const bili = cardText('B站插件');
+      return {
+        qq, bili,
+        qqSimple: qq.includes('连接 QQ 账号') && !/OneBot|WebSocket|结构化消息段/i.test(qq),
+        biliSimple: bili.includes('连接 B 站账号') && !/适配器|扫码|字幕|证据|游标/.test(bili),
+      };
+    });
     // 禁用态：打开 B站插件详情，检查未实现/未验证能力处于真实禁用且明确标注
     await pg.goto(`${WEB}/plugins?plugin=bilibili&tab=overview`, { waitUntil: 'domcontentloaded' }); await sleep(1100);
     states.disabled = await pg.evaluate(() => {
@@ -255,7 +278,14 @@ try {
       const text = document.querySelector('main')?.innerText || document.body.innerText || '';
       const dialogText = document.querySelector('[role="dialog"]')?.innerText || '';
       const scope = dialogText || text;
-      return { disabledCount: dis.length, unsupportedMention: /unsupported|未实现|平台不支持|暂未开放|未验证/.test(scope), disabledLabels: dis.slice(0, 12).map((el) => (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 60)) };
+      const dialog = document.querySelector('[role="dialog"]');
+      const detailsText = dialog?.querySelector('details')?.textContent || '';
+      return {
+        disabledCount: dis.length,
+        unsupportedMention: /unsupported|未实现|平台不支持|暂未开放|未验证/.test(scope),
+        advancedNotePresent: /高级说明 · 技术实现与验证边界/.test(dialog?.innerText || '') && /宿主受控适配器/.test(detailsText) && /manifest 技术说明/.test(detailsText),
+        disabledLabels: dis.slice(0, 12).map((el) => (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 60)),
+      };
     });
     states.disabledShot = await capture(pg, '/plugins?plugin=bilibili&tab=overview', 'state-disabled', 'plugins-bilibili');
     // 加载态：正则拦截 /api/memories 延迟 1800ms
@@ -287,11 +317,12 @@ try {
   }
   check('UI31-STATE-PERMISSION', '成员访问 owner-only 页面显示无权限说明', states.permissionDenied?.denied === true && states.permissionDenied?.path === '/settings', JSON.stringify(states.permissionDenied));
   check('UI31-STATE-DISABLED', '插件页存在真实禁用控件并明确标注未实现/不支持', (states.disabled?.disabledCount ?? 0) > 0 && states.disabled?.unsupportedMention === true, JSON.stringify(states.disabled));
+  check('UI31-PLUGIN-COPY', 'QQ/B站插件卡片使用简明普通用户描述，技术实现细节位于高级说明', states.pluginCopy?.qqSimple === true && states.pluginCopy?.biliSimple === true && states.disabled?.advancedNotePresent === true, JSON.stringify({ pluginCopy: states.pluginCopy, advancedNotePresent: states.disabled?.advancedNotePresent }));
   check('UI31-STATE-ERROR', 'API 失败时页面显示错误状态而非白屏', /失败|错误|不可用|Error|读取/.test(states.error?.text || ''), JSON.stringify(states.error?.text));
   check('UI31-STATE-LOADING', 'API 延迟时页面显示加载状态', /加载|读取|正在|…|\.\.\./.test(states.loading?.text || ''), JSON.stringify(states.loading?.text));
   check('UI31-PAGEERRORS', '全流程无未捕获前端异常', pageErrors.length === 0, pageErrors.slice(0, 10).join(' | '));
   const failed = checks.filter((c) => !c.ok);
-  const report = { generatedAt: new Date().toISOString(), routes: ROUTES.map(([route, slug]) => ({ route, slug })), viewports: VIEWPORTS, themeCombinations: 7, shotsCount: shots.length, checks, failed: failed.length, pageErrors, seedLog, states, routeAudit };
+  const report = { generatedAt: new Date().toISOString(), routes: ROUTES.map(([route, slug]) => ({ route, slug })), viewports: VIEWPORTS, themeCombinations: THEME_COMBINATIONS, shotsCount: shots.length, checks, failed: failed.length, pageErrors, seedLog, states, routeAudit };
   mkdirSync(dirname(reportPath), { recursive: true }); writeFileSync(reportPath, JSON.stringify(report, null, 2));
   console.log(`[m1552-stage3.1-ui] ${failed.length ? 'FAIL' : 'PASS'} · checks=${checks.length} failed=${failed.length} shots=${shots.length} report=${reportPath}`);
   if (failed.length) process.exitCode = 1;

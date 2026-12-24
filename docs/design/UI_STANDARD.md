@@ -286,9 +286,10 @@ B站按账号登录、观看与学习、评论与回复、私信等实际能力�
 ## 2.1 Stage 3.1 正式工程全量集成约定（强制）
 
 1. **唯一视觉体系**：正式工程已移除 Tailwind/PostCSS；所有页面根节点为 `.pui`（`Layout.tsx`），样式只来自 `design/tokens.css`、`design/design.css`、`design/layout.css`、`host.css`、全局 `styles.css`（仅文档默认与触控地板）。`design/tokens.css`、`design/design.css` 与交付 UI 包保持逐字节一致；不得在宿主直接改写这两份文件，增量统一放到 `host.css`。
-2. **布局与语义分层**：`design/layout.css` 只允许不涉及颜色、圆角、阴影、表面的布局工具类（间距/弹性/网格/换行/可见性/文本对齐等）；组件外观一律使用 `host.css` 的语义类与设计令牌。`styles.css` 不得重新引入视觉工具类，`host.css` 顶部按需补充宿主 token（如 `--warn`、RGB 三元组），颜色对比度必须通过 axe 检查。
+2. **布局与语义分层**：`design/layout.css` 只允许不涉及颜色、圆角、阴影、表面的布局工具与原语（间距/弹性/网格/换行/可见性/文本对齐，以及 split/grid2/grid3/cols-main/cols-2/cols-3/card-grid/cluster/between/inline-actions/panel-head/stack-*/span-all）；组件外观一律使用 `host.css` 的语义类与设计令牌。`host.css` 不得重复定义 `layout.css` 已提供的 utility 或另建第二套布局/视觉体系；`styles.css` 不得重新引入视觉工具类；`host.css` 顶部按需补充宿主 token（如 `--warn`、RGB 三元组），颜色对比度必须通过 axe 检查。
 3. **公共组件优先**：页面必须优先使用 `apps/web/src/design/kit.tsx` 或 `apps/web/src/components/ui.tsx` facade 的 PageTitle/Panel/Button/Field/Modal/Status/Empty/Spinner/ErrorText/Tabs/Badge 等；已有业务控制器、查询与事件语义保持不变。弹窗统一使用 `ui.tsx` 的 Modal（含 `.modal-backdrop-hit` 外部点击热区、Esc 关闭、`position: relative` 卡片）；交互控件触控目标 ≥44px（含 `.expression-pill`、`.compose .send`、`.tag` 等）。
 4. **真实状态五维分离**：插件/权限页必须区分“功能已实现、平台支持、用户授权、当前有效权限、真实环境验证”，不得用单一开关混淆；未实现能力展示为禁用并标注 unsupported/未验证，不得提供无后端效果的开关。
 5. **状态完整性**：每个页面必须覆盖加载、空、错误、禁用与权限不足状态；数据读取失败展示中文可重试提示（`ErrorText` 将网络错误统一为“网络异常：读取失败，请检查连接后重试。”），不得白屏或暴露原始英文 `Failed to fetch`。页面主容器不得产生横向滚动（1440/1024/768/390/320px 检查）。
 6. **信息架构与业务完整**：不得以视觉统一为由删减功能、重排一级导航或改变已确认的交互模型。若交付组件无法承载真实业务，优先在 `design/` 内扩展公共组件并记录差异与理由，不得另写平行组件库。
-7. **验证口径**：正式工程以实际启动 + 真实 PostgreSQL + 本地 API/Worker 运行为准；离线 `ui-preview` 的 252 视图、76 张像素基线、24 项交互与正式工程测试分开统计。真实 QQ、B站、OpenAI、Mihomo 等外部环境未运行时标 `BLOCKED`，不得用受控/模拟结果冒充真实平台验收。
+7. **验证口径**：正式工程以实际启动 + 真实 PostgreSQL + 本地 API/Worker 运行为准；全路由 UI 审计须覆盖 1440/1024/768/390/320 五视口 × 深浅双主题（10 组合）与 1024/768/320 深色专项、认证页五视口双主题；离线 `ui-preview` 的 252 视图、76 张像素基线、24 项交互与正式工程测试分开统计。真实 QQ、B站、OpenAI、Mihomo 等外部环境未运行时标 `BLOCKED`，不得用受控/模拟结果冒充真实平台验收。
+8. **插件文案与输入草稿**：插件卡片/普通页面先展示简明用户目标与授权范围；协议、网关、适配器、验证边界等实现细节放在可展开“高级说明”或开发者信息，并保留 manifest 原始说明，不得删除或伪装 unsupported/未验证状态。Chat 输入草稿如持久化，必须按 `userId + agentId` 组合键隔离、页面切换/重载可恢复、退出登录/401 清理；附件只保留页面内存，不持久化已失效的本地预览。

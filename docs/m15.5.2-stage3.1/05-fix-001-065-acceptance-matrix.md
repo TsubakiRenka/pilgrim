@@ -1,6 +1,6 @@
 # FIX-001～065 验收矩阵（M15.5.2 Stage 3.1 重核）
 
-说明：原始清单未定义 FIX-047～049（实际编号 001～046、050～065 共 62 项）；下表逐项重核。Stage 3.1 以 `dcdf5b9` 为基线，保留全部既有后端修复并在正式工程完成全页面 UI 迁移；本轮重跑 `npm test`、`npm run replay`、`npm run test:e2e`（93/93）、插件权限 20/20、Stage3 接口 5/5、`run-integration`、全路由 UI 审计（见 `07-build-and-test-report.md`）。真实 QQ/B 站/OpenAI/Mihomo 尚未运行的环境仍标 BLOCKED/UNSUPPORTED，不用模拟测试冒充真实平台验收。
+说明：原始清单未定义 FIX-047～049（实际编号 001～046、050～065 共 62 项）；下表逐项重核。Stage 3.1 以 `dcdf5b9` 为基线，保留全部既有后端修复并在正式工程完成全页面 UI 迁移；Stage 3.1 收尾重新执行 `npm run build`、`npm test`（44 文件/441 测试）、`npm run replay`、`npm run test:e2e`（94/94，含新增 R09 对话输入框草稿真实页面切换回归）、`run-integration` 与全路由 UI 审计（11/11、295 张截图，含 1024/768/320 深色）；后端权限/记忆/Stage3 专项为 Stage 3.1 原始运行结果并保留原始日志（本轮未改后端）。详见 `07-build-and-test-report.md` 与 `14-stage3.1-closeout-incremental-report.md`。真实 QQ/B 站/OpenAI/Mihomo 尚未运行的环境仍标 BLOCKED/UNSUPPORTED，不用模拟测试冒充真实平台验收。
 
 
 说明：原始清单未定义 FIX-047～049（阶段一 001～046 共 46 项、050～056 共 7 项、057～065 共 9 项，合计 62 个编号）；下表逐项列出，缺失编号明确标注“未定义”。证据中的阶段一/权限/第三阶段脚本均为本地真实 PostgreSQL + API 进程/受控调用运行结果；真实外部平台见阻塞清单。
@@ -8,15 +8,15 @@
 | FIX | 事项 | 最终状态 | 本轮/既有证据 |
 |---|---|---|---|
 | 001 | 插件自动恢复 | PASS | `m15.5.2-phase1-verify.mjs`；受控插件重启/停用/恢复 |
-| 002 | B站界面可读性 | PASS（正式全页+离线样板） | `PluginPermissionPanel`/Plugins 正式页能力分类与五维状态；全路由截图；`ui-preview` 252 视图 |
-| 003 | 插件中心排版 | PASS（正式全页迁移） | `Plugins.tsx` 全量迁移 v2 模板，保留原配置/权限/扫码面板；全路由截图 + 权限验证 20/20 |
-| 004 | 统一组件库 | PASS（正式全站唯一体系） | `design/` 公共组件 + `components/ui.tsx` facade + `host.css` 语义类；Tailwind/PostCSS 已移除；全路由 `UI31-LEGACY-VISUAL` 通过 |
-| 005 | 视觉回归 | PASS（离线+正式分别统计） | 离线 `ui-preview/verify.cjs` 252/76/24/0、baseline 77 张；正式工程全路由五视口双主题 202 张 + 修改前后对照（见 `03-before-after-screenshots.md`） |
+| 002 | B站界面可读性 | PASS（正式全页+离线样板） | `PluginPermissionPanel`/Plugins 正式页能力分类与五维状态；收尾将 B 站卡片普通用户描述简化为目标说明，协议/适配器/未验证边界移入可展开“高级说明”；`UI31-PLUGIN-COPY` 通过；全路由截图；`ui-preview` 252 视图 |
+| 003 | 插件中心排版 | PASS（正式全页迁移） | `Plugins.tsx` 全量迁移 v2 模板，保留原配置/权限/扫码面板；QQ/B 站卡片普通用户描述简化、技术细节入高级说明；全路由截图 + 权限验证 20/20 + `UI31-PLUGIN-COPY` |
+| 004 | 统一组件库 | PASS（正式全站唯一体系） | `design/` 公共组件 + `components/ui.tsx` facade + `host.css` 语义类；收尾将 `host.css` 中可复用的布局原语（stack/cols/panel-head/inline-actions/grid helpers）归并到 `design/layout.css`，删除与 layout.css 重复的 utility 覆盖；Tailwind/PostCSS 已移除；全路由 `UI31-LEGACY-VISUAL` 通过 |
+| 005 | 视觉回归 | PASS（离线+正式分别统计） | 离线 `ui-preview/verify.cjs` 252/76/24/0、baseline 77 张；正式工程全路由五视口双主题 295 张（含 1024/768/320 深色）+ 修改前后对照（见 `03-before-after-screenshots.md`、`04-ui-screenshot-catalog.md`） |
 | 006 | 图片粘贴拖拽 | PASS（契约+既有界面） | phase1 MEDIA-upload-consent-contract；正式聊天页保留 |
-| 007 | 输入框 | PASS（正式全页迁移） | `Chat.tsx` 输入控制器保留并迁移 v2；修复附件菜单裁剪/发送命中/移动端布局；全视口截图 + e2e |
+| 007 | 输入框 | PASS（正式全页迁移+收尾修复） | `Chat.tsx` 输入控制器保留并迁移 v2；修复附件菜单裁剪/发送命中/移动端布局；收尾修复输入框文字草稿在页面切换/组件卸载/重载后丢失，按用户+伙伴隔离持久化、退出登录清理（`chat-drafts.ts` + `auth.tsx`），新增真实页面切换 R09 E2E 与 3 项单测 |
 | 008 | 多媒体消息 | PASS | phase1 MEDIA-meta-description/upload-video/delete |
 | 009 | 授权中心 | PASS | phase1 consent scope；不扩大旧授权 |
-| 010 | 对话布局 | PASS（正式全页迁移） | `Chat.tsx`/`ChatMessage.tsx`/Layout 全量迁移 `.pui` 消息/输入区/移动壳；e2e 93/93 + 全路由截图 |
+| 010 | 对话布局 | PASS（正式全页迁移） | `Chat.tsx`/`ChatMessage.tsx`/Layout 全量迁移 `.pui` 消息/输入区/移动壳；e2e 94/94 + 全路由截图 |
 | 011 | 主体插件调用（P0） | PASS（Web/受控插件；真实 QQ 入站 BLOCKED） | phase1 FIX-011-* |
 | 012 | 视觉理解（P0） | PASS（受控视觉；真实云视觉 BLOCKED） | phase1 FIX-012-*；M15.5.1 A22/A23 |
 | 013 | 日记生成 | PASS | phase1 DIARY-gen/list；真实云模型质量未验证 |

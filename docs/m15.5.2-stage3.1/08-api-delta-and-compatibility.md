@@ -30,7 +30,13 @@ Stage 3 完整字段定义、示例与既有错误码（`VERSION_CONFLICT`、`JO
 3. **错误文案统一**：`components/ui.tsx` 的 `ErrorText` 将浏览器原生网络错误（`Failed to fetch`/`Load failed`/`NetworkError`）转换为中文“网络异常：读取失败，请检查连接后重试。”，`AbortError` 转换为“请求超时，请稍后重试。”；其余业务错误原文透传。纯前端展示层变更，不改变 API 响应。
 4. **未实现能力**：`onebot-qzone`、QQ 空间、B 站私信/动态发布/投币等继续由能力目录返回 `unsupported`/禁用状态；前端显示禁用控件与原因，不提供无效开关。
 
-## 4. 向后兼容结论
+## 4. Stage 3.1 收尾增量（无 API 变更）
+
+- Chat 草稿持久化落在浏览器 `localStorage`（键前缀 `pilgrim:chat-draft:v1:`，按 `userId:agentId` 隔离），不新增/修改后端接口或数据库字段；退出登录/401 时前端清理。`localStorage` 不可用/配额异常时静默降级为页面内存草稿，不影响发送。
+- QQ/B 站插件卡片的简明普通用户描述是 `Plugins.tsx` 展示层映射，manifest 原始 `description` 仍由 API 原样返回并保留在高级说明/开发者信息；未改插件 manifest 文件、能力目录或权限判定。
+- `host.css` 复用整理仅前端 CSS/布局类归并，不涉及接口、数据或运行时契约。
+
+## 5. 向后兼容结论
 
 - 未修改任何数据库迁移（`0061` 为 Stage 3 既有）；未新增接口路径或字段；旧版客户端可继续调用既有 API。
 - 新增/扩展字段均为向后兼容的可选读取；旧布尔好友权限、未传 `config` 的权限 PUT、旧日记可见性调用保持服务端兼容行为。

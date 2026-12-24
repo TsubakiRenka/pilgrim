@@ -27,4 +27,4 @@
 | 可访问性 | 部分 Muted tag 对比度不足、表情按钮 34px | `.tag`/`.tag-inline` 对比度修复；`.expression-pill` 44px；axe 扫描 0 违规 |
 | 错误态 | 直接暴露 `Failed to fetch` | 中文网络错误提示 + 重试语义；加载/禁用/无权限态完整 |
 
-具体 54 组前后对照与 2 张联系表见上方目录；正式全页面截图（202 张）另见 `04-ui-screenshot-catalog.md`。
+具体 54 组前后对照与 2 张联系表见上方目录；正式全页面截图（收尾复跑后 295 张）另见 `04-ui-screenshot-catalog.md`。

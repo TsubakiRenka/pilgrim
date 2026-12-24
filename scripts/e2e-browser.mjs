@@ -3012,6 +3012,8 @@ async function run() {
         backState.meAgentId === originalAgentId && backState.attachments === 1 && backState.draft === draftText,
         JSON.stringify({ ...backState, expectedDraft: draftText }),
       );
+      // 草稿现已持久化到 localStorage；本场景结束后清空输入框，避免给后续页面/退出场景留下测试草稿。
+      await page.getByLabel('输入消息').fill('');
       return { ok: true, detail: '真实点击伙伴菜单双向切换、用户偏好活跃伙伴、授权保留、草稿/附件不串 B 且切回 A 恢复、激活审计均通过（本地 fake 模型/假媒体，非真实模型效果）' };
     } finally {
       if (secondId) {
@@ -3277,6 +3279,180 @@ async function run() {
       ok: todayOk && noteText.includes('模拟回执') && stateAfter !== 'sent' && stateAfter !== 'queued',
       detail: JSON.stringify({ draftId, todayOk, noteText, stateAfter, platform: draftAfter.data?.platform }),
     };
+  });
+
+  // 6.12b R09 浏览器回归：Chat 对话输入框草稿（非主动私聊草稿派发）跨页面/重载持久化、伙伴隔离、退出登录清理
+  await recordM15('R09 浏览器：Chat 输入框草稿跨页面切换/重载保留、按用户+伙伴隔离、退出登录清理', async () => {
+    const ts = Date.now();
+    const secondName = `R09 草稿隔离伙伴 ${ts}`;
+    let secondId = null;
+    const draftPrefix = 'pilgrim:chat-draft:v1:';
+    const readStoredDrafts = () => page.evaluate((prefix) => {
+      const out = {};
+      try {
+        for (let i = 0; i < localStorage.length; i += 1) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith(prefix)) out[k] = localStorage.getItem(k);
+        }
+      } catch {
+        return { error: 'localStorage-unavailable' };
+      }
+      return out;
+    }, draftPrefix);
+    const logoutViaAccountMenu = async () => {
+      await page.locator('[data-testid="partner-switcher"]:visible').first().click();
+      const logoutBtn = page.locator('[data-testid="account-logout"]:visible').first();
+      await logoutBtn.waitFor({ timeout: 5000 });
+      await logoutBtn.click();
+      await page.waitForURL((u) => u.pathname === '/login', { timeout: 15_000 });
+    };
+    const loginViaLoginPage = async (username, password) => {
+      await page.goto(`${webBase}/login`, { waitUntil: 'domcontentloaded' });
+      await page.getByLabel('用户名').fill(username);
+      await page.getByLabel('密码').fill(password);
+      await page.getByRole('button', { name: '登录', exact: true }).click();
+      await page.waitForURL((u) => !u.pathname.startsWith('/login') && !u.pathname.startsWith('/setup'), { timeout: 20_000 });
+    };
+    const waitDraftValue = async (expected) => {
+      await page.waitForFunction((value) => {
+        const t = document.querySelector('textarea[aria-label="输入消息"]');
+        return !!t && t.value === value;
+      }, expected, { timeout: 12_000 });
+      return page.getByLabel('输入消息').inputValue();
+    };
+    const switchPartner = async (name) => {
+      await page.locator('[data-testid="partner-switcher"]:visible').first().click();
+      await page.getByRole('menuitemradio').filter({ hasText: name }).click();
+      await page.waitForFunction((expectedName) => {
+        const els = [...document.querySelectorAll('[data-testid="partner-switcher"]')].filter((el) => el.offsetParent !== null);
+        return els.some((el) => (el.innerText || '').includes(expectedName));
+      }, name, { timeout: 15_000 });
+      await waitComposerReady(page);
+    };
+    try {
+      const originalMe = await apiCall(apiBase, '/api/auth/me', { cookie });
+      const originalAgentId = originalMe.data?.agent?.id;
+      const originalAgentName = String(originalMe.data?.agent?.name ?? '');
+      const ownerUserId = String(originalMe.data?.user?.id ?? '');
+      if (!originalAgentId || !ownerUserId || !originalAgentName) throw new Error('R09：当前无活跃伙伴或用户');
+      const created = await apiCall(apiBase, '/api/agents', {
+        method: 'POST',
+        cookie,
+        csrf,
+        body: { name: secondName, tagline: 'R09 输入框草稿隔离验收' },
+      });
+      if (!created.res.ok || !created.data?.id) throw new Error(`R09：创建第二伙伴失败 ${created.res.status} ${JSON.stringify(created.data)}`);
+      secondId = created.data.id;
+
+      await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+      await waitComposerReady(page);
+      const ownerDraft = `R09 对话输入框跨页草稿 ${ts}`;
+      await page.getByLabel('输入消息').fill(ownerDraft);
+
+      // 真实页面切换：点击四区导航“她的世界”让 Chat 卸载，再点“陪伴”返回 /chat。
+      await page.locator('aside a[data-zone="world"]').click();
+      await page.waitForURL((u) => u.pathname === '/growth', { timeout: 15_000 });
+      await page.locator('aside a[data-zone="companion"]').click();
+      await page.waitForURL((u) => u.pathname === '/chat', { timeout: 15_000 });
+      await waitComposerReady(page);
+      const afterPageSwitch = await waitDraftValue(ownerDraft);
+
+      // 整页重载（组件完全卸载并重新挂载）后仍恢复。
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await waitComposerReady(page);
+      const afterReload = await waitDraftValue(ownerDraft);
+
+      // 按伙伴隔离：切到第二伙伴时输入框为空；填写第二伙伴草稿后切回 A 恢复 A 草稿，再切到 B 恢复 B 草稿。
+      await switchPartner(secondName);
+      await waitDraftValue('');
+      const draftOnSecondPartner = await page.getByLabel('输入消息').inputValue();
+      const secondDraft = `R09 第二伙伴草稿 ${ts}`;
+      await page.getByLabel('输入消息').fill(secondDraft);
+
+      await switchPartner(originalAgentName);
+      const restoredOwnerDraft = await waitDraftValue(ownerDraft);
+
+      await switchPartner(secondName);
+      const restoredSecondDraft = await waitDraftValue(secondDraft);
+
+      await switchPartner(originalAgentName);
+      const restoredOwnerAgain = await waitDraftValue(ownerDraft);
+
+      const ownerKeys = await readStoredDrafts();
+      const expectedOwnerKey = `${draftPrefix}${encodeURIComponent(ownerUserId)}:${encodeURIComponent(originalAgentId)}`;
+      const expectedSecondKey = `${draftPrefix}${encodeURIComponent(ownerUserId)}:${encodeURIComponent(String(secondId))}`;
+      const ownerKeyHasUserAndAgent = Object.prototype.hasOwnProperty.call(ownerKeys, expectedOwnerKey) && ownerKeys[expectedOwnerKey] === ownerDraft;
+      const secondKeyHasUserAndAgent = Object.prototype.hasOwnProperty.call(ownerKeys, expectedSecondKey) && ownerKeys[expectedSecondKey] === secondDraft;
+
+      // 清理第二伙伴（先切回原伙伴）后再退出登录，验证所有用户+伙伴草稿键都被清理。
+      const archived = await apiCall(apiBase, `/api/agents/${secondId}/archive`, { method: 'POST', cookie, csrf, body: {} });
+      if (!archived.res.ok) throw new Error(`R09：归档临时第二伙伴失败 ${archived.res.status}`);
+      secondId = null;
+      const beforeLogout = await readStoredDrafts();
+      const keysBeforeLogout = Object.keys(beforeLogout);
+      await logoutViaAccountMenu();
+      const afterLogout = await readStoredDrafts();
+      const keysAfterLogout = Object.keys(afterLogout);
+
+      // 重新登录同一用户：旧草稿已随退出清除，不再恢复。
+      await loginViaLoginPage(USERNAME, PASSWORD);
+      await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+      await waitComposerReady(page);
+      await waitDraftValue('');
+      const afterOwnerRelogin = await page.getByLabel('输入消息').inputValue();
+
+      // 按用户隔离：同一浏览器换成员账号登录，草稿槽位键使用该成员 userId，不读取/写入 owner 的草稿槽位。
+      await logoutViaAccountMenu();
+      await loginViaLoginPage('e2e_member', 'MemberTest123!');
+      const memberMe = await page.evaluate(async () => {
+        const r = await fetch('/api/auth/me');
+        return r.json();
+      });
+      const memberUserId = String(memberMe?.user?.id ?? '');
+      const memberAgentId = String(memberMe?.agent?.id ?? '');
+      if (!memberUserId || !memberAgentId) throw new Error(`R09：成员账号无可用伙伴 ${JSON.stringify(memberMe)}`);
+      await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
+      await waitComposerReady(page);
+      await waitDraftValue('');
+      const memberDraft = `R09 成员用户草稿 ${ts}`;
+      await page.getByLabel('输入消息').fill(memberDraft);
+      const memberKeys = await readStoredDrafts();
+      const expectedMemberKey = `${draftPrefix}${encodeURIComponent(memberUserId)}:${encodeURIComponent(memberAgentId)}`;
+      const memberKeyHasUserAndAgent = Object.keys(memberKeys).length === 1 &&
+        memberKeys[expectedMemberKey] === memberDraft &&
+        !Object.prototype.hasOwnProperty.call(memberKeys, expectedOwnerKey);
+      await logoutViaAccountMenu();
+      const afterMemberLogout = await readStoredDrafts();
+      await loginViaLoginPage(USERNAME, PASSWORD);
+
+      const ok = afterPageSwitch === ownerDraft &&
+        afterReload === ownerDraft &&
+        draftOnSecondPartner === '' &&
+        restoredOwnerDraft === ownerDraft &&
+        restoredSecondDraft === secondDraft &&
+        restoredOwnerAgain === ownerDraft &&
+        ownerKeyHasUserAndAgent && secondKeyHasUserAndAgent &&
+        keysBeforeLogout.length === 2 &&
+        keysAfterLogout.length === 0 &&
+        afterOwnerRelogin === '' &&
+        memberKeyHasUserAndAgent &&
+        Object.keys(afterMemberLogout).length === 0;
+      return {
+        ok,
+        detail: JSON.stringify({
+          afterPageSwitch, afterReload, draftOnSecondPartner,
+          restoredOwnerDraft, restoredSecondDraft, restoredOwnerAgain,
+          ownerKeyHasUserAndAgent, secondKeyHasUserAndAgent,
+          keysBeforeLogout, keysAfterLogout, afterOwnerRelogin,
+          memberUserIdMatched: expectedMemberKey.includes(memberUserId),
+          memberKeyHasUserAndAgent, keysAfterMemberLogout: Object.keys(afterMemberLogout),
+        }),
+      };
+    } finally {
+      if (secondId) {
+        await apiCall(apiBase, `/api/agents/${secondId}/archive`, { method: 'POST', cookie, csrf, body: {} }).catch(() => undefined);
+      }
+    }
   });
 
   // 6.13 账户菜单退出入口（桌面）
