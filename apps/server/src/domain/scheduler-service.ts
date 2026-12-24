@@ -7,6 +7,8 @@
  */
 import type pg from 'pg';
 import { enqueueJob } from '../jobs/queue.js';
+import { scanLifeDailyCandidates, enqueueLifeDailyCandidate } from './life-data-pipeline.js';
+import { scanNetworkProxySchedules } from '../connections/network-proxy-service.js';
 import {
   getProactiveSettings,
 } from '../settings/proactive-service.js';
@@ -57,6 +59,9 @@ export interface SchedulerScanResult {
   behaviorExpired: number;
   behaviorDue: number;
   bilibiliActivities: number;
+  lifeDailyCandidates: number;
+  subscriptionRefreshes: number;
+  mihomoFailovers: number;
   enqueued: number;
 }
 
@@ -111,6 +116,9 @@ export async function scanSchedulesForTenant(
     behaviorExpired: 0,
     behaviorDue: 0,
     bilibiliActivities: 0,
+    lifeDailyCandidates: 0,
+    subscriptionRefreshes: 0,
+    mihomoFailovers: 0,
     enqueued: 0,
   };
 
@@ -669,6 +677,31 @@ export async function scanSchedulesForTenant(
       tenantId,
       error: err instanceof Error ? err.message : String(err),
     });
+  }
+
+  // 4.5) M15.5.2 收尾：生活数据每日自动闭环（不强制生成内容；无候选时仅空日记/零增长）。
+  try {
+    const lifeCandidates = await scanLifeDailyCandidates(db as never, tenantId, now);
+    result.lifeDailyCandidates = lifeCandidates.length;
+    for (const c of lifeCandidates) {
+      try {
+        if (await enqueueLifeDailyCandidate(c)) result.enqueued += 1;
+      } catch (err) {
+        logger.warn('生活数据每日流水线入队失败', { tenantId, agentId: c.agentId, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  } catch (err) {
+    logger.warn('生活数据每日流水线扫描失败', { tenantId, error: err instanceof Error ? err.message : String(err) });
+  }
+
+  // 4.6) M15.5.2 收尾：订阅自动刷新 + 可选 Mihomo 节点故障巡检（仅已显式启用的配置）。
+  try {
+    const net = await scanNetworkProxySchedules(db as never, tenantId, now);
+    result.subscriptionRefreshes = net.subscriptionRefreshes;
+    result.mihomoFailovers = net.mihomoFailovers;
+    result.enqueued += net.enqueued;
+  } catch (err) {
+    logger.warn('网络代理调度扫描失败', { tenantId, error: err instanceof Error ? err.message : String(err) });
   }
 
   await db.query(

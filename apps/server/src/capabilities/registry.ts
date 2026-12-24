@@ -9,10 +9,22 @@ import {
 } from '@pilgrim/contracts';
 import type { consentScopes } from '@pilgrim/contracts';
 
+const chatToolCallSchema = z.object({
+  id: z.string().max(200),
+  type: z.string().max(40),
+  name: z.string().min(1).max(200),
+  arguments: z.string(),
+});
 const chatMessageSchema = z.object({
-  role: z.enum(['system', 'user', 'assistant', 'tool']),
+  role: z.enum(['system', 'developer', 'user', 'assistant', 'tool']),
   content: z.string(),
   name: z.string().max(120).optional(),
+  tool_call_id: z.string().max(200).optional(),
+  tool_calls: z.array(z.object({
+    id: z.string().max(200).optional(),
+    type: z.string().max(40).optional(),
+    function: z.object({ name: z.string().max(200), arguments: z.string() }),
+  })).optional(),
 });
 
 export const llmChatInputSchema = z.object({
@@ -23,6 +35,7 @@ export const llmChatInputSchema = z.object({
   maxOutputTokens: z.number().int().min(1).max(1_000_000).optional(),
   responseSchema: z.record(z.string(), z.unknown()).optional(),
   tools: z.array(z.record(z.string(), z.unknown())).optional(),
+  toolChoice: z.union([z.string().max(40), z.record(z.string(), z.unknown())]).optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
 });
 export type LlmChatInput = z.infer<typeof llmChatInputSchema>;
@@ -42,6 +55,7 @@ export const llmChatResultSchema = z.object({
   finishReason: z.string(),
   model: z.string(),
   usage: tokenUsageSchema,
+  toolCalls: z.array(chatToolCallSchema).optional(),
 });
 export type LlmChatResult = z.infer<typeof llmChatResultSchema>;
 

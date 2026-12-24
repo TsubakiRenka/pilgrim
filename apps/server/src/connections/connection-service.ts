@@ -10,7 +10,8 @@ import { writeAudit } from '../lib/audit.js';
 import net from 'node:net';
 import { isExplicitLocalPrivateIp, isKnownMetadataAddress, isKnownMetadataHost } from '../policy/local-network.js';
 import { localNetworkPolicyForUrl } from './model-network-policy.js';
-import { normalizeProxyUrlForStorage, proxyAad, proxyViewMetadata, resolveConnectionProxy } from './network-proxy.js';
+import { normalizeProxyUrlForStorage, proxyAad, proxyViewMetadata } from './network-proxy.js';
+import { resolveEffectiveProxyForConnection } from './network-proxy-service.js';
 import { appendEvent } from '../events/outbox.js';
 import {
   capabilityKeys,
@@ -689,7 +690,9 @@ export async function testConnection(
         try {
           const dp = (row.data_policy ?? {}) as Record<string, unknown>;
           const localPolicy = localNetworkPolicyForUrl(url, dp, { allowQuery: new URL(url).search.length > 0 });
-          const proxy = resolveConnectionProxy(row);
+          // 与模型调用一致：优先使用连接分配代理，旧连接代理仅作回退；解析失败/已停用代理 fail-closed。
+          const effective = await resolveEffectiveProxyForConnection(tenantId, row, null);
+          const proxy = effective.proxy;
           const res = await safeFetch(url, {
             method: 'GET',
             headers,

@@ -4,9 +4,18 @@ import { safeFetch } from '../lib/safe-http.js';
 import { localNetworkPolicyForUrl, modelEndpointUrl } from '../connections/model-network-policy.js';
 
 export type ChatRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool';
+export interface ChatToolCall {
+  id: string;
+  type: string;
+  name: string;
+  arguments: string;
+}
 export interface ChatMessage {
   role: ChatRole;
   content: string;
+  name?: string;
+  tool_call_id?: string;
+  tool_calls?: Array<{ id?: string; type?: string; function: { name: string; arguments: string } }>;
 }
 export interface Usage {
   inputTokens: number;
@@ -18,7 +27,7 @@ export interface Usage {
 }
 export type StreamChunk =
   | { type: 'delta'; text: string }
-  | { type: 'done'; usage: Usage; model: string; finishReason: string }
+  | { type: 'done'; usage: Usage; model: string; finishReason: string; toolCalls?: ChatToolCall[] }
   | { type: 'error'; code: string; message: string; retryable: boolean };
 
 export interface ChatArgs {
@@ -28,6 +37,9 @@ export interface ChatArgs {
   temperature?: number;
   maxOutputTokens?: number;
   taskType?: string;
+  tools?: unknown[];
+  toolChoice?: unknown;
+  responseSchema?: Record<string, unknown>;
 }
 
 export interface CompleteResult {
@@ -35,6 +47,7 @@ export interface CompleteResult {
   usage: Usage;
   model: string;
   finishReason: string;
+  toolCalls?: ChatToolCall[];
 }
 
 export interface EmbedResult {
@@ -343,6 +356,36 @@ class FakeLlm implements LlmPort {
   }
 }
 
+function mapToolCalls(raw: unknown): ChatToolCall[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: ChatToolCall[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    const fn = r.function && typeof r.function === 'object' ? r.function as Record<string, unknown> : {};
+    const name = typeof fn.name === 'string' ? fn.name : '';
+    if (!name) continue;
+    const argsRaw = fn.arguments;
+    const args = typeof argsRaw === 'string' ? argsRaw : JSON.stringify(argsRaw ?? {});
+    out.push({
+      id: typeof r.id === 'string' && r.id ? r.id : `call_${i}`,
+      type: typeof r.type === 'string' ? r.type : 'function',
+      name,
+      arguments: args,
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function serializeChatMessage(m: ChatMessage): Record<string, unknown> {
+  const out: Record<string, unknown> = { role: m.role, content: m.content };
+  if (m.name) out.name = m.name;
+  if (m.role === 'tool' && m.tool_call_id) out.tool_call_id = m.tool_call_id;
+  if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) out.tool_calls = m.tool_calls;
+  return out;
+}
+
 class OpenAiCompatibleLlm implements LlmPort {
   readonly kind = 'openai_compatible';
   constructor(private readonly provider: ResolvedProvider) {}
@@ -383,6 +426,38 @@ class OpenAiCompatibleLlm implements LlmPort {
     return { proxy: this.provider.proxy ?? null };
   }
 
+  /** 官方 OpenAI Chat Completions 推荐 max_completion_tokens；兼容端点保持 max_tokens，可用连接 config.maxTokensParameter 显式覆盖。 */
+  private maxTokensField(): 'max_completion_tokens' | 'max_tokens' {
+    const override = this.provider.config?.maxTokensParameter;
+    if (override === 'max_completion_tokens' || override === 'max_tokens') return override;
+    try {
+      const host = new URL(this.provider.baseUrl ?? '').hostname.toLowerCase();
+      if (host === 'api.openai.com') return 'max_completion_tokens';
+    } catch { /* fallthrough */ }
+    return 'max_tokens';
+  }
+
+  private buildChatBody(args: ChatArgs, stream: boolean): Record<string, unknown> {
+    const body: Record<string, unknown> = {
+      model: this.provider.chatModel ?? 'default',
+      messages: args.messages.map(serializeChatMessage),
+      stream,
+    };
+    if (stream) body.stream_options = { include_usage: true };
+    if (args.temperature !== undefined) body.temperature = args.temperature;
+    if (args.maxOutputTokens !== undefined) body[this.maxTokensField()] = args.maxOutputTokens;
+    if (Array.isArray(args.tools) && args.tools.length > 0) body.tools = args.tools;
+    if (args.toolChoice !== undefined) body.tool_choice = args.toolChoice;
+    if (args.responseSchema) {
+      const rs = args.responseSchema;
+      const nested = typeof rs.name === 'string' && rs.schema && typeof rs.schema === 'object'
+        ? { name: rs.name, strict: rs.strict !== false, schema: rs.schema }
+        : { name: 'pilgrim_response', strict: true, schema: rs };
+      body.response_format = { type: 'json_schema', json_schema: nested };
+    }
+    return body;
+  }
+
   /** 返回 signal 与清理函数；调用结束必须 cancel 以清除定时器。 */
   private timeoutSignal(timeoutMs: number, external?: AbortSignal): { signal: AbortSignal; cancel: () => void } {
     const controller = new AbortController();
@@ -415,14 +490,7 @@ class OpenAiCompatibleLlm implements LlmPort {
         maxBytes: 50 * 1024 * 1024,
         allowAuthorization: true,
         ...this.localNetworkOptions('/chat/completions'),
-        body: JSON.stringify({
-          model: this.provider.chatModel ?? 'default',
-          messages: args.messages,
-          stream: true,
-          stream_options: { include_usage: true },
-          ...(args.temperature !== undefined ? { temperature: args.temperature } : {}),
-          ...(args.maxOutputTokens !== undefined ? { max_tokens: args.maxOutputTokens } : {}),
-        }),
+        body: JSON.stringify(this.buildChatBody(args, true)),
       });
     } catch (err) {
       cancel();
@@ -443,6 +511,7 @@ class OpenAiCompatibleLlm implements LlmPort {
     let outputText = '';
     let usage: Usage | null = null;
     let finishReason = 'stop';
+    const toolAccum = new Map<number, { id: string; type: string; name: string; args: string }>();
 
     try {
       while (true) {
@@ -463,6 +532,21 @@ class OpenAiCompatibleLlm implements LlmPort {
             if (typeof delta === 'string' && delta) {
               outputText += delta;
               yield { type: 'delta', text: delta };
+            }
+            const deltaToolCalls = choice?.delta?.tool_calls;
+            if (Array.isArray(deltaToolCalls)) {
+              for (let ti = 0; ti < deltaToolCalls.length; ti++) {
+                const tc = deltaToolCalls[ti] as Record<string, unknown>;
+                if (!tc || typeof tc !== 'object') continue;
+                const idx = typeof tc.index === 'number' ? tc.index : ti;
+                const cur = toolAccum.get(idx) ?? { id: '', type: 'function', name: '', args: '' };
+                if (typeof tc.id === 'string' && tc.id) cur.id = tc.id;
+                if (typeof tc.type === 'string' && tc.type) cur.type = tc.type;
+                const fn = tc.function && typeof tc.function === 'object' ? tc.function as Record<string, unknown> : {};
+                if (typeof fn.name === 'string' && fn.name) cur.name += fn.name;
+                if (typeof fn.arguments === 'string') cur.args += fn.arguments;
+                toolAccum.set(idx, cur);
+              }
             }
             if (choice?.finish_reason) finishReason = choice.finish_reason;
             if (json.usage) {
@@ -494,11 +578,16 @@ class OpenAiCompatibleLlm implements LlmPort {
       const inputTokens = sumInput(args.messages);
       usage = { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, estimated: true };
     }
+    const streamToolCalls: ChatToolCall[] = [...toolAccum.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .filter(([, v]) => v.name)
+      .map(([idx, v]) => ({ id: v.id || `call_${idx}`, type: v.type || 'function', name: v.name, arguments: v.args || '{}' }));
     yield {
       type: 'done',
       usage,
       model: this.provider.chatModel ?? 'default',
       finishReason,
+      ...(streamToolCalls.length > 0 ? { toolCalls: streamToolCalls } : {}),
     };
   }
 
@@ -514,13 +603,7 @@ class OpenAiCompatibleLlm implements LlmPort {
         timeoutMs,
         allowAuthorization: true,
         ...this.localNetworkOptions('/chat/completions'),
-        body: JSON.stringify({
-          model: this.provider.chatModel ?? 'default',
-          messages: args.messages,
-          stream: false,
-          ...(args.temperature !== undefined ? { temperature: args.temperature } : {}),
-          ...(args.maxOutputTokens !== undefined ? { max_tokens: args.maxOutputTokens } : {}),
-        }),
+        body: JSON.stringify(this.buildChatBody(args, false)),
       });
     } catch (err) {
       cancel();
@@ -531,7 +614,7 @@ class OpenAiCompatibleLlm implements LlmPort {
         throw classifyHttpError(res.status);
       }
       const json = (await res.json()) as {
-        choices?: { message?: { content?: string }; finish_reason?: string }[];
+        choices?: { message?: { content?: string | null; tool_calls?: unknown[] }; finish_reason?: string }[];
         usage?: {
           prompt_tokens?: number;
           completion_tokens?: number;
@@ -539,7 +622,9 @@ class OpenAiCompatibleLlm implements LlmPort {
           prompt_tokens_details?: { cached_tokens?: number };
         };
       };
-      const text = json.choices?.[0]?.message?.content ?? '';
+      const contentRaw = json.choices?.[0]?.message?.content;
+      const text = typeof contentRaw === 'string' ? contentRaw : '';
+      const toolCalls = mapToolCalls(json.choices?.[0]?.message?.tool_calls);
       const cachedTokens = Number(json.usage?.prompt_tokens_details?.cached_tokens ?? 0);
       const usage: Usage = json.usage
         ? {
@@ -561,6 +646,7 @@ class OpenAiCompatibleLlm implements LlmPort {
         usage,
         model: this.provider.chatModel ?? 'default',
         finishReason: json.choices?.[0]?.finish_reason ?? 'stop',
+        ...(toolCalls ? { toolCalls } : {}),
       };
     } catch (err) {
       if (err instanceof AppError) throw err;

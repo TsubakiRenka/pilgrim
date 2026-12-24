@@ -865,3 +865,6 @@ registerEventConsumer(
     await handleResearchQuestionCompletedInTx(client, event);
   },
 );
+// M15.5.2 phase1 closeout: life data automatic closure + network/mihomo jobs/consumers.
+import './life-closeout-handlers.js';
+import './network-closeout-handlers.js';

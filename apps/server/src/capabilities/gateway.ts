@@ -557,9 +557,12 @@ async function invokeAdapter(
         timeoutMs,
         temperature: typeof input.temperature === 'number' ? input.temperature : undefined,
         maxOutputTokens: typeof input.maxOutputTokens === 'number' ? input.maxOutputTokens : undefined,
+        ...(Array.isArray(input.tools) ? { tools: input.tools } : {}),
+        ...(input.toolChoice !== undefined ? { toolChoice: input.toolChoice } : {}),
+        ...(input.responseSchema && typeof input.responseSchema === 'object' ? { responseSchema: input.responseSchema as Record<string, unknown> } : {}),
         signal,
       });
-      return { text: res.text, finishReason: res.finishReason, model, usage: res.usage };
+      return { text: res.text, finishReason: res.finishReason, model, usage: res.usage, ...(res.toolCalls ? { toolCalls: res.toolCalls } : {}) };
     }
     if (capabilityKey === 'embedding') {
       const provider = toResolvedProvider(conn, capabilityKey, model);
@@ -636,9 +639,12 @@ async function invokeAdapter(
         timeoutMs,
         temperature: typeof input.temperature === 'number' ? input.temperature : undefined,
         maxOutputTokens: typeof input.maxOutputTokens === 'number' ? input.maxOutputTokens : undefined,
+        ...(Array.isArray(input.tools) ? { tools: input.tools } : {}),
+        ...(input.toolChoice !== undefined ? { toolChoice: input.toolChoice } : {}),
+        ...(input.responseSchema && typeof input.responseSchema === 'object' ? { responseSchema: input.responseSchema as Record<string, unknown> } : {}),
         signal,
       });
-      return { text: res.text, finishReason: res.finishReason, model, usage: res.usage };
+      return { text: res.text, finishReason: res.finishReason, model, usage: res.usage, ...(res.toolCalls ? { toolCalls: res.toolCalls } : {}) };
     }
     if (capabilityKey === 'embedding') {
       const provider = toResolvedProvider(conn, capabilityKey, model);
@@ -1153,13 +1159,17 @@ export async function completeChat(
     timeoutMs?: number;
     maxOutputTokens?: number;
     temperature?: number;
+    tools?: unknown[];
+    toolChoice?: unknown;
+    responseSchema?: Record<string, unknown>;
   },
-): Promise<{ text: string; finishReason: string; model: string; usage: TokenUsage; meta: CapabilityCallMeta }> {
+): Promise<{ text: string; finishReason: string; model: string; usage: TokenUsage; toolCalls?: Array<{ id: string; type: string; name: string; arguments: string }>; meta: CapabilityCallMeta }> {
   const result = await callCapability<{
     text: string;
     finishReason: string;
     model: string;
     usage: TokenUsage;
+    toolCalls?: Array<{ id: string; type: string; name: string; arguments: string }>;
   }>(
     tenantId,
     { ...ctx, taskType: args.taskType ?? ctx.taskType, signal: args.signal, timeoutMs: args.timeoutMs ?? ctx.timeoutMs },
@@ -1169,6 +1179,9 @@ export async function completeChat(
       taskType: args.taskType ?? ctx.taskType,
       maxOutputTokens: args.maxOutputTokens,
       temperature: args.temperature,
+      ...(args.tools ? { tools: args.tools } : {}),
+      ...(args.toolChoice !== undefined ? { toolChoice: args.toolChoice } : {}),
+      ...(args.responseSchema ? { responseSchema: args.responseSchema } : {}),
     },
   );
   return { ...result.output, meta: result.meta };
@@ -1212,6 +1225,9 @@ export async function streamChatCapability(
     timeoutMs?: number;
     maxOutputTokens?: number;
     temperature?: number;
+    tools?: unknown[];
+    toolChoice?: unknown;
+    responseSchema?: Record<string, unknown>;
   },
 ): Promise<CapabilityStreamHandle> {
   const desc = getCapabilityDescriptor('llm.chat')!;
@@ -1220,6 +1236,9 @@ export async function streamChatCapability(
     taskType: args.taskType ?? ctx.taskType,
     ...(args.maxOutputTokens !== undefined ? { maxOutputTokens: args.maxOutputTokens } : {}),
     ...(args.temperature !== undefined ? { temperature: args.temperature } : {}),
+    ...(args.tools !== undefined ? { tools: args.tools } : {}),
+    ...(args.toolChoice !== undefined ? { toolChoice: args.toolChoice } : {}),
+    ...(args.responseSchema !== undefined ? { responseSchema: args.responseSchema } : {}),
   });
   if (!inputParsed.success) throw new AppError('CAPABILITY_INPUT_INVALID', '对话输入参数不合法');
   const taskType = args.taskType ?? ctx.taskType ?? 'conversation';
@@ -1289,6 +1308,8 @@ export async function streamChatCapability(
           input: {
             messages: args.messages,
             maxOutputTokens,
+            ...(args.tools ? { tools: args.tools } : {}),
+            ...(args.responseSchema ? { responseSchema: args.responseSchema } : {}),
           },
           callId,
           attemptId,
@@ -1324,6 +1345,9 @@ export async function streamChatCapability(
             timeoutMs: callTimeoutMs,
             ...(temperature !== undefined ? { temperature } : {}),
             ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+            ...(args.tools ? { tools: args.tools } : {}),
+            ...(args.toolChoice !== undefined ? { toolChoice: args.toolChoice } : {}),
+            ...(args.responseSchema ? { responseSchema: args.responseSchema } : {}),
           })) {
             if (chunk.type === 'error') {
               const err = new AppError(

@@ -1,0 +1,89 @@
+{
+  "timestamp": "2026-12-24T16:59:37.063Z",
+  "staticPass": true,
+  "checks": [
+    {
+      "name": "files-exist",
+      "status": "PASS",
+      "detail": {
+        "compose": true,
+        "config": true,
+        "readme": true
+      }
+    },
+    {
+      "name": "no-privileged",
+      "status": "PASS",
+      "detail": "compose 不得启用 privileged"
+    },
+    {
+      "name": "no-docker-socket",
+      "status": "PASS",
+      "detail": "compose 不得挂载 Docker socket"
+    },
+    {
+      "name": "read-only-rootfs",
+      "status": "PASS",
+      "detail": "根文件系统必须只读"
+    },
+    {
+      "name": "cap-drop-all",
+      "status": "PASS",
+      "detail": "必须 drop ALL capabilities"
+    },
+    {
+      "name": "no-new-privileges",
+      "status": "PASS",
+      "detail": "必须启用 no-new-privileges"
+    },
+    {
+      "name": "loopback-controller-port",
+      "status": "PASS",
+      "detail": "控制器端口仅发布到宿主机回环"
+    },
+    {
+      "name": "no-host-network",
+      "status": "PASS",
+      "detail": "不得使用 host 网络"
+    },
+    {
+      "name": "config-fail-closed",
+      "status": "PASS",
+      "detail": "示例配置关闭 allow-lan、混合端口仅本机、未知流量 REJECT"
+    },
+    {
+      "name": "config-secret-placeholder",
+      "status": "PASS",
+      "detail": "secret 必须是占位符而非真实密钥"
+    },
+    {
+      "name": "config-provider-example",
+      "status": "PASS",
+      "detail": "示例订阅必须为不可路由示例域名"
+    },
+    {
+      "name": "docs-blocked-notice",
+      "status": "PASS",
+      "detail": "部署说明必须明确真实环境 BLOCKED 记录方式"
+    }
+  ],
+  "runtimeChecks": [
+    {
+      "name": "real-docker-container",
+      "status": "BLOCKED",
+      "detail": "Docker 不可用：spawnSync docker ENOENT"
+    },
+    {
+      "name": "real-subscription-pull",
+      "status": "BLOCKED",
+      "detail": "无真实兼容订阅授权；客户端解析/管理能力由本地受控控制器夹具验证，不代表真实订阅验收"
+    },
+    {
+      "name": "real-node-switch-and-failover",
+      "status": "BLOCKED",
+      "detail": "无真实 Mihomo 容器与真实节点凭据；由本地 mock 控制器验证协议与故障状态，不代表真实网络切换验收"
+    }
+  ],
+  "status": "PASS_STATIC_BLOCKED_REAL_ENV",
+  "note": "静态配置审计通过；真实 Docker/Mihomo 容器、真实订阅授权均未提供，已明确记录 BLOCKED，不伪造真实通过结果。"
+}

@@ -502,9 +502,9 @@ export async function recordReadonlyFetch(
       `INSERT INTO observations(
          id, tenant_id, agent_id, user_id, modality, observation_type, content,
          provenance_type, source_ref, provenance_source, provenance_processing, epistemic_status,
-         visibility_scope, privacy_scope, sensitivity, owner_user_id
+         visibility_scope, privacy_scope, sensitivity, owner_user_id, observed_at
        ) VALUES ($1,$2,$3,$4,'web','readonly_web_fetch',$5::jsonb,'direct_observation',$6,
-                 'external_web',$7::jsonb,'extracted','private','agent_local','internal',$4)`,
+                 'external_web',$7::jsonb,'extracted','private','agent_local','internal',$4,now())`,
       [
         observationId,
         ctx.tenantId,

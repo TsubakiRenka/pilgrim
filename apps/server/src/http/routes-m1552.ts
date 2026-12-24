@@ -56,6 +56,8 @@ import {
   testMihomoController,
   getMihomoProxies,
   selectMihomoNode,
+  testMihomoNodeLatency,
+  runMihomoFailover,
 } from '../connections/network-proxy-service.js';
 
 function asRecord(v: unknown): Record<string, unknown> {
@@ -454,8 +456,13 @@ export default async function m1552Routes(app: FastifyInstance): Promise<void> {
     const a = req.auth!;
     const body = asRecord(req.body);
     const format = typeof body.format === 'string' && ['auto', 'clash_yaml', 'vmess_base64', 'nodes_json'].includes(body.format) ? body.format : 'auto';
+    const refreshIntervalMinutes = body.refreshIntervalMinutes !== undefined ? Number(body.refreshIntervalMinutes) : undefined;
+    if (refreshIntervalMinutes !== undefined && (!Number.isFinite(refreshIntervalMinutes) || refreshIntervalMinutes < 5 || refreshIntervalMinutes > 10080)) {
+      throw AppError.validation('refreshIntervalMinutes 需为 5-10080 的整数');
+    }
     return createSubscription(a.tenantId, { userId: a.userId, correlationId: req.correlationId ?? null }, {
       name: String(body.name ?? ''), url: String(body.url ?? ''), format: format as 'auto' | 'clash_yaml' | 'vmess_base64' | 'nodes_json',
+      ...(refreshIntervalMinutes !== undefined ? { refreshIntervalMinutes: Math.floor(refreshIntervalMinutes) } : {}),
     });
   });
 
@@ -511,5 +518,24 @@ export default async function m1552Routes(app: FastifyInstance): Promise<void> {
     return selectMihomoNode(a.tenantId, { userId: a.userId, correlationId: req.correlationId ?? null }, {
       group: String(body.group ?? ''), node: String(body.node ?? ''),
     });
+  });
+
+  // 收尾增量：节点延迟检测与故障状态（仅 allowedGroups；节点凭据永不出 Mihomo 控制器）。
+  app.post('/network/mihomo/latency', async (req) => {
+    requireOwner(req);
+    const a = req.auth!;
+    const body = asRecord(req.body);
+    return testMihomoNodeLatency(a.tenantId, { userId: a.userId, actorType: 'user', correlationId: req.correlationId ?? null }, {
+      group: String(body.group ?? ''),
+      ...(body.node !== undefined ? { node: String(body.node) } : {}),
+      ...(body.timeoutMs !== undefined ? { timeoutMs: Number(body.timeoutMs) } : {}),
+    });
+  });
+
+  // 收尾增量：手动触发一次自动故障转移（仍受 allowedGroups 与 fail-closed 约束）。
+  app.post('/network/mihomo/failover', async (req) => {
+    requireOwner(req);
+    const a = req.auth!;
+    return runMihomoFailover(a.tenantId, { actorUserId: a.userId, actorType: 'user', correlationId: req.correlationId ?? null });
   });
 }

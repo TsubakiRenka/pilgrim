@@ -109,6 +109,7 @@ export interface GrowthDayResult {
     publishedAt: string | null;
     publishApprovalId: string | null;
     contentKind: string;
+    l1Material: Record<string, unknown>;
   } | null;
   diaryStatus: 'available' | 'not_generated' | 'paused';
   modelCalls: number;
@@ -218,7 +219,7 @@ export async function getGrowthDay(tenantId: string, agentId: string, userId: st
     const d = await query(
       `SELECT id, state, version, content, facts, feelings, speculation, evidence_refs,
               tier, generation_status, degraded_reason, empty_reason, model_calls,
-              visibility, published_at, publish_approval_id, content_kind
+              visibility, published_at, publish_approval_id, content_kind, l1_material
        FROM growth_day_journals
        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND local_date=$4
        ORDER BY version DESC LIMIT 1`,
@@ -244,6 +245,9 @@ export async function getGrowthDay(tenantId: string, agentId: string, userId: st
         publishedAt: r.published_at ? new Date(String(r.published_at)).toISOString() : null,
         publishApprovalId: r.publish_approval_id ? String(r.publish_approval_id) : null,
         contentKind: String(r.content_kind ?? 'diary'),
+        l1Material: r.l1_material && typeof r.l1_material === 'object' && !Array.isArray(r.l1_material)
+          ? (r.l1_material as Record<string, unknown>)
+          : {},
       };
       diaryStatus = diary.state === 'paused' ? 'paused' : 'available';
     }
@@ -531,38 +535,107 @@ export async function generateGrowthDayDiary(
   let generationStatus: 'generated' | 'degraded' = 'generated';
   let degradedReason: string | null = null;
   let modelCalls = 0;
+  let l1Material: Record<string, unknown> = {};
   const emptyReason = candidates.length === 0 ? 'no_meaningful_events' : null;
 
   if (opts.useModel === true && candidates.length > 0) {
     const requestedTier = opts.modelTier ?? 'L2';
+    const candidatePayload = candidates.map((c) => ({
+      kind: c.kind,
+      text: c.text,
+      occurredAt: c.occurredAt,
+      refs: c.refs.filter((r) => r && typeof r === 'object' && (r as Record<string, unknown>).id).map((r) => String((r as Record<string, unknown>).id)),
+    }));
+    let l1Ok = false;
     try {
-      await preflightCapability(tenantId, { agentId, userId, taskType: 'planning', source: 'diary.generate', priorityClass: 'background' }, 'llm.chat');
-      const prompt = [
-        { role: 'system' as const, content: '你是她的日记书写者。只能依据给定素材，用第一人称写 1-3 句自然、克制、有温度的日记；不要列清单、不要编造未给出的经历、不要提及工具/模型/状态机。只输出 JSON：{"content":"...","facts":[{"text":"...","occurredAt":"...","refs":["候选引用id"]}],"feelings":["..."],"speculation":["..."]}。' },
-        { role: 'user' as const, content: JSON.stringify({ date, timeZone: tz, candidates: candidates.map((c) => ({ kind: c.kind, text: c.text, occurredAt: c.occurredAt, refs: c.refs.filter((r) => r && typeof r === 'object' && (r as Record<string, unknown>).id).map((r) => String((r as Record<string, unknown>).id)) })) }) },
+      await preflightCapability(tenantId, { agentId, userId, taskType: 'summarization', source: 'diary.l1', priorityClass: 'background', cognitiveTier: 'L1', taskPurpose: 'life_diary_l1' } as never, 'llm.chat');
+      modelCalls += 1;
+      const l1Prompt = [
+        {
+          role: 'system' as const,
+          content: '你是日记素材提炼器（L1）。只依据给定候选素材，提炼当天可归因的事实、感受线索和仍不确定的猜测；不得编造候选之外的经历、感受或判断，不提及模型/工具/状态机。只输出 JSON：{"content":"一句素材摘要","facts":[{"text":"...","occurredAt":"...","refs":["候选引用id"]}],"feelings":["..."],"speculation":["..."]}。',
+        },
+        { role: 'user' as const, content: JSON.stringify({ date, timeZone: tz, candidates: candidatePayload }) },
       ];
-      const res = await completeChat(tenantId, { agentId, userId, taskType: 'planning', source: 'diary.generate', priorityClass: 'background' }, { messages: prompt, taskType: 'planning', timeoutMs: 45000, maxOutputTokens: 1200 });
-      modelCalls = 1;
-      const parsed = parseDiaryModelOutput(res.text, allowedRefIds);
-      if (!parsed) {
-        generationStatus = 'degraded';
-        degradedReason = 'MODEL_OUTPUT_INVALID_OR_UNGROUNDED';
+      const l1Res = await completeChat(
+        tenantId,
+        { agentId, userId, taskType: 'summarization', source: 'diary.l1', priorityClass: 'background', cognitiveTier: 'L1', taskPurpose: 'life_diary_l1' } as never,
+        { messages: l1Prompt, taskType: 'summarization', timeoutMs: 45000, maxOutputTokens: 1200 },
+      );
+      const l1Parsed = parseDiaryModelOutput(l1Res.text, allowedRefIds);
+      if (l1Parsed && l1Parsed.facts.length > 0) {
+        l1Material = {
+          summary: l1Parsed.content,
+          facts: l1Parsed.facts,
+          feelings: l1Parsed.feelings,
+          speculation: l1Parsed.speculation,
+          generatedByModel: true,
+        };
+        l1Ok = true;
       } else {
-        content = parsed.content;
-        facts = parsed.facts.map((f) => ({ ...f, refs: f.refs.map((rid) => refObjectById.get(String(rid))).filter(Boolean) }));
-        feelings = parsed.feelings;
-        speculation = parsed.speculation;
-        tier = requestedTier;
+        generationStatus = 'degraded';
+        degradedReason = 'L1_MODEL_OUTPUT_INVALID_OR_UNGROUNDED';
       }
     } catch (err) {
-      modelCalls = 1;
       generationStatus = 'degraded';
-      degradedReason = (err as { code?: string } | null)?.code ?? 'MODEL_UNAVAILABLE';
+      degradedReason = `L1_${(err as { code?: string } | null)?.code ?? 'MODEL_UNAVAILABLE'}`;
+    }
+
+    if (l1Ok && requestedTier === 'L1') {
+      const l1Parsed = l1Material as { summary: string; facts: Array<{ text: string; occurredAt?: string; refs: string[] }>; feelings: unknown[]; speculation: unknown[] };
+      content = l1Parsed.facts.slice(0, 3).map((f) => f.text).join('；') || l1Parsed.summary || content;
+      facts = l1Parsed.facts.map((f) => ({ ...f, refs: f.refs.map((rid) => refObjectById.get(String(rid))).filter(Boolean) }));
+      feelings = l1Parsed.feelings;
+      speculation = l1Parsed.speculation;
+      tier = 'L1';
+    } else if (l1Ok) {
+      try {
+        await preflightCapability(tenantId, { agentId, userId, taskType: 'reflection', source: 'diary.l2', priorityClass: 'background', cognitiveTier: 'L2', taskPurpose: 'life_diary_l2' } as never, 'llm.chat');
+        modelCalls += 1;
+        const l2Prompt = [
+          {
+            role: 'system' as const,
+            content: '你是日记主体反思者（L2）。只依据 L1 提炼材料，用第一人称写 1-3 句自然、克制、有温度的日记；不得加入 L1 未支持的经历、感受或判断，不要列清单，不要提及模型/工具/状态机。只输出 JSON：{"content":"...","facts":[{"text":"...","occurredAt":"...","refs":["候选引用id"]}],"feelings":["..."],"speculation":["..."]}。',
+          },
+          { role: 'user' as const, content: JSON.stringify({ date, timeZone: tz, l1Material }) },
+        ];
+        const l2Res = await completeChat(
+          tenantId,
+          { agentId, userId, taskType: 'reflection', source: 'diary.l2', priorityClass: 'background', cognitiveTier: 'L2', taskPurpose: 'life_diary_l2' } as never,
+          { messages: l2Prompt, taskType: 'reflection', timeoutMs: 45000, maxOutputTokens: 1200 },
+        );
+        const l2Parsed = parseDiaryModelOutput(l2Res.text, allowedRefIds);
+        if (!l2Parsed) {
+          const l1Parsed = l1Material as { summary: string; facts: Array<{ text: string; occurredAt?: string; refs: string[] }>; feelings: unknown[]; speculation: unknown[] };
+          content = l1Parsed.facts.slice(0, 3).map((f) => f.text).join('；') || l1Parsed.summary || content;
+          facts = l1Parsed.facts.map((f) => ({ ...f, refs: f.refs.map((rid) => refObjectById.get(String(rid))).filter(Boolean) }));
+          feelings = l1Parsed.feelings;
+          speculation = l1Parsed.speculation;
+          tier = 'L1';
+          generationStatus = 'degraded';
+          degradedReason = 'L2_MODEL_OUTPUT_INVALID_OR_UNGROUNDED';
+        } else {
+          content = l2Parsed.content;
+          facts = l2Parsed.facts.map((f) => ({ ...f, refs: f.refs.map((rid) => refObjectById.get(String(rid))).filter(Boolean) }));
+          feelings = l2Parsed.feelings;
+          speculation = l2Parsed.speculation;
+          tier = 'L2';
+        }
+      } catch (err) {
+        const l1Parsed = l1Material as { summary: string; facts: Array<{ text: string; occurredAt?: string; refs: string[] }>; feelings: unknown[]; speculation: unknown[] };
+        content = l1Parsed.facts.slice(0, 3).map((f) => f.text).join('；') || l1Parsed.summary || content;
+        facts = l1Parsed.facts.map((f) => ({ ...f, refs: f.refs.map((rid) => refObjectById.get(String(rid))).filter(Boolean) }));
+        feelings = l1Parsed.feelings;
+        speculation = l1Parsed.speculation;
+        tier = 'L1';
+        generationStatus = 'degraded';
+        degradedReason = `L2_${(err as { code?: string } | null)?.code ?? 'MODEL_UNAVAILABLE'}`;
+      }
     }
   }
 
   const evidenceRefs = candidates.flatMap((c) => c.refs);
-  const sourceHash = createHash('sha256').update(JSON.stringify({ version: 'diary-v2', date, tz, candidates, content, facts, feelings, speculation, tier, generationStatus, degradedReason })).digest('hex');
+  const sourceHash = createHash('sha256').update(JSON.stringify({ version: 'diary-v3', date, tz, candidates, content, facts, feelings, speculation, tier, generationStatus, degradedReason, l1Material })).digest('hex');
   const latest = await query(
     `SELECT id, source_hash, version, state FROM growth_day_journals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND local_date=$4 ORDER BY version DESC LIMIT 1`,
     [tenantId, agentId, userId, date],
@@ -585,13 +658,14 @@ export async function generateGrowthDayDiary(
     `INSERT INTO growth_day_journals(
        id, tenant_id, agent_id, user_id, local_date, time_zone, version, state, content,
        facts, feelings, speculation, evidence_refs, source_hash,
-       tier, generation_status, degraded_reason, model_calls, empty_reason, visibility, content_kind
+       tier, generation_status, degraded_reason, model_calls, empty_reason, visibility, content_kind, l1_material
      ) VALUES ($1,$2,$3,$4,$5,$6,$7,'generated',$8,$9::jsonb,$10::jsonb,$11::jsonb,$12::jsonb,$13,
-               $14,$15,$16,$17,$18,'private','diary')`,
+               $14,$15,$16,$17,$18,'private','diary',$19::jsonb)`,
     [
       id, tenantId, agentId, userId, date, tz, version, content,
       JSON.stringify(facts), JSON.stringify(feelings), JSON.stringify(speculation),
       JSON.stringify(evidenceRefs), sourceHash, tier, generationStatus, degradedReason, modelCalls, emptyReason,
+      JSON.stringify(l1Material),
     ],
   );
   return getGrowthDay(tenantId, agentId, userId, date, tz);

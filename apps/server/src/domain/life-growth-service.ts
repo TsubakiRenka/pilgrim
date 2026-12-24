@@ -5,6 +5,7 @@ import { newId } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';
 import { writeAudit } from '../lib/audit.js';
 import { normalizeAssistantOutput } from '@pilgrim/contracts';
+import { completeChat } from '../capabilities/gateway.js';
 
 function sha256(v: string): string {
   return createHash('sha256').update(v).digest('hex');
@@ -72,7 +73,7 @@ export async function listDiaryJournals(
     `SELECT j.id, to_char(j.local_date, 'YYYY-MM-DD') AS local_date, j.time_zone, j.version, j.state, j.content, j.tier, j.generation_status,
             j.degraded_reason, j.empty_reason, j.model_calls, j.visibility, j.published_at,
             j.publish_approval_id, j.facts, j.feelings, j.speculation, j.evidence_refs,
-            j.source_hash, j.created_at, j.updated_at
+            j.source_hash, j.created_at, j.updated_at, j.l1_material
      FROM growth_day_journals j
      WHERE ${where.join(' AND ')}
      ORDER BY j.local_date DESC, j.version DESC
@@ -103,6 +104,8 @@ export async function listDiaryJournals(
       createdAt: new Date(String(r.created_at)).toISOString(),
       updatedAt: new Date(String(r.updated_at)).toISOString(),
       contentKind: 'diary',
+      l1Material: r.l1_material && typeof r.l1_material === 'object' && !Array.isArray(r.l1_material)
+        ? (r.l1_material as Record<string, unknown>) : {},
     })),
     nextCursor: null,
     view,
@@ -299,12 +302,160 @@ interface DeriveCandidate {
   occurredAt: string;
   eventRefs: unknown[];
   evidenceRefs: unknown[];
+  sourceKind?: string;
+  sourceRef?: string;
+  /** 模型精炼前的语义分数，避免模型改写标题后把真实候选误判为低分。 */
+  baseScore?: number;
 }
 
-async function collectSharedCandidates(tenantId: string, agentId: string, userId: string, sinceDays: number, timeZone: string): Promise<DeriveCandidate[]> {
-  const since = new Date(Date.now() - sinceDays * 24 * 3600 * 1000);
+interface DerivedMomentCandidate extends DeriveCandidate {
+  sourceType: 'derived';
+  sourceRef: string;
+  sourceKind: string;
+}
+
+function refKey(ref: unknown): string {
+  if (typeof ref === 'string') return ref;
+  if (ref && typeof ref === 'object') {
+    const r = ref as Record<string, unknown>;
+    if (typeof r.type === 'string' && typeof r.id === 'string') return `${r.type}:${r.id}`;
+    try { return JSON.stringify(ref); } catch { return String(ref); }
+  }
+  return String(ref);
+}
+
+function uniqueRefs(refs: unknown[]): unknown[] {
+  const seen = new Set<string>();
+  const out: unknown[] = [];
+  for (const r of refs) {
+    const k = refKey(r);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    out.push(r);
+  }
+  return out;
+}
+
+function normalizeTitle(title: string): string {
+  return title.toLowerCase().replace(/[\s，。,.!！?？:：;；、"'“”‘’（）()【】\[\]「」:—-]+/g, '');
+}
+
+function titleSimilarity(a: string, b: string): number {
+  const x = normalizeTitle(a), y = normalizeTitle(b);
+  if (!x || !y) return 0;
+  if (x === y) return 1;
+  if (x.length >= 4 && y.length >= 4 && (x.includes(y) || y.includes(x))) return 0.85;
+  const grams = (s: string) => { const set = new Set<string>(); for (let i = 0; i < s.length - 1; i++) set.add(s.slice(i, i + 2)); return set; };
+  const gx = grams(x), gy = grams(y);
+  if (gx.size === 0 || gy.size === 0) return 0;
+  let inter = 0;
+  for (const g of gx) if (gy.has(g)) inter += 1;
+  return inter / (gx.size + gy.size - inter);
+}
+
+function isLowSignalChat(text: string): boolean {
+  const t = text.replace(/[，。,.!！?？~～…\s"'“”‘’]/g, '').toLowerCase();
+  if (!t) return true;
+  if (/^(嗯+|哦+|喔+|好的?|好呀|好滴|哈哈+|呵呵+|hhhh?|ok|okay|收到|谢谢|感谢|你好|您好|在吗|早安|午安|晚安|拜拜|再见)+$/.test(t)) return true;
+  return t.length < 4;
+}
+
+function isExcludedLifeRecordText(text: string): boolean {
+  if (isTechnicalText(text)) return true;
+  return /(?:任务失败|执行失败|失败任务|报错|异常退出|exception|error|failed|失败|超时|timeout|状态切换|已取消|已暂停|已恢复|technicalOnly)/i.test(text);
+}
+
+function asFailuredProgress(progress: unknown): boolean {
+  const p = asRecord(progress);
+  if (p.failed === true || p.success === false || typeof p.error === 'string' || typeof p.errorCode === 'string') return true;
+  return false;
+}
+
+function safeParseModelJson(text: string): unknown {
+  let t = text.trim();
+  const fence = /^```(?:json)?\s*\n([\s\S]*?)\n```$/i.exec(t);
+  if (fence) t = fence[1]!.trim();
+  try { return JSON.parse(t); } catch { return null; }
+}
+
+async function refineLifeCandidatesWithModel(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  kind: 'growth' | 'shared',
+  candidates: DeriveCandidate[],
+  timeZone: string,
+  correlationId?: string | null,
+): Promise<{ items: DeriveCandidate[]; modelUsed: boolean; degradedReason: string | null }> {
+  if (candidates.length === 0) return { items: [], modelUsed: false, degradedReason: null };
+  const kindLabel = kind === 'growth' ? '成长瞬间' : '共同经历';
+  const system = `你是${kindLabel}提炼器。只依据候选列表提炼有长期或情感价值的${kindLabel}，可以调整标题与摘要，也可以跳过日常寒暄、玩笑、临时情绪、失败任务、技术日志与状态变化。不得新增候选没有支持的经历、人物、感受或判断；不得改变候选 id。只输出严格 JSON：{"items":[{"id":"c-1","title":"...","summary":"..."}],"skipped":[{"id":"c-2","reason":"..."}]}。`;
+  const payload = {
+    timeZone,
+    items: candidates.map((c, i) => ({
+      id: `c-${i + 1}`,
+      title: c.title,
+      summary: c.summary,
+      occurredAt: c.occurredAt,
+      sourceKind: c.sourceKind ?? null,
+    })),
+  };
+  try {
+    const res = await completeChat(
+      tenantId,
+      {
+        agentId, userId, correlationId: correlationId ?? undefined,
+        taskType: 'summarization', source: `life.${kind}.refine`, priorityClass: 'background',
+        cognitiveTier: 'L1', taskPurpose: `life_${kind}_refine`,
+      },
+      {
+        messages: [{ role: 'system', content: system }, { role: 'user', content: JSON.stringify(payload) }],
+        taskType: 'summarization', timeoutMs: 30_000, maxOutputTokens: 1200,
+      },
+    );
+    const parsed = safeParseModelJson(res.text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { items: candidates, modelUsed: false, degradedReason: 'MODEL_OUTPUT_INVALID' };
+    }
+    const obj = parsed as Record<string, unknown>;
+    const rawItems = Array.isArray(obj.items) ? obj.items : [];
+    const rawSkipped = Array.isArray(obj.skipped) ? obj.skipped : [];
+    const idMap = new Map<string, number>();
+    candidates.forEach((_, i) => idMap.set(`c-${i + 1}`, i));
+    const seenIds = new Set<string>();
+    for (const entry of [...rawItems, ...rawSkipped]) {
+      if (!entry || typeof entry !== 'object') continue;
+      const id = String((entry as Record<string, unknown>).id ?? '');
+      if (id && !idMap.has(id)) return { items: candidates, modelUsed: false, degradedReason: 'MODEL_OUTPUT_UNKNOWN_ID' };
+    }
+    const refined: DeriveCandidate[] = [];
+    for (const entry of rawItems) {
+      if (!entry || typeof entry !== 'object') continue;
+      const r = entry as Record<string, unknown>;
+      const id = String(r.id ?? '');
+      if (!idMap.has(id) || seenIds.has(id)) continue;
+      seenIds.add(id);
+      const base = candidates[idMap.get(id)!]!;
+      const title = typeof r.title === 'string' ? r.title.trim().slice(0, 200) : '';
+      const summary = typeof r.summary === 'string' ? r.summary.trim().slice(0, 1000) : '';
+      if (!title || !summary) continue;
+      if (isTechnicalText(title) || isTechnicalText(summary) || isExcludedLifeRecordText(summary)) continue;
+      refined.push({ ...base, title, summary, baseScore: semanticScoreFor(base) });
+    }
+    return { items: refined, modelUsed: true, degradedReason: null };
+  } catch (err) {
+    return {
+      items: candidates,
+      modelUsed: false,
+      degradedReason: (err as { code?: string } | null)?.code ?? 'MODEL_UNAVAILABLE',
+    };
+  }
+}
+
+async function collectSharedCandidates(tenantId: string, agentId: string, userId: string, sinceDays: number, timeZone: string, now?: Date): Promise<DeriveCandidate[]> {
+  const since = new Date((now ?? new Date()).getTime() - sinceDays * 24 * 3600 * 1000);
   const out: DeriveCandidate[] = [];
-  // 1) 有真实交流内容的对话（按日聚合，排除工具/技术/命令与动作提案）。
+  // 1) 有真实交流内容的对话（按日聚合，排除工具/技术/命令、动作提案、寒暄与低信号往返）。
   const msgs = await query(
     `SELECT m.id, m.role, m.content, m.meta, m.created_at, m.conversation_id, m.visibility_scope
      FROM messages m JOIN conversations c ON c.id=m.conversation_id
@@ -315,50 +466,55 @@ async function collectSharedCandidates(tenantId: string, agentId: string, userId
      ORDER BY m.created_at ASC LIMIT 500`,
     [tenantId, agentId, userId, since],
   );
-  const byDay = new Map<string, { texts: string[]; refs: unknown[]; occurredAt: string }>();
+  const byDay = new Map<string, { userTexts: string[]; assistantTexts: string[]; refs: unknown[]; occurredAt: string }>();
   for (const r of msgs.rows) {
     const meta = asRecord(r.meta);
     if (meta.skipDiary === true || meta.skipMemoryExtract === true) continue;
     let text = String(r.content ?? '');
     if (String(r.role) === 'assistant') { try { text = normalizeAssistantOutput(text).content; } catch { /* */ } }
     text = text.replace(/```action-proposal[\s\S]*?```/gi, ' ').replace(/<action_proposal>[\s\S]*?<\/action_proposal>/gi, ' ').replace(/\s+/g, ' ').trim();
-    if (text.length < 8 || isTechnicalText(text)) continue;
+    if (text.length < 8 || isTechnicalText(text) || isExcludedLifeRecordText(text) || isLowSignalChat(text)) continue;
     const day = ymdInTz(new Date(String(r.created_at)), timeZone);
-    const entry = byDay.get(day) ?? { texts: [], refs: [], occurredAt: new Date(String(r.created_at)).toISOString() };
-    entry.texts.push(text.slice(0, 180));
+    const entry = byDay.get(day) ?? { userTexts: [], assistantTexts: [], refs: [], occurredAt: new Date(String(r.created_at)).toISOString() };
+    if (String(r.role) === 'user') entry.userTexts.push(text.slice(0, 180));
+    else entry.assistantTexts.push(text.slice(0, 180));
     entry.refs.push({ type: 'message', id: String(r.id) }, { type: 'conversation', id: String(r.conversation_id) });
     entry.occurredAt = new Date(String(r.created_at)).toISOString();
     byDay.set(day, entry);
   }
-  for (const [day, entry] of byDay) {
-    // 至少一来一回且含真实用户表达，才构成“共同经历”候选；否则只是零散输入/状态提示。
-    const hasUser = entry.texts.length >= 1 && msgs.rows.some((r) => String(r.role) === 'user' && ymdInTz(new Date(String(r.created_at)), timeZone) === day && !isTechnicalText(String(r.content ?? '')));
-    if (!hasUser) continue;
-    const first = entry.texts.find((t) => t.length >= 10) ?? entry.texts[0]!;
+  for (const [, entry] of byDay) {
+    // 至少一来一回且用户与助手都表达真实内容，才构成共同经历候选；不把单次问候或系统提示当经历。
+    if (entry.userTexts.length < 1 || entry.assistantTexts.length < 1) continue;
+    if (entry.userTexts.length + entry.assistantTexts.length < 2) continue;
+    const first = entry.userTexts.find((t) => t.length >= 10) ?? entry.userTexts[0]!;
+    const reply = entry.assistantTexts.find((t) => t.length >= 10) ?? entry.assistantTexts[0]!;
     out.push({
       title: `和你的对话：${first.slice(0, 26)}${first.length > 26 ? '…' : ''}`,
-      summary: `这一天我们聊了${entry.texts.length}句，我想记住其中的「${first.slice(0, 60)}」。`,
+      summary: `我们聊了「${first.slice(0, 60)}」，我说「${reply.slice(0, 70)}」。`,
       occurredAt: entry.occurredAt,
-      eventRefs: entry.refs.slice(0, 12),
-      evidenceRefs: entry.refs.slice(0, 12),
+      eventRefs: uniqueRefs(entry.refs).slice(0, 16),
+      evidenceRefs: uniqueRefs(entry.refs).slice(0, 16),
+      sourceKind: 'conversation',
     });
   }
-  // 2) 已完成的共同活动/目标/已有成长瞬间；失败、取消、请求、删除、状态机事件不参与。
+  // 2) 已完成的共同活动/目标；失败、取消、请求、删除、状态机事件不参与。
   const acts = await query(
-    `SELECT id, title, completed_at, updated_at FROM growth_activities
+    `SELECT id, title, completed_at, updated_at, evidence_refs, progress FROM growth_activities
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND state='completed'
        AND COALESCE(completed_at, updated_at) >= $4 ORDER BY updated_at DESC LIMIT 50`,
     [tenantId, agentId, userId, since],
   );
   for (const r of acts.rows) {
     const title = String(r.title ?? '').trim();
-    if (!title || isTechnicalText(title)) continue;
+    if (!title || isExcludedLifeRecordText(title) || asFailuredProgress(r.progress)) continue;
+    const ev = Array.isArray(r.evidence_refs) && r.evidence_refs.length > 0 ? r.evidence_refs : [{ type: 'growth_activity', id: String(r.id) }];
     out.push({
       title: `一起完成：${title}`,
       summary: `我们认真完成了「${title}」。`,
       occurredAt: new Date(String(r.completed_at ?? r.updated_at)).toISOString(),
       eventRefs: [{ type: 'growth_activity', id: String(r.id) }],
-      evidenceRefs: [{ type: 'growth_activity', id: String(r.id) }],
+      evidenceRefs: uniqueRefs(ev as unknown[]),
+      sourceKind: 'activity',
     });
   }
   const goals = await query(
@@ -369,25 +525,27 @@ async function collectSharedCandidates(tenantId: string, agentId: string, userId
   );
   for (const r of goals.rows) {
     const title = String(r.title ?? '').trim();
-    if (!title || isTechnicalText(title)) continue;
+    if (!title || isExcludedLifeRecordText(title)) continue;
     out.push({
       title: `一起实现：${title}`,
       summary: `我们一起把「${title}」这件惦记的事做成了。`,
       occurredAt: new Date(String(r.updated_at)).toISOString(),
       eventRefs: [{ type: 'goal', id: String(r.id) }],
       evidenceRefs: [{ type: 'goal', id: String(r.id) }],
+      sourceKind: 'goal',
     });
   }
   return out;
 }
 
 function semanticScoreFor(c: DeriveCandidate): number {
-  let score = 0.45;
+  let score = c.sourceKind === 'conversation' ? 0.25 : 0.5;
   if (c.title.length >= 8) score += 0.15;
   if (c.summary.length >= 20) score += 0.1;
   if (c.eventRefs.length >= 2) score += 0.1;
   if (/对话|完成|实现|一起/.test(c.title)) score += 0.1;
-  return Math.min(1, Number(score.toFixed(4)));
+  const computed = Math.min(1, Number(score.toFixed(4)));
+  return c.baseScore !== undefined ? Math.max(computed, c.baseScore) : computed;
 }
 
 export async function listSharedExperiences(tenantId: string, agentId: string, userId: string, limit = 50) {
@@ -400,6 +558,7 @@ export async function listSharedExperiences(tenantId: string, agentId: string, u
 }
 
 function mapSharedRow(r: Record<string, unknown>) {
+  const derivation = r.derivation && typeof r.derivation === 'object' && !Array.isArray(r.derivation) ? r.derivation as Record<string, unknown> : {};
   return {
     id: String(r.id), title: String(r.title), summary: String(r.summary ?? ''),
     occurredAt: new Date(String(r.occurred_at)).toISOString(),
@@ -408,6 +567,9 @@ function mapSharedRow(r: Record<string, unknown>) {
     sourceType: String(r.source_type), sourceRef: r.source_ref ? String(r.source_ref) : null,
     dedupeKey: String(r.dedupe_key), status: String(r.status), visibility: String(r.visibility),
     createdAt: new Date(String(r.created_at)).toISOString(), updatedAt: new Date(String(r.updated_at)).toISOString(),
+    mergedFrom: Array.isArray(r.merged_from) ? r.merged_from : [],
+    derivation,
+    uncertainty: typeof derivation.uncertainty === 'string' ? derivation.uncertainty : 'observed',
   };
 }
 
@@ -461,45 +623,124 @@ export async function deriveSharedExperiences(
   tenantId: string,
   agentId: string,
   userId: string,
-  opts: { sinceDays?: number; timeZone?: string; minScore?: number; correlationId?: string | null } = {},
+  opts: { sinceDays?: number; timeZone?: string; minScore?: number; useModel?: boolean; now?: Date; correlationId?: string | null } = {},
 ) {
   const sinceDays = Math.max(1, Math.min(90, opts.sinceDays ?? 14));
   const tz = opts.timeZone ?? 'Asia/Shanghai';
   const minScore = opts.minScore ?? 0.6;
-  const candidates = await collectSharedCandidates(tenantId, agentId, userId, sinceDays, tz);
+  const rawCandidates = await collectSharedCandidates(tenantId, agentId, userId, sinceDays, tz, opts.now);
+  const refined = opts.useModel === true
+    ? await refineLifeCandidatesWithModel(tenantId, agentId, userId, 'shared', rawCandidates, tz, opts.correlationId)
+    : { items: rawCandidates, modelUsed: false, degradedReason: null };
+  const candidates = refined.items;
   const created: string[] = [];
+  const mergedIds: string[] = [];
   const skipped: Array<{ title: string; reason: string }> = [];
   for (const c of candidates) {
     const score = semanticScoreFor(c);
     if (score < minScore) { skipped.push({ title: c.title, reason: 'below_semantic_threshold' }); continue; }
-    if (isTechnicalText(c.title) || isTechnicalText(c.summary)) { skipped.push({ title: c.title, reason: 'technical_content' }); continue; }
+    if (isTechnicalText(c.title) || isTechnicalText(c.summary) || isExcludedLifeRecordText(c.title) || isExcludedLifeRecordText(c.summary)) { skipped.push({ title: c.title, reason: 'technical_content' }); continue; }
+    if (c.eventRefs.length === 0) { skipped.push({ title: c.title, reason: 'no_source_refs' }); continue; }
     const day = ymdInTz(new Date(c.occurredAt), tz);
-    const dedupeKey = sha256(`derived:${day}:${c.title.toLowerCase()}`);
+    const refHash = uniqueRefs(c.eventRefs).map(refKey).sort().slice(0, 4).join(',');
+    const dedupeKey = sha256(`derived:${day}:${refHash || normalizeTitle(c.title)}`);
     const res = await withTransaction(async (client) => {
-      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`shared:${tenantId}:${dedupeKey}`]);
-      const existed = await client.query(`SELECT id, status FROM shared_experiences WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND dedupe_key=$4 LIMIT 1`, [tenantId, agentId, userId, dedupeKey]);
-      if (existed.rows[0]) return { created: null, reason: `existing_${String(existed.rows[0].status)}` };
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`shared:${tenantId}:${agentId}:${userId}:${day}`]);
+      const existingRes = await client.query(
+        `SELECT * FROM shared_experiences
+         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND occurred_at >= $4::timestamptz - interval '2 days'
+         ORDER BY occurred_at DESC LIMIT 100`,
+        [tenantId, agentId, userId, new Date(c.occurredAt)],
+      );
+      const existing = existingRes.rows as Array<Record<string, unknown>>;
+      const exact = existing.find((r) => String(r.dedupe_key) === dedupeKey);
+      const candidateRefs = new Set(uniqueRefs(c.eventRefs).map(refKey));
+      const newRefs = uniqueRefs(c.eventRefs);
+      let match = exact ?? null;
+      if (!match) {
+        let best: { row: Record<string, unknown>; score: number } | null = null;
+        for (const r of existing) {
+          const rDay = ymdInTz(new Date(String(r.occurred_at)), tz);
+          const sameDay = rDay === day;
+          const refs = Array.isArray(r.event_refs) ? (r.event_refs as unknown[]) : [];
+          const overlap = refs.some((x) => candidateRefs.has(refKey(x)));
+          const sim = titleSimilarity(String(r.title ?? ''), c.title);
+          if ((sameDay && (overlap || sim >= 0.65)) || sim >= 0.8) {
+            const s = overlap ? 1 : sim;
+            if (!best || s > best.score) best = { row: r, score: s };
+          }
+        }
+        match = best?.row ?? null;
+      }
+      if (match) {
+        const st = String(match.status);
+        if (st !== 'active') return { created: null, merged: null, reason: `existing_${st}` };
+        if (String(match.source_type) !== 'derived') return { created: null, merged: null, reason: 'existing_manual_overlap' };
+        const oldEvents = Array.isArray(match.event_refs) ? (match.event_refs as unknown[]) : [];
+        const oldEvidence = Array.isArray(match.evidence_refs) ? (match.evidence_refs as unknown[]) : [];
+        const oldEventKeys = new Set(oldEvents.map(refKey));
+        const oldEvidenceKeys = new Set(oldEvidence.map(refKey));
+        const addedEvents = newRefs.filter((r) => !oldEventKeys.has(refKey(r)));
+        const addedEvidence = uniqueRefs(c.evidenceRefs).filter((r) => !oldEvidenceKeys.has(refKey(r)));
+        const changedText = refined.modelUsed && (String(match.title) !== c.title || String(match.summary ?? '') !== c.summary);
+        if (addedEvents.length === 0 && addedEvidence.length === 0 && !changedText) return { created: null, merged: null, reason: 'existing_active_unchanged' };
+        const history = Array.isArray(match.merged_from) ? (match.merged_from as unknown[]).slice(-20) : [];
+        history.push({
+          mergedAt: new Date().toISOString(),
+          eventRefs: addedEvents,
+          evidenceRefs: addedEvidence,
+          title: c.title,
+          summary: c.summary,
+          modelUsed: refined.modelUsed,
+        });
+        const oldDerivation = asRecord(match.derivation);
+        const merged = await client.query(
+          `UPDATE shared_experiences
+           SET title=$2, summary=$3, event_refs=$4::jsonb, evidence_refs=$5::jsonb, merged_from=$6::jsonb,
+               derivation=$7::jsonb, source_ref=$8, updated_at=now()
+           WHERE id=$1 RETURNING *`,
+          [String(match.id), c.title, c.summary, JSON.stringify(uniqueRefs([...oldEvents, ...newRefs])),
+            JSON.stringify(uniqueRefs([...oldEvidence, ...c.evidenceRefs])), JSON.stringify(history),
+            JSON.stringify({ ...oldDerivation, modelUsed: oldDerivation.modelUsed === true || refined.modelUsed, lastRefinedAt: new Date().toISOString(), uncertainty: oldDerivation.uncertainty ?? (c.sourceKind === 'conversation' ? 'medium' : 'low'), semanticScore: score }),
+            `semantic:${score.toFixed(2)}`],
+        );
+        await writeAudit(client, {
+          tenantId, actorType: 'agent_runtime', actorId: 'shared_experience.derive', action: 'shared_experience.merge',
+          targetType: 'shared_experience', targetId: String(match.id), outcome: 'success', correlationId: opts.correlationId ?? null,
+          metadata: { title: c.title, addedEventRefs: addedEvents.length, addedEvidenceRefs: addedEvidence.length, modelUsed: refined.modelUsed },
+        });
+        return { created: null, merged: mapSharedRow(merged.rows[0]!), reason: null };
+      }
       const id = newId();
       await client.query(
         `INSERT INTO shared_experiences(
            id, tenant_id, agent_id, user_id, title, summary, occurred_at, event_refs, evidence_refs,
-           participants, source_type, source_ref, dedupe_key, status, visibility
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,'derived',$11,$12,'active','shared')`,
+           participants, source_type, source_ref, dedupe_key, status, visibility, merged_from, derivation
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,'derived',$11,$12,'active','private','[]'::jsonb,$13::jsonb)`,
         [id, tenantId, agentId, userId, c.title, c.summary, new Date(c.occurredAt),
           JSON.stringify(c.eventRefs), JSON.stringify(c.evidenceRefs),
-          JSON.stringify([{ type: 'user', id: userId }, { type: 'agent', id: agentId }]), `semantic:${score.toFixed(2)}`, dedupeKey],
+          JSON.stringify([{ type: 'user', id: userId }, { type: 'agent', id: agentId }]), `semantic:${score.toFixed(2)}`, dedupeKey,
+          JSON.stringify({ modelUsed: refined.modelUsed, modelDegradedReason: refined.degradedReason, semanticScore: score, uncertainty: c.sourceKind === 'conversation' ? 'medium' : 'low', sourceKind: c.sourceKind ?? null, visibilitySource: 'private', refinedAt: new Date().toISOString() })],
       );
       await writeAudit(client, {
         tenantId, actorType: 'agent_runtime', actorId: 'shared_experience.derive', action: 'shared_experience.derive',
         targetType: 'shared_experience', targetId: id, outcome: 'success', correlationId: opts.correlationId ?? null,
-        metadata: { title: c.title, semanticScore: score, refCount: c.eventRefs.length },
+        metadata: { title: c.title, semanticScore: score, refCount: c.eventRefs.length, modelUsed: refined.modelUsed },
       });
-      return { created: id, reason: null };
+      return { created: id, merged: null, reason: null };
     });
     if (res.created) created.push(res.created);
+    else if (res.merged) mergedIds.push(String(res.merged.id));
     else if (res.reason) skipped.push({ title: c.title, reason: res.reason });
   }
-  return { scanned: candidates.length, createdIds: created, createdCount: created.length, skipped, items: created.length ? (await listSharedExperiences(tenantId, agentId, userId, 100)).items.filter((i) => created.includes(i.id)) : [] };
+  const touched = [...created, ...mergedIds];
+  return {
+    scanned: candidates.length, createdIds: created, createdCount: created.length,
+    mergedIds, mergedCount: mergedIds.length,
+    modelUsed: refined.modelUsed, modelDegradedReason: refined.degradedReason,
+    skipped,
+    items: touched.length ? (await listSharedExperiences(tenantId, agentId, userId, 100)).items.filter((i) => touched.includes(i.id)) : [],
+  };
 }
 
 export async function updateSharedExperienceStatus(
@@ -526,24 +767,26 @@ export async function updateSharedExperienceStatus(
 
 export async function deriveGrowthMoments(
   tenantId: string, agentId: string, userId: string,
-  opts: { sinceDays?: number; timeZone?: string; minScore?: number; correlationId?: string | null } = {},
+  opts: { sinceDays?: number; timeZone?: string; minScore?: number; useModel?: boolean; now?: Date; correlationId?: string | null } = {},
 ) {
-  const since = new Date(Date.now() - Math.max(1, Math.min(90, opts.sinceDays ?? 30)) * 24 * 3600 * 1000);
-  const candidates: Array<DeriveCandidate & { sourceType: 'derived'; sourceRef: string }> = [];
+  const since = new Date((opts.now ?? new Date()).getTime() - Math.max(1, Math.min(90, opts.sinceDays ?? 30)) * 24 * 3600 * 1000);
+  const tz = opts.timeZone ?? 'Asia/Shanghai';
+  const rawCandidates: DerivedMomentCandidate[] = [];
   const acts = await query(
-    `SELECT id, title, completed_at, updated_at, evidence_refs FROM growth_activities
+    `SELECT id, title, completed_at, updated_at, evidence_refs, progress FROM growth_activities
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND state='completed'
        AND COALESCE(completed_at, updated_at) >= $4 ORDER BY updated_at DESC LIMIT 60`,
     [tenantId, agentId, userId, since],
   );
   for (const r of acts.rows) {
     const title = String(r.title ?? '').trim();
-    if (!title || isTechnicalText(title)) continue;
-    candidates.push({
+    if (!title || isExcludedLifeRecordText(title) || asFailuredProgress(r.progress)) continue;
+    const ev = Array.isArray(r.evidence_refs) && r.evidence_refs.length > 0 ? (r.evidence_refs as unknown[]) : [{ type: 'growth_activity', id: String(r.id) }];
+    rawCandidates.push({
       title: `完成「${title}」`, summary: `认真做完了一件有意义的事：${title}`,
       occurredAt: new Date(String(r.completed_at ?? r.updated_at)).toISOString(),
-      eventRefs: [{ type: 'growth_activity', id: String(r.id) }], evidenceRefs: r.evidence_refs ?? [],
-      sourceType: 'derived', sourceRef: `growth_activity:${r.id}`,
+      eventRefs: [{ type: 'growth_activity', id: String(r.id) }], evidenceRefs: uniqueRefs(ev),
+      sourceType: 'derived', sourceRef: `growth_activity:${r.id}`, sourceKind: 'activity',
     });
   }
   const goals = await query(
@@ -553,12 +796,12 @@ export async function deriveGrowthMoments(
   );
   for (const r of goals.rows) {
     const title = String(r.title ?? '').trim();
-    if (!title || isTechnicalText(title)) continue;
-    candidates.push({
+    if (!title || isExcludedLifeRecordText(title)) continue;
+    rawCandidates.push({
       title: `目标达成：${title}`, summary: `把「${title}」这件惦记的事完成了。`,
       occurredAt: new Date(String(r.updated_at)).toISOString(),
       eventRefs: [{ type: 'goal', id: String(r.id) }], evidenceRefs: [{ type: 'goal', id: String(r.id) }],
-      sourceType: 'derived', sourceRef: `goal:${r.id}`,
+      sourceType: 'derived', sourceRef: `goal:${r.id}`, sourceKind: 'goal',
     });
   }
   const know = await query(
@@ -569,44 +812,117 @@ export async function deriveGrowthMoments(
   );
   for (const r of know.rows) {
     const text = String(r.summary ?? r.statement ?? '').replace(/\s+/g, ' ').trim().slice(0, 140);
-    if (!text || isTechnicalText(text)) continue;
-    candidates.push({
+    if (!text || isExcludedLifeRecordText(text)) continue;
+    const ev = Array.isArray(r.evidence_refs) && r.evidence_refs.length > 0 ? (r.evidence_refs as unknown[]) : [{ type: 'knowledge', id: String(r.id) }];
+    rawCandidates.push({
       title: `弄懂了一点新东西`, summary: text,
       occurredAt: new Date(String(r.created_at)).toISOString(),
-      eventRefs: [{ type: 'knowledge', id: String(r.id) }], evidenceRefs: r.evidence_refs ?? [],
-      sourceType: 'derived', sourceRef: `knowledge:${r.id}`,
+      eventRefs: [{ type: 'knowledge', id: String(r.id) }], evidenceRefs: uniqueRefs(ev),
+      sourceType: 'derived', sourceRef: `knowledge:${r.id}`, sourceKind: 'knowledge',
     });
   }
+  const refined = opts.useModel === true
+    ? await refineLifeCandidatesWithModel(tenantId, agentId, userId, 'growth', rawCandidates, tz, opts.correlationId)
+    : { items: rawCandidates as DeriveCandidate[], modelUsed: false, degradedReason: null };
+  const candidates = refined.items.map((c, i) => ({
+    ...c,
+    sourceType: 'derived' as const,
+    sourceRef: (c as DerivedMomentCandidate).sourceRef ?? rawCandidates[i]?.sourceRef ?? `derived:${i}`,
+    sourceKind: c.sourceKind ?? (c as DerivedMomentCandidate).sourceKind ?? 'derived',
+  }));
   const minScore = opts.minScore ?? 0.6;
   const created: string[] = [];
+  const mergedIds: string[] = [];
   const skipped: Array<{ title: string; reason: string }> = [];
   for (const c of candidates) {
     const score = semanticScoreFor(c);
     if (score < minScore) { skipped.push({ title: c.title, reason: 'below_semantic_threshold' }); continue; }
+    if (isExcludedLifeRecordText(c.title) || isExcludedLifeRecordText(c.summary)) { skipped.push({ title: c.title, reason: 'excluded_content' }); continue; }
+    const day = ymdInTz(new Date(c.occurredAt), tz);
     const dedupeKey = sha256(`${c.sourceRef}`);
     const res = await withTransaction(async (client) => {
-      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`moment:${tenantId}:${dedupeKey}`]);
-      const existed = await client.query(`SELECT id, status FROM growth_moments WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND dedupe_key=$4 LIMIT 1`, [tenantId, agentId, userId, dedupeKey]);
-      if (existed.rows[0]) return { id: null, reason: `existing_${String(existed.rows[0].status)}` };
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`moment:${tenantId}:${agentId}:${userId}:${day}`]);
+      const existingRes = await client.query(
+        `SELECT * FROM growth_moments
+         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND occurred_at >= $4::timestamptz - interval '2 days'
+         ORDER BY occurred_at DESC LIMIT 100`,
+        [tenantId, agentId, userId, new Date(c.occurredAt)],
+      );
+      const existing = existingRes.rows as Array<Record<string, unknown>>;
+      const exact = existing.find((r) => String(r.dedupe_key) === dedupeKey);
+      let match = exact ?? null;
+      if (!match) {
+        let best: { row: Record<string, unknown>; score: number } | null = null;
+        for (const r of existing) {
+          const rDay = ymdInTz(new Date(String(r.occurred_at)), tz);
+          const sim = titleSimilarity(String(r.title ?? ''), c.title);
+          const refs = Array.isArray(r.event_refs) ? (r.event_refs as unknown[]) : [];
+          const candRefs = new Set(c.eventRefs.map(refKey));
+          const overlap = refs.some((x) => candRefs.has(refKey(x)));
+          if ((rDay === day && (overlap || sim >= 0.65)) || sim >= 0.8) {
+            const sc = overlap ? 1 : sim;
+            if (!best || sc > best.score) best = { row: r, score: sc };
+          }
+        }
+        match = best?.row ?? null;
+      }
+      if (match) {
+        const st = String(match.status);
+        if (st !== 'active') return { id: null, merged: null, reason: `existing_${st}` };
+        if (String(match.source_type) !== 'derived') return { id: null, merged: null, reason: 'existing_manual_overlap' };
+        const oldEvents = Array.isArray(match.event_refs) ? (match.event_refs as unknown[]) : [];
+        const oldEvidence = Array.isArray(match.evidence_refs) ? (match.evidence_refs as unknown[]) : [];
+        const oldEvKeys = new Set(oldEvents.map(refKey));
+        const oldEvidenceKeys = new Set(oldEvidence.map(refKey));
+        const addedEvents = c.eventRefs.filter((r) => !oldEvKeys.has(refKey(r)));
+        const addedEvidence = c.evidenceRefs.filter((r) => !oldEvidenceKeys.has(refKey(r)));
+        const changedText = refined.modelUsed && (String(match.summary ?? '') !== c.summary);
+        if (addedEvents.length === 0 && addedEvidence.length === 0 && !changedText) return { id: null, merged: null, reason: 'existing_active_unchanged' };
+        const history = Array.isArray(match.merged_from) ? (match.merged_from as unknown[]).slice(-20) : [];
+        history.push({ mergedAt: new Date().toISOString(), eventRefs: addedEvents, evidenceRefs: addedEvidence, summary: c.summary, modelUsed: refined.modelUsed });
+        const oldDer = asRecord(match.derivation);
+        const merged = await client.query(
+          `UPDATE growth_moments
+           SET summary=$2, event_refs=$3::jsonb, evidence_refs=$4::jsonb, merged_from=$5::jsonb,
+               derivation=$6::jsonb, semantic_score=GREATEST(semantic_score, $7), updated_at=now()
+           WHERE id=$1 RETURNING *`,
+          [String(match.id), c.summary, JSON.stringify(uniqueRefs([...oldEvents, ...c.eventRefs])),
+            JSON.stringify(uniqueRefs([...oldEvidence, ...c.evidenceRefs])), JSON.stringify(history),
+            JSON.stringify({ ...oldDer, modelUsed: oldDer.modelUsed === true || refined.modelUsed, lastRefinedAt: new Date().toISOString(), uncertainty: oldDer.uncertainty ?? (c.sourceKind === 'knowledge' ? 'medium' : 'low') }),
+            score],
+        );
+        await writeAudit(client, {
+          tenantId, actorType: 'agent_runtime', actorId: 'growth_moment.derive', action: 'growth.moment.merge',
+          targetType: 'growth_moment', targetId: String(match.id), outcome: 'success', correlationId: opts.correlationId ?? null,
+          metadata: { sourceRef: c.sourceRef, addedEventRefs: addedEvents.length, modelUsed: refined.modelUsed },
+        });
+        return { id: null, merged: mapMomentRow(merged.rows[0]!), reason: null };
+      }
       const id = newId();
       await client.query(
         `INSERT INTO growth_moments(id, tenant_id, agent_id, user_id, title, summary, occurred_at,
-           event_refs, evidence_refs, source_type, source_ref, dedupe_key, semantic_score, status, visibility)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,'derived',$10,$11,$12,'active','shared')`,
+           event_refs, evidence_refs, source_type, source_ref, dedupe_key, semantic_score, status, visibility, merged_from, derivation)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,'derived',$10,$11,$12,'active','private','[]'::jsonb,$13::jsonb)`,
         [id, tenantId, agentId, userId, c.title, c.summary, new Date(c.occurredAt),
-          JSON.stringify(c.eventRefs), JSON.stringify(c.evidenceRefs), c.sourceRef, dedupeKey, score.toFixed(4)],
+          JSON.stringify(c.eventRefs), JSON.stringify(c.evidenceRefs), c.sourceRef, dedupeKey, score.toFixed(4),
+          JSON.stringify({ modelUsed: refined.modelUsed, modelDegradedReason: refined.degradedReason, uncertainty: c.sourceKind === 'knowledge' ? 'medium' : 'low', sourceKind: c.sourceKind ?? null, visibilitySource: 'private', refinedAt: new Date().toISOString() })],
       );
       await writeAudit(client, {
         tenantId, actorType: 'agent_runtime', actorId: 'growth_moment.derive', action: 'growth.moment.derive',
         targetType: 'growth_moment', targetId: id, outcome: 'success', correlationId: opts.correlationId ?? null,
-        metadata: { sourceRef: c.sourceRef, semanticScore: score },
+        metadata: { sourceRef: c.sourceRef, semanticScore: score, modelUsed: refined.modelUsed },
       });
-      return { id, reason: null };
+      return { id, merged: null, reason: null };
     });
     if (res.id) created.push(res.id);
+    else if (res.merged) mergedIds.push(String(res.merged.id));
     else if (res.reason) skipped.push({ title: c.title, reason: res.reason });
   }
-  return { scanned: candidates.length, createdIds: created, createdCount: created.length, skipped };
+  return {
+    scanned: candidates.length, createdIds: created, createdCount: created.length,
+    mergedIds, mergedCount: mergedIds.length,
+    modelUsed: refined.modelUsed, modelDegradedReason: refined.degradedReason, skipped,
+  };
 }
 
 export async function listGrowthMoments(tenantId: string, agentId: string, userId: string, opts: { includeDismissed?: boolean; limit?: number } = {}) {
@@ -631,6 +947,10 @@ function mapMomentRow(r: Record<string, unknown>) {
     dedupeKey: String(r.dedupe_key), semanticScore: Number(r.semantic_score ?? 0),
     status: String(r.status), visibility: String(r.visibility),
     createdAt: new Date(String(r.created_at)).toISOString(),
+    mergedFrom: Array.isArray(r.merged_from) ? r.merged_from : [],
+    derivation: r.derivation && typeof r.derivation === 'object' && !Array.isArray(r.derivation) ? r.derivation as Record<string, unknown> : {},
+    uncertainty: r.derivation && typeof r.derivation === 'object' && !Array.isArray(r.derivation) && typeof (r.derivation as Record<string, unknown>).uncertainty === 'string'
+      ? String((r.derivation as Record<string, unknown>).uncertainty) : 'observed',
   };
 }
 

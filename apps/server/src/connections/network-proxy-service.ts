@@ -23,6 +23,7 @@ import { encryptSecret, decryptSecret } from '../lib/crypto.js';
 import { getConfig } from '../config.js';
 import { isKnownMetadataAddress, isKnownMetadataHost } from '../policy/local-network.js';
 import { safeFetch } from '../lib/safe-http.js';
+import { enqueueJob } from '../jobs/queue.js';
 import {
   resolveConnectionProxy,
   normalizeProxyUrlForStorage,
@@ -840,6 +841,8 @@ export async function rollbackLegacyProxyMigration(
 
 /* ---------------- 兼容订阅解析与导入 ---------------- */
 
+export type SubscriptionNodeHandling = 'direct_proxy' | 'mihomo_node' | 'unsupported';
+
 export interface ParsedSubscriptionNode {
   name: string;
   rawType: string;
@@ -850,6 +853,10 @@ export interface ParsedSubscriptionNode {
   password?: string;
   supported: boolean;
   unsupportedReason?: string;
+  /** 区分 Pilgrim 直接导入的 HTTP/SOCKS5 与交给独立 Mihomo 处理的其他协议节点。 */
+  handling?: SubscriptionNodeHandling;
+  mihomoManaged?: boolean;
+  directImportable?: boolean;
 }
 
 export interface ParsedSubscriptionContent {
@@ -860,6 +867,9 @@ export interface ParsedSubscriptionContent {
     supported: number;
     unsupported: number;
     unsupportedTypes: Record<string, number>;
+    directImportable: number;
+    mihomoManaged: number;
+    mihomoManagedTypes: Record<string, number>;
   };
 }
 
@@ -1045,10 +1055,35 @@ function parseNodesJson(content: string): ParsedSubscriptionNode[] | null {
   return nodes;
 }
 
-function summarizeNodes(format: ParsedSubscriptionContent['format'], nodes: ParsedSubscriptionNode[]): ParsedSubscriptionContent {
+const MIHOMO_NATIVE_PROTOCOLS = new Set([
+  'vmess', 'vless', 'trojan', 'ss', 'ssr', 'hysteria', 'hysteria2', 'hy2', 'tuic',
+  'wireguard', 'snell', 'ssh', 'anytls', 'mieru', 'naive', 'juicity',
+]);
+
+function classifySubscriptionNode(n: ParsedSubscriptionNode): ParsedSubscriptionNode {
+  if (n.supported && n.protocol) {
+    return { ...n, handling: 'direct_proxy', directImportable: true, mihomoManaged: false };
+  }
+  const reason = String(n.unsupportedReason ?? '');
+  const rawType = String(n.rawType ?? '').toLowerCase();
+  if (reason.startsWith('unsupported_protocol_') && MIHOMO_NATIVE_PROTOCOLS.has(rawType)) {
+    return {
+      ...n,
+      handling: 'mihomo_node',
+      directImportable: false,
+      mihomoManaged: true,
+    };
+  }
+  return { ...n, handling: 'unsupported', directImportable: false, mihomoManaged: false };
+}
+
+function summarizeNodes(format: ParsedSubscriptionContent['format'], rawNodes: ParsedSubscriptionNode[]): ParsedSubscriptionContent {
+  const nodes = rawNodes.map(classifySubscriptionNode);
   const unsupportedTypes: Record<string, number> = {};
+  const mihomoManagedTypes: Record<string, number> = {};
   for (const n of nodes) {
     if (!n.supported) unsupportedTypes[n.rawType] = (unsupportedTypes[n.rawType] ?? 0) + 1;
+    if (n.mihomoManaged) mihomoManagedTypes[n.rawType] = (mihomoManagedTypes[n.rawType] ?? 0) + 1;
   }
   return {
     format,
@@ -1058,6 +1093,9 @@ function summarizeNodes(format: ParsedSubscriptionContent['format'], nodes: Pars
       supported: nodes.filter((n) => n.supported).length,
       unsupported: nodes.filter((n) => !n.supported).length,
       unsupportedTypes,
+      directImportable: nodes.filter((n) => n.directImportable === true).length,
+      mihomoManaged: nodes.filter((n) => n.mihomoManaged === true).length,
+      mihomoManagedTypes,
     },
   };
 }
@@ -1147,8 +1185,15 @@ export interface SubscriptionView {
   nodeCount: number;
   supportedNodeCount: number;
   unsupportedNodeCount: number;
+  directImportableNodeCount: number;
+  mihomoManagedNodeCount: number;
   unsupportedTypes: Record<string, number>;
-  nodes: Array<{ name: string; type: string; supported: boolean; protocol: string | null; server: string | null; port: number | null; unsupportedReason?: string }>;
+  mihomoManagedTypes: Record<string, number>;
+  handlingSummary: { directImportable: number; mihomoManaged: number; unsupported: number };
+  nodes: Array<{ name: string; type: string; supported: boolean; protocol: string | null; server: string | null; port: number | null; unsupportedReason?: string; handling?: SubscriptionNodeHandling; mihomoManaged?: boolean; directImportable?: boolean }>;
+  refreshIntervalMinutes: number;
+  nextRefreshAt: string | null;
+  consecutiveFailures: number;
   lastAttemptAt: string | null;
   lastSuccessAt: string | null;
   lastErrorCode: string | null;
@@ -1178,13 +1223,25 @@ export async function listSubscriptions(tenantId: string): Promise<SubscriptionV
       );
       const rawNodes = rev.rows[0]?.node_summaries;
       nodes = Array.isArray(rawNodes)
-        ? (rawNodes as Array<Record<string, unknown>>).map((n) => ({
-            name: String(n.name ?? ''), type: String(n.type ?? ''), supported: n.supported === true,
-            protocol: n.protocol ? String(n.protocol) : null,
-            server: n.server ? String(n.server) : null,
-            port: n.port === null || n.port === undefined ? null : Number(n.port),
-            ...(n.unsupportedReason ? { unsupportedReason: String(n.unsupportedReason) } : {}),
-          }))
+        ? (rawNodes as Array<Record<string, unknown>>).map((n) => {
+            const existingHandling = n.handling === 'direct_proxy' || n.handling === 'mihomo_node' || n.handling === 'unsupported'
+              ? n.handling as SubscriptionNodeHandling : null;
+            const rawType = String(n.type ?? '');
+            const handling: SubscriptionNodeHandling = existingHandling ?? (n.supported === true
+              ? 'direct_proxy'
+              : (String(n.unsupportedReason ?? '').startsWith('unsupported_protocol_') && MIHOMO_NATIVE_PROTOCOLS.has(rawType.toLowerCase())
+                ? 'mihomo_node' : 'unsupported'));
+            return {
+              name: String(n.name ?? ''), type: rawType, supported: n.supported === true,
+              protocol: n.protocol ? String(n.protocol) : null,
+              server: n.server ? String(n.server) : null,
+              port: n.port === null || n.port === undefined ? null : Number(n.port),
+              ...(n.unsupportedReason ? { unsupportedReason: String(n.unsupportedReason) } : {}),
+              handling,
+              mihomoManaged: handling === 'mihomo_node',
+              directImportable: handling === 'direct_proxy',
+            };
+          })
         : [];
       summary = (rev.rows[0]?.summary && typeof rev.rows[0]!.summary === 'object' ? rev.rows[0]!.summary : {}) as Record<string, unknown>;
     }
@@ -1199,7 +1256,18 @@ export async function listSubscriptions(tenantId: string): Promise<SubscriptionV
       nodeCount: Number(s.node_count ?? 0),
       supportedNodeCount: Number(summary.supported ?? 0),
       unsupportedNodeCount: Number(summary.unsupported ?? 0),
+      directImportableNodeCount: Number(summary.directImportable ?? summary.supported ?? nodes.filter((n) => n.handling === 'direct_proxy').length),
+      mihomoManagedNodeCount: Number(summary.mihomoManaged ?? nodes.filter((n) => n.handling === 'mihomo_node').length),
       unsupportedTypes: (summary.unsupportedTypes && typeof summary.unsupportedTypes === 'object' ? summary.unsupportedTypes : {}) as Record<string, number>,
+      mihomoManagedTypes: (summary.mihomoManagedTypes && typeof summary.mihomoManagedTypes === 'object' ? summary.mihomoManagedTypes : {}) as Record<string, number>,
+      handlingSummary: {
+        directImportable: Number(summary.directImportable ?? summary.supported ?? nodes.filter((n) => n.handling === 'direct_proxy').length),
+        mihomoManaged: Number(summary.mihomoManaged ?? nodes.filter((n) => n.handling === 'mihomo_node').length),
+        unsupported: nodes.filter((n) => n.handling === 'unsupported').length,
+      },
+      refreshIntervalMinutes: Number(s.refresh_interval_minutes ?? 360),
+      nextRefreshAt: s.next_refresh_at ? new Date(s.next_refresh_at as string | Date).toISOString() : null,
+      consecutiveFailures: Number(s.consecutive_failures ?? 0),
       nodes: nodes.slice(0, 100),
       lastAttemptAt: s.last_attempt_at ? new Date(s.last_attempt_at as string | Date).toISOString() : null,
       lastSuccessAt: s.last_success_at ? new Date(s.last_success_at as string | Date).toISOString() : null,
@@ -1217,18 +1285,21 @@ export async function listSubscriptions(tenantId: string): Promise<SubscriptionV
 export async function createSubscription(
   tenantId: string,
   actor: { userId: string; correlationId?: string | null },
-  input: { name: string; url: string; format?: 'auto' | 'clash_yaml' | 'vmess_base64' | 'nodes_json' },
+  input: { name: string; url: string; format?: 'auto' | 'clash_yaml' | 'vmess_base64' | 'nodes_json'; refreshIntervalMinutes?: number },
 ): Promise<SubscriptionView> {
   const name = assertProxyName(input.name);
   const url = assertSubscriptionUrl(input.url);
   const format = input.format && ['auto', 'clash_yaml', 'vmess_base64', 'nodes_json'].includes(input.format) ? input.format : 'auto';
+  const refreshIntervalMinutes = input.refreshIntervalMinutes !== undefined
+    ? Math.max(5, Math.min(10080, Math.floor(Number(input.refreshIntervalMinutes) || 360)))
+    : 360;
   const id = newId();
   const encrypted = encryptSecret(getConfig().APP_MASTER_KEY, url, subscriptionUrlAad(tenantId, id));
   await withTransaction(async (client) => {
     await client.query(
-      `INSERT INTO network_proxy_subscriptions(id, tenant_id, name, url_encrypted, url_hint, format, status)
-       VALUES ($1,$2,$3,$4,$5,$6,'never_updated')`,
-      [id, tenantId, name, encrypted, subscriptionUrlHint(url), format],
+      `INSERT INTO network_proxy_subscriptions(id, tenant_id, name, url_encrypted, url_hint, format, status, refresh_interval_minutes, next_refresh_at)
+       VALUES ($1,$2,$3,$4,$5,$6,'never_updated',$7, now() + ($7::int * interval '1 minute'))`,
+      [id, tenantId, name, encrypted, subscriptionUrlHint(url), format, refreshIntervalMinutes],
     );
     await writeAudit(client, {
       tenantId,
@@ -1248,13 +1319,13 @@ export async function createSubscription(
 
 export async function refreshSubscription(
   tenantId: string,
-  actor: { userId: string; correlationId?: string | null },
+  actor: { userId: string | null; actorType?: 'user' | 'system'; correlationId?: string | null },
   id: string,
 ): Promise<{ subscription: SubscriptionView; changed: boolean; revision: number | null; importedProxies: number; disabledProxies: number; summary: ParsedSubscriptionContent['summary'] | null }> {
   const res = await query<{
     id: string; name: string; url_encrypted: string; format: string; etag: string | null; last_modified: string | null;
-    active_revision_id: string | null;
-  }>(`SELECT id, name, url_encrypted, format, etag, last_modified, active_revision_id FROM network_proxy_subscriptions WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL`, [tenantId, id]);
+    active_revision_id: string | null; refresh_interval_minutes: number;
+  }>(`SELECT id, name, url_encrypted, format, etag, last_modified, active_revision_id, refresh_interval_minutes FROM network_proxy_subscriptions WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL`, [tenantId, id]);
   const sub = res.rows[0];
   if (!sub) throw AppError.notFound('订阅不存在');
   let url: string;
@@ -1284,11 +1355,18 @@ export async function refreshSubscription(
     throw new AppError('SUBSCRIPTION_FETCH_FAILED', `订阅更新失败：${message}`, { retryable: true });
   }
   if (response.status === 304) {
-    await query(
-      `UPDATE network_proxy_subscriptions SET status='ok', last_attempt_at=now(), last_error_code=NULL, last_error_message=NULL, updated_at=now()
-       WHERE tenant_id=$1 AND id=$2`,
-      [tenantId, id],
-    );
+    await markSubscriptionSuccess(tenantId, id, true);
+    await writeAudit({ query: async (sql: string, params?: unknown[]) => query(sql, params as never) } as never, {
+      tenantId,
+      actorType: actor.actorType ?? 'user',
+      actorId: actor.userId ?? 'network.subscription.scheduler',
+      action: 'network.proxy.subscription.refresh',
+      targetType: 'network_proxy_subscription',
+      targetId: id,
+      outcome: 'success',
+      correlationId: actor.correlationId ?? null,
+      metadata: { unchangedNotModified: true },
+    }).catch(() => undefined);
     const list = await listSubscriptions(tenantId);
     const view = list.find((s) => s.id === id)!;
     return { subscription: view, changed: false, revision: view.activeRevision, importedProxies: 0, disabledProxies: 0, summary: null };
@@ -1328,7 +1406,9 @@ export async function refreshSubscription(
       revision = active.rows[0].revision;
       await client.query(
         `UPDATE network_proxy_subscriptions SET status='ok', last_attempt_at=now(), last_success_at=now(),
-           last_error_code=NULL, last_error_message=NULL, etag=COALESCE($3, etag), last_modified=COALESCE($4, last_modified), updated_at=now()
+           last_error_code=NULL, last_error_message=NULL, consecutive_failures=0,
+           next_refresh_at=now() + (refresh_interval_minutes::int * interval '1 minute'),
+           etag=COALESCE($3, etag), last_modified=COALESCE($4, last_modified), updated_at=now()
          WHERE tenant_id=$1 AND id=$2`,
         [tenantId, id, etag, lastModified],
       );
@@ -1344,6 +1424,9 @@ export async function refreshSubscription(
     const nodeSummaries = parsed.nodes.slice(0, 500).map((n) => ({
       name: n.name, type: n.rawType, supported: n.supported, protocol: n.protocol, server: n.server, port: n.port,
       ...(n.unsupportedReason ? { unsupportedReason: n.unsupportedReason } : {}),
+      handling: n.handling ?? (n.supported ? 'direct_proxy' : 'unsupported'),
+      mihomoManaged: n.mihomoManaged === true,
+      directImportable: n.directImportable === true,
     }));
     await client.query(
       `INSERT INTO network_proxy_subscription_revisions(
@@ -1354,6 +1437,7 @@ export async function refreshSubscription(
     await client.query(
       `UPDATE network_proxy_subscriptions SET status='ok', active_revision_id=$3, format=$4, node_count=$5,
          last_attempt_at=now(), last_success_at=now(), last_error_code=NULL, last_error_message=NULL,
+         consecutive_failures=0, next_refresh_at=now() + (refresh_interval_minutes::int * interval '1 minute'),
          etag=$6, last_modified=$7, updated_at=now()
        WHERE tenant_id=$1 AND id=$2`,
       [tenantId, id, revId, parsed.format, parsed.summary.total, etag, lastModified],
@@ -1400,8 +1484,8 @@ export async function refreshSubscription(
     disabledProxies = disabled.rowCount ?? 0;
     await writeAudit(client, {
       tenantId,
-      actorType: 'user',
-      actorId: actor.userId,
+      actorType: actor.actorType ?? 'user',
+      actorId: actor.userId ?? 'network.subscription.scheduler',
       action: 'network.proxy.subscription.refresh',
       targetType: 'network_proxy_subscription',
       targetId: id,
@@ -1420,9 +1504,26 @@ export async function refreshSubscription(
   return { subscription: list.find((s) => s.id === id)!, changed, revision, importedProxies, disabledProxies, summary: parsed.summary };
 }
 
-async function markSubscriptionFailure(tenantId: string, id: string, code: string, message: string): Promise<void> {
+async function markSubscriptionSuccess(tenantId: string, id: string, updateLastSuccess = false): Promise<void> {
   await query(
-    `UPDATE network_proxy_subscriptions SET status='failed', last_attempt_at=now(), last_error_code=$3, last_error_message=$4, updated_at=now()
+    `UPDATE network_proxy_subscriptions
+     SET status='ok', last_attempt_at=now(),
+         last_success_at=CASE WHEN $3 THEN now() ELSE last_success_at END,
+         last_error_code=NULL, last_error_message=NULL, consecutive_failures=0,
+         next_refresh_at=now() + (refresh_interval_minutes::int * interval '1 minute'), updated_at=now()
+     WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL`,
+    [tenantId, id, updateLastSuccess],
+  ).catch(() => undefined);
+}
+
+async function markSubscriptionFailure(tenantId: string, id: string, code: string, message: string): Promise<void> {
+  // 失败只更新状态与退避时间，绝不覆盖 active_revision_id 或旧节点；连续失败指数退避（上限 24h）。
+  await query(
+    `UPDATE network_proxy_subscriptions
+     SET status='failed', last_attempt_at=now(), last_error_code=$3, last_error_message=$4,
+         consecutive_failures=consecutive_failures + 1,
+         next_refresh_at=now() + (LEAST(refresh_interval_minutes * POWER(2, LEAST(consecutive_failures, 4)), 1440)::int * interval '1 minute'),
+         updated_at=now()
      WHERE tenant_id=$1 AND id=$2 AND deleted_at IS NULL`,
     [tenantId, id, code.slice(0, 80), truncate(message, 300)],
   ).catch(() => undefined);
@@ -1553,6 +1654,7 @@ function mihomoRequest(
   method: 'GET' | 'PUT',
   path: string,
   body?: Record<string, unknown>,
+  timeoutOverrideMs?: number,
 ): Promise<{ status: number; json: unknown }> {
   return new Promise((resolve, reject) => {
     let u: URL;
@@ -1572,7 +1674,7 @@ function mihomoRequest(
       u,
       {
         method,
-        timeout: Number(process.env.PILGRIM_MIHOMO_TIMEOUT_MS ?? 3500),
+        timeout: timeoutOverrideMs ?? Number(process.env.PILGRIM_MIHOMO_TIMEOUT_MS ?? 3500),
         headers: {
           Accept: 'application/json',
           ...(secret ? { Authorization: `Bearer ${secret}` } : {}),
@@ -1735,17 +1837,30 @@ export async function testMihomoController(tenantId: string): Promise<{ reachabl
   return { ...probe, config: await getMihomoConfig(tenantId) };
 }
 
+export interface MihomoNodeHealthView {
+  group: string;
+  node: string;
+  status: 'healthy' | 'unhealthy' | 'unknown';
+  latencyMs: number | null;
+  lastErrorCode: string | null;
+  lastErrorMessage: string | null;
+  consecutiveFailures: number;
+  lastCheckedAt: string;
+  lastOkAt: string | null;
+}
+
 export async function getMihomoProxies(tenantId: string): Promise<{
   enabled: boolean;
-  groups: Array<{ name: string; type: string | null; now: string | null; options: string[] }>;
+  groups: Array<{ name: string; type: string | null; now: string | null; options: string[]; health: MihomoNodeHealthView[] }>;
+  nodeHealth: MihomoNodeHealthView[];
   note: string;
 }> {
   const { rows } = await query<Record<string, unknown>>(`SELECT * FROM mihomo_configs WHERE tenant_id=$1`, [tenantId]);
   const row = rows[0];
   if (!row || row.enabled !== true) {
-    return { enabled: false, groups: [], note: 'Mihomo 未启用；不返回任何节点信息' };
+    return { enabled: false, groups: [], nodeHealth: [], note: 'Mihomo 未启用；不返回任何节点信息' };
   }
-  if (row.last_status !== 'reachable') {
+  if (row.last_status !== 'reachable' && row.last_status !== 'degraded') {
     throw new AppError('MIHOMO_UNAVAILABLE', 'Mihomo 上次检查不可达，请先在设置中测试控制器');
   }
   const allowed = Array.isArray(row.allowed_groups) ? (row.allowed_groups as string[]) : [];
@@ -1769,6 +1884,22 @@ export async function getMihomoProxies(tenantId: string): Promise<{
     throw new AppError('MIHOMO_UNAVAILABLE', `Mihomo 控制器返回 HTTP ${res.status}`);
   }
   const proxies = ((res.json as Record<string, unknown>).proxies ?? {}) as Record<string, Record<string, unknown>>;
+  const healthRows = await query<Record<string, unknown>>(
+    `SELECT group_name, node_name, status, latency_ms, last_error_code, last_error_message,
+            consecutive_failures, last_checked_at, last_ok_at
+     FROM mihomo_node_health WHERE tenant_id=$1 ORDER BY group_name ASC, node_name ASC`,
+    [tenantId],
+  ).catch(() => ({ rows: [] as Record<string, unknown>[] }));
+  const nodeHealth: MihomoNodeHealthView[] = healthRows.rows.map((h) => ({
+    group: String(h.group_name), node: String(h.node_name),
+    status: h.status === 'healthy' || h.status === 'unhealthy' ? h.status : 'unknown',
+    latencyMs: h.latency_ms === null || h.latency_ms === undefined ? null : Number(h.latency_ms),
+    lastErrorCode: h.last_error_code ? String(h.last_error_code) : null,
+    lastErrorMessage: h.last_error_message ? String(h.last_error_message) : null,
+    consecutiveFailures: Number(h.consecutive_failures ?? 0),
+    lastCheckedAt: new Date(String(h.last_checked_at)).toISOString(),
+    lastOkAt: h.last_ok_at ? new Date(String(h.last_ok_at)).toISOString() : null,
+  }));
   const groups = Object.entries(proxies)
     .filter(([name, p]) => allowed.includes(name) && p && typeof p === 'object' && Array.isArray(p.all))
     .map(([name, p]) => ({
@@ -1776,10 +1907,12 @@ export async function getMihomoProxies(tenantId: string): Promise<{
       type: typeof p.type === 'string' ? p.type : null,
       now: typeof p.now === 'string' ? p.now : null,
       options: (p.all as unknown[]).map(String).slice(0, 200),
+      health: nodeHealth.filter((h) => h.group === name),
     }));
   return {
     enabled: true,
     groups,
+    nodeHealth,
     note: allowed.length === 0 ? 'allowedGroups 为空：不允许读取或切换任何 Mihomo 节点' : '仅返回 allowedGroups 内分组；节点切换只影响该分组，不修改全局模式',
   };
 }
@@ -1795,7 +1928,7 @@ export async function selectMihomoNode(
   if (!node || node.length > 120 || /[\u0000-\u001f]/.test(node)) throw AppError.validation('节点名称不合法');
   const { rows } = await query<Record<string, unknown>>(`SELECT * FROM mihomo_configs WHERE tenant_id=$1`, [tenantId]);
   const row = rows[0];
-  if (!row || row.enabled !== true || row.last_status !== 'reachable') {
+  if (!row || row.enabled !== true || (row.last_status !== 'reachable' && row.last_status !== 'degraded')) {
     throw new AppError('MIHOMO_UNAVAILABLE', 'Mihomo 未启用或控制器不可达，禁止切换节点');
   }
   const allowed = Array.isArray(row.allowed_groups) ? (row.allowed_groups as string[]) : [];
@@ -1834,4 +1967,354 @@ export async function selectMihomoNode(
     metadata: { group, node, previousNode },
   }).catch(() => undefined);
   return { ok: true, group, node, previousNode };
+}
+/* ---------------- M15.5.2 收尾：Mihomo 延迟检测、故障状态、自动故障转移与订阅调度 ---------------- */
+
+const MIHOMO_DELAY_TEST_URL = 'https://www.gstatic.com/generate_204';
+
+function parseControllerRow(row: Record<string, unknown> | undefined): { row: Record<string, unknown>; secret: string | null; allowed: string[]; controllerUrl: string } {
+  if (!row || row.enabled !== true) throw new AppError('MIHOMO_UNAVAILABLE', 'Mihomo 未启用');
+  if (row.last_status !== 'reachable' && row.last_status !== 'degraded') {
+    throw new AppError('MIHOMO_UNAVAILABLE', 'Mihomo 控制器不可达，请先测试控制器');
+  }
+  let secret: string | null = null;
+  if (row.secret_encrypted) {
+    try { secret = decryptSecret(getConfig().APP_MASTER_KEY, String(row.secret_encrypted), mihomoSecretAad(String(row.tenant_id))); } catch {
+      throw new AppError('MIHOMO_UNAVAILABLE', 'Mihomo secret 无法解密');
+    }
+  }
+  return {
+    row,
+    secret,
+    allowed: Array.isArray(row.allowed_groups) ? (row.allowed_groups as unknown[]).map(String) : [],
+    controllerUrl: String(row.controller_url),
+  };
+}
+
+async function upsertMihomoNodeHealth(
+  tenantId: string,
+  group: string,
+  node: string,
+  r: { status: 'healthy' | 'unhealthy'; latencyMs: number | null; errorCode: string | null; errorMessage: string | null },
+): Promise<void> {
+  await query(
+    `INSERT INTO mihomo_node_health(
+       tenant_id, group_name, node_name, status, latency_ms, last_error_code, last_error_message,
+       consecutive_failures, last_checked_at, last_ok_at, updated_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now(),CASE WHEN $4='healthy' THEN now() ELSE NULL END,now())
+     ON CONFLICT (tenant_id, group_name, node_name) DO UPDATE SET
+       status=EXCLUDED.status,
+       latency_ms=EXCLUDED.latency_ms,
+       last_error_code=EXCLUDED.last_error_code,
+       last_error_message=EXCLUDED.last_error_message,
+       consecutive_failures=CASE WHEN EXCLUDED.status='healthy' THEN 0 ELSE mihomo_node_health.consecutive_failures + 1 END,
+       last_checked_at=now(),
+       last_ok_at=CASE WHEN EXCLUDED.status='healthy' THEN now() ELSE mihomo_node_health.last_ok_at END,
+       updated_at=now()`,
+    [tenantId, group, node, r.status, r.latencyMs, r.errorCode, truncate(r.errorMessage, 300), r.status === 'healthy' ? 0 : 1],
+  ).catch(() => undefined);
+}
+
+async function testMihomoNodeDelay(
+  controllerUrl: string,
+  secret: string | null,
+  node: string,
+  timeoutMs: number,
+): Promise<{ status: 'healthy' | 'unhealthy'; latencyMs: number | null; errorCode: string | null; errorMessage: string | null }> {
+  try {
+    const path = `/proxies/${encodeURIComponent(node)}/delay?timeout=${timeoutMs}&url=${encodeURIComponent(MIHOMO_DELAY_TEST_URL)}`;
+    const res = await mihomoRequest(controllerUrl, secret, 'GET', path, undefined, timeoutMs + 1000);
+    if (res.status >= 200 && res.status < 300 && res.json && typeof res.json === 'object') {
+      const delay = Number((res.json as Record<string, unknown>).delay);
+      if (Number.isFinite(delay) && delay >= 0) {
+        return { status: 'healthy', latencyMs: Math.round(delay), errorCode: null, errorMessage: null };
+      }
+    }
+    const msg = res.json && typeof res.json === 'object'
+      ? String((res.json as Record<string, unknown>).message ?? `HTTP ${res.status}`)
+      : `HTTP ${res.status}`;
+    return { status: 'unhealthy', latencyMs: null, errorCode: 'MIHOMO_NODE_DELAY_FAILED', errorMessage: truncate(msg, 200) };
+  } catch (err) {
+    return {
+      status: 'unhealthy',
+      latencyMs: null,
+      errorCode: err instanceof AppError ? err.code : 'MIHOMO_NODE_DELAY_FAILED',
+      errorMessage: truncate(err instanceof Error ? err.message : '节点延迟检测失败', 200),
+    };
+  }
+}
+
+export interface MihomoLatencyTestResult {
+  group: string;
+  currentNode: string | null;
+  testedCount: number;
+  healthyCount: number;
+  bestNode: string | null;
+  bestLatencyMs: number | null;
+  degraded: boolean;
+  tests: Array<{ group: string; node: string; status: 'healthy' | 'unhealthy'; latencyMs: number | null; errorCode: string | null; errorMessage: string | null; checkedAt: string }>;
+}
+
+export async function testMihomoNodeLatency(
+  tenantId: string,
+  actor: { userId: string | null; actorType?: 'user' | 'system'; correlationId?: string | null },
+  input: { group: string; node?: string; timeoutMs?: number },
+): Promise<MihomoLatencyTestResult> {
+  const group = String(input.group ?? '').trim();
+  const requestedNode = input.node !== undefined ? String(input.node ?? '').trim() : '';
+  if (!group || group.length > 80 || /[\u0000-\u001f/]/.test(group)) throw AppError.validation('分组名称不合法');
+  if (requestedNode && (requestedNode.length > 120 || /[\u0000-\u001f]/.test(requestedNode))) throw AppError.validation('节点名称不合法');
+  const timeoutMs = Math.max(1000, Math.min(10000, Math.floor(Number(input.timeoutMs ?? 3000) || 3000)));
+  const { rows } = await query<Record<string, unknown>>(`SELECT * FROM mihomo_configs WHERE tenant_id=$1`, [tenantId]);
+  const ctl = parseControllerRow(rows[0]);
+  if (!ctl.allowed.includes(group)) throw new AppError('POLICY_DENIED', `分组 ${group} 不在 allowedGroups 白名单中`);
+  let proxiesRes: { status: number; json: unknown };
+  try {
+    proxiesRes = await mihomoRequest(ctl.controllerUrl, ctl.secret, 'GET', '/proxies');
+  } catch (err) {
+    await query(
+      `UPDATE mihomo_configs SET last_status='unavailable', last_error_code=$2, last_error_message=$3, last_checked_at=now(), updated_at=now() WHERE tenant_id=$1`,
+      [tenantId, err instanceof AppError ? err.code : 'MIHOMO_UNAVAILABLE', truncate(err instanceof Error ? err.message : '控制器不可达', 200)],
+    ).catch(() => undefined);
+    throw new AppError('MIHOMO_UNAVAILABLE', 'Mihomo 控制器不可达');
+  }
+  if (proxiesRes.status < 200 || proxiesRes.status >= 300 || !proxiesRes.json || typeof proxiesRes.json !== 'object') {
+    throw new AppError('MIHOMO_UNAVAILABLE', `Mihomo 控制器返回 HTTP ${proxiesRes.status}`);
+  }
+  const proxies = ((proxiesRes.json as Record<string, unknown>).proxies ?? {}) as Record<string, Record<string, unknown>>;
+  const groupInfo = proxies[group];
+  const options = groupInfo && Array.isArray(groupInfo.all) ? (groupInfo.all as unknown[]).map(String) : [];
+  if (options.length === 0) throw new AppError('VALIDATION_ERROR', `分组 ${group} 不存在或没有可用候选节点`);
+  const currentNode = typeof groupInfo?.now === 'string' ? groupInfo.now : null;
+  let targets: string[];
+  if (requestedNode) {
+    if (!options.includes(requestedNode)) throw new AppError('VALIDATION_ERROR', `节点 ${requestedNode} 不在分组 ${group} 当前候选中`);
+    targets = [requestedNode];
+  } else {
+    const preferred = [currentNode, ...options].filter((v): v is string => Boolean(v));
+    targets = Array.from(new Set(preferred)).slice(0, 8);
+  }
+  const tests: MihomoLatencyTestResult['tests'] = [];
+  for (const node of targets) {
+    const tr = await testMihomoNodeDelay(ctl.controllerUrl, ctl.secret, node, timeoutMs);
+    const checkedAt = new Date().toISOString();
+    await upsertMihomoNodeHealth(tenantId, group, node, tr);
+    tests.push({ group, node, ...tr, checkedAt });
+  }
+  const healthy = tests.filter((t) => t.status === 'healthy' && t.latencyMs !== null);
+  healthy.sort((a, b) => Number(a.latencyMs) - Number(b.latencyMs));
+  const best = healthy[0] ?? null;
+  const degraded = healthy.length === 0;
+  await query(
+    `UPDATE mihomo_configs SET last_status=$2, last_error_code=$3, last_error_message=$4, last_checked_at=now(), updated_at=now() WHERE tenant_id=$1`,
+    [
+      tenantId,
+      degraded ? 'degraded' : 'reachable',
+      degraded ? 'MIHOMO_NODE_UNHEALTHY' : null,
+      degraded ? `分组 ${group} 延迟检测全部失败` : null,
+    ],
+  );
+  await writeAudit({ query: async (sql: string, params?: unknown[]) => query(sql, params as never) } as never, {
+    tenantId,
+    actorType: actor.actorType ?? 'user',
+    actorId: actor.userId ?? 'network.mihomo.scheduler',
+    action: 'network.mihomo.delay_test',
+    targetType: 'mihomo_group',
+    targetId: group,
+    outcome: 'success',
+    correlationId: actor.correlationId ?? null,
+    metadata: { group, currentNode, testedCount: tests.length, healthyCount: healthy.length, bestNode: best?.node ?? null, bestLatencyMs: best?.latencyMs ?? null, degraded },
+  }).catch(() => undefined);
+  return {
+    group, currentNode, testedCount: tests.length, healthyCount: healthy.length,
+    bestNode: best?.node ?? null, bestLatencyMs: best?.latencyMs ?? null, degraded, tests,
+  };
+}
+
+export interface MihomoFailoverGroupResult {
+  group: string;
+  from: string | null;
+  to: string | null;
+  switched: boolean;
+  reason: string;
+  currentLatencyMs: number | null;
+  bestLatencyMs: number | null;
+  testedCount: number;
+}
+
+export async function runMihomoFailover(
+  tenantId: string,
+  opts: { actorUserId?: string | null; actorType?: 'user' | 'system'; correlationId?: string | null; now?: Date } = {},
+): Promise<{ skipped: boolean; reason?: string; groups: MihomoFailoverGroupResult[]; switchedCount: number; degraded: boolean }> {
+  const { rows } = await query<Record<string, unknown>>(`SELECT * FROM mihomo_configs WHERE tenant_id=$1`, [tenantId]);
+  const row = rows[0];
+  if (!row || row.enabled !== true) return { skipped: true, reason: 'MIHOMO_NOT_ENABLED', groups: [], switchedCount: 0, degraded: false };
+  if (row.last_status !== 'reachable' && row.last_status !== 'degraded') return { skipped: true, reason: 'MIHOMO_UNAVAILABLE', groups: [], switchedCount: 0, degraded: true };
+  const ctl = parseControllerRow(row);
+  if (ctl.allowed.length === 0) {
+    await query(`UPDATE mihomo_configs SET last_checked_at=now(), updated_at=now() WHERE tenant_id=$1`, [tenantId]);
+    return { skipped: true, reason: 'ALLOWED_GROUPS_EMPTY', groups: [], switchedCount: 0, degraded: false };
+  }
+  let proxiesRes: { status: number; json: unknown };
+  try {
+    proxiesRes = await mihomoRequest(ctl.controllerUrl, ctl.secret, 'GET', '/proxies');
+  } catch (err) {
+    await query(
+      `UPDATE mihomo_configs SET last_status='unavailable', last_error_code=$2, last_error_message=$3, last_checked_at=now(), updated_at=now() WHERE tenant_id=$1`,
+      [tenantId, err instanceof AppError ? err.code : 'MIHOMO_UNAVAILABLE', truncate(err instanceof Error ? err.message : '控制器不可达', 200)],
+    ).catch(() => undefined);
+    return { skipped: false, reason: 'MIHOMO_UNAVAILABLE', groups: [], switchedCount: 0, degraded: true };
+  }
+  if (proxiesRes.status < 200 || proxiesRes.status >= 300 || !proxiesRes.json || typeof proxiesRes.json !== 'object') {
+    await query(
+      `UPDATE mihomo_configs SET last_status='unavailable', last_error_code='MIHOMO_CONTROLLER_ERROR', last_error_message=$2, last_checked_at=now(), updated_at=now() WHERE tenant_id=$1`,
+      [tenantId, `HTTP ${proxiesRes.status}`],
+    ).catch(() => undefined);
+    return { skipped: false, reason: 'MIHOMO_CONTROLLER_ERROR', groups: [], switchedCount: 0, degraded: true };
+  }
+  const proxies = ((proxiesRes.json as Record<string, unknown>).proxies ?? {}) as Record<string, Record<string, unknown>>;
+  const groupTypes = new Set(['Selector', 'URLTest', 'Fallback', 'LoadBalance', 'Relay']);
+  const results: MihomoFailoverGroupResult[] = [];
+  const timeoutMs = 3000;
+  for (const group of ctl.allowed.slice(0, 10)) {
+    const groupInfo = proxies[group];
+    if (!groupInfo || !Array.isArray(groupInfo.all)) continue;
+    const options = (groupInfo.all as unknown[]).map(String);
+    if (options.length === 0) continue;
+    const currentNode = typeof groupInfo.now === 'string' ? groupInfo.now : null;
+    if (!currentNode) continue;
+    const currentTest = await testMihomoNodeDelay(ctl.controllerUrl, ctl.secret, currentNode, timeoutMs);
+    await upsertMihomoNodeHealth(tenantId, group, currentNode, currentTest);
+    if (currentTest.status === 'healthy') {
+      results.push({
+        group, from: currentNode, to: currentNode, switched: false, reason: 'current_healthy',
+        currentLatencyMs: currentTest.latencyMs, bestLatencyMs: currentTest.latencyMs, testedCount: 1,
+      });
+      continue;
+    }
+    const candidates = options
+      .filter((n) => n !== currentNode && n !== 'REJECT' && !(proxies[n] && groupTypes.has(String(proxies[n]?.type ?? ''))))
+      .slice(0, 5);
+    let best: { node: string; latencyMs: number } | null = null;
+    let testedCount = 1;
+    for (const candidate of candidates) {
+      const tr = await testMihomoNodeDelay(ctl.controllerUrl, ctl.secret, candidate, timeoutMs);
+      testedCount += 1;
+      await upsertMihomoNodeHealth(tenantId, group, candidate, tr);
+      if (tr.status === 'healthy' && tr.latencyMs !== null && (!best || tr.latencyMs < best.latencyMs)) {
+        best = { node: candidate, latencyMs: tr.latencyMs };
+      }
+    }
+    if (!best) {
+      results.push({
+        group, from: currentNode, to: currentNode, switched: false, reason: 'no_healthy_candidate',
+        currentLatencyMs: null, bestLatencyMs: null, testedCount,
+      });
+      continue;
+    }
+    try {
+      const put = await mihomoRequest(ctl.controllerUrl, ctl.secret, 'PUT', `/proxies/${encodeURIComponent(group)}`, { name: best.node });
+      if (put.status < 200 || put.status >= 300) throw new AppError('MIHOMO_UNAVAILABLE', `HTTP ${put.status}`);
+      results.push({
+        group, from: currentNode, to: best.node, switched: true, reason: 'failover_to_healthy_node',
+        currentLatencyMs: null, bestLatencyMs: best.latencyMs, testedCount,
+      });
+    } catch (err) {
+      results.push({
+        group, from: currentNode, to: null, switched: false, reason: `switch_failed:${truncate(err instanceof Error ? err.message : 'error', 80)}`,
+        currentLatencyMs: null, bestLatencyMs: best.latencyMs, testedCount,
+      });
+    }
+  }
+  const switchedCount = results.filter((r) => r.switched).length;
+  const degraded = results.length > 0 && !results.some((r) => r.reason === 'current_healthy' || r.switched);
+  await query(
+    `UPDATE mihomo_configs SET last_status=$2, last_error_code=$3, last_error_message=$4, last_checked_at=now(), updated_at=now() WHERE tenant_id=$1`,
+    [tenantId, degraded ? 'degraded' : 'reachable', degraded ? 'MIHOMO_NO_HEALTHY_NODE' : null, degraded ? 'Mihomo 分组均无健康节点，保持故障状态但绝不回退直连' : null],
+  );
+  await writeAudit({ query: async (sql: string, params?: unknown[]) => query(sql, params as never) } as never, {
+    tenantId,
+    actorType: opts.actorType ?? (opts.actorUserId ? 'user' : 'system'),
+    actorId: opts.actorUserId ?? 'network.mihomo.scheduler',
+    action: 'network.mihomo.failover',
+    targetType: 'mihomo_config',
+    targetId: tenantId,
+    outcome: degraded ? 'failure' : 'success',
+    reasonCode: degraded ? 'MIHOMO_NO_HEALTHY_NODE' : null,
+    correlationId: opts.correlationId ?? null,
+    metadata: { groups: results, switchedCount, degraded },
+  }).catch(() => undefined);
+  return { skipped: false, groups: results, switchedCount, degraded };
+}
+
+/** 调度器扫描：自动刷新到期订阅与自动故障巡检（仅已显式配置项；不绕过预算/授权）。 */
+export async function scanNetworkProxySchedules(
+  db: { query: (text: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }> },
+  tenantId: string,
+  now: Date,
+): Promise<{ subscriptionRefreshes: number; mihomoFailovers: number; enqueued: number }> {
+  let subscriptionRefreshes = 0;
+  let mihomoFailovers = 0;
+  let enqueued = 0;
+  try {
+    const dueSubs = await db.query(
+      `SELECT id,
+              COALESCE(next_refresh_at, updated_at + (refresh_interval_minutes::int * interval '1 minute')) AS due_at
+         FROM network_proxy_subscriptions
+        WHERE tenant_id=$1 AND deleted_at IS NULL
+          AND COALESCE(next_refresh_at, updated_at + (refresh_interval_minutes::int * interval '1 minute')) <= $2
+        ORDER BY COALESCE(next_refresh_at, updated_at) ASC, id ASC
+        LIMIT 50`,
+      [tenantId, now],
+    );
+    subscriptionRefreshes = dueSubs.rows.length;
+    for (const r of dueSubs.rows) {
+      const id = String(r.id);
+      const dueAt = new Date(String(r.due_at)).getTime();
+      const ok = await enqueueJob(db as never, {
+        tenantId,
+        jobType: 'network.subscription.refresh',
+        idempotencyKey: `network.subscription.refresh:${tenantId}:${id}:${Math.floor(dueAt / 1000)}`,
+        aggregateId: id,
+        partitionKey: `network:${tenantId}`,
+        priority: 80,
+        maxAttempts: 5,
+        availableAt: now,
+        payload: { subscriptionId: id, trigger: 'scheduler' },
+      });
+      if (ok) enqueued += 1;
+    }
+  } catch {
+    /* 表不存在/旧库迁移未执行时不影响调度器其他扫描 */
+  }
+  try {
+    const dueMihomo = await db.query(
+      `SELECT tenant_id, failover_interval_sec
+         FROM mihomo_configs
+        WHERE tenant_id=$1 AND enabled=true AND auto_failover=true
+          AND (last_checked_at IS NULL OR last_checked_at + (failover_interval_sec::int * interval '1 second') <= $2)
+        LIMIT 5`,
+      [tenantId, now],
+    );
+    mihomoFailovers = dueMihomo.rows.length;
+    for (const r of dueMihomo.rows) {
+      const interval = Math.max(10, Number(r.failover_interval_sec ?? 60));
+      const bucket = Math.floor(now.getTime() / (interval * 1000));
+      const ok = await enqueueJob(db as never, {
+        tenantId,
+        jobType: 'mihomo.failover',
+        idempotencyKey: `mihomo.failover:${tenantId}:${interval}:${bucket}`,
+        aggregateId: tenantId,
+        partitionKey: `network:${tenantId}`,
+        priority: 80,
+        maxAttempts: 3,
+        availableAt: now,
+        payload: { trigger: 'scheduler' },
+      });
+      if (ok) enqueued += 1;
+    }
+  } catch {
+    /* 表不存在/未配置时跳过 */
+  }
+  return { subscriptionRefreshes, mihomoFailovers, enqueued };
 }

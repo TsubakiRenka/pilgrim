@@ -1,0 +1,45 @@
+# Pilgrim 可选 Mihomo 示例配置（需复制为 config.yaml 并替换 secret / 订阅地址）。
+# 安全默认：仅监听本机回环，混合代理端口不对外暴露；未知流量 REJECT（fail-closed）。
+mixed-port: 7890
+allow-lan: false
+bind-address: 127.0.0.1
+mode: rule
+log-level: info
+
+# 容器内必须监听 0.0.0.0:9090 才能通过 Docker 回环端口映射访问；compose 仅发布 127.0.0.1。
+external-controller: 0.0.0.0:9090
+secret: "__REPLACE_WITH_A_LONG_RANDOM_SECRET__"
+
+profile:
+  store-selected: true
+  store-fake-ip: false
+
+# 原生 Clash/Mihomo 订阅由 Mihomo 自行拉取与解析；Pilgrim 不解析 vmess/vless/trojan/ss 等协议。
+proxy-providers:
+  my-subscription:
+    type: http
+    url: "https://subscription.example.invalid/clash.yaml"
+    path: ./providers/my-subscription.yaml
+    interval: 3600
+    proxy: DIRECT
+    health-check:
+      enable: true
+      url: https://www.gstatic.com/generate_204
+      interval: 300
+
+# 分组名需与 Pilgrim /network/mihomo 配置中的 allowedGroups 对应。
+proxy-groups:
+  - name: Proxy
+    type: select
+    use:
+      - my-subscription
+    # 如希望自动测速选择，可将 type 改为 url-test 并配置 url/interval/tolerance；
+    # Pilgrim 的延迟检测与故障转移只通过控制器切换 Proxy 分组的 now 节点。
+    # url: https://www.gstatic.com/generate_204
+    # interval: 300
+    # tolerance: 50
+
+rules:
+  - DOMAIN-SUFFIX,openai.com,Proxy
+  - DOMAIN-SUFFIX,anthropic.com,Proxy
+  - MATCH,REJECT
