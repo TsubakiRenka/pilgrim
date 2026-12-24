@@ -627,7 +627,7 @@ async function scenario2() {
     const reqBefore = mock.requests.length;
     const day2Chat = await sess2.sendChat(convId, '还记得昨天江边拍胶片和灯塔的约定吗？以后点评照片请按我纠正的方式来。', `s2-day2-recall-${Date.now()}`);
     await sleep(200);
-    const day2Req = mock.requests.slice(reqBefore).filter((r) => r.model && r.flat.includes('还记得昨天江边拍胶片和灯塔的约定吗')).at(-1);
+    const day2Req = mock.requests.slice(reqBefore).filter((r) => r.model && r.stream === true && r.flat.includes('还记得昨天江边拍胶片和灯塔的约定吗')).at(-1);
     const day2Reply = deltaText(day2Chat.events);
     summary.day2 = { clock: process.env.FAKE_NOW, requestModel: day2Req?.model, promptHasMemory: day2Req?.flat.includes('MEMORY_DAY1_LIGHTHOUSE_MARKER'), promptHasPreference: day2Req?.flat.includes('先谈感受，再谈参数'), promptHasGroupLeak: day2Req?.flat.includes('GROUP_LEAK_MARKER') };
     check('综合回放二/4：跨日重启并更换模型后召回共同经历与有效偏好，不泄露群聊内容',
@@ -646,7 +646,7 @@ async function scenario2() {
     const reqBefore2 = mock.requests.length;
     const revokedChat = await sess2.sendChat(convId, '再看看这张灯塔照片。', `s2-day2-revoked-${Date.now()}`, { mediaIds: [mediaId] });
     await sleep(200);
-    const revokedReq = mock.requests.slice(reqBefore2).filter((r) => r.model && r.flat.includes('再看看这张灯塔照片')).at(-1);
+    const revokedReq = mock.requests.slice(reqBefore2).filter((r) => r.model && r.stream === true && r.flat.includes('再看看这张灯塔照片')).at(-1);
     const mediaRowDbg = (await q(`SELECT consent_ref, deleted_at FROM media_objects WHERE id=$1`, [mediaId])).rows[0];
     const obsCountAfter = (await q(`SELECT count(*)::int AS n FROM observations WHERE tenant_id=$1 AND source_ref=$2`, [tenantId, mediaId])).rows[0].n;
     const revokedReply = deltaText(revokedChat.events);
@@ -858,7 +858,7 @@ async function scenario3() {
     const reqBefore = mock.requests.length;
     const day6Chat = await sess4.sendChat(convId, '这周的活动里，你印象最深的是什么？', `s3-day6-${Date.now()}`);
     await sleep(200);
-    const day6Req = mock.requests.slice(reqBefore).filter((r) => r.model).at(-1);
+    const day6Req = mock.requests.slice(reqBefore).filter((r) => r.model && r.stream === true).at(-1);
     const day6Reply = deltaText(day6Chat.events);
     event('day6', '联系频率/静默时段/联系控制门降级；记忆注入后续对话并影响回复', { quietGate, pausedContactGate, reply: day6Reply });
     dayRows.push({ day: 6, date: days[5], clock: process.env.FAKE_NOW, contactControl: contactControl.rows[0], quietGate, pausedContactGate, promptHasMemory: day6Req?.flat.includes('DAY1_MEMORY_MARKER'), reply: day6Reply });
