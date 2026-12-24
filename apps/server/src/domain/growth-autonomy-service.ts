@@ -124,6 +124,7 @@ export async function getGrowthAutonomyInsight(tenantId: string, agentId: string
   const insights = await query<{ topic_key: string; display_name: string }>(
     `SELECT topic_key, display_name FROM interest_profiles
       WHERE tenant_id=$1 AND agent_id=$2 AND state NOT IN ('archived','dormant')
+        AND source_kind IN ('user_interest','joint_interest','self_interest')
         AND (user_id=$3 OR user_id IS NULL)
       ORDER BY affinity DESC, curiosity DESC LIMIT 12`,
     [tenantId, agentId, userId],

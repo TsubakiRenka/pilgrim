@@ -453,6 +453,8 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
   const [visibleCount, setVisibleCount] = useState(24);
   const [diaryBusy, setDiaryBusy] = useState(false);
   const [diaryError, setDiaryError] = useState<string | null>(null);
+  const [activityBusy, setActivityBusy] = useState<string | null>(null);
+  const [activityError, setActivityError] = useState<string | null>(null);
 
   const q = useQuery({
     queryKey: ['growth-day', date, tz],
@@ -491,6 +493,22 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
       setDiaryError(err instanceof Error ? err.message : '日记生成失败，请稍后再试');
     } finally {
       setDiaryBusy(false);
+    }
+  };
+
+  const activityAction = async (id: string, action: 'pause' | 'resume' | 'cancel') => {
+    if (!isOwner || activityBusy) return;
+    if (action === 'cancel' && !window.confirm('确认取消这件事？取消后会保留已有记录，但不会继续当前活动。')) return;
+    setActivityBusy(`${id}:${action}`);
+    setActivityError(null);
+    try {
+      await api.post(`/growth/activities/${id}/${action}`, {});
+      await qc.invalidateQueries({ queryKey: ['growth-day', date, tz] });
+      await qc.invalidateQueries({ queryKey: ['growth-autonomy'] });
+    } catch (err) {
+      setActivityError(err instanceof Error ? err.message : '操作失败，请稍后再试');
+    } finally {
+      setActivityBusy(null);
     }
   };
 
@@ -572,6 +590,7 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
 
             <Card className="space-y-2.5">
               <h2 className="text-base font-semibold text-slate-900">正在进行与留到明天的事</h2>
+              {activityError && <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">{activityError}</div>}
               {q.data.leftForTomorrow.length === 0 ? (
                 <p className="text-sm text-slate-500">暂时没有正在进行的目标或事项。</p>
               ) : (
@@ -579,12 +598,27 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
                   {q.data.leftForTomorrow.map((item) => (
                     <li key={item.id} className="flex min-w-0 flex-wrap items-center justify-between gap-2 py-2.5">
                       <span className="min-w-0 flex-1 break-words text-slate-700">{stripMessageProvenance(item.title ?? '')}</span>
-                      <span className="flex shrink-0 items-center gap-2 text-xs text-slate-500">
-                        {item.pauseReason && <span>{item.pauseReason}</span>}
+                      <span className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                        {item.pauseReason && <span>{item.pauseReason === 'owner_interaction' ? '主人对话期间暂存进度' : item.pauseReason === 'user_paused' ? '你已让她先停一停' : item.pauseReason === 'interaction_interrupted' ? '上次对话中断，等待恢复' : item.pauseReason}</span>}
                         {item.resumeAfter && <span>计划 {formatDate(item.resumeAfter)} 继续</span>}
                         <Badge tone={item.state === 'paused' ? 'amber' : 'blue'}>
                           {item.state === 'paused' ? '已暂停' : item.state === 'active' ? '进行中' : '待继续'}
                         </Badge>
+                        {isOwner && item.state === 'active' && (
+                          <Button variant="secondary" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={activityBusy === `${item.id}:pause`} onClick={() => void activityAction(item.id, 'pause')}>
+                            暂停
+                          </Button>
+                        )}
+                        {isOwner && item.state === 'paused' && (
+                          <Button variant="secondary" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={activityBusy === `${item.id}:resume`} onClick={() => void activityAction(item.id, 'resume')}>
+                            恢复
+                          </Button>
+                        )}
+                        {isOwner && ['active', 'paused'].includes(item.state) && (
+                          <Button variant="danger" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={activityBusy === `${item.id}:cancel`} onClick={() => void activityAction(item.id, 'cancel')}>
+                            取消
+                          </Button>
+                        )}
                       </span>
                     </li>
                   ))}

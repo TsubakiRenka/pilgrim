@@ -1,0 +1,115 @@
+{
+  "generatedAt": "2026-12-24T03:41:27.827Z",
+  "head": "0b7b68fddca990cfcee47ce0f39bccdad87096fb31ebcfffdfd5e0b2d12c28d2",
+  "database": "isolated PostgreSQL 16 + pgvector (VM)",
+  "scopeNote": "真实 Chromium/Playwright 点击与截图；模型/视觉/TTS/平台账号使用 fake/local 测试夹具，不代表真实模型效果或真实平台外发。真实容器沙箱与第三方插件容器内运行未验证。",
+  "total": 20,
+  "passed": 20,
+  "failed": 0,
+  "failures": [],
+  "pageErrors": [],
+  "api5xx": [],
+  "shotsDir": "docs/progress/m15.3.1-ui-screenshots",
+  "results": [
+    {
+      "name": "UI11 对话标准/形象模式真实点击：模式标签变化，URL 不变，草稿不丢",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI09/UI01 /growth 她的今天主视图可见",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI01 /system 设置首页与四区主导航可见",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI07 模型中心精简为 模型服务商→模型用途，保留高级路由/诊断入口与费用链接",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI07 高级路由展开后仍可管理任务覆盖/回退/默认路由（未因精简而丢失能力）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI03 动态插件目录：QQ插件/B站插件正式中文名出现，测试设备不混默认推荐",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI03 搜索可发现测试设备并标注“测试/模拟”",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI06 已安装 QQ 插件普通详情：三组常规标签、无高级维护泄漏，连接向导/权限提示真实可达",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI13 弹窗打开后焦点进入弹窗且 Esc 可关闭（键盘可达）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI04 v1.3 普通插件流程：未批准可权限审阅，批准后自动准备默认实例并显示真实连接面板",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI04 普通流程自动准备默认实例幂等（仅新增至多 1 个实例）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI04 再次打开插件复用现有实例，不重复创建",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI08 待确认中心聚合来源/风险/时间/状态筛选与权限申请待接入说明",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI08 部分来源读取失败时显示“部分来源读取失败”，铃铛不伪装为零待办",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI11 移动端对话模式切换不新建会话不丢草稿",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI02 移动端输入区与底部四区栏不重叠",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI02 移动端二级导航与返回区域首页路径可用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI13 五视口（360/390/768/1024/1440）核心路由无横向溢出",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "无未捕获前端异常（pageerror）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "无 API 5xx 响应",
+      "ok": true,
+      "detail": ""
+    }
+  ]
+}

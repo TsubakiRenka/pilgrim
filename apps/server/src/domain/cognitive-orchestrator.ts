@@ -25,6 +25,7 @@ export interface CognitiveDecision {
 
 const L3_PATTERN = /(深度研究|系统性梳理|长期规划|人生规划|认真想想|反复权衡|多角度|反思一下|复盘|未来几个月|长期目标)/;
 const L1_PATTERN = /(只要.{0,12}(?:文字|字幕|转写)|转写即可|翻译成|格式转换|列个清单|计算一下|查一下|写一段代码|改个错|调试|摘要|总结一下|提取要点)/;
+const SUBJECTIVE_PATTERN = /(你(?:怎么看|怎么想|觉得|同意|喜欢|感受|判断|意见|会怎么|希望)|你的(?:看法|感受|判断|意见|想法)|陪我|安慰|想你了|抱抱|喜欢我)/;
 const L0_PATTERN = /^(?:现在|当前)?(?:状态|进度)(?:怎么样|如何|呢)?[？?]?$|^(?:查看|查一下)(?:当前)?(?:状态|进度)$/;
 
 /** 确定性任务分级：仅依据入口与文本特征，不调用模型，不把“消息短”当作降级理由。 */
@@ -61,6 +62,10 @@ export function classifyCognitiveTask(input: {
   }
   if (L3_PATTERN.test(text)) {
     return { ...base, tier: 'L3', purpose: taskType === 'research' ? 'research' : 'planning', reasonCode: 'explicit_deep_analysis', modelConsultation: 'required' };
+  }
+  // 专业子任务 + 主观/关系表达：由 L2 主体承担最终表达，L2 按需调用 L1 专业能力后整合，不把整轮交给 L1 人格替代。
+  if (L1_PATTERN.test(text) && SUBJECTIVE_PATTERN.test(text)) {
+    return { ...base, tier: 'L2', purpose: 'companionship', reasonCode: 'companion_with_professional_subtask', modelConsultation: 'required' };
   }
   if (L1_PATTERN.test(text)) {
     return { ...base, tier: 'L1', purpose: 'professional_task', reasonCode: 'explicit_professional_task', modelConsultation: 'optional' };
@@ -118,4 +123,206 @@ export async function attachDecisionToContextPackage(
     `UPDATE context_packages SET meta = meta || $3::jsonb, cognitive_tier=$4, trace_id=$5 WHERE id=$1 AND tenant_id=$2`,
     [contextPackageId, tenantId, JSON.stringify(decisionMeta(decision, extra)), decision.tier, decision.traceId],
   ).catch(() => undefined);
+}
+
+
+/* ============================================================================
+ * M15.5 收尾：混合认知实际执行计划与追踪
+ * - 规则层先分级；L2 主体默认负责日常陪伴/人格表达/主观判断。
+ * - L3 复杂推理结果必须返回 L2 主体整合，不直接以独立人格对外输出。
+ * - L1 简单专业任务可独立完成；L2 可在需要时调用 L1 专业能力。
+ * - 模型调用次数、深度与时长受租户策略约束，单模型配置由路由层自然回退默认连接。
+ * ========================================================================== */
+
+export interface CognitiveExecutionPolicy {
+  allowL3: boolean;
+  allowL1Consultation: boolean;
+  maxModelCallsPerTurn: number;
+  maxDurationMs: number;
+  maxOutputTokens: number;
+  l1ContextBudget: number;
+  maxCognitiveDepth: number;
+}
+
+export type CognitiveStepTaskType = 'conversation' | 'summarization' | 'planning' | 'research_answer';
+export interface PlannedCognitiveStep {
+  tier: CognitiveTier;
+  role: 'standalone' | 'consult' | 'integrate' | 'primary';
+  taskType: CognitiveStepTaskType;
+  purpose: TaskPurpose;
+  label: string;
+}
+
+export interface CognitiveExecutionPlan {
+  decision: CognitiveDecision;
+  mode: 'l0_local' | 'l1_standalone' | 'l2_direct' | 'l2_with_l1' | 'l3_then_l2';
+  steps: PlannedCognitiveStep[];
+  degraded: boolean;
+  degradedReason?: string;
+  policy: CognitiveExecutionPolicy;
+}
+
+export function planCognitiveExecution(input: {
+  decision: CognitiveDecision;
+  policy: CognitiveExecutionPolicy;
+  text?: string | null;
+}): CognitiveExecutionPlan {
+  const { decision, policy } = input;
+  const text = String(input.text ?? '');
+  if (decision.tier === 'L0') {
+    return { decision, mode: 'l0_local', steps: [], degraded: false, policy };
+  }
+  if (decision.tier === 'L1') {
+    const step: PlannedCognitiveStep = {
+      tier: 'L1',
+      role: 'standalone',
+      taskType: 'summarization',
+      purpose: 'professional_task',
+      label: 'L1 专业认知独立完成',
+    };
+    return { decision, mode: 'l1_standalone', steps: [step], degraded: false, policy };
+  }
+  if (decision.tier === 'L3') {
+    if (!policy.allowL3 || policy.maxModelCallsPerTurn < 2) {
+      const degradedDecision: CognitiveDecision = { ...decision, tier: 'L2', purpose: 'companionship', reasonCode: 'L3_DISABLED_BY_POLICY' };
+      return {
+        decision: degradedDecision,
+        mode: 'l2_direct',
+        steps: [{ tier: 'L2', role: 'primary', taskType: 'conversation', purpose: 'companionship', label: 'L2 主体认知（L3 被策略限制，降级由主体处理）' }],
+        degraded: true,
+        degradedReason: 'L3_DISABLED_BY_POLICY',
+        policy,
+      };
+    }
+    return {
+      decision,
+      mode: 'l3_then_l2',
+      degraded: false,
+      policy,
+      steps: [
+        {
+          tier: 'L3',
+          role: 'consult',
+          taskType: decision.purpose === 'research' ? 'research_answer' : 'planning',
+          purpose: decision.purpose === 'research' ? 'research' : 'planning',
+          label: 'L3 深度认知分析/规划（内部）',
+        },
+        {
+          tier: 'L2',
+          role: 'integrate',
+          taskType: 'conversation',
+          purpose: 'companionship',
+          label: 'L2 主体认知整合后对外表达',
+        },
+      ],
+    };
+  }
+  // L2：识别需要调用 L1 的子任务；若仅剩一次调用预算则记录降级并以 L2 独立完成。
+  const needsL1 = L1_PATTERN.test(text) && policy.allowL1Consultation;
+  if (needsL1) {
+    if (policy.maxModelCallsPerTurn < 2) {
+      return {
+        decision: { ...decision, reasonCode: 'L1_CONSULT_SKIPPED_MODEL_BUDGET' },
+        mode: 'l2_direct',
+        steps: [{ tier: 'L2', role: 'primary', taskType: 'conversation', purpose: 'companionship', label: 'L2 主体认知（调用预算不足，未调用 L1）' }],
+        degraded: true,
+        degradedReason: 'MODEL_CALL_BUDGET',
+        policy,
+      };
+    }
+    return {
+      decision,
+      mode: 'l2_with_l1',
+      steps: [
+        { tier: 'L1', role: 'consult', taskType: 'summarization', purpose: 'professional_task', label: 'L1 专业协作者处理子任务' },
+        { tier: 'L2', role: 'integrate', taskType: 'conversation', purpose: 'companionship', label: 'L2 主体认知整合并对外表达' },
+      ],
+      degraded: false,
+      policy,
+    };
+  }
+  return {
+    decision,
+    mode: 'l2_direct',
+    steps: [{ tier: 'L2', role: 'primary', taskType: 'conversation', purpose: 'companionship', label: 'L2 主体认知' }],
+    degraded: false,
+    policy,
+  };
+}
+
+export interface CognitiveTraceStep {
+  index: number;
+  tier: CognitiveTier;
+  role: PlannedCognitiveStep['role'];
+  taskType: string;
+  purpose: string;
+  status: 'succeeded' | 'failed' | 'skipped' | 'cancelled';
+  reasonCode?: string;
+  provider?: string | null;
+  connectionId?: string | null;
+  model?: string | null;
+  routeId?: string | null;
+  fallbackUsed?: boolean;
+  inputTokens?: number;
+  outputTokens?: number;
+  costUsd?: number | null;
+  costKnown?: boolean;
+  durationMs?: number;
+  /** 仅保存长度与哈希，不保存提示词或正文。 */
+  outputChars?: number;
+  outputHash?: string;
+}
+
+export async function createCognitiveTraceRecord(input: {
+  tenantId: string;
+  agentId: string;
+  userId?: string | null;
+  conversationId?: string | null;
+  turnId?: string | null;
+  triggerMessageId?: string | null;
+  decision: CognitiveDecision;
+  mode: string;
+  status?: 'completed' | 'degraded' | 'cancelled' | 'failed' | 'budget_stopped';
+}): Promise<string> {
+  const id = newId();
+  try {
+    await query(
+      `INSERT INTO cognitive_traces(id, tenant_id, agent_id, user_id, conversation_id, turn_id, trigger_message_id,
+         trace_id, task_id, mode, decision, steps, status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,'[]'::jsonb,$12)`,
+      [
+        id, input.tenantId, input.agentId, input.userId ?? null, input.conversationId ?? null, input.turnId ?? null,
+        input.triggerMessageId ?? null, input.decision.traceId, input.decision.taskId, input.mode,
+        JSON.stringify(decisionMeta(input.decision)), input.status ?? 'completed',
+      ],
+    );
+  } catch {
+    // 追踪写入失败不阻断对话主链。
+  }
+  return id;
+}
+
+export async function updateCognitiveTraceRecord(input: {
+  tenantId: string;
+  id: string;
+  steps: CognitiveTraceStep[];
+  finalTier?: string | null;
+  status?: 'completed' | 'degraded' | 'cancelled' | 'failed' | 'budget_stopped';
+  durationMs?: number;
+  resultMessageId?: string | null;
+}): Promise<void> {
+  try {
+    await query(
+      `UPDATE cognitive_traces SET steps=$3::jsonb, final_tier=COALESCE($4, final_tier),
+         status=COALESCE($5, status), duration_ms=COALESCE($6, duration_ms),
+         result_message_id=COALESCE($7, result_message_id), updated_at=now()
+       WHERE id=$1 AND tenant_id=$2`,
+      [
+        input.id, input.tenantId, JSON.stringify(input.steps), input.finalTier ?? null,
+        input.status ?? null, input.durationMs ?? null, input.resultMessageId ?? null,
+      ],
+    );
+  } catch {
+    // 忽略追踪更新失败
+  }
 }

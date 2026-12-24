@@ -1,0 +1,50 @@
+{
+  "generatedAt": "2026-12-24T03:45:08.115Z",
+  "version": "M15.5",
+  "ok": true,
+  "environment": "真实 PostgreSQL + API/Worker + Chromium；本地受控模型；非真实模型/外部平台/实体设备",
+  "checks": [
+    {
+      "name": "UI-1：模型用途中文标签、代理配置、本地定价（未知/免费/自定义）与本地并发/时长/每日限制入口可见",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI-2：认知策略（调用次数/时长/输出/L1 预算/深度）与自主活动/主动联系/休眠偏好可保存并持久化",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI-3：375px 移动端/暗色模式下伙伴行为设置页可用且无横向溢出",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI-4：任务队列页面可对后台任务执行暂停、恢复、取消并真实落库",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI-5：成长页当前活动可暂停并恢复，状态真实持久化",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI-6：普通界面不显示认知调用链；开发者模式开启后显示脱敏 trace 且 API 仅返回脱敏步骤",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI-7：生成期间显示“打断并发送”入口，键盘 Enter 可中断旧生成、自动发送新输入且迟到内容不落库",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "UI-8：全流程无未处理页面脚本异常",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "pageErrors": [],
+  "logsTail": "26},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798083906712,\"pid\":16297,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-36\",\"req\":{\"method\":\"GET\",\"url\":\"/api/conversations/01a2a626-e412-7bbb-bf66-4c17a193f32f/messages?direction=latest&limit=100\",\"hostname\":\"127.0.0.1:33711\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":49050},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798083906716,\"pid\":16297,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-35\",\"res\":{\"statusCode\":200},\"responseTime\":4.816994000226259,\"msg\":\"request completed\"}\n{\"level\":30,\"time\":1798083906777,\"pid\":16297,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-36\",\"res\":{\"statusCode\":200},\"responseTime\":65.43966899998486,\"msg\":\"request completed\"}\n{\"level\":30,\"time\":1798083906839,\"pid\":16297,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-37\",\"req\":{\"method\":\"GET\",\"url\":\"/api/proactive/latest\",\"hostname\":\"127.0.0.1:33711\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":49050},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798083906847,\"pid\":16297,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-37\",\"res\":{\"statusCode\":200},\"responseTime\":8.40724000055343,\"msg\":\"request completed\"}\n{\"time\":\"2026-12-24T03:45:07.704Z\",\"level\":\"info\",\"msg\":\"收到退出信号，关闭 API\",\"signal\":\"SIGTERM\"}\n{\"time\":\"2026-12-24T03:45:07.704Z\",\"level\":\"info\",\"msg\":\"worker 退出中\",\"signal\":\"SIGTERM\"}\n"
+}

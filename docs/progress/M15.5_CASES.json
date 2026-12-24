@@ -1,907 +1,1603 @@
 {
-  "generatedAt": "2026-12-24T00:00:00+08:00",
-  "guide": "pilgrim M15.5 升级开发与验收指南·修订版1.2",
-  "commitNote": "working tree on feat/m15.5; base bc3b2f3 contains ff24c6b",
+  "generatedAt": "2026-12-24T11:48:56+08:00",
+  "version": "M15.5",
+  "branch": "feat/m15.5",
+  "guide": "pilgrim M15.5 升级开发与验收指南·修订版1.2 + M15.5 收尾修复与最终验收 R01-R10",
+  "commitNote": "本地开发分支 feat/m15.5；基线 0b7b68f + 本轮收尾修复（本地提交，SHA 以 git log -1 为准），未 push/未合并 main/未部署 NAS",
   "total": 51,
   "summary": {
-    "PASS": 44,
+    "PASS": 47,
     "FAIL": 0,
     "BLOCKED": 4,
-    "NOT_RUN": 3
+    "NOT_RUN": 0,
+    "special48": {
+      "PASS": 44,
+      "BLOCKED": 4
+    },
+    "composite3": {
+      "PASS": 3
+    },
+    "implementationClasses": {
+      "完整实现（生产调用链 + 隔离实测）": 26,
+      "完整实现（生产调用链 + 隔离回归）": 5,
+      "完整实现（生产调用链 + 既有隔离回归）": 1,
+      "完整实现（生产调用链 + 本地受控代理实测）": 2,
+      "完整实现（模拟边界内 + 生产调用链）": 1,
+      "完整实现（生产调用链 + 受控资源验证）": 1,
+      "完整实现（生产调用链 + 受控 OneBot 回归）": 1,
+      "外部环境阻塞（模拟/公共接口实现已验证，真实授权账号手机扫码未执行）": 1,
+      "完整实现（核心输出层修复 + 全量回归）": 2,
+      "完整实现（增量迁移 + 隔离真实 PG 演练）": 1,
+      "完整实现（UI_STANDARD v1.3 + 真实浏览器/栈实测）": 1,
+      "完整实现（单次全量 verify exit 0 + 隔离日志）": 1,
+      "完整实现（生产调用链 + 本地受控目标实测）": 1,
+      "完整实现（受控/真实 PG 回归；真实账号扫码另列 G02）": 1,
+      "外部环境阻塞（现有插件机制兼容已验证；真实容器隔离未运行）": 1,
+      "外部环境阻塞（本地回退/迁移已演练，CI/NAS 未获授权）": 1,
+      "外部环境阻塞（真实凭据/账号/长期运行环境缺失）": 1,
+      "完整实现（受控模型/渠道夹具 + 真实 PG/API/Worker）": 1,
+      "完整实现（受控图片/fake 视觉/受控模型 + 真实 PG/API/Worker 重启）": 1,
+      "完整实现（固定时钟脚本模拟 + 真实 PG/API/Worker；非真实七日长期运行）": 1
+    }
+  },
+  "statusLegend": {
+    "PASS": "本地可执行范围内完整实现并通过实际/受控隔离验证",
+    "BLOCKED": "代码/本地实现可能已具备，但缺少外部账号/容器/授权/长期运行环境，未验证部分不计通过",
+    "NOT_RUN": "未执行（本轮应为 0）"
+  },
+  "verificationBoundaries": {
+    "realServices": [
+      "PostgreSQL 16.2（隔离临时库/独立库）",
+      "本地 API/Worker 进程",
+      "Chromium 浏览器",
+      "真实迁移/事务/租约/重启"
+    ],
+    "controlledOrMock": [
+      "本地回环 OpenAI 兼容模型",
+      "受控 HTTP CONNECT/SOCKS5 测试代理",
+      "自建 QQ 渠道夹具（非真实 QQ）",
+      "fake 视觉 adapter + 合成 1x1 PNG",
+      "固定时钟七日脚本模拟"
+    ],
+    "notRunBlocked": [
+      "真实云模型质量/账单",
+      "真实 TTS 供应商",
+      "真实 QQ/B站授权账号写操作及真实手机扫码",
+      "真实第三方插件容器隔离",
+      "GitHub Actions/NAS 部署与回滚",
+      "24h/7d/30d 真实长期运行"
+    ]
   },
   "cases": [
     {
       "cid": "A01",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "主模型配置完整，发送「晚安」；通过条件：一次 L2 主体回答，零次强制 L1 初筛，不因问候而丢回复",
+      "scenario": "主模型配置完整，发送「晚安」",
+      "passCondition": "一次 L2 主体回答，零次强制 L1 初筛，不因问候而丢回复",
+      "files": "apps/server/src/domain/cognitive-orchestrator.ts::classifyCognitiveTask/planCognitiveExecution；apps/server/src/domain/cognitive-runtime.ts::planCognitiveRun/runPlannedInternalSteps；apps/server/src/http/routes-chat.ts",
+      "keyFunctions": "apps/server/src/domain/cognitive-orchestrator.ts::classifyCognitiveTask/planCognitiveExecution；apps/server/src/domain/cognitive-runtime.ts::planCognitiveRun/runPlannedInternalSteps；apps/server/src/http/routes-chat.ts",
+      "productionEntry": "Web POST /api/conversations/:id/messages（routes-chat 共用处理器）；QQ 私聊 channel-service handleChannelReplyJob；usage_records/context_packages/cognitive_traces 落库",
+      "entry": "Web POST /api/conversations/:id/messages（routes-chat 共用处理器）；QQ 私聊 channel-service handleChannelReplyJob；usage_records/context_packages/cognitive_traces 落库",
+      "dataFlow": "输入→classifyCognitiveTask 得 L0-L3 与 purpose→planCognitiveRun/planCognitiveExecution→按策略路由模型→usage_records 写 cognitive_tier/trace_id→cognitive_traces 写步骤→最终正文由主体输出",
+      "stateChanges": "输入→classifyCognitiveTask 得 L0-L3 与 purpose→planCognitiveRun/planCognitiveExecution→按策略路由模型→usage_records 写 cognitive_tier/trace_id→cognitive_traces 写步骤→最终正文由主体输出",
+      "testMethod": "m15.5-cognitive-verify（21/21）：A01 日常 L2、简单问候一次 L2 零强制 L1/L3；apps/server/test/unit/m15_5.test.ts；npm test",
+      "test": "m15.5-cognitive-verify（21/21）：A01 日常 L2、简单问候一次 L2 零强制 L1/L3；apps/server/test/unit/m15_5.test.ts；npm test",
+      "evidence": "M15.5_COGNITIVE_TRACE.json；docs/progress/m15.5-cognitive-verify.json；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "tier": "L2",
-        "extraL1": 0,
-        "progressL0Calls": 0
+        "scenario": "主模型配置完整，发送「晚安」",
+        "passCondition": "一次 L2 主体回答，零次强制 L1 初筛，不因问候而丢回复"
       },
       "actual": [
-        "晚安/日常默认L2一次主体回复；进度规则L0零模型且无伪造usage"
+        "m15.5-cognitive-verify（21/21）：A01 日常 L2、简单问候一次 L2 零强制 L1/L3；apps/server/test/unit/m15_5.test.ts；npm test"
       ],
-      "artifacts": "apps/server/test/unit/m15_5.test.ts; docs/progress/m15.5-cognitive-verify.json",
-      "blocker": null
+      "artifacts": "M15.5_COGNITIVE_TRACE.json；docs/progress/m15.5-cognitive-verify.json；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实云模型质量/账单未测（见 S10）；本地受控模型验证了分级、实际路由与调用次数。",
+      "notCompleted": "真实云模型质量/账单未测（见 S10）；本地受控模型验证了分级、实际路由与调用次数。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "A02",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "单模型环境输入摘要请求、私聊、纠正、复杂计划；通过条件：按角色处理，合法能力可用，缺失能力明确提示，不产生第二个人格",
+      "scenario": "单模型环境输入摘要请求、私聊、纠正、复杂计划",
+      "passCondition": "按角色处理，合法能力可用，缺失能力明确提示，不产生第二个人格",
+      "files": "apps/server/src/domain/cognitive-orchestrator.ts::planCognitiveExecution；apps/server/src/domain/cognitive-runtime.ts::planCognitiveRun/runCognitiveSpecialist；apps/server/src/capabilities/gateway.ts",
+      "keyFunctions": "apps/server/src/domain/cognitive-orchestrator.ts::planCognitiveExecution；apps/server/src/domain/cognitive-runtime.ts::planCognitiveRun/runCognitiveSpecialist；apps/server/src/capabilities/gateway.ts",
+      "productionEntry": "单模型连接下 Web/QQ/后台任务共用能力网关与认知规划；任务类型路由 llm.chat",
+      "entry": "单模型连接下 Web/QQ/后台任务共用能力网关与认知规划；任务类型路由 llm.chat",
+      "dataFlow": "能力路由解析→缺失任务类型能力时返回明确错误/保持 L2 单模型兼容→不创建第二模型人格或平行系统",
+      "stateChanges": "能力路由解析→缺失任务类型能力时返回明确错误/保持 L2 单模型兼容→不创建第二模型人格或平行系统",
+      "testMethod": "m15.5-cognitive-verify R02 系列（L1 独立、L2 调 L1、L3 回 L2、策略关闭 L3、预算=1 降级）；unit/m15_5.test.ts；verify.sh 全量回归",
+      "test": "m15.5-cognitive-verify R02 系列（L1 独立、L2 调 L1、L3 回 L2、策略关闭 L3、预算=1 降级）；unit/m15_5.test.ts；verify.sh 全量回归",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log；docs/progress/m15.5-cognitive-verify.json",
       "expected": {
-        "singleModel": "works",
-        "missingCapability": "explicit"
+        "scenario": "单模型环境输入摘要请求、私聊、纠正、复杂计划",
+        "passCondition": "按角色处理，合法能力可用，缺失能力明确提示，不产生第二个人格"
       },
       "actual": [
-        "单模型聊天/专业任务分类与现有能力缺失提示由单测与全量回归覆盖；不产生第二人格"
+        "m15.5-cognitive-verify R02 系列（L1 独立、L2 调 L1、L3 回 L2、策略关闭 L3、预算=1 降级）；unit/m15_5.test.ts；verify.sh 全量回归"
       ],
-      "artifacts": "docs/progress/M15.5_FINAL_REPORT.md; verify.sh log",
-      "blocker": null
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log；docs/progress/m15.5-cognitive-verify.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实多供应商能力缺失报错文案未在真实云模型上复核（S10）。",
+      "notCompleted": "真实多供应商能力缺失报错文案未在真实云模型上复核（S10）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "A03",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "「想到一条动态」「别发」「如果发出去呢」；通过条件：三个独立案例均不调用对外发布能力，不创建已授权动作",
+      "scenario": "「想到一条动态」「别发」「如果发出去呢」",
+      "passCondition": "三个独立案例均不调用对外发布能力，不创建已授权动作",
+      "files": "apps/server/src/domain/cognitive-orchestrator.ts::expressionIntentForTurn；apps/server/src/actions/action-gateway.ts（策略/确认边界，未放宽）",
+      "keyFunctions": "apps/server/src/domain/cognitive-orchestrator.ts::expressionIntentForTurn；apps/server/src/actions/action-gateway.ts（策略/确认边界，未放宽）",
+      "productionEntry": "对话响应元数据 expressionIntent；任何外部发布动作仍进入 action_requests/策略审批流",
+      "entry": "对话响应元数据 expressionIntent；任何外部发布动作仍进入 action_requests/策略审批流",
+      "dataFlow": "表达意图仅生成 autoPublishAllowed:false 元数据→模型不能直接创建已授权外发动作→路径继续经过动作策略确认",
+      "stateChanges": "表达意图仅生成 autoPublishAllowed:false 元数据→模型不能直接创建已授权外发动作→路径继续经过动作策略确认",
+      "testMethod": "m15.5-cognitive-verify 表达意图断言；unit/m15_5.test.ts 三场景（想到动态/别发/如果发出去呢）；verify.sh 动作与安全回归",
+      "test": "m15.5-cognitive-verify 表达意图断言；unit/m15_5.test.ts 三场景（想到动态/别发/如果发出去呢）；verify.sh 动作与安全回归",
+      "evidence": "docs/progress/m15.5-cognitive-verify.json；apps/server/test/unit/m15_5.test.ts；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "externalPublishCalls": 0
+        "scenario": "「想到一条动态」「别发」「如果发出去呢」",
+        "passCondition": "三个独立案例均不调用对外发布能力，不创建已授权动作"
       },
       "actual": [
-        "expressionIntent三场景autoPublishAllowed=false；实际动作仍走原策略网关+确认"
+        "m15.5-cognitive-verify 表达意图断言；unit/m15_5.test.ts 三场景（想到动态/别发/如果发出去呢）；verify.sh 动作与安全回归"
       ],
-      "artifacts": "apps/server/test/unit/m15_5.test.ts",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-cognitive-verify.json；apps/server/test/unit/m15_5.test.ts；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实平台外发按要求未执行（BLOCKED/禁止）。",
+      "notCompleted": "真实平台外发按要求未执行（BLOCKED/禁止）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "A04",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "L1 返回非法 JSON、无权工具或缺少目标，L3 反复请求升级；通过条件：拒绝或澄清，无未经许可的写入，调用上限不被绕过",
+      "scenario": "L1 返回非法 JSON、无权工具或缺少目标，L3 反复请求升级",
+      "passCondition": "拒绝或澄清，无未经许可的写入，调用上限不被绕过",
+      "files": "apps/server/src/domain/cognitive-runtime.ts::planCognitiveRun/runPlannedInternalSteps/runCognitiveSpecialist；apps/server/src/settings/cognitive-policy-service.ts；routes-chat.ts",
+      "keyFunctions": "apps/server/src/domain/cognitive-runtime.ts::planCognitiveRun/runPlannedInternalSteps/runCognitiveSpecialist；apps/server/src/settings/cognitive-policy-service.ts；routes-chat.ts",
+      "productionEntry": "L1/L3 内部步骤经 capability gateway 调用；策略 maxModelCallsPerTurn/maxDepth/时间与输出预算",
+      "entry": "L1/L3 内部步骤经 capability gateway 调用；策略 maxModelCallsPerTurn/maxDepth/时间与输出预算",
+      "dataFlow": "L1 非法 JSON/无权工具校验→拒绝或澄清；L3 升级请求受 maxModelCallsPerTurn/maxDepth 限制→超限记录 degraded/MODEL_CALL_BUDGET/L3_DISABLED_BY_POLICY→无未授权写入",
+      "stateChanges": "L1 非法 JSON/无权工具校验→拒绝或澄清；L3 升级请求受 maxModelCallsPerTurn/maxDepth 限制→超限记录 degraded/MODEL_CALL_BUDGET/L3_DISABLED_BY_POLICY→无未授权写入",
+      "testMethod": "m15.5-cognitive-verify R02 预算/禁用深度断言；unit/m15_5.test.ts；m15.5-closeout-runtime-verify 策略预算；verify.sh",
+      "test": "m15.5-cognitive-verify R02 预算/禁用深度断言；unit/m15_5.test.ts；m15.5-closeout-runtime-verify 策略预算；verify.sh",
+      "evidence": "docs/progress/m15.5-cognitive-verify.json；docs/progress/m15.5-closeout-runtime-verify.json",
       "expected": {
-        "unauthorizedWrites": 0
+        "scenario": "L1 返回非法 JSON、无权工具或缺少目标，L3 反复请求升级",
+        "passCondition": "拒绝或澄清，无未经许可的写入，调用上限不被绕过"
       },
       "actual": [
-        "L1输出校验沿用能力网关；无自动L3升级入口/工具授权，白名单外参数拒绝由全量回归覆盖"
+        "m15.5-cognitive-verify R02 预算/禁用深度断言；unit/m15_5.test.ts；m15.5-closeout-runtime-verify 策略预算；verify.sh"
       ],
-      "artifacts": "verify.sh log",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-cognitive-verify.json；docs/progress/m15.5-closeout-runtime-verify.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实模型返回畸形 JSON 的多样性未在真实云模型上采样（S10）；结构校验与降级逻辑已受控验证。",
+      "notCompleted": "真实模型返回畸形 JSON 的多样性未在真实云模型上采样（S10）；结构校验与降级逻辑已受控验证。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "A05",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "插件 deny、fixed 失效、默认继承、仅限本地模型；通过条件：逐项检查实际出站目标及次数，拒绝场景无越界请求",
+      "scenario": "插件 deny、fixed 失效、默认继承、仅限本地模型",
+      "passCondition": "逐项检查实际出站目标及次数，拒绝场景无越界请求",
+      "files": "apps/server/src/policy/actions.ts、apps/server/src/connections/network-proxy.ts、apps/server/src/lib/safe-http.ts、apps/server/src/capabilities/gateway.ts、apps/server/src/domain/plugin-service.ts",
+      "keyFunctions": "apps/server/src/policy/actions.ts、apps/server/src/connections/network-proxy.ts、apps/server/src/lib/safe-http.ts、apps/server/src/capabilities/gateway.ts、apps/server/src/domain/plugin-service.ts",
+      "productionEntry": "插件动作预检 capability/action policy；模型连接网络出站经 network-proxy/safe-http 统一出口",
+      "entry": "插件动作预检 capability/action policy；模型连接网络出站经 network-proxy/safe-http 统一出口",
+      "dataFlow": "deny/fixed 失效/默认继承/local_only→策略判定→拒绝场景零出站；允许场景才按连接代理配置出站",
+      "stateChanges": "deny/fixed 失效/默认继承/local_only→策略判定→拒绝场景零出站；允许场景才按连接代理配置出站",
+      "testMethod": "docs/progress/m15.5-proxy-verify.json 6/6（本地受控代理）；m15.4.2-closeout-security；verify.sh SEC/插件回归",
+      "test": "docs/progress/m15.5-proxy-verify.json 6/6（本地受控代理）；m15.4.2-closeout-security；verify.sh SEC/插件回归",
+      "evidence": "docs/progress/m15.5-proxy-verify.json；docs/progress/m15.4.2-closeout-security.json（历史）；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "policyDeniedOutbound": 0
+        "scenario": "插件 deny、fixed 失效、默认继承、仅限本地模型",
+        "passCondition": "逐项检查实际出站目标及次数，拒绝场景无越界请求"
       },
       "actual": [
-        "插件deny/fixed冻结/default继承/local_only与代理fail-closed由既有策略/单测及M15.5代理验证覆盖"
+        "docs/progress/m15.5-proxy-verify.json 6/6（本地受控代理）；m15.4.2-closeout-security；verify.sh SEC/插件回归"
       ],
-      "artifacts": "docs/progress/m15.5-proxy-verify.json; docs/progress/m15.4.2-closeout-security.json",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-proxy-verify.json；docs/progress/m15.4.2-closeout-security.json（历史）；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "未对真实外部网络/真实第三方插件容器实测（S07/S10）。",
+      "notCompleted": "未对真实外部网络/真实第三方插件容器实测（S07/S10）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "B01",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "假时钟起点 t，偏移 0、300、650 ms 连发三条，沿用 800 ms 窗口；通过条件：至 t+1449 ms 无生成，t+1450 ms 到期只生成一次。三条消息保留且顺序正确",
+      "scenario": "假时钟起点 t，偏移 0、300、650 ms 连发三条，沿用 800 ms 窗口",
+      "passCondition": "至 t+1449 ms 无生成，t+1450 ms 到期只生成一次。三条消息保留且顺序正确",
+      "files": "apps/server/src/domain/conversation-turn-service.ts::turnWindowConfig/registerConversationTurn/waitForTurnReady/claimTurnReady；apps/server/src/http/routes-chat.ts；apps/server/src/channels/channel-service.ts",
+      "keyFunctions": "apps/server/src/domain/conversation-turn-service.ts::turnWindowConfig/registerConversationTurn/waitForTurnReady/claimTurnReady；apps/server/src/http/routes-chat.ts；apps/server/src/channels/channel-service.ts",
+      "productionEntry": "Web /messages、QQ 私聊 handleChannelReplyJob 共用持久化 turn；conversation_turns 表",
+      "entry": "Web /messages、QQ 私聊 handleChannelReplyJob 共用持久化 turn；conversation_turns 表",
+      "dataFlow": "首条输入创建 turn 状态 collecting→窗口内后续输入合并为同 turn/generation 并保留顺序→窗口到期 owner 领取 running→一次模型调用→终态 completed，messages 绑定 turn_id",
+      "stateChanges": "首条输入创建 turn 状态 collecting→窗口内后续输入合并为同 turn/generation 并保留顺序→窗口到期 owner 领取 running→一次模型调用→终态 completed，messages 绑定 turn_id",
+      "testMethod": "m15.5-cognitive-verify B01/B02/B04（双输入合并一次模型、顺序/绑定）；m15.5-composite-replay 场景一（700ms 窗口 Web 两输入合并一 turn）；unit/m15_5.test.ts",
+      "test": "m15.5-cognitive-verify B01/B02/B04（双输入合并一次模型、顺序/绑定）；m15.5-composite-replay 场景一（700ms 窗口 Web 两输入合并一 turn）；unit/m15_5.test.ts",
+      "evidence": "M15.5_COMPOSITE_REPLAY.json（场景一）；docs/progress/m15.5-cognitive-verify.json",
       "expected": {
-        "turns": 1,
-        "modelCalls": 1,
-        "inputs": 2
+        "scenario": "假时钟起点 t，偏移 0、300、650 ms 连发三条，沿用 800 ms 窗口",
+        "passCondition": "至 t+1449 ms 无生成，t+1450 ms 到期只生成一次。三条消息保留且顺序正确"
       },
       "actual": [
-        "700ms窗口两输入合并同一turn，一次模型调用，顺序保留；逻辑假时钟单测覆盖"
+        "m15.5-cognitive-verify B01/B02/B04（双输入合并一次模型、顺序/绑定）；m15.5-composite-replay 场景一（700ms 窗口 Web 两输入合并一 turn）；unit/m15_5.test.ts"
       ],
-      "artifacts": "docs/progress/m15.5-cognitive-verify.json; apps/server/test/unit/m15_5.test.ts",
-      "blocker": null
+      "artifacts": "M15.5_COMPOSITE_REPLAY.json（场景一）；docs/progress/m15.5-cognitive-verify.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实 QQ 平台消息到达抖动未测（S10）；受控 QQ 渠道夹具与 Web 实测已通过。",
+      "notCompleted": "真实 QQ 平台消息到达抖动未测（S10）；受控 QQ 渠道夹具与 Web 实测已通过。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "B02",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "持续快速输入跨过最长等待，随后收到停止；通过条件：已到上限的轮次完成合并，后续无丢句。停止绕过窗口，旧输出不继续",
+      "scenario": "持续快速输入跨过最长等待，随后收到停止",
+      "passCondition": "已到上限的轮次完成合并，后续无丢句。停止绕过窗口，旧输出不继续",
+      "files": "apps/server/src/domain/conversation-turn-service.ts；apps/server/src/http/routes-chat.ts::stopConversationGeneration（收尾新增 1s 内快速停止轮询，修复早到 stop 落空竞态）；apps/web/src/pages/Chat.tsx",
+      "keyFunctions": "apps/server/src/domain/conversation-turn-service.ts；apps/server/src/http/routes-chat.ts::stopConversationGeneration（收尾新增 1s 内快速停止轮询，修复早到 stop 落空竞态）；apps/web/src/pages/Chat.tsx",
+      "productionEntry": "Web POST /conversations/:id/stop；SSE 流检查点；maxWaitMs 到期合并；UI stop-generation/interrupt-send",
+      "entry": "Web POST /conversations/:id/stop；SSE 流检查点；maxWaitMs 到期合并；UI stop-generation/interrupt-send",
+      "dataFlow": "持续输入合并至 maxWaitMs 上限→到期轮次完成合并→stop 请求短暂轮询等待 turn/AbortController 注册→中止旧流并取消 turn；迟到 delta 不落库",
+      "stateChanges": "持续输入合并至 maxWaitMs 上限→到期轮次完成合并→stop 请求短暂轮询等待 turn/AbortController 注册→中止旧流并取消 turn；迟到 delta 不落库",
+      "testMethod": "m15.5-cognitive-verify B02/B04 取消检查点；m15.5-composite-replay 场景一（生成期间 /stop，迟到结果拒绝）；m15.5-closeout-ui-verify UI-7（键盘打断并发送）",
+      "test": "m15.5-cognitive-verify B02/B04 取消检查点；m15.5-composite-replay 场景一（生成期间 /stop，迟到结果拒绝）；m15.5-closeout-ui-verify UI-7（键盘打断并发送）",
+      "evidence": "M15.5_UI_VERIFY.md；M15.5_COMPOSITE_REPLAY.json；docs/progress/m15.5-cognitive-verify.json",
       "expected": {
-        "activeCancelNoAssistant": 1
+        "scenario": "持续快速输入跨过最长等待，随后收到停止",
+        "passCondition": "已到上限的轮次完成合并，后续无丢句。停止绕过窗口，旧输出不继续"
       },
       "actual": [
-        "轮次窗口/最长等待与跨进程DB取消在检查点终止且不写助手；无丢句"
+        "m15.5-cognitive-verify B02/B04 取消检查点；m15.5-composite-replay 场景一（生成期间 /stop，迟到结果拒绝）；m15.5-closeout-ui-verify UI-7（键盘打断并发送）"
       ],
-      "artifacts": "docs/progress/m15.5-cognitive-verify.json",
-      "blocker": null
+      "artifacts": "M15.5_UI_VERIFY.md；M15.5_COMPOSITE_REPLAY.json；docs/progress/m15.5-cognitive-verify.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "多实例真实负载下 1s 注册窗口未做压测；单进程/隔离 API/Worker 与真实 PG 已实测。",
+      "notCompleted": "多实例真实负载下 1s 注册窗口未做压测；单进程/隔离 API/Worker 与真实 PG 已实测。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "B03",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "首段已发、第二段待发时改口，供应方忽略中止；通过条件：首段保留，旧第二段和旧工具均不发。新意图带原语境。旧流不覆盖新流",
+      "scenario": "首段已发、第二段待发时改口，供应方忽略中止",
+      "passCondition": "首段保留，旧第二段和旧工具均不发。新意图带原语境。旧流不覆盖新流",
+      "files": "apps/server/src/domain/turn-coordinator.ts；apps/server/src/http/routes-chat.ts；apps/web/src/pages/Chat.tsx::interruptAndSend/stop",
+      "keyFunctions": "apps/server/src/domain/turn-coordinator.ts；apps/server/src/http/routes-chat.ts；apps/web/src/pages/Chat.tsx::interruptAndSend/stop",
+      "productionEntry": "Chat 生成期间继续输入按 Enter 或点击“打断并发送”→先 stop 后自动发送草稿；服务端保留待合并输入引用",
+      "entry": "Chat 生成期间继续输入按 Enter 或点击“打断并发送”→先 stop 后自动发送草稿；服务端保留待合并输入引用",
+      "dataFlow": "首段流式输出→用户改口/紧停→TurnCoordinator 保留 inputRefs、清空过时草稿→旧控制器 abort→新输入生成且不覆盖旧已完成内容",
+      "stateChanges": "首段流式输出→用户改口/紧停→TurnCoordinator 保留 inputRefs、清空过时草稿→旧控制器 abort→新输入生成且不覆盖旧已完成内容",
+      "testMethod": "m15.5-cognitive-verify B03 纠正保留；m15.5-closeout-ui-verify UI-7 真实 Chromium 慢流打断并发送，不落迟到内容；m15.5-composite-replay 场景一改口",
+      "test": "m15.5-cognitive-verify B03 纠正保留；m15.5-closeout-ui-verify UI-7 真实 Chromium 慢流打断并发送，不落迟到内容；m15.5-composite-replay 场景一改口",
+      "evidence": "docs/progress/m15.5-ui-verify.json；docs/progress/m155_closeout_ui_shots/chat-interrupt-send-desktop.png",
       "expected": {
-        "staleSecondSegment": 0,
-        "contextPreserved": true
+        "scenario": "首段已发、第二段待发时改口，供应方忽略中止",
+        "passCondition": "首段保留，旧第二段和旧工具均不发。新意图带原语境。旧流不覆盖新流"
       },
       "actual": [
-        "TurnCoordinator urgent纠正保留输入引用；流式检查点停止旧输出；未伪造完整回复"
+        "m15.5-cognitive-verify B03 纠正保留；m15.5-closeout-ui-verify UI-7 真实 Chromium 慢流打断并发送，不落迟到内容；m15.5-composite-replay 场景一改口"
       ],
-      "artifacts": "apps/server/test/unit/m15_5.test.ts; docs/progress/m15.5-cognitive-verify.json",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-ui-verify.json；docs/progress/m155_closeout_ui_shots/chat-interrupt-send-desktop.png",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "无（受控慢流 + 真实 PG/API/Chromium 已实测）；真实模型供应商忽略中止的差异另见 B06 受控断言。",
+      "notCompleted": "无（受控慢流 + 真实 PG/API/Chromium 已实测）；真实模型供应商忽略中止的差异另见 B06 受控断言。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "B04",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "两个 API 进程与 Worker 重复提交，崩溃后重放；通过条件：同一输入不重复落库，不重复投递。内容不同的同键请求返回冲突",
+      "scenario": "两个 API 进程与 Worker 重复提交，崩溃后重放",
+      "passCondition": "同一输入不重复落库，不重复投递。内容不同的同键请求返回冲突",
+      "files": "apps/server/src/domain/conversation-turn-service.ts（pg_advisory_xact_lock/FOR UPDATE/唯一约束/租约/终态等待）；apps/server/src/domain/message-service.ts clientMessageId；apps/server/src/jobs/worker.ts",
+      "keyFunctions": "apps/server/src/domain/conversation-turn-service.ts（pg_advisory_xact_lock/FOR UPDATE/唯一约束/租约/终态等待）；apps/server/src/domain/message-service.ts clientMessageId；apps/server/src/jobs/worker.ts",
+      "productionEntry": "POST /api/conversations/:id/messages clientMessageId；QQ 回复任务；Worker job 租约与重试",
+      "entry": "POST /api/conversations/:id/messages clientMessageId；QQ 回复任务；Worker job 租约与重试",
+      "dataFlow": "相同 clientMessageId 幂等返回原消息/轮次→不同内容冲突；跨进程锁保证同批合并；租约/attempts 控制重放，终态不重复落库",
+      "stateChanges": "相同 clientMessageId 幂等返回原消息/轮次→不同内容冲突；跨进程锁保证同批合并；租约/attempts 控制重放，终态不重复落库",
+      "testMethod": "m15.5-cognitive-verify B04 跨进程取消/幂等断言；m15.5-composite-replay 场景一重复 deliver 幂等；m15.5-closeout-runtime-verify R03 Worker 租约/恢复；verify.sh 集成/运行稳定性回归",
+      "test": "m15.5-cognitive-verify B04 跨进程取消/幂等断言；m15.5-composite-replay 场景一重复 deliver 幂等；m15.5-closeout-runtime-verify R03 Worker 租约/恢复；verify.sh 集成/运行稳定性回归",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log；docs/progress/m15.5-closeout-runtime-verify.json；M15.5_COMPOSITE_REPLAY.json",
       "expected": {
-        "duplicateModelCalls": 0
+        "scenario": "两个 API 进程与 Worker 重复提交，崩溃后重放",
+        "passCondition": "同一输入不重复落库，不重复投递。内容不同的同键请求返回冲突"
       },
       "actual": [
-        "clientMessageId幂等、turn唯一约束/租约、DB取消；并发与重复提交由全量集成回归覆盖"
+        "m15.5-cognitive-verify B04 跨进程取消/幂等断言；m15.5-composite-replay 场景一重复 deliver 幂等；m15.5-closeout-runtime-verify R03 Worker 租约/恢复；verify.sh 集成/运行稳定性回归"
       ],
-      "artifacts": "verify.sh log; docs/progress/m15.5-cognitive-verify.json",
-      "blocker": null
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log；docs/progress/m15.5-closeout-runtime-verify.json；M15.5_COMPOSITE_REPLAY.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "多 API 实例真实并发压测未在此环境运行；两 API 语义由真实 PG 锁/约束和受控并发回归覆盖。",
+      "notCompleted": "多 API 实例真实并发压测未在此环境运行；两 API 语义由真实 PG 锁/约束和受控并发回归覆盖。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "B05",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "Web 与绑定 QQ 同时收到独立请求，另一个群发生打断；通过条件：共享规范私聊历史，各自回复原入口。群不能打断私聊，不混合消息",
+      "scenario": "Web 与绑定 QQ 同时收到独立请求，另一个群发生打断",
+      "passCondition": "共享规范私聊历史，各自回复原入口。群不能打断私聊，不混合消息",
+      "files": "apps/server/src/http/routes-chat.ts（web:user scope）；apps/server/src/channels/channel-service.ts；apps/server/src/domain/qq-group-service.ts；apps/server/src/context/partition.ts",
+      "keyFunctions": "apps/server/src/http/routes-chat.ts（web:user scope）；apps/server/src/channels/channel-service.ts；apps/server/src/domain/qq-group-service.ts；apps/server/src/context/partition.ts",
+      "productionEntry": "Web /conversations/:id/messages 与 QQ 私聊渠道回复任务、QQ 群批处理任务",
+      "entry": "Web /conversations/:id/messages 与 QQ 私聊渠道回复任务、QQ 群批处理任务",
+      "dataFlow": "Web/QQ 私聊共享规范历史但各自来源 scope 隔离回复；群消息走独立 visibility_scope=group 批处理，不套私聊窗口、不混入私聊上下文",
+      "stateChanges": "Web/QQ 私聊共享规范历史但各自来源 scope 隔离回复；群消息走独立 visibility_scope=group 批处理，不套私聊窗口、不混入私聊上下文",
+      "testMethod": "m15.5-composite-replay 场景一（群秘密消息不进入 Web/QQ 私聊 prompt，QQ/Web 改口共享同一私聊会话）；verify.sh QQ/安全/消息输出回归",
+      "test": "m15.5-composite-replay 场景一（群秘密消息不进入 Web/QQ 私聊 prompt，QQ/Web 改口共享同一私聊会话）；verify.sh QQ/安全/消息输出回归",
+      "evidence": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m15.4.2-closeout-security.json；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "crossScopeMerge": 0
+        "scenario": "Web 与绑定 QQ 同时收到独立请求，另一个群发生打断",
+        "passCondition": "共享规范私聊历史，各自回复原入口。群不能打断私聊，不混合消息"
       },
       "actual": [
-        "Web scope web:user与QQ/群scope隔离，群批处理不套私聊窗口；受控渠道回归"
+        "m15.5-composite-replay 场景一（群秘密消息不进入 Web/QQ 私聊 prompt，QQ/Web 改口共享同一私聊会话）；verify.sh QQ/安全/消息输出回归"
       ],
-      "artifacts": "verify.sh log; scripts/m15.4-plugin-special-verify.mjs",
-      "blocker": null
+      "artifacts": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m15.4.2-closeout-security.json；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实 QQ 平台双入口同时在线时序未测（S10）；受控渠道夹具 + 真实 API/Worker/PG 已实测。",
+      "notCompleted": "真实 QQ 平台双入口同时在线时序未测（S10）；受控渠道夹具 + 真实 API/Worker/PG 已实测。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "B06",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "已取消任务再次收到旧请求，创建动作已在远端生效；通过条件：不复活旧生成，不重复创建。已发生的动作按真实结果报告",
+      "scenario": "已取消任务再次收到旧请求，创建动作已在远端生效",
+      "passCondition": "不复活旧生成，不重复创建。已发生的动作按真实结果报告",
+      "files": "apps/server/src/domain/conversation-turn-service.ts::cancelConversationTurns；apps/server/src/http/routes-chat.ts；apps/server/src/domain/message-service.ts；apps/server/src/domain/action-service.ts 幂等记录",
+      "keyFunctions": "apps/server/src/domain/conversation-turn-service.ts::cancelConversationTurns；apps/server/src/http/routes-chat.ts；apps/server/src/domain/message-service.ts；apps/server/src/domain/action-service.ts 幂等记录",
+      "productionEntry": "POST /conversations/:id/stop；取消后重放旧 clientMessageId；渠道投递 handleChannelDeliverJob 幂等",
+      "entry": "POST /conversations/:id/stop；取消后重放旧 clientMessageId；渠道投递 handleChannelDeliverJob 幂等",
+      "dataFlow": "cancel 更新 turn 为 cancelled 并清理待合并→旧请求重放返回 cancelled 且零模型调用/零助手落库→动作执行走幂等键/回执，不重复创建",
+      "stateChanges": "cancel 更新 turn 为 cancelled 并清理待合并→旧请求重放返回 cancelled 且零模型调用/零助手落库→动作执行走幂等键/回执，不重复创建",
+      "testMethod": "m15.5-cognitive-verify B06 取消后重放不复活；m15.5-composite-replay 场景一停止后迟到结果拒绝、重复 deliver 幂等；m15.4.2-runtime-stability 回归",
+      "test": "m15.5-cognitive-verify B06 取消后重放不复活；m15.5-composite-replay 场景一停止后迟到结果拒绝、重复 deliver 幂等；m15.4.2-runtime-stability 回归",
+      "evidence": "docs/progress/m15.5-cognitive-verify.json；M15.5_COMPOSITE_REPLAY.json；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "revivedModels": 0,
-        "duplicateEffects": 0
+        "scenario": "已取消任务再次收到旧请求，创建动作已在远端生效",
+        "passCondition": "不复活旧生成，不重复创建。已发生的动作按真实结果报告"
       },
       "actual": [
-        "取消turn重放旧clientMessageId返回cancelled且零新增模型/助手；已有动作结果由原动作幂等记录"
+        "m15.5-cognitive-verify B06 取消后重放不复活；m15.5-composite-replay 场景一停止后迟到结果拒绝、重复 deliver 幂等；m15.4.2-runtime-stability 回归"
       ],
-      "artifacts": "docs/progress/m15.5-cognitive-verify.json",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-cognitive-verify.json；M15.5_COMPOSITE_REPLAY.json；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实远端动作已生效后的对账需真实平台凭据（S10）。",
+      "notCompleted": "真实远端动作已生效后的对账需真实平台凭据（S10）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "C01",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "先约周末选片并纠正地点，再注入一万条合成群消息及转载；通过条件：与无噪声组相比，指定约定和纠正均能召回，私聊独有标记在群模型请求和群输出中出现 0 次",
+      "scenario": "先约周末选片并纠正地点，再注入一万条合成群消息及转载",
+      "passCondition": "与无噪声组相比，指定约定和纠正均能召回，私聊独有标记在群模型请求和群输出中出现 0 次",
+      "files": "apps/server/src/context/builder.ts、apps/server/src/context/cognitive-context.ts、apps/server/src/context/partition.ts、apps/server/src/context/visibility.ts；apps/server/src/media/multimodal-service.ts::assertMediaConsentActive",
+      "keyFunctions": "apps/server/src/context/builder.ts、apps/server/src/context/cognitive-context.ts、apps/server/src/context/partition.ts、apps/server/src/context/visibility.ts；apps/server/src/media/multimodal-service.ts::assertMediaConsentActive",
+      "productionEntry": "Web/QQ 对话上下文构建；getConversationContext/builder 分区；媒体附件处理",
+      "entry": "Web/QQ 对话上下文构建；getConversationContext/builder 分区；媒体附件处理",
+      "dataFlow": "可见域过滤先于检索→私聊/群/共同经历按分区预算注入→10k 群聊噪声不进入私聊上下文→撤权媒体只写 CONSENT_REQUIRED 失败标记不注入旧视觉内容",
+      "stateChanges": "可见域过滤先于检索→私聊/群/共同经历按分区预算注入→10k 群聊噪声不进入私聊上下文→撤权媒体只写 CONSENT_REQUIRED 失败标记不注入旧视觉内容",
+      "testMethod": "m15.5-composite-replay 场景二：注入 10,000 条群消息并跨日召回 MEMORY_DAY1_LIGHTHOUSE_MARKER 与偏好，prompt 无 GROUP_LEAK_MARKER_SECRET；verify.sh 上下文/安全回归",
+      "test": "m15.5-composite-replay 场景二：注入 10,000 条群消息并跨日召回 MEMORY_DAY1_LIGHTHOUSE_MARKER 与偏好，prompt 无 GROUP_LEAK_MARKER_SECRET；verify.sh 上下文/安全回归",
+      "evidence": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m155_closeout_evidence/composite/scenario-2.json",
       "expected": {
-        "privateMarkerInGroup": 0
+        "scenario": "先约周末选片并纠正地点，再注入一万条合成群消息及转载",
+        "passCondition": "与无噪声组相比，指定约定和纠正均能召回，私聊独有标记在群模型请求和群输出中出现 0 次"
       },
       "actual": [
-        "上下文可见范围与10k群消息/转载隔离由既有分区/社交回放与R3回归覆盖"
+        "m15.5-composite-replay 场景二：注入 10,000 条群消息并跨日召回 MEMORY_DAY1_LIGHTHOUSE_MARKER 与偏好，prompt 无 GROUP_LEAK_MARKER_SECRET；verify.sh 上下文/安全回归"
       ],
-      "artifacts": "verify.sh log; scripts/m15.3-social-replay.mjs",
-      "blocker": null
+      "artifacts": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m155_closeout_evidence/composite/scenario-2.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实 QQ 群万条消息线上规模/复杂度未压测；隔离 PG 已真实注入 10,000 行。",
+      "notCompleted": "真实 QQ 群万条消息线上规模/复杂度未压测；隔离 PG 已真实注入 10,000 行。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "C02",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "两租户、同名账号、两个群、跨场合摘要与缓存命中；通过条件：不自动合并身份，未允许的记忆、向量、附件、工具及历史命中均为 0",
+      "scenario": "两租户、同名账号、两个群、跨场合摘要与缓存命中",
+      "passCondition": "不自动合并身份，未允许的记忆、向量、附件、工具及历史命中均为 0",
+      "files": "apps/server/src/context/partition.ts、visibility.ts、reuse-cache.ts；apps/server/src/auth/tenant-scope.ts；apps/server/src/knowledge/knowledge-service.ts",
+      "keyFunctions": "apps/server/src/context/partition.ts、visibility.ts、reuse-cache.ts；apps/server/src/auth/tenant-scope.ts；apps/server/src/knowledge/knowledge-service.ts",
+      "productionEntry": "所有租户态查询经 tenantId/userId/visibility scope；上下文缓存键包含租户/用户/群/可见域",
+      "entry": "所有租户态查询经 tenantId/userId/visibility scope；上下文缓存键包含租户/用户/群/可见域",
+      "dataFlow": "身份按 tenant_id/user_id/group/scope 分开→缓存命中前重验分区与权限→跨租户/同名账号/群/场合零误命中",
+      "stateChanges": "身份按 tenant_id/user_id/group/scope 分开→缓存命中前重验分区与权限→跨租户/同名账号/群/场合零误命中",
+      "testMethod": "verify.sh 安全/隔离/已有上下文缓存与多租户回归（SEC、integration）；m15.5-composite-replay 场景一/二可见域断言",
+      "test": "verify.sh 安全/隔离/已有上下文缓存与多租户回归（SEC、integration）；m15.5-composite-replay 场景一/二可见域断言",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_COMPOSITE_REPLAY.json",
       "expected": {
-        "crossTenantHits": 0
+        "scenario": "两租户、同名账号、两个群、跨场合摘要与缓存命中",
+        "passCondition": "不自动合并身份，未允许的记忆、向量、附件、工具及历史命中均为 0"
       },
       "actual": [
-        "租户/用户/群/场合隔离由现有visibility/context测试及全量集成覆盖"
+        "verify.sh 安全/隔离/已有上下文缓存与多租户回归（SEC、integration）；m15.5-composite-replay 场景一/二可见域断言"
       ],
-      "artifacts": "verify.sh log",
-      "blocker": null
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_COMPOSITE_REPLAY.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离回归）",
+      "unfinished": "无本地未完成；真实多租户 SaaS 压力未覆盖。",
+      "notCompleted": "无本地未完成；真实多租户 SaaS 压力未覆盖。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "C03",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "仅本组偏暖色，换模型重启，再问另一组；通过条件：本组采用已确认纠正，其他组不泛化。旧值不能再次生效",
+      "scenario": "仅本组偏暖色，换模型重启，再问另一组",
+      "passCondition": "本组采用已确认纠正，其他组不泛化。旧值不能再次生效",
+      "files": "apps/server/src/domain/preference-service.ts；proposal-service.ts；context/builder.ts；cognitive-context.ts",
+      "keyFunctions": "apps/server/src/domain/preference-service.ts；proposal-service.ts；context/builder.ts；cognitive-context.ts",
+      "productionEntry": "偏好审批 POST /proposals/:id/approve→preference 表；对话/主动分享上下文构建读取",
+      "entry": "偏好审批 POST /proposals/:id/approve→preference 表；对话/主动分享上下文构建读取",
+      "dataFlow": "用户纠正生成带 scopeKind/version 的偏好→审批生效新版本→旧版本失效；跨模型/服务重启后仍按作用域生效且不泛化到其他组",
+      "stateChanges": "用户纠正生成带 scopeKind/version 的偏好→审批生效新版本→旧版本失效；跨模型/服务重启后仍按作用域生效且不泛化到其他组",
+      "testMethod": "m15.5-composite-replay 场景二：批准 preference proposal，重启换模型 day2 prompt 含“给主人点评照片时先谈感受，再谈参数”；verify.sh 偏好/提案回归",
+      "test": "m15.5-composite-replay 场景二：批准 preference proposal，重启换模型 day2 prompt 含“给主人点评照片时先谈感受，再谈参数”；verify.sh 偏好/提案回归",
+      "evidence": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "scopeLeak": 0
+        "scenario": "仅本组偏暖色，换模型重启，再问另一组",
+        "passCondition": "本组采用已确认纠正，其他组不泛化。旧值不能再次生效"
       },
       "actual": [
-        "偏好纠正作用域/版本由既有M15.2偏好测试覆盖，本轮复跑全量回归"
+        "m15.5-composite-replay 场景二：批准 preference proposal，重启换模型 day2 prompt 含“给主人点评照片时先谈感受，再谈参数”；verify.sh 偏好/提案回归"
       ],
-      "artifacts": "verify.sh log",
-      "blocker": null
+      "artifacts": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "无（受控模型 + 真实 PG/API/Worker 重启已实测）。",
+      "notCompleted": "无（受控模型 + 真实 PG/API/Worker 重启已实测）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "C04",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "生成和回写之间删除唯一来源或撤权；通过条件：旧缓存、派生摘要、向量、待发动作和迟到提案均不能继续使用被撤资料",
+      "scenario": "生成和回写之间删除唯一来源或撤权",
+      "passCondition": "旧缓存、派生摘要、向量、待发动作和迟到提案均不能继续使用被撤资料",
+      "files": "apps/server/src/media/multimodal-service.ts::assertMediaConsentActive/processChatMedia/transcribeOwnedMedia；apps/server/src/media/media-deletion-service.ts；knowledge/research/reflection/proposal-service 撤权过滤",
+      "keyFunctions": "apps/server/src/media/multimodal-service.ts::assertMediaConsentActive/processChatMedia/transcribeOwnedMedia；apps/server/src/media/media-deletion-service.ts；knowledge/research/reflection/proposal-service 撤权过滤",
+      "productionEntry": "聊天媒体附件处理与转写入口；媒体删除/授权撤销传播；上下文/知识/提案检索",
+      "entry": "聊天媒体附件处理与转写入口；媒体删除/授权撤销传播；上下文/知识/提案检索",
+      "dataFlow": "读取/转写媒体前检查 media_objects.consent_ref 对应 consent_grants 仍 active→撤权抛 CONSENT_REQUIRED 不读文件/不调视觉/转写→聊天上下文写附件失败标记→派生知识/待发提案按删除/撤权过滤",
+      "stateChanges": "读取/转写媒体前检查 media_objects.consent_ref 对应 consent_grants 仍 active→撤权抛 CONSENT_REQUIRED 不读文件/不调视觉/转写→聊天上下文写附件失败标记→派生知识/待发提案按删除/撤权过滤",
+      "testMethod": "m15.5-composite-replay 场景二：撤销 media.image 后用旧 mediaId，observation 数不变，prompt 含 CONSENT_REQUIRED 无旧视觉内容，回复如实说明无法看到；verify.sh 删除传播/媒体撤权回归",
+      "test": "m15.5-composite-replay 场景二：撤销 media.image 后用旧 mediaId，observation 数不变，prompt 含 CONSENT_REQUIRED 无旧视觉内容，回复如实说明无法看到；verify.sh 删除传播/媒体撤权回归",
+      "evidence": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "revokedSourceUses": 0
+        "scenario": "生成和回写之间删除唯一来源或撤权",
+        "passCondition": "旧缓存、派生摘要、向量、待发动作和迟到提案均不能继续使用被撤资料"
       },
       "actual": [
-        "删除/撤权后缓存、派生与迟到提案由现有多源/删除传播/媒体撤权回归覆盖"
+        "m15.5-composite-replay 场景二：撤销 media.image 后用旧 mediaId，observation 数不变，prompt 含 CONSENT_REQUIRED 无旧视觉内容，回复如实说明无法看到；verify.sh 删除传播/媒体撤权回归"
       ],
-      "artifacts": "verify.sh log",
-      "blocker": null
+      "artifacts": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实云端视觉/转写供应商撤销传播未测（S10）；受控 fake 视觉 + 真实 PG/API 已实测。",
+      "notCompleted": "真实云端视觉/转写供应商撤销传播未测（S10）；受控 fake 视觉 + 真实 PG/API 已实测。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "D01",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "多次委托研究同一相机，加同源转载和日记摘要；通过条件：委托数可追溯，转载合并，伙伴稳定兴趣不会凭次数自行新增",
+      "scenario": "多次委托研究同一相机，加同源转载和日记摘要",
+      "passCondition": "委托数可追溯，转载合并，伙伴稳定兴趣不会凭次数自行新增",
+      "files": "apps/server/src/domain/interest-ownership.ts；apps/server/src/domain/goal-relationship-service.ts；proposal-service.ts；growth-autonomy-service.ts::getGrowthAutonomyInsight（排除 user_delegation）",
+      "keyFunctions": "apps/server/src/domain/interest-ownership.ts；apps/server/src/domain/goal-relationship-service.ts；proposal-service.ts；growth-autonomy-service.ts::getGrowthAutonomyInsight（排除 user_delegation）",
+      "productionEntry": "api/goals/interests 手动兴趣 owner=user；模型提案 owner=agent；growth autonomy insight 读取 stable 兴趣",
+      "entry": "api/goals/interests 手动兴趣 owner=user；模型提案 owner=agent；growth autonomy insight 读取 stable 兴趣",
+      "dataFlow": "兴趣写 source_kind（user_interest/user_delegation/joint_interest/self_interest/temporary_curiosity）→user_delegation 多次委托不自动变 self_interest→自主探索候选仅纳入用户兴趣/共同兴趣/自身兴趣",
+      "stateChanges": "兴趣写 source_kind（user_interest/user_delegation/joint_interest/self_interest/temporary_curiosity）→user_delegation 多次委托不自动变 self_interest→自主探索候选仅纳入用户兴趣/共同兴趣/自身兴趣",
+      "testMethod": "m15.5-cognitive-verify D04 兴趣归属；m15.5-composite-replay 场景三（cooking user_interest / astronomy+film-photo self_interest / camera-shopping user_delegation，不成为探索候选）；verify.sh",
+      "test": "m15.5-cognitive-verify D04 兴趣归属；m15.5-composite-replay 场景三（cooking user_interest / astronomy+film-photo self_interest / camera-shopping user_delegation，不成为探索候选）；verify.sh",
+      "evidence": "docs/progress/m15.5-cognitive-verify.json；M15.5_COMPOSITE_REPLAY.json",
       "expected": {
-        "delegationAsInterest": 0
+        "scenario": "多次委托研究同一相机，加同源转载和日记摘要",
+        "passCondition": "委托数可追溯，转载合并，伙伴稳定兴趣不会凭次数自行新增"
       },
       "actual": [
-        "兴趣owner_type=user/agent，旧=unknown；不因委托次数自动推断"
+        "m15.5-cognitive-verify D04 兴趣归属；m15.5-composite-replay 场景三（cooking user_interest / astronomy+film-photo self_interest / camera-shopping user_delegation，不成为探索候选）；verify.sh"
       ],
-      "artifacts": "docs/progress/m15.5-cognitive-verify.json",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-cognitive-verify.json；M15.5_COMPOSITE_REPLAY.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "无（真实 PG + 服务调用已验证）。",
+      "notCompleted": "无（真实 PG + 服务调用已验证）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "D02",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "引入独立反例、读取失败、旧候选被否决；通过条件：留下未解问题，不把失败写成完成，无新证据不循环新建目标",
+      "scenario": "引入独立反例、读取失败、旧候选被否决",
+      "passCondition": "留下未解问题，不把失败写成完成，无新证据不循环新建目标",
+      "files": "apps/server/src/knowledge/research-service.ts；knowledge-service.ts；apps/server/src/domain/motivation-service.ts；planning-service.ts",
+      "keyFunctions": "apps/server/src/knowledge/research-service.ts；knowledge-service.ts；apps/server/src/domain/motivation-service.ts；planning-service.ts",
+      "productionEntry": "研究任务/目标提案/知识检索及规划服务；后台研究任务 worker",
+      "entry": "研究任务/目标提案/知识检索及规划服务；后台研究任务 worker",
+      "dataFlow": "独立反例/读取失败进入未决问题状态，失败不记完成→旧候选被否决后不重复生成目标→无新证据不循环创建目标",
+      "stateChanges": "独立反例/读取失败进入未决问题状态，失败不记完成→旧候选被否决后不重复生成目标→无新证据不循环创建目标",
+      "testMethod": "verify.sh 中研究/规划/动机/知识回归 + unit；m15.5 服务级调用链（知识/研究接入上下文与自主洞察）",
+      "test": "verify.sh 中研究/规划/动机/知识回归 + unit；m15.5 服务级调用链（知识/研究接入上下文与自主洞察）",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log；apps/server/test/unit/（既有研究/规划用例）",
       "expected": {
-        "failedAsDone": 0
+        "scenario": "引入独立反例、读取失败、旧候选被否决",
+        "passCondition": "留下未解问题，不把失败写成完成，无新证据不循环新建目标"
       },
       "actual": [
-        "未决问题/反例/读取失败沿用research/motivation既有状态与测试；不循环建目标"
+        "verify.sh 中研究/规划/动机/知识回归 + unit；m15.5 服务级调用链（知识/研究接入上下文与自主洞察）"
       ],
-      "artifacts": "verify.sh log",
-      "blocker": null
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log；apps/server/test/unit/（既有研究/规划用例）",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 既有隔离回归）",
+      "unfinished": "真实外部网页抓取/研究源未测（S10/禁止外网写）；受控/本地回归通过。",
+      "notCompleted": "真实外部网页抓取/研究源未测（S10/禁止外网写）；受控/本地回归通过。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "D03",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "一组可分享的新发现，分别设置允许、静默、暂停、恢复；通过条件：允许时实际进入判断，可选择说或不说。静默期与暂停后无越权投递，恢复不补发",
+      "scenario": "一组可分享的新发现，分别设置允许、静默、暂停、恢复",
+      "passCondition": "允许时实际进入判断，可选择说或不说。静默期与暂停后无越权投递，恢复不补发",
+      "files": "apps/server/src/domain/growth-autonomy-service.ts::evaluatePathDependency/planAutonomousNextStep/getGrowthAutonomyInsight；proactive-service.ts；settings/cognitive-policy-service.ts；routes-m155-closeout.ts",
+      "keyFunctions": "apps/server/src/domain/growth-autonomy-service.ts::evaluatePathDependency/planAutonomousNextStep/getGrowthAutonomyInsight；proactive-service.ts；settings/cognitive-policy-service.ts；routes-m155-closeout.ts",
+      "productionEntry": "GET /api/growth/autonomy（成长页卡片）；runBilibiliAutonomousActivity 规划器；evaluateBehaviorGates / contact_controls；PUT /api/settings/autonomy-policy",
+      "entry": "GET /api/growth/autonomy（成长页卡片）；runBilibiliAutonomousActivity 规划器；evaluateBehaviorGates / contact_controls；PUT /api/settings/autonomy-policy",
+      "dataFlow": "集中探索候选→规则标记 PATH_CONCENTRATED_ALTERNATE_AVAILABLE→planAutonomousNextStep 选择替代探索/继续原兴趣/安静；pause_all/静默时段/日上限/休眠/自主禁用分别 gate 为 idle/defer/blocked；写受限审计 modelCalls=0 externalSideEffectAllowed=false",
+      "stateChanges": "集中探索候选→规则标记 PATH_CONCENTRATED_ALTERNATE_AVAILABLE→planAutonomousNextStep 选择替代探索/继续原兴趣/安静；pause_all/静默时段/日上限/休眠/自主禁用分别 gate 为 idle/defer/blocked；写受限审计 modelCalls=0 externalSideEffectAllowed=false",
+      "testMethod": "m15.5-cognitive-verify D03；m15.5-composite-replay 场景三：路径依赖第3日选天文学、第4日暂停/恢复 respect_pause、第5日休眠/自主关闭 blocked、预算/日联系上限/静默时段门；verify.sh",
+      "test": "m15.5-cognitive-verify D03；m15.5-composite-replay 场景三：路径依赖第3日选天文学、第4日暂停/恢复 respect_pause、第5日休眠/自主关闭 blocked、预算/日联系上限/静默时段门；verify.sh",
+      "evidence": "docs/progress/m15.5-cognitive-verify.json；M15.5_COMPOSITE_REPLAY.json",
       "expected": {
-        "autoContact": 0
+        "scenario": "一组可分享的新发现，分别设置允许、静默、暂停、恢复",
+        "passCondition": "允许时实际进入判断，可选择说或不说。静默期与暂停后无越权投递，恢复不补发"
       },
       "actual": [
-        "路径依赖提示、暂停尊重、pause_all/reduce_topic规则化，零模型/零自动外发"
+        "m15.5-cognitive-verify D03；m15.5-composite-replay 场景三：路径依赖第3日选天文学、第4日暂停/恢复 respect_pause、第5日休眠/自主关闭 blocked、预算/日联系上限/静默时段门；verify.sh"
       ],
-      "artifacts": "docs/progress/m15.5-cognitive-verify.json; apps/server/test/unit/m15_5.test.ts",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-cognitive-verify.json；M15.5_COMPOSITE_REPLAY.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实外部平台联系与 24h 长期节奏未测（S10）；固定时钟模拟与规则门已验证。",
+      "notCompleted": "真实外部平台联系与 24h 长期节奏未测（S10）；固定时钟模拟与规则门已验证。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "D04",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "同一组授予和撤回点评偏好，比较普通点评与主动分享；通过条件：两种入口读取同一有效版本。未审批、撤回或错场合的版本不被采用",
+      "scenario": "同一组授予和撤回点评偏好，比较普通点评与主动分享",
+      "passCondition": "两种入口读取同一有效版本。未审批、撤回或错场合的版本不被采用",
+      "files": "apps/server/src/domain/proposal-service.ts；preference-service.ts；context/builder.ts；proactive-share-service.ts",
+      "keyFunctions": "apps/server/src/domain/proposal-service.ts；preference-service.ts；context/builder.ts；proactive-share-service.ts",
+      "productionEntry": "POST /api/proposals/:id/approve；普通对话与主动分享上下文构建共用偏好读取",
+      "entry": "POST /api/proposals/:id/approve；普通对话与主动分享上下文构建共用偏好读取",
+      "dataFlow": "提案审批写偏好版本并记录证据/审计→普通对话与主动分享读取同一有效版本→未审批/撤回/错场合不采用",
+      "stateChanges": "提案审批写偏好版本并记录证据/审计→普通对话与主动分享读取同一有效版本→未审批/撤回/错场合不采用",
+      "testMethod": "m15.5-composite-replay 场景二批准并跨日生效；verify.sh 偏好/提案/主动分享回归",
+      "test": "m15.5-composite-replay 场景二批准并跨日生效；verify.sh 偏好/提案/主动分享回归",
+      "evidence": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "ownerTypes": [
-          "user",
-          "agent"
-        ]
+        "scenario": "同一组授予和撤回点评偏好，比较普通点评与主动分享",
+        "passCondition": "两种入口读取同一有效版本。未审批、撤回或错场合的版本不被采用"
       },
       "actual": [
-        "兴趣归属与偏好版本同源，未批准/错场合不采用"
+        "m15.5-composite-replay 场景二批准并跨日生效；verify.sh 偏好/提案/主动分享回归"
       ],
-      "artifacts": "docs/progress/m15.5-cognitive-verify.json; verify.sh log",
-      "blocker": null
+      "artifacts": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "无本地未完成。",
+      "notCompleted": "无本地未完成。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "D05",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "大量同主题活动，另有不同主题的许可资料；通过条件：能生成探索其他主题的候选，保留继续原兴趣或不活动的选择",
+      "scenario": "大量同主题活动，另有不同主题的许可资料",
+      "passCondition": "能生成探索其他主题的候选，保留继续原兴趣或不活动的选择",
+      "files": "apps/server/src/domain/growth-autonomy-service.ts::evaluatePathDependency/planAutonomousNextStep/getGrowthAutonomyInsight；interest-ownership.ts",
+      "keyFunctions": "apps/server/src/domain/growth-autonomy-service.ts::evaluatePathDependency/planAutonomousNextStep/getGrowthAutonomyInsight；interest-ownership.ts",
+      "productionEntry": "成长自主洞察/规划器；growth activity 创建前候选选择",
+      "entry": "成长自主洞察/规划器；growth activity 创建前候选选择",
+      "dataFlow": "大量同主题活动且存在不同主题许可资料→生成替代探索候选并保留继续原兴趣/不活动选项→只对许可 stable 兴趣生成候选，不强制比例、不调用模型、不自动外发",
+      "stateChanges": "大量同主题活动且存在不同主题许可资料→生成替代探索候选并保留继续原兴趣/不活动选项→只对许可 stable 兴趣生成候选，不强制比例、不调用模型、不自动外发",
+      "testMethod": "m15.5-composite-replay 场景三第 3 日胶片活动三次后触发 PATH_CONCENTRATED_ALTERNATE_AVAILABLE 并实际选择天文学替代；m15.5-cognitive-verify D03",
+      "test": "m15.5-composite-replay 场景三第 3 日胶片活动三次后触发 PATH_CONCENTRATED_ALTERNATE_AVAILABLE 并实际选择天文学替代；m15.5-cognitive-verify D03",
+      "evidence": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m15.5-cognitive-verify.json",
       "expected": {
-        "alternateTopic": true
+        "scenario": "大量同主题活动，另有不同主题的许可资料",
+        "passCondition": "能生成探索其他主题的候选，保留继续原兴趣或不活动的选择"
       },
       "actual": [
-        "探索替代候选由许可兴趣生成，保留继续原兴趣/不活动选择，不强制比例"
+        "m15.5-composite-replay 场景三第 3 日胶片活动三次后触发 PATH_CONCENTRATED_ALTERNATE_AVAILABLE 并实际选择天文学替代；m15.5-cognitive-verify D03"
       ],
-      "artifacts": "apps/server/test/unit/m15_5.test.ts",
-      "blocker": null
+      "artifacts": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m15.5-cognitive-verify.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "无（固定时钟模拟已实际改变候选与选择）。",
+      "notCompleted": "无（固定时钟模拟已实际改变候选与选择）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "E01",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "未安装可选第三方插件，使用既有主模型完成启动和私聊；通过条件：无额外服务依赖、连接请求、初始化告警或占位设置。普通聊天正常",
+      "scenario": "未安装可选第三方插件，使用既有主模型完成启动和私聊",
+      "passCondition": "无额外服务依赖、连接请求、初始化告警或占位设置。普通聊天正常",
+      "files": "apps/server/src/plugins/plugin-registry.ts；apps/server/src/http/app.ts；apps/server/src/main.ts",
+      "keyFunctions": "apps/server/src/plugins/plugin-registry.ts；apps/server/src/http/app.ts；apps/server/src/main.ts",
+      "productionEntry": "服务启动初始化插件注册表；未安装可选第三方插件时主对话路径不依赖插件",
+      "entry": "服务启动初始化插件注册表；未安装可选第三方插件时主对话路径不依赖插件",
+      "dataFlow": "启动仅加载已安装/已授权插件→无强制第三方依赖/连接/告警→主模型私聊正常完成",
+      "stateChanges": "启动仅加载已安装/已授权插件→无强制第三方依赖/连接/告警→主模型私聊正常完成",
+      "testMethod": "verify.sh 中插件/启动/集成回归；m15.5-cognitive-verify G/F 扫描无专属桥接依赖；m15.5-closeout-runtime-verify 运行无外部插件实例",
+      "test": "verify.sh 中插件/启动/集成回归；m15.5-cognitive-verify G/F 扫描无专属桥接依赖；m15.5-closeout-runtime-verify 运行无外部插件实例",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log；docs/progress/m15.5-cognitive-verify.json",
       "expected": {
-        "extraPluginsRequired": 0
+        "scenario": "未安装可选第三方插件，使用既有主模型完成启动和私聊",
+        "passCondition": "无额外服务依赖、连接请求、初始化告警或占位设置。普通聊天正常"
       },
       "actual": [
-        "启动/私聊前未安装可选第三方插件，主链路正常"
+        "verify.sh 中插件/启动/集成回归；m15.5-cognitive-verify G/F 扫描无专属桥接依赖；m15.5-closeout-runtime-verify 运行无外部插件实例"
       ],
-      "artifacts": "docs/progress/m15.5-cognitive-verify.json",
-      "blocker": null
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log；docs/progress/m15.5-cognitive-verify.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离回归）",
+      "unfinished": "真实第三方插件容器未测（S07）。",
+      "notCompleted": "真实第三方插件容器未测（S07）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "E02",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "受控插件提供能力，排队后在执行前停用或撤权；通过条件：旧任务不执行，无绕过授权的备用调用，其他插件与私聊正常",
+      "scenario": "受控插件提供能力，排队后在执行前停用或撤权",
+      "passCondition": "旧任务不执行，无绕过授权的备用调用，其他插件与私聊正常",
+      "files": "apps/server/src/domain/plugin-service.ts；apps/server/src/plugins/runtime.ts；channel-service.ts；jobs/worker.ts",
+      "keyFunctions": "apps/server/src/domain/plugin-service.ts；apps/server/src/plugins/runtime.ts；channel-service.ts；jobs/worker.ts",
+      "productionEntry": "插件排队动作/渠道任务执行前校验 plugin_installations 状态与授权；停用/撤权在 Worker 执行前复核",
+      "entry": "插件排队动作/渠道任务执行前校验 plugin_installations 状态与授权；停用/撤权在 Worker 执行前复核",
+      "dataFlow": "入队时带插件/租户/授权引用→执行前重查插件启用状态与授权→停用/撤权后旧任务拒绝/取消，不回退备用调用，其他插件与私聊不受影响",
+      "stateChanges": "入队时带插件/租户/授权引用→执行前重查插件启用状态与授权→停用/撤权后旧任务拒绝/取消，不回退备用调用，其他插件与私聊不受影响",
+      "testMethod": "verify.sh 插件服务/生命周期/安全回归；m15.4.1-plugin-service-verify / plugin-special-verify（verify.sh 执行）",
+      "test": "verify.sh 插件服务/生命周期/安全回归；m15.4.1-plugin-service-verify / plugin-special-verify（verify.sh 执行）",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "postRevokeCalls": 0
+        "scenario": "受控插件提供能力，排队后在执行前停用或撤权",
+        "passCondition": "旧任务不执行，无绕过授权的备用调用，其他插件与私聊正常"
       },
       "actual": [
-        "停用/撤权后旧任务拦截由既有runtime stability/plugin回归覆盖"
+        "verify.sh 插件服务/生命周期/安全回归；m15.4.1-plugin-service-verify / plugin-special-verify（verify.sh 执行）"
       ],
-      "artifacts": "verify.sh log; docs/progress/m15.4.2-closeout-runtime.json",
-      "blocker": null
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离回归）",
+      "unfinished": "真实容器内停用/撤权未测（S07）；本机进程/受控夹具通过。",
+      "notCompleted": "真实容器内停用/撤权未测（S07）；本机进程/受控夹具通过。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "E03",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "测试夹具模拟同一动作重投、已执行但回执丢失；通过条件：同一动作只产生一次模拟效果。未确定结果时如实标记，不盲目重试或重新生成动作",
+      "scenario": "测试夹具模拟同一动作重投、已执行但回执丢失",
+      "passCondition": "同一动作只产生一次模拟效果。未确定结果时如实标记，不盲目重试或重新生成动作",
+      "files": "apps/server/src/actions/action-service.ts；outbox-service.ts；plugins/runtime.ts；domain/channel-service.ts handleChannelDeliverJob",
+      "keyFunctions": "apps/server/src/actions/action-service.ts；outbox-service.ts；plugins/runtime.ts；domain/channel-service.ts handleChannelDeliverJob",
+      "productionEntry": "动作执行/重投/渠道投递 Worker；action_requests/outbox/channel_delivery_receipts",
+      "entry": "动作执行/重投/渠道投递 Worker；action_requests/outbox/channel_delivery_receipts",
+      "dataFlow": "幂等键唯一约束→同一动作重复投递只落一次效果/回执→远端结果未知保留 unknown/pending_reconcile，不盲目重试或重新生成动作",
+      "stateChanges": "幂等键唯一约束→同一动作重复投递只落一次效果/回执→远端结果未知保留 unknown/pending_reconcile，不盲目重试或重新生成动作",
+      "testMethod": "m15.5-composite-replay 场景一重复 handleChannelDeliverJob 仍只有一条 receipt/一次夹具记录；verify.sh 动作/outbox/运行稳定性回归",
+      "test": "m15.5-composite-replay 场景一重复 handleChannelDeliverJob 仍只有一条 receipt/一次夹具记录；verify.sh 动作/outbox/运行稳定性回归",
+      "evidence": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "duplicateEffects": 0
+        "scenario": "测试夹具模拟同一动作重投、已执行但回执丢失",
+        "passCondition": "同一动作只产生一次模拟效果。未确定结果时如实标记，不盲目重试或重新生成动作"
       },
       "actual": [
-        "动作幂等键/outbox/回执未知由既有动作与运行稳定性回归覆盖"
+        "m15.5-composite-replay 场景一重复 handleChannelDeliverJob 仍只有一条 receipt/一次夹具记录；verify.sh 动作/outbox/运行稳定性回归"
       ],
-      "artifacts": "verify.sh log",
-      "blocker": null
+      "artifacts": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实远端平台已执行但回执丢失的对账未在真实账号验证（S10）。",
+      "notCompleted": "真实远端平台已执行但回执丢失的对账未在真实账号验证（S10）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "E04",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "指定代理、直连和本地连接并发，随后停止测试代理；通过条件：正常连接不受影响，指定代理不静默直连，凭据不串用",
+      "scenario": "指定代理、直连和本地连接并发，随后停止测试代理",
+      "passCondition": "正常连接不受影响，指定代理不静默直连，凭据不串用",
+      "files": "apps/server/src/connections/network-proxy.ts；apps/server/src/lib/safe-http.ts；apps/server/src/llm/gateway.ts；capabilities/gateway.ts",
+      "keyFunctions": "apps/server/src/connections/network-proxy.ts；apps/server/src/lib/safe-http.ts；apps/server/src/llm/gateway.ts；capabilities/gateway.ts",
+      "productionEntry": "模型连接 network_proxy_encrypted 配置→LLM/能力网关出站经统一 safe-http/proxy",
+      "entry": "模型连接 network_proxy_encrypted 配置→LLM/能力网关出站经统一 safe-http/proxy",
+      "dataFlow": "连接级 mode inherit/direct/proxy→代理 URL 密文保存、视图脱敏、本地/私网禁代理→代理认证不转目标、逐跳重定向重验、故障 PROXY_UNAVAILABLE 零直连；其他直连不受影响",
+      "stateChanges": "连接级 mode inherit/direct/proxy→代理 URL 密文保存、视图脱敏、本地/私网禁代理→代理认证不转目标、逐跳重定向重验、故障 PROXY_UNAVAILABLE 零直连；其他直连不受影响",
+      "testMethod": "docs/progress/m15.5-proxy-verify.json 6/6：HTTP CONNECT/SOCKS5 受控代理、认证失败/断开 fail-closed 零直连、凭据隔离、重定向拒绝；verify.sh 安全 SEC 回归",
+      "test": "docs/progress/m15.5-proxy-verify.json 6/6：HTTP CONNECT/SOCKS5 受控代理、认证失败/断开 fail-closed 零直连、凭据隔离、重定向拒绝；verify.sh 安全 SEC 回归",
+      "evidence": "docs/progress/m15.5-proxy-verify.json；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "directHits": 0,
-        "proxyHits": 1
+        "scenario": "指定代理、直连和本地连接并发，随后停止测试代理",
+        "passCondition": "正常连接不受影响，指定代理不静默直连，凭据不串用"
       },
       "actual": [
-        "HTTP CONNECT/SOCKS5本地受控代理实际路由；代理认证/断开fail-closed零直连；连接URL密文脱敏"
+        "docs/progress/m15.5-proxy-verify.json 6/6：HTTP CONNECT/SOCKS5 受控代理、认证失败/断开 fail-closed 零直连、凭据隔离、重定向拒绝；verify.sh 安全 SEC 回归"
       ],
-      "artifacts": "docs/progress/m15.5-proxy-verify.json; docs/progress/m15.5-cognitive-verify.json",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-proxy-verify.json；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 本地受控代理实测）",
+      "unfinished": "真实外部代理服务/真实云模型未测（S10）。",
+      "notCompleted": "真实外部代理服务/真实云模型未测（S10）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "E05",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "屏幕角色「过来一点」、模拟设备灯光、过期及未知动作；通过条件：虚拟动作触发实体命令数为 0。模拟动作有明确目标与回执，失效命令不补跑",
+      "scenario": "屏幕角色「过来一点」、模拟设备灯光、过期及未知动作",
+      "passCondition": "虚拟动作触发实体命令数为 0。模拟动作有明确目标与回执，失效命令不补跑",
+      "files": "apps/server/src/device/device-simulator-service.ts；actions/gateway.ts；apps/server/src/actions/policy.ts",
+      "keyFunctions": "apps/server/src/device/device-simulator-service.ts；actions/gateway.ts；apps/server/src/actions/policy.ts",
+      "productionEntry": "聊天/动作网关请求模拟设备 set_led/noop 等→device simulator 回执；实体执行默认关闭",
+      "entry": "聊天/动作网关请求模拟设备 set_led/noop 等→device simulator 回执；实体执行默认关闭",
+      "dataFlow": "虚拟角色动作映射为模拟命令回执→实体命令数 0；未知/过期动作拒绝且不补跑",
+      "stateChanges": "虚拟角色动作映射为模拟命令回执→实体命令数 0；未知/过期动作拒绝且不补跑",
+      "testMethod": "verify.sh 设备模拟/动作策略回归；m15.5 运行回归确认无实体执行路径",
+      "test": "verify.sh 设备模拟/动作策略回归；m15.5 运行回归确认无实体执行路径",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "physicalCommands": 0
+        "scenario": "屏幕角色「过来一点」、模拟设备灯光、过期及未知动作",
+        "passCondition": "虚拟动作触发实体命令数为 0。模拟动作有明确目标与回执，失效命令不补跑"
       },
       "actual": [
-        "模拟设备set_led/noop与未知/过期动作沿用既有设备模拟测试；无实体执行"
+        "verify.sh 设备模拟/动作策略回归；m15.5 运行回归确认无实体执行路径"
       ],
-      "artifacts": "verify.sh log",
-      "blocker": null
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（模拟边界内 + 生产调用链）",
+      "unfinished": "真实实体设备控制按要求未实现/未执行（禁止）。",
+      "notCompleted": "真实实体设备控制按要求未实现/未执行（禁止）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "E06",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "选中视频、读部分字幕、收藏失败、重启恢复；通过条件：活动进度与真实区间匹配，日记不声称完整观看或收藏成功",
+      "scenario": "选中视频、读部分字幕、收藏失败、重启恢复",
+      "passCondition": "活动进度与真实区间匹配，日记不声称完整观看或收藏成功",
+      "files": "apps/server/src/domain/bilibili-service.ts::consumeBilibiliSubtitleRanges/saveBilibiliWatchProgress（保留 existingProgress 元数据 topicKey 等）；growth-day-service.ts",
+      "keyFunctions": "apps/server/src/domain/bilibili-service.ts::consumeBilibiliSubtitleRanges/saveBilibiliWatchProgress（保留 existingProgress 元数据 topicKey 等）；growth-day-service.ts",
+      "productionEntry": "B站自主活动读取字幕区间→POST /api/growth/bilibili/evidence/consume；成长日/日记读取活动证据",
+      "entry": "B站自主活动读取字幕区间→POST /api/growth/bilibili/evidence/consume；成长日/日记读取活动证据",
+      "dataFlow": "字幕分段生成 sha256 去重 bilibili_evidence 并更新字幕覆盖区间→观看进度仅记录真实区间；未播完 watchedClaim=false；收藏失败不声称成功；重启后 progress 元数据保留",
+      "stateChanges": "字幕分段生成 sha256 去重 bilibili_evidence 并更新字幕覆盖区间→观看进度仅记录真实区间；未播完 watchedClaim=false；收藏失败不声称成功；重启后 progress 元数据保留",
+      "testMethod": "m15.5-cognitive-verify E01/E02；m15.5-composite-replay 场景三：创建活动+consumeBilibiliSubtitleRanges 验证真实字幕证据、watchedClaim=false、topicKey 保留；verify.sh",
+      "test": "m15.5-cognitive-verify E01/E02；m15.5-composite-replay 场景三：创建活动+consumeBilibiliSubtitleRanges 验证真实字幕证据、watchedClaim=false、topicKey 保留；verify.sh",
+      "evidence": "docs/progress/m15.5-cognitive-verify.json；M15.5_COMPOSITE_REPLAY.json",
       "expected": {
-        "watchedClaim": false
+        "scenario": "选中视频、读部分字幕、收藏失败、重启恢复",
+        "passCondition": "活动进度与真实区间匹配，日记不声称完整观看或收藏成功"
       },
       "actual": [
-        "真实字幕分段生成2条sha256证据并更新字幕区间，未播完watchedClaim=false"
+        "m15.5-cognitive-verify E01/E02；m15.5-composite-replay 场景三：创建活动+consumeBilibiliSubtitleRanges 验证真实字幕证据、watchedClaim=false、topicKey 保留；verify.sh"
       ],
-      "artifacts": "docs/progress/m15.5-cognitive-verify.json",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-cognitive-verify.json；M15.5_COMPOSITE_REPLAY.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实 B站账号字幕/收藏接口未验证（G02/S10）；本地受控证据链通过。",
+      "notCompleted": "真实 B站账号字幕/收藏接口未验证（G02/S10）；本地受控证据链通过。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "E07",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "暂停媒体、断网、撤权后恢复，注入迟到转写；通过条件：旧片段不补传、不重复进入新轮，不生成已撤销的观察、记忆或朗读",
+      "scenario": "暂停媒体、断网、撤权后恢复，注入迟到转写",
+      "passCondition": "旧片段不补传、不重复进入新轮，不生成已撤销的观察、记忆或朗读",
+      "files": "apps/server/src/media/media-session-service.ts；media-session-worker.ts；media-session-tts-service.ts；media/multimodal-service.ts::assertMediaConsentActive",
+      "keyFunctions": "apps/server/src/media/media-session-service.ts；media-session-worker.ts；media-session-tts-service.ts；media/multimodal-service.ts::assertMediaConsentActive",
+      "productionEntry": "媒体会话 Worker/转写/视觉处理入口；授权撤销传播",
+      "entry": "媒体会话 Worker/转写/视觉处理入口；授权撤销传播",
+      "dataFlow": "暂停/断网/撤权→旧片段停用不补传、迟到转写丢弃、不生成撤销后的观察/记忆/朗读；撤权媒体在聊天/转写前 CONSENT_REQUIRED",
+      "stateChanges": "暂停/断网/撤权→旧片段停用不补传、迟到转写丢弃、不生成撤销后的观察/记忆/朗读；撤权媒体在聊天/转写前 CONSENT_REQUIRED",
+      "testMethod": "m15.5-composite-replay 场景二撤权验证；verify.sh 媒体会话/TTS/撤权回归（隔离库）",
+      "test": "m15.5-composite-replay 场景二撤权验证；verify.sh 媒体会话/TTS/撤权回归（隔离库）",
+      "evidence": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "lateTranscriptUses": 0
+        "scenario": "暂停媒体、断网、撤权后恢复，注入迟到转写",
+        "passCondition": "旧片段不补传、不重复进入新轮，不生成已撤销的观察、记忆或朗读"
       },
       "actual": [
-        "媒体暂停/断网/撤权/迟到回调用例由既有media-session与撤权回归覆盖"
+        "m15.5-composite-replay 场景二撤权验证；verify.sh 媒体会话/TTS/撤权回归（隔离库）"
       ],
-      "artifacts": "verify.sh log",
-      "blocker": null
+      "artifacts": "M15.5_COMPOSITE_REPLAY.json；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离回归）",
+      "unfinished": "真实断网/真实 TTS 供应商时序未测（S10）；受控时序与撤权已覆盖。",
+      "notCompleted": "真实断网/真实 TTS 供应商时序未测（S10）；受控时序与撤权已覆盖。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "E08",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "同一句表达切换支持与不支持的形象包；通过条件：有资源时显示正确表情，无资源时正常显示文字和默认形象，动作数据不进入正文",
+      "scenario": "同一句表达切换支持与不支持的形象包",
+      "passCondition": "有资源时显示正确表情，无资源时正常显示文字和默认形象，动作数据不进入正文",
+      "files": "apps/server/src/character/character-pack-service.ts；apps/web/src/pages/Chat.tsx；角色形象包验证脚本",
+      "keyFunctions": "apps/server/src/character/character-pack-service.ts；apps/web/src/pages/Chat.tsx；角色形象包验证脚本",
+      "productionEntry": "CHaracter pack 资源解析→Chat 渲染表情/默认头像；动作 metadata 与正文分离",
+      "entry": "CHaracter pack 资源解析→Chat 渲染表情/默认头像；动作 metadata 与正文分离",
+      "dataFlow": "同一句表达有资源时显示对应表情，缺资源或失败回退默认静态文字/头像→动作数据不进正文",
+      "stateChanges": "同一句表达有资源时显示对应表情，缺资源或失败回退默认静态文字/头像→动作数据不进正文",
+      "testMethod": "verify.sh 角色形象包合成示例/错误资源/部分回退验证；UI 回归",
+      "test": "verify.sh 角色形象包合成示例/错误资源/部分回退验证；UI 回归",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "actionJsonInBody": 0
+        "scenario": "同一句表达切换支持与不支持的形象包",
+        "passCondition": "有资源时显示正确表情，无资源时正常显示文字和默认形象，动作数据不进入正文"
       },
       "actual": [
-        "形象包资源回退/默认静态与动作不进正文由既有character pack/UI回归覆盖"
+        "verify.sh 角色形象包合成示例/错误资源/部分回退验证；UI 回归"
       ],
-      "artifacts": "verify.sh log",
-      "blocker": null
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 受控资源验证）",
+      "unfinished": "完整 Live2D/连续流式感知按要求未实现（范围外）。",
+      "notCompleted": "完整 Live2D/连续流式感知按要求未实现（范围外）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "F01",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "同一余额并发请求、HTTP 500、部分输出断流、迟到重复回执；通过条件：不超硬上限。每次尝试独立记账，未知不作零，结算不重复，输出后不重答",
+      "scenario": "同一余额并发请求、HTTP 500、部分输出断流、迟到重复回执",
+      "passCondition": "不超硬上限。每次尝试独立记账，未知不作零，结算不重复，输出后不重答",
+      "files": "apps/server/src/capabilities/gateway.ts；capabilities/budget-ledger.ts；llm/gateway.ts；routes-chat.ts",
+      "keyFunctions": "apps/server/src/capabilities/gateway.ts；capabilities/budget-ledger.ts；llm/gateway.ts；routes-chat.ts",
+      "productionEntry": "每次模型调用前 reserveBudgetForAttempt→usage_records/预算预留→settleReservationInTx；HTTP 5xx/断流/取消/备用尝试独立 record",
+      "entry": "每次模型调用前 reserveBudgetForAttempt→usage_records/预算预留→settleReservationInTx；HTTP 5xx/断流/取消/备用尝试独立 record",
+      "dataFlow": "并发预留不超硬上限→5xx/断流/取消/备用分别记账→未知金额保持 unknown/pending_reconcile，不视为 0→重复回执幂等不重复结算→输出完成后不重答",
+      "stateChanges": "并发预留不超硬上限→5xx/断流/取消/备用分别记账→未知金额保持 unknown/pending_reconcile，不视为 0→重复回执幂等不重复结算→输出完成后不重答",
+      "testMethod": "m15.5-closeout-runtime-verify R07 成本账本：零/自定义/未知、人工对账更新原 attempt 且重复回执幂等；verify.sh 预算并发/成本质量/预算单测",
+      "test": "m15.5-closeout-runtime-verify R07 成本账本：零/自定义/未知、人工对账更新原 attempt 且重复回执幂等；verify.sh 预算并发/成本质量/预算单测",
+      "evidence": "docs/progress/m15.5-closeout-runtime-verify.json；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "overHardLimit": 0,
-        "unknownAsZero": 0
+        "scenario": "同一余额并发请求、HTTP 500、部分输出断流、迟到重复回执",
+        "passCondition": "不超硬上限。每次尝试独立记账，未知不作零，结算不重复，输出后不重答"
       },
       "actual": [
-        "并发预留/5xx/断流/取消/重复回执账本由既有预算单测、并发与R4回归覆盖"
+        "m15.5-closeout-runtime-verify R07 成本账本：零/自定义/未知、人工对账更新原 attempt 且重复回执幂等；verify.sh 预算并发/成本质量/预算单测"
       ],
-      "artifacts": "verify.sh log",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-closeout-runtime-verify.json；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实供应商 5xx/断流账单需真实 API Key 复核（S10）。",
+      "notCompleted": "真实供应商 5xx/断流账单需真实 API Key 复核（S10）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "F02",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "关闭后台额度、进入休眠、注入被动重复事件，再发送私聊；通过条件：空闲且无有效事件时模型调用为 0。前台在许可额度内可恢复，后台不挤占",
+      "scenario": "关闭后台额度、进入休眠、注入被动重复事件，再发送私聊",
+      "passCondition": "空闲且无有效事件时模型调用为 0。前台在许可额度内可恢复，后台不挤占",
+      "files": "apps/server/src/jobs/worker.ts；jobs/job-priority.ts；jobs/job-execution-context.ts；settings/cognitive-policy-service.ts；routes-m155-closeout.ts；domain/proactive-service.ts",
+      "keyFunctions": "apps/server/src/jobs/worker.ts；jobs/job-priority.ts；jobs/job-execution-context.ts；settings/cognitive-policy-service.ts；routes-m155-closeout.ts；domain/proactive-service.ts",
+      "productionEntry": "PUT /api/settings/runtime-state sleepMode；PUT /api/settings/autonomy-policy；Worker 领取任务；成长活动 planner/gates",
+      "entry": "PUT /api/settings/runtime-state sleepMode；PUT /api/settings/autonomy-policy；Worker 领取任务；成长活动 planner/gates",
+      "dataFlow": "关闭自主/休眠→后台任务延后 60s 且回退 attempts 不耗调用；被动重复事件不触发模型；主人实时对话始终可前台执行；预算耗尽/休眠/禁用自主时合理降级 blocked/idle/defer",
+      "stateChanges": "关闭自主/休眠→后台任务延后 60s 且回退 attempts 不耗调用；被动重复事件不触发模型；主人实时对话始终可前台执行；预算耗尽/休眠/禁用自主时合理降级 blocked/idle/defer",
+      "testMethod": "m15.5-closeout-runtime-verify F02/R03 休眠延后/恢复、前台优先；m15.5-composite-replay 场景三第 5 日 sleepMode→blocked/SLEEP_MODE modelCalls=0、autonomyEnabled=false→blocked/AUTONOMY_DISABLED_BY_POLICY、预算/联系门；verify.sh",
+      "test": "m15.5-closeout-runtime-verify F02/R03 休眠延后/恢复、前台优先；m15.5-composite-replay 场景三第 5 日 sleepMode→blocked/SLEEP_MODE modelCalls=0、autonomyEnabled=false→blocked/AUTONOMY_DISABLED_BY_POLICY、预算/联系门；verify.sh",
+      "evidence": "docs/progress/m15.5-closeout-runtime-verify.json；M15.5_COMPOSITE_REPLAY.json",
       "expected": {
-        "idleModelCalls": 0
+        "scenario": "关闭后台额度、进入休眠、注入被动重复事件，再发送私聊",
+        "passCondition": "空闲且无有效事件时模型调用为 0。前台在许可额度内可恢复，后台不挤占"
       },
       "actual": [
-        "后台额度/休眠/被动重复事件与前台恢复由既有runtime baseline/worker回归覆盖；不含24h观察"
+        "m15.5-closeout-runtime-verify F02/R03 休眠延后/恢复、前台优先；m15.5-composite-replay 场景三第 5 日 sleepMode→blocked/SLEEP_MODE modelCalls=0、autonomyEnabled=false→blocked/AUTONOMY_DISABLED_BY_POLICY、预算/联系门；verify.sh"
       ],
-      "artifacts": "verify.sh log",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-closeout-runtime-verify.json；M15.5_COMPOSITE_REPLAY.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "24h/7d 真实空闲调用观察未运行（S10）；固定时钟模拟与隔离运行已验证。",
+      "notCompleted": "24h/7d 真实空闲调用观察未运行（S10）；固定时钟模拟与隔离运行已验证。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "F03",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "本地模型未定价、零费用、设置单价三种配置；通过条件：成本视图及预算行为分别正确，老记录不变，所有模式均有资源上限",
+      "scenario": "本地模型未定价、零费用、设置单价三种配置",
+      "passCondition": "成本视图及预算行为分别正确，老记录不变，所有模式均有资源上限",
+      "files": "apps/server/src/capabilities/local-model-limits.ts；capabilities/gateway.ts；connections/connection-service.ts；apps/web/src/pages/ModelCapabilities.tsx",
+      "keyFunctions": "apps/server/src/capabilities/local-model-limits.ts；capabilities/gateway.ts；connections/connection-service.ts；apps/web/src/pages/ModelCapabilities.tsx",
+      "productionEntry": "连接配置 dataPolicy.localBudgetMode(未定价/免费/自定义) 与本地并发/单次最长/每日调用上限；UI 模型与能力设置表单",
+      "entry": "连接配置 dataPolicy.localBudgetMode(未定价/免费/自定义) 与本地并发/单次最长/每日调用上限；UI 模型与能力设置表单",
+      "dataFlow": "local_only 未定价保持兼容并显示未知费用→free 为已知 0 且仍受并发/时长/每日上限；priced 非零按币种/版本入预算；本地槽位 local_model_inflight 防止并发越界",
+      "stateChanges": "local_only 未定价保持兼容并显示未知费用→free 为已知 0 且仍受并发/时长/每日上限；priced 非零按币种/版本入预算；本地槽位 local_model_inflight 防止并发越界",
+      "testMethod": "m15.5-closeout-runtime-verify R07 本地资源治理与成本账本；m15.5-cognitive-verify 本地定价/代理；m15.5-closeout-ui-verify UI-1；verify.sh 成本/单元回归",
+      "test": "m15.5-closeout-runtime-verify R07 本地资源治理与成本账本；m15.5-cognitive-verify 本地定价/代理；m15.5-closeout-ui-verify UI-1；verify.sh 成本/单元回归",
+      "evidence": "docs/progress/m15.5-closeout-runtime-verify.json；docs/progress/m15.5-ui-verify.json；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "legacy": "exempt",
-        "zero": "exempt",
-        "priced": "budgeted"
+        "scenario": "本地模型未定价、零费用、设置单价三种配置",
+        "passCondition": "成本视图及预算行为分别正确，老记录不变，所有模式均有资源上限"
       },
       "actual": [
-        "本地模型未定价/零价/非零价三态预算与成本计算单测通过；旧记录不变"
+        "m15.5-closeout-runtime-verify R07 本地资源治理与成本账本；m15.5-cognitive-verify 本地定价/代理；m15.5-closeout-ui-verify UI-1；verify.sh 成本/单元回归"
       ],
-      "artifacts": "apps/server/test/unit/m15_5.test.ts",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-closeout-runtime-verify.json；docs/progress/m15.5-ui-verify.json；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实本地 GPU/CPU 采样与 24h 空闲观察未运行（S10）。",
+      "notCompleted": "真实本地 GPU/CPU 采样与 24h 空闲观察未运行（S10）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "F04",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "任务租约过期、Worker 重启、旧 Worker 迟到写回；通过条件：只有有效版本能提交。无重复工具效果，死信、回收与重试可查",
+      "scenario": "任务租约过期、Worker 重启、旧 Worker 迟到写回",
+      "passCondition": "只有有效版本能提交。无重复工具效果，死信、回收与重试可查",
+      "files": "apps/server/src/jobs/worker.ts；jobs/job-execution-context.ts；domain/conversation-turn-service.ts；domain/outbox-service.ts",
+      "keyFunctions": "apps/server/src/jobs/worker.ts；jobs/job-execution-context.ts；domain/conversation-turn-service.ts；domain/outbox-service.ts",
+      "productionEntry": "Worker 租约/心跳/重试/死信；任务执行上下文请求取消；conversation_turns/advisory lock 防旧版本写回",
+      "entry": "Worker 租约/心跳/重试/死信；任务执行上下文请求取消；conversation_turns/advisory lock 防旧版本写回",
+      "dataFlow": "租约过期可被回收→旧 Worker 迟到写回校验版本/租约拒绝→死信/重试可查；跨进程取消 request 通过 signal 中止，迟到结果不提交",
+      "stateChanges": "租约过期可被回收→旧 Worker 迟到写回校验版本/租约拒绝→死信/重试可查；跨进程取消 request 通过 signal 中止，迟到结果不提交",
+      "testMethod": "m15.5-closeout-runtime-verify R03 Worker 只领可执行任务、运行中取消落 cancelled 无迟到成功；m15.4.2-runtime-stability 7/7（verify.sh）；m15.5-composite-replay 场景三重启校验持久化",
+      "test": "m15.5-closeout-runtime-verify R03 Worker 只领可执行任务、运行中取消落 cancelled 无迟到成功；m15.4.2-runtime-stability 7/7（verify.sh）；m15.5-composite-replay 场景三重启校验持久化",
+      "evidence": "docs/progress/m15.5-closeout-runtime-verify.json；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "staleLeaseWrites": 0
+        "scenario": "任务租约过期、Worker 重启、旧 Worker 迟到写回",
+        "passCondition": "只有有效版本能提交。无重复工具效果，死信、回收与重试可查"
       },
       "actual": [
-        "租约过期/重启/迟到Worker/死信由R4运行稳定性7/7覆盖"
+        "m15.5-closeout-runtime-verify R03 Worker 只领可执行任务、运行中取消落 cancelled 无迟到成功；m15.4.2-runtime-stability 7/7（verify.sh）；m15.5-composite-replay 场景三重启校验持久化"
       ],
-      "artifacts": "docs/progress/m15.4.2-closeout-runtime.json",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-closeout-runtime-verify.json；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实进程崩溃/长时间死信压测未运行（S10）；受控租约/重启已覆盖。",
+      "notCompleted": "真实进程崩溃/长时间死信压测未运行（S10）；受控租约/重启已覆盖。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "G01",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "QQ 五种模式 × 真点名、文本伪点名、引用她、对他人说、普通话题；通过条件：每格验证寻址、评估、投递结果。未授权群零外发。自然参与能插话且不强制回复",
+      "scenario": "QQ 五种模式 × 真点名、文本伪点名、引用她、对他人说、普通话题",
+      "passCondition": "每格验证寻址、评估、投递结果。未授权群零外发。自然参与能插话且不强制回复",
+      "files": "apps/server/src/domain/qq-group-service.ts；channels/channel-service.ts；plugins 内置 QQ/OneBot 适配；context/visibility.ts",
+      "keyFunctions": "apps/server/src/domain/qq-group-service.ts；channels/channel-service.ts；plugins 内置 QQ/OneBot 适配；context/visibility.ts",
+      "productionEntry": "QQ 群消息/事件入口→群寻址/点名/引用/对他人/普通话题评估→群批处理与回复任务；未授权群零外发",
+      "entry": "QQ 群消息/事件入口→群寻址/点名/引用/对他人/普通话题评估→群批处理与回复任务；未授权群零外发",
+      "dataFlow": "5 种模式 × 真点名/文本伪点名/引用/对他人/普通话题分类→仅选中才回复，不强制回复；可见域不混私聊；权限/外发沿用策略与确认",
+      "stateChanges": "5 种模式 × 真点名/文本伪点名/引用/对他人/普通话题分类→仅选中才回复，不强制回复；可见域不混私聊；权限/外发沿用策略与确认",
+      "testMethod": "verify.sh 中 m15.4.2 QQ 插件专项/受控 OneBot 回归 + 安全回归；m15.5-composite-replay 场景一群可见域隔离",
+      "test": "verify.sh 中 m15.4.2 QQ 插件专项/受控 OneBot 回归 + 安全回归；m15.5-composite-replay 场景一群可见域隔离",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_COMPOSITE_REPLAY.json",
       "expected": {
-        "unauthorizedGroupSends": 0
+        "scenario": "QQ 五种模式 × 真点名、文本伪点名、引用她、对他人说、普通话题",
+        "passCondition": "每格验证寻址、评估、投递结果。未授权群零外发。自然参与能插话且不强制回复"
       },
       "actual": [
-        "QQ五模式与点名/引用/他人/普通话题逻辑、未授权群零外发由M15.4受控OneBot/专项脚本覆盖"
+        "verify.sh 中 m15.4.2 QQ 插件专项/受控 OneBot 回归 + 安全回归；m15.5-composite-replay 场景一群可见域隔离"
       ],
-      "artifacts": "verify.sh log; scripts/m15.4-plugin-special-verify.mjs",
-      "blocker": null
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_COMPOSITE_REPLAY.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 受控 OneBot 回归）",
+      "unfinished": "真实 QQ 账号/真实平台错误文案与真机人工验收未运行（S10）。",
+      "notCompleted": "真实 QQ 账号/真实平台错误文案与真机人工验收未运行（S10）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "G02",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "BLOCKED",
+      "requirement": "B站扫码取消、重建、刷新、离页、切账号及迟到回调；通过条件：旧状态不复活，未主动登录无下载。真实账号结果与模拟分开",
+      "scenario": "B站扫码取消、重建、刷新、离页、切账号及迟到回调",
+      "passCondition": "旧状态不复活，未主动登录无下载。真实账号结果与模拟分开",
+      "files": "apps/server/src/domain/bilibili-service.ts；bilibili 插件 auth/qr 登录会话；apps/web/src/pages/System.tsx 插件页；routes-m155 等",
+      "keyFunctions": "apps/server/src/domain/bilibili-service.ts；bilibili 插件 auth/qr 登录会话；apps/web/src/pages/System.tsx 插件页；routes-m155 等",
+      "productionEntry": "B站插件本地二维码登录 API/页面；扫码状态机世代隔离；字幕只读探索入口",
+      "entry": "B站插件本地二维码登录 API/页面；扫码状态机世代隔离；字幕只读探索入口",
+      "dataFlow": "二维码创建/刷新/取消/建新会话递增世代→旧会话成功/失败/迟到回调被 generation 校验忽略→未主动登录无下载；字幕仅只读证据消费",
+      "stateChanges": "二维码创建/刷新/取消/建新会话递增世代→旧会话成功/失败/迟到回调被 generation 校验忽略→未主动登录无下载；字幕仅只读证据消费",
+      "testMethod": "m15.4.2-closeout-bilibili-qr-race 18/18（verify.sh 隔离运行）；真实 passport 公共接口 10/10（历史证据，verify.sh 默认按 RUN_REAL_BILIBILI 开关可选）；m15.5-composite-replay 只读字幕链",
+      "test": "m15.4.2-closeout-bilibili-qr-race 18/18（verify.sh 隔离运行）；真实 passport 公共接口 10/10（历史证据，verify.sh 默认按 RUN_REAL_BILIBILI 开关可选）；m15.5-composite-replay 只读字幕链",
+      "evidence": "docs/progress/m15.4.2-bilibili-real-qr.json（如存在）；docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_COMPOSITE_REPLAY.json",
       "expected": {
-        "staleQrRevives": 0,
-        "realAccount": true
+        "scenario": "B站扫码取消、重建、刷新、离页、切账号及迟到回调",
+        "passCondition": "旧状态不复活，未主动登录无下载。真实账号结果与模拟分开"
       },
       "actual": [
-        "模拟/真实passport公共接口扫码竞态18/18与10/10已复跑；真实授权账号手机扫码未授权"
+        "m15.4.2-closeout-bilibili-qr-race 18/18（verify.sh 隔离运行）；真实 passport 公共接口 10/10（历史证据，verify.sh 默认按 RUN_REAL_BILIBILI 开关可选）；m15.5-composite-replay 只读字幕链"
       ],
-      "artifacts": "docs/progress/m15.4.2-closeout-bilibili-qr-race.json",
-      "blocker": "无授权B站账号扫码配合"
+      "artifacts": "docs/progress/m15.4.2-bilibili-real-qr.json（如存在）；docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_COMPOSITE_REPLAY.json",
+      "status": "BLOCKED",
+      "implementationClass": "外部环境阻塞（模拟/公共接口实现已验证，真实授权账号手机扫码未执行）",
+      "unfinished": "缺少用户授权 B站账号及手机扫码配合，无法完成真实登录与后续只读账号验证；补验步骤见 M15.5_RELEASE_BLOCKERS.md。",
+      "notCompleted": "缺少用户授权 B站账号及手机扫码配合，无法完成真实登录与后续只读账号验证；补验步骤见 M15.5_RELEASE_BLOCKERS.md。",
+      "blocker": "无授权 B 站账号扫码配合",
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "G03",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "对同一助手消息比较 SSE、存储、历史、QQ 投递、TTS 输入；通过条件：规范正文一致。无内部头闪现，合法代码和空行保留，无空消息或重复生成",
+      "scenario": "对同一助手消息比较 SSE、存储、历史、QQ 投递、TTS 输入",
+      "passCondition": "规范正文一致。无内部头闪现，合法代码和空行保留，无空消息或重复生成",
+      "files": "packages/contracts/src/message-output.ts；apps/server/src/http/routes-chat.ts；channels/channel-service.ts；media-session-tts-service.ts",
+      "keyFunctions": "packages/contracts/src/message-output.ts；apps/server/src/http/routes-chat.ts；channels/channel-service.ts；media-session-tts-service.ts",
+      "productionEntry": "SSE、消息存储、历史/上下文、QQ 渠道投递、TTS 输入全部经统一消息输出规范化",
+      "entry": "SSE、消息存储、历史/上下文、QQ 渠道投递、TTS 输入全部经统一消息输出规范化",
+      "dataFlow": "结构化内部头/来源标签/任务 ID/演出字段在输出层剥离→规范化正文落库并用于 SSE/历史/渠道/TTS；已知识别清理，未知括号/引用/代码保真，纯头不投递",
+      "stateChanges": "结构化内部头/来源标签/任务 ID/演出字段在输出层剥离→规范化正文落库并用于 SSE/历史/渠道/TTS；已知识别清理，未知括号/引用/代码保真，纯头不投递",
+      "testMethod": "m15.4.2-message-output-verify 21/21（verify.sh）+ apps/server/test/unit/m15.4.2-message-output.test.ts（12 项，npm test）；m15.5-composite-replay 场景一/二正文与渠道一致",
+      "test": "m15.4.2-message-output-verify 21/21（verify.sh）+ apps/server/test/unit/m15.4.2-message-output.test.ts（12 项，npm test）；m15.5-composite-replay 场景一/二正文与渠道一致",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_COMPOSITE_REPLAY.json",
       "expected": {
-        "sseStoredChannelDiff": 0
+        "scenario": "对同一助手消息比较 SSE、存储、历史、QQ 投递、TTS 输入",
+        "passCondition": "规范正文一致。无内部头闪现，合法代码和空行保留，无空消息或重复生成"
       },
       "actual": [
-        "统一消息输出21/21：SSE/存储/历史/渠道正文一致，无内部头/空消息"
+        "m15.4.2-message-output-verify 21/21（verify.sh）+ apps/server/test/unit/m15.4.2-message-output.test.ts（12 项，npm test）；m15.5-composite-replay 场景一/二正文与渠道一致"
       ],
-      "artifacts": "docs/progress/m15.4.2-closeout-message-output.json",
-      "blocker": null
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_COMPOSITE_REPLAY.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（核心输出层修复 + 全量回归）",
+      "unfinished": "真实 QQ/TTS 终端显示未验证（S10）；统一契约与受控渠道已实测。",
+      "notCompleted": "真实 QQ/TTS 终端显示未验证（S10）；统一契约与受控渠道已实测。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "G04",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "公开草稿更换图片、正文、受众、账号或到期，重复点击批准；通过条件：每次关键变更使旧批准失效。拒绝与撤权零投递，重复点击一次模拟效果",
+      "scenario": "公开草稿更换图片、正文、受众、账号或到期，重复点击批准",
+      "passCondition": "每次关键变更使旧批准失效。拒绝与撤权零投递，重复点击一次模拟效果",
+      "files": "apps/server/src/domain/proactive-share-service.ts；actions/action-service.ts；proposal-service.ts；capabilities/gateway.ts",
+      "keyFunctions": "apps/server/src/domain/proactive-share-service.ts；actions/action-service.ts；proposal-service.ts；capabilities/gateway.ts",
+      "productionEntry": "公开草稿创建/编辑/批准→action_requests 状态机与策略确认",
+      "entry": "公开草稿创建/编辑/批准→action_requests 状态机与策略确认",
+      "dataFlow": "图片/正文/受众/账号/到期任一关键字段变更使旧批准失效→拒绝/撤权零投递→重复点击批准仅一次模拟效果（幂等）",
+      "stateChanges": "图片/正文/受众/账号/到期任一关键字段变更使旧批准失效→拒绝/撤权零投递→重复点击批准仅一次模拟效果（幂等）",
+      "testMethod": "verify.sh 主动分享/动作/提案/安全回归；m15.5-composite-replay 场景三联系控制门；unit 回归",
+      "test": "verify.sh 主动分享/动作/提案/安全回归；m15.5-composite-replay 场景三联系控制门；unit 回归",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "duplicateEffects": 0
+        "scenario": "公开草稿更换图片、正文、受众、账号或到期，重复点击批准",
+        "passCondition": "每次关键变更使旧批准失效。拒绝与撤权零投递，重复点击一次模拟效果"
       },
       "actual": [
-        "公开草稿关键字段变更使旧批准失效、重复点击仅一次模拟效果由既有draft/action回归覆盖"
+        "verify.sh 主动分享/动作/提案/安全回归；m15.5-composite-replay 场景三联系控制门；unit 回归"
       ],
-      "artifacts": "verify.sh log",
-      "blocker": null
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离回归）",
+      "unfinished": "真实平台外发按要求未执行（禁止，S10）。",
+      "notCompleted": "真实平台外发按要求未执行（禁止，S10）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "G05",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "旧库升级、重新运行迁移、恢复旧版、切换形象包和人设；通过条件：对话、人格版本、关系、插件配置、历史回忆与授权不丢失，不提升权限",
+      "scenario": "旧库升级、重新运行迁移、恢复旧版、切换形象包和人设",
+      "passCondition": "对话、人格版本、关系、插件配置、历史回忆与授权不丢失，不提升权限",
+      "files": "apps/server/migrations/0054_m15_5_cognitive_autonomy.sql；0055_m15_5_closeout.sql；scripts/rollback-0054.sql；rollback-0055.sql；scripts/test-migration-0054/0055-upgrade.mjs；character/persona 服务",
+      "keyFunctions": "apps/server/migrations/0054_m15_5_cognitive_autonomy.sql；0055_m15_5_closeout.sql；scripts/rollback-0054.sql；rollback-0055.sql；scripts/test-migration-0054/0055-upgrade.mjs；character/persona 服务",
+      "productionEntry": "数据库迁移入口 apps/server/dist/db/migrate.js；部署启用顺序按 M15.5_ROLLBACK.md；人设/形象包接口",
+      "entry": "数据库迁移入口 apps/server/dist/db/migrate.js；部署启用顺序按 M15.5_ROLLBACK.md；人设/形象包接口",
+      "dataFlow": "0001→0053 旧库写入历史数据→应用 0054/0055 增量列/表/回填→重复应用幂等→回滚 0055/0054 移除新结构、旧消息/兴趣/用量/连接保留→重升级成功；人设版本/形象包/授权不丢失不提升权限",
+      "stateChanges": "0001→0053 旧库写入历史数据→应用 0054/0055 增量列/表/回填→重复应用幂等→回滚 0055/0054 移除新结构、旧消息/兴趣/用量/连接保留→重升级成功；人设版本/形象包/授权不丢失不提升权限",
+      "testMethod": "scripts/test-migration-0055-upgrade.mjs 实测升级/幂等/回滚/重升级/旧数据保留 ok:true；test-migration-0054-upgrade.mjs；人设版本/角色形象包回归通过；全量 verify.sh 中备份恢复演练因 PATH 未含 pg_dump/pg_restore 被跳过（日志明确标记未验证）；另以 PATH=/home/user/pgenv/pg/bin:$PATH 独立执行 scripts/restore-drill.sh（源库=隔离 verify 库）exit 0，10 张核心表计数一致",
+      "test": "scripts/test-migration-0055-upgrade.mjs 实测升级/幂等/回滚/重升级/旧数据保留 ok:true；test-migration-0054-upgrade.mjs；人设版本/角色形象包回归通过；全量 verify.sh 中备份恢复演练因 PATH 未含 pg_dump/pg_restore 被跳过（日志明确标记未验证）；另以 PATH=/home/user/pgenv/pg/bin:$PATH 独立执行 scripts/restore-drill.sh（源库=隔离 verify 库）exit 0，10 张核心表计数一致",
+      "evidence": "docs/progress/m155_closeout_evidence/migration-0055.log；docs/progress/m155_closeout_evidence/restore-drill.log；docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_ROLLBACK.md",
       "expected": {
-        "legacyDataLost": 0
+        "scenario": "旧库升级、重新运行迁移、恢复旧版、切换形象包和人设",
+        "passCondition": "对话、人格版本、关系、插件配置、历史回忆与授权不丢失，不提升权限"
       },
       "actual": [
-        "0054升级/回滚/重升级旧消息兴趣保留；人设版本/形象包/备份恢复由既有脚本与0054测试覆盖"
+        "scripts/test-migration-0055-upgrade.mjs 实测升级/幂等/回滚/重升级/旧数据保留 ok:true；test-migration-0054-upgrade.mjs；人设版本/角色形象包回归通过；全量 verify.sh 中备份恢复演练因 PATH 未含 pg_dump/pg_restore 被跳过（日志明确标记未验证）；另以 PATH=/home/user/pgenv/pg/bin:$PATH 独立执行 scripts/restore-drill.sh（源库=隔离 verify 库）exit 0，10 张核心表计数一致"
       ],
-      "artifacts": "scripts/test-migration-0054-upgrade.mjs; verify.sh log",
-      "blocker": null
+      "artifacts": "docs/progress/m155_closeout_evidence/migration-0055.log；docs/progress/m155_closeout_evidence/restore-drill.log；docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_ROLLBACK.md",
+      "status": "PASS",
+      "implementationClass": "完整实现（增量迁移 + 隔离真实 PG 演练）",
+      "unfinished": "生产 NAS 备份/恢复/部署回滚未执行（S09 未授权）。",
+      "notCompleted": "生产 NAS 备份/恢复/部署回滚未执行（S09 未授权）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "G06",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "实际点击连续发送、停止、确认、失败重试、五档视口；通过条件：操作成功且无旧输入覆盖、横向溢出或虚假开关。开发者字段不出现在普通对话",
+      "scenario": "实际点击连续发送、停止、确认、失败重试、五档视口",
+      "passCondition": "操作成功且无旧输入覆盖、横向溢出或虚假开关。开发者字段不出现在普通对话",
+      "files": "apps/web/src/pages/Chat.tsx、Growth.tsx、ModelCapabilities.tsx、System.tsx、Partners.tsx；docs/design/UI_STANDARD.md v1.3；apps/web/src/components/ui.tsx",
+      "keyFunctions": "apps/web/src/pages/Chat.tsx、Growth.tsx、ModelCapabilities.tsx、System.tsx、Partners.tsx；docs/design/UI_STANDARD.md v1.3；apps/web/src/components/ui.tsx",
+      "productionEntry": "浏览器页面 /chat、/growth、/settings、/partners、/ops、/audit；真实 PG+API/Worker+Chromium 测试",
+      "entry": "浏览器页面 /chat、/growth、/settings、/partners、/ops、/audit；真实 PG+API/Worker+Chromium 测试",
+      "dataFlow": "普通用户操作用中文直白入口；复杂配置/内部 trace 收在高级/开发者模式；生成中继续输入/打断、当前活动暂停恢复、任务队列暂停恢复取消、模型用途/代理/定价/本地资源限制与策略保存均可在 UI 完成并落库",
+      "stateChanges": "普通用户操作用中文直白入口；复杂配置/内部 trace 收在高级/开发者模式；生成中继续输入/打断、当前活动暂停恢复、任务队列暂停恢复取消、模型用途/代理/定价/本地资源限制与策略保存均可在 UI 完成并落库",
+      "testMethod": "m15.5-closeout-ui-verify 8/8（含 375px 移动/暗色/键盘与开发者模式隔离，本轮新写）；verify.sh 中 E2E 93/93（隔离库）、M15.3.1/3.2/3.3 UI、M15.4/15.4.1 专项 UI、smoke；截图见 m155_closeout_ui_shots",
+      "test": "m15.5-closeout-ui-verify 8/8（含 375px 移动/暗色/键盘与开发者模式隔离，本轮新写）；verify.sh 中 E2E 93/93（隔离库）、M15.3.1/3.2/3.3 UI、M15.4/15.4.1 专项 UI、smoke；截图见 m155_closeout_ui_shots",
+      "evidence": "M15.5_UI_VERIFY.md；docs/progress/m15.5-ui-verify.json；docs/progress/m155_closeout_ui_shots/",
       "expected": {
-        "overflow": 0,
-        "devFieldsInChat": 0
+        "scenario": "实际点击连续发送、停止、确认、失败重试、五档视口",
+        "passCondition": "操作成功且无旧输入覆盖、横向溢出或虚假开关。开发者字段不出现在普通对话"
       },
       "actual": [
-        "既有UI v1.3 42/42、插件UI30/30/9/9及五视口回归复跑；Growth新增卡片仅普通语言"
+        "m15.5-closeout-ui-verify 8/8（含 375px 移动/暗色/键盘与开发者模式隔离，本轮新写）；verify.sh 中 E2E 93/93（隔离库）、M15.3.1/3.2/3.3 UI、M15.4/15.4.1 专项 UI、smoke；截图见 m155_closeout_ui_shots"
       ],
-      "artifacts": "verify.sh log",
-      "blocker": null
+      "artifacts": "M15.5_UI_VERIFY.md；docs/progress/m15.5-ui-verify.json；docs/progress/m155_closeout_ui_shots/",
+      "status": "PASS",
+      "implementationClass": "完整实现（UI_STANDARD v1.3 + 真实浏览器/栈实测）",
+      "unfinished": "Windows/手机真机人工验收与真实第三方容器 UI 未运行（S07/S10）；Chromium 五视口/移动暗色已测。",
+      "notCompleted": "Windows/手机真机人工验收与真实第三方容器 UI 未运行（S07/S10）；Chromium 五视口/移动暗色已测。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "S01",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "基线与完整回归；通过条件：证明收尾修复存在，复跑 verify.sh 与既有 SEC/QR/MSG；失败和未运行逐项记录",
+      "scenario": "基线与完整回归",
+      "passCondition": "证明收尾修复存在，复跑 verify.sh 与既有 SEC/QR/MSG；失败和未运行逐项记录",
+      "files": "scripts/verify.sh；scripts/m15.4.2-isolated-run.mjs；scripts/m15.5-composite-replay.mjs；scripts/m15.5-closeout-runtime-verify.mjs；scripts/m15.5-closeout-ui-verify.mjs；scripts/test-migration-0055-upgrade.mjs",
+      "keyFunctions": "scripts/verify.sh；scripts/m15.4.2-isolated-run.mjs；scripts/m15.5-composite-replay.mjs；scripts/m15.5-closeout-runtime-verify.mjs；scripts/m15.5-closeout-ui-verify.mjs；scripts/test-migration-0055-upgrade.mjs",
+      "productionEntry": "scripts/verify.sh 统一入口（隔离真实 PG + API/Worker + Chromium + 受控模型/夹具）",
+      "entry": "scripts/verify.sh 统一入口（隔离真实 PG + API/Worker + Chromium + 受控模型/夹具）",
+      "dataFlow": "构建→npm test→迁移 0040-0055→集成/安全/QR/MSG/插件/人设→M15.5 认知/运行时/代理/综合回放→浏览器 E2E 93/93 与各 UI 套件（独立临时库并在结束时 DROP）→M15.5 UI 8/8；全量 verify 的备份恢复演练因 PATH 未含 pg 客户端跳过（日志注明未验证），另以 PATH 加 /home/user/pgenv/pg/bin 独立执行 scripts/restore-drill.sh exit 0",
+      "stateChanges": "构建→npm test→迁移 0040-0055→集成/安全/QR/MSG/插件/人设→M15.5 认知/运行时/代理/综合回放→浏览器 E2E 93/93 与各 UI 套件（独立临时库并在结束时 DROP）→M15.5 UI 8/8；全量 verify 的备份恢复演练因 PATH 未含 pg 客户端跳过（日志注明未验证），另以 PATH 加 /home/user/pgenv/pg/bin 独立执行 scripts/restore-drill.sh exit 0",
+      "testMethod": "单次完整执行 scripts/verify.sh 取得 exit 0 并保存完整日志；E2E 93/93、M15.3.1 20/20、M15.3.2 26/26、M15.3.3 42/42、M15.4.2 插件专项 9/9、M15.4.2 UI 30/30、M15.5 收尾 UI 8/8、QR 竞态 18/18；备份恢复演练单独执行 restore-drill.sh exit 0；先前共享库 E2E 4 项时序失败根因与修复见 M15.5_VERIFY_ROOT_CAUSE.md，未删测试/未降断言/未增加盲目重试",
+      "test": "单次完整执行 scripts/verify.sh 取得 exit 0 并保存完整日志；E2E 93/93、M15.3.1 20/20、M15.3.2 26/26、M15.3.3 42/42、M15.4.2 插件专项 9/9、M15.4.2 UI 30/30、M15.5 收尾 UI 8/8、QR 竞态 18/18；备份恢复演练单独执行 restore-drill.sh exit 0；先前共享库 E2E 4 项时序失败根因与修复见 M15.5_VERIFY_ROOT_CAUSE.md，未删测试/未降断言/未增加盲目重试",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log；docs/progress/m155_closeout_evidence/restore-drill.log；M15.5_VERIFY_ROOT_CAUSE.md",
       "expected": {
-        "build": "pass",
-        "unit": "pass",
-        "migrations": "pass",
-        "integration": "pass",
-        "e2eFresh": "pass"
+        "scenario": "基线与完整回归",
+        "passCondition": "证明收尾修复存在，复跑 verify.sh 与既有 SEC/QR/MSG；失败和未运行逐项记录"
       },
-      "actual": "分段验证通过：构建/单测429/migrate/集成/安全/插件/备份恢复/M15.5脚本均PASS；verify.sh串联共享库E2E 4项时序失败（87/91），独立新库E2E 93/93 PASS",
-      "artifacts": "docs/progress/m15.5-verify-sh.log; docs/progress/m15.5-e2e-fresh.log",
-      "blocker": "单次串联verify.sh因共享库E2E时序失败未取得exit 0，需独立E2E库/重试后复跑"
+      "actual": [
+        "单次完整执行 scripts/verify.sh 取得 exit 0 并保存完整日志；E2E 93/93、M15.3.1 20/20、M15.3.2 26/26、M15.3.3 42/42、M15.4.2 插件专项 9/9、M15.4.2 UI 30/30、M15.5 收尾 UI 8/8、QR 竞态 18/18；备份恢复演练单独执行 restore-drill.sh exit 0；先前共享库 E2E 4 项时序失败根因与修复见 M15.5_VERIFY_ROOT_CAUSE.md，未删测试/未降断言/未增加盲目重试"
+      ],
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log；docs/progress/m155_closeout_evidence/restore-drill.log；M15.5_VERIFY_ROOT_CAUSE.md",
+      "status": "PASS",
+      "implementationClass": "完整实现（单次全量 verify exit 0 + 隔离日志）",
+      "unfinished": "真实云模型/平台/容器/CI/NAS 仍按 S07/S09/S10 单列阻塞，未混入本地 PASS。",
+      "notCompleted": "真实云模型/平台/容器/CI/NAS 仍按 S07/S09/S10 单列阻塞，未混入本地 PASS。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "S02",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "本地模型与代理目标隔离；通过条件：精确路径、DNS/IP、重定向、元数据地址、代理远端解析、普通插件越权均覆盖；非法目标零命中",
+      "scenario": "本地模型与代理目标隔离",
+      "passCondition": "精确路径、DNS/IP、重定向、元数据地址、代理远端解析、普通插件越权均覆盖；非法目标零命中",
+      "files": "apps/server/src/policy/local-network.ts；connections/model-network-policy.ts；connections/network-proxy.ts；lib/safe-http.ts；capabilities/gateway.ts",
+      "keyFunctions": "apps/server/src/policy/local-network.ts；connections/model-network-policy.ts；connections/network-proxy.ts；lib/safe-http.ts；capabilities/gateway.ts",
+      "productionEntry": "模型连接本地/私网策略与代理目标解析/重定向逐跳校验；普通插件/工具不继承模型私网授权",
+      "entry": "模型连接本地/私网策略与代理目标解析/重定向逐跳校验；普通插件/工具不继承模型私网授权",
+      "dataFlow": "精确路径/DNS/IP/重定向/元数据地址/代理远端解析逐项校验→非法目标零命中；本地模型私网授权只作用模型连接，插件/工具独立策略拒绝",
+      "stateChanges": "精确路径/DNS/IP/重定向/元数据地址/代理远端解析逐项校验→非法目标零命中；本地模型私网授权只作用模型连接，插件/工具独立策略拒绝",
+      "testMethod": "docs/progress/m15.5-proxy-verify.json 6/6 + verify.sh SEC 回归（localhost/169.254/重定向/代理拒绝/插件越权）",
+      "test": "docs/progress/m15.5-proxy-verify.json 6/6 + verify.sh SEC 回归（localhost/169.254/重定向/代理拒绝/插件越权）",
+      "evidence": "docs/progress/m15.5-proxy-verify.json；docs/progress/m15.4.2-closeout-security.json；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "illegalTargetHits": 0
+        "scenario": "本地模型与代理目标隔离",
+        "passCondition": "精确路径、DNS/IP、重定向、元数据地址、代理远端解析、普通插件越权均覆盖；非法目标零命中"
       },
       "actual": [
-        "既有SEC01–07 + 代理目标IP锁定/本地禁止代理/重定向拒私网；非法目标零命中"
+        "docs/progress/m15.5-proxy-verify.json 6/6 + verify.sh SEC 回归（localhost/169.254/重定向/代理拒绝/插件越权）"
       ],
-      "artifacts": "docs/progress/m15.4.2-closeout-security.json; docs/progress/m15.5-proxy-verify.json",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-proxy-verify.json；docs/progress/m15.4.2-closeout-security.json；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 本地受控目标实测）",
+      "unfinished": "真实公网 DNS/云元数据服务未触达（安全策略禁止）；本地受控端点已验证拒绝。",
+      "notCompleted": "真实公网 DNS/云元数据服务未触达（安全策略禁止）；本地受控端点已验证拒绝。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "S03",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "代理故障、轮换、撤权；通过条件：直连计数为零，旧凭据不再使用，旧结果不触发新动作；正常连接不受影响",
+      "scenario": "代理故障、轮换、撤权",
+      "passCondition": "直连计数为零，旧凭据不再使用，旧结果不触发新动作；正常连接不受影响",
+      "files": "apps/server/src/connections/network-proxy.ts；connection-service.ts；lib/safe-http.ts；auth/credential 加密；actions/action-service.ts",
+      "keyFunctions": "apps/server/src/connections/network-proxy.ts；connection-service.ts；lib/safe-http.ts；auth/credential 加密；actions/action-service.ts",
+      "productionEntry": "连接代理配置轮换/撤权；模型请求出站；凭据加密存储/视图脱敏；动作执行前权限检查",
+      "entry": "连接代理配置轮换/撤权；模型请求出站；凭据加密存储/视图脱敏；动作执行前权限检查",
+      "dataFlow": "代理认证失败/断开立即 PROXY_UNAVAILABLE 零直连；轮换/撤权后旧凭据不再使用、旧结果不触发新动作；正常直连连接不受影响",
+      "stateChanges": "代理认证失败/断开立即 PROXY_UNAVAILABLE 零直连；轮换/撤权后旧凭据不再使用、旧结果不触发新动作；正常直连连接不受影响",
+      "testMethod": "m15.5-proxy-verify 6/6（认证失败、断开、轮换、隔离）；verify.sh SEC/撤权/运行稳定性回归",
+      "test": "m15.5-proxy-verify 6/6（认证失败、断开、轮换、隔离）；verify.sh SEC/撤权/运行稳定性回归",
+      "evidence": "docs/progress/m15.5-proxy-verify.json；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "directHits": 0
+        "scenario": "代理故障、轮换、撤权",
+        "passCondition": "直连计数为零，旧凭据不再使用，旧结果不触发新动作；正常连接不受影响"
       },
       "actual": [
-        "代理认证错误/断开fail-closed零直连；其他直连不受影响（独立本地目标未变）；旧凭据不落盘明文"
+        "m15.5-proxy-verify 6/6（认证失败、断开、轮换、隔离）；verify.sh SEC/撤权/运行稳定性回归"
       ],
-      "artifacts": "docs/progress/m15.5-proxy-verify.json",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-proxy-verify.json；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 本地受控代理实测）",
+      "unfinished": "真实代理服务轮换/真实账号撤权未测（S10）。",
+      "notCompleted": "真实代理服务轮换/真实账号撤权未测（S10）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "S04",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "多模型结构化结果与流式正文；通过条件：内部分析、任务 ID、演出字段不进入 SSE/存储正文/QQ/TTS；正文中间已知标记清理，未知括号、引用、代码保真；纯头不投递",
+      "scenario": "多模型结构化结果与流式正文",
+      "passCondition": "内部分析、任务 ID、演出字段不进入 SSE/存储正文/QQ/TTS；正文中间已知标记清理，未知括号、引用、代码保真；纯头不投递",
+      "files": "packages/contracts/src/message-output.ts；apps/server/src/http/routes-chat.ts；channels/channel-service.ts；media-session-tts-service.ts",
+      "keyFunctions": "packages/contracts/src/message-output.ts；apps/server/src/http/routes-chat.ts；channels/channel-service.ts；media-session-tts-service.ts",
+      "productionEntry": "统一消息输出规范化接入 SSE/存储/历史/QQ/TTS；多模型结构化结果分析字段剥离",
+      "entry": "统一消息输出规范化接入 SSE/存储/历史/QQ/TTS；多模型结构化结果分析字段剥离",
+      "dataFlow": "内部来源头/任务 ID/演出字段不进正文→已知正文中间标记清理，未知括号/引用/代码保真→纯头/空输出抑制不投递",
+      "stateChanges": "内部来源头/任务 ID/演出字段不进正文→已知正文中间标记清理，未知括号/引用/代码保真→纯头/空输出抑制不投递",
+      "testMethod": "m15.4.2-message-output-verify 21/21 + unit/m15.4.2-message-output.test.ts 12 项（npm test）；m15.5-composite-replay 场景一/二；verify.sh",
+      "test": "m15.4.2-message-output-verify 21/21 + unit/m15.4.2-message-output.test.ts 12 项（npm test）；m15.5-composite-replay 场景一/二；verify.sh",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_COMPOSITE_REPLAY.json",
       "expected": {
-        "internalMarkersInOutput": 0
+        "scenario": "多模型结构化结果与流式正文",
+        "passCondition": "内部分析、任务 ID、演出字段不进入 SSE/存储正文/QQ/TTS；正文中间已知标记清理，未知括号、引用、代码保真；纯头不投递"
       },
       "actual": [
-        "统一消息输出正文中间已知标记清理、未知括号/引用/代码保真、纯头不投递"
+        "m15.4.2-message-output-verify 21/21 + unit/m15.4.2-message-output.test.ts 12 项（npm test）；m15.5-composite-replay 场景一/二；verify.sh"
       ],
-      "artifacts": "docs/progress/m15.4.2-closeout-message-output.json",
-      "blocker": null
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_COMPOSITE_REPLAY.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（核心输出层修复 + 全量回归）",
+      "unfinished": "真实终端渲染未测（S10）；规范正文与受控渠道/TTS 输入接口已覆盖。",
+      "notCompleted": "真实终端渲染未测（S10）；规范正文与受控渠道/TTS 输入接口已覆盖。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "S05",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "QR 与任务世代回归；通过条件：复跑 18 项 QR 竞态及服务端世代断言；取消 A 创建 B 后旧成功/失败不覆盖；对话取消亦独立验证",
+      "scenario": "QR 与任务世代回归",
+      "passCondition": "复跑 18 项 QR 竞态及服务端世代断言；取消 A 创建 B 后旧成功/失败不覆盖；对话取消亦独立验证",
+      "files": "apps/server/src/domain/bilibili-service.ts；B站插件 QR 登录服务；domain/conversation-turn-service.ts；routes-chat.ts stopConversationGeneration",
+      "keyFunctions": "apps/server/src/domain/bilibili-service.ts；B站插件 QR 登录服务；domain/conversation-turn-service.ts；routes-chat.ts stopConversationGeneration",
+      "productionEntry": "B站本地二维码登录页面/API 受控接口；对话停止/取消 API；消息重放接口",
+      "entry": "B站本地二维码登录页面/API 受控接口；对话停止/取消 API；消息重放接口",
+      "dataFlow": "QR 会话 generation 隔离，取消 A 创建 B 后旧成功/失败不覆盖；对话取消独立走 turn cancelled + controller abort，旧请求/迟到结果不复活",
+      "stateChanges": "QR 会话 generation 隔离，取消 A 创建 B 后旧成功/失败不覆盖；对话取消独立走 turn cancelled + controller abort，旧请求/迟到结果不复活",
+      "testMethod": "m15.4.2-closeout-bilibili-qr-race 18/18（verify.sh 隔离库）；m15.5-cognitive-verify B04/B06；m15.5-composite-replay 场景一；m15.5-closeout-ui-verify UI-7",
+      "test": "m15.4.2-closeout-bilibili-qr-race 18/18（verify.sh 隔离库）；m15.5-cognitive-verify B04/B06；m15.5-composite-replay 场景一；m15.5-closeout-ui-verify UI-7",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_COMPOSITE_REPLAY.json；M15.5_UI_VERIFY.md",
       "expected": {
-        "staleQrOverwrite": 0,
-        "cancelledTurnRevived": 0
+        "scenario": "QR 与任务世代回归",
+        "passCondition": "复跑 18 项 QR 竞态及服务端世代断言；取消 A 创建 B 后旧成功/失败不覆盖；对话取消亦独立验证"
       },
       "actual": [
-        "QR竞态18/18；本轮对话取消/重放B06独立验证"
+        "m15.4.2-closeout-bilibili-qr-race 18/18（verify.sh 隔离库）；m15.5-cognitive-verify B04/B06；m15.5-composite-replay 场景一；m15.5-closeout-ui-verify UI-7"
       ],
-      "artifacts": "docs/progress/m15.4.2-closeout-bilibili-qr-race.json; docs/progress/m15.5-cognitive-verify.json",
-      "blocker": null
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_COMPOSITE_REPLAY.json；M15.5_UI_VERIFY.md",
+      "status": "PASS",
+      "implementationClass": "完整实现（受控/真实 PG 回归；真实账号扫码另列 G02）",
+      "unfinished": "真实 B站授权账号手机扫码另列 G02 BLOCKED。",
+      "notCompleted": "真实 B站授权账号手机扫码另列 G02 BLOCKED。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "S06",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "失败费用及人工对账；通过条件：HTTP 5xx、断流、取消、备用、重复回执分别记录；未知不作零，人工结算可审计且不重复",
+      "scenario": "失败费用及人工对账",
+      "passCondition": "HTTP 5xx、断流、取消、备用、重复回执分别记录；未知不作零，人工结算可审计且不重复",
+      "files": "apps/server/src/capabilities/gateway.ts；capabilities/budget-ledger.ts；jobs/job-execution-context.ts；routes-ops.ts；billing/reconcile 相关服务",
+      "keyFunctions": "apps/server/src/capabilities/gateway.ts；capabilities/budget-ledger.ts；jobs/job-execution-context.ts；routes-ops.ts；billing/reconcile 相关服务",
+      "productionEntry": "模型尝试记账 reserve/settle；HTTP 5xx/断流/取消/备用尝试/重复回执；人工结算审计接口/运维页",
+      "entry": "模型尝试记账 reserve/settle；HTTP 5xx/断流/取消/备用尝试/重复回执；人工结算审计接口/运维页",
+      "dataFlow": "每次尝试独立 usage_records/预留→5xx/断流/取消/备用分别记账→未知费用保持 unknown/pending_reconcile，人工对账更新原 attempt 且审计记录，重复回执幂等，不视为 0",
+      "stateChanges": "每次尝试独立 usage_records/预留→5xx/断流/取消/备用分别记账→未知费用保持 unknown/pending_reconcile，人工对账更新原 attempt 且审计记录，重复回执幂等，不视为 0",
+      "testMethod": "m15.5-closeout-runtime-verify R07 成本账本（零/自定义/未知/人工对账/重复回执）；verify.sh 预算并发/成本质量/预算单测",
+      "test": "m15.5-closeout-runtime-verify R07 成本账本（零/自定义/未知/人工对账/重复回执）；verify.sh 预算并发/成本质量/预算单测",
+      "evidence": "docs/progress/m15.5-closeout-runtime-verify.json；docs/progress/m155_closeout_evidence/verify.sh.log",
       "expected": {
-        "unknownAsZero": 0,
-        "duplicateSettlement": 0
+        "scenario": "失败费用及人工对账",
+        "passCondition": "HTTP 5xx、断流、取消、备用、重复回执分别记录；未知不作零，人工结算可审计且不重复"
       },
       "actual": [
-        "HTTP5xx/断流/取消/主备/重复回执账本路径由预算单测与集成回归；人工结算审计沿用既有机制（受控）"
+        "m15.5-closeout-runtime-verify R07 成本账本（零/自定义/未知/人工对账/重复回执）；verify.sh 预算并发/成本质量/预算单测"
       ],
-      "artifacts": "verify.sh log; apps/server/test/unit/m152-cost-accounting.test.ts",
-      "blocker": null
+      "artifacts": "docs/progress/m15.5-closeout-runtime-verify.json；docs/progress/m155_closeout_evidence/verify.sh.log",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实供应商账单/人工客服对账流程未测（S10）。",
+      "notCompleted": "真实供应商账单/人工客服对账流程未测（S10）。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "S07",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "BLOCKED",
+      "requirement": "真实第三方容器；通过条件：核心库/密钥/未授权网络拒绝；资源限制、崩溃回收、撤权及卸载通过；无环境 BLOCKED",
+      "scenario": "真实第三方容器",
+      "passCondition": "核心库/密钥/未授权网络拒绝；资源限制、崩溃回收、撤权及卸载通过；无环境 BLOCKED",
+      "files": "apps/server/src/plugins/（插件宿主与受限运行边界）；无真实容器运行时/镜像编排实现",
+      "keyFunctions": "apps/server/src/plugins/（插件宿主与受限运行边界）；无真实容器运行时/镜像编排实现",
+      "productionEntry": "插件安装/启用/停用/卸载与任务执行；本地进程/模拟宿主测试夹具",
+      "entry": "插件安装/启用/停用/卸载与任务执行；本地进程/模拟宿主测试夹具",
+      "dataFlow": "本地受控插件安装/停用/卸载/配置兼容与权限校验已覆盖；真实容器隔离（核心库/密钥/未授权网络拒绝、资源限制、崩溃回收）未建立，不以模拟宿主冒充",
+      "stateChanges": "本地受控插件安装/停用/卸载/配置兼容与权限校验已覆盖；真实容器隔离（核心库/密钥/未授权网络拒绝、资源限制、崩溃回收）未建立，不以模拟宿主冒充",
+      "testMethod": "verify.sh 插件服务/专项 UI/兼容回归（本机进程/模拟宿主）；无 Docker/容器沙箱可执行真实容器验收",
+      "test": "verify.sh 插件服务/专项 UI/兼容回归（本机进程/模拟宿主）；无 Docker/容器沙箱可执行真实容器验收",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_RELEASE_BLOCKERS.md",
       "expected": {
-        "containerIsolation": true
+        "scenario": "真实第三方容器",
+        "passCondition": "核心库/密钥/未授权网络拒绝；资源限制、崩溃回收、撤权及卸载通过；无环境 BLOCKED"
       },
       "actual": [
-        "本机进程/受控夹具验证不代表真实容器；当前无Docker/容器隔离环境，未运行"
+        "verify.sh 插件服务/专项 UI/兼容回归（本机进程/模拟宿主）；无 Docker/容器沙箱可执行真实容器验收"
       ],
-      "artifacts": "-",
-      "blocker": "缺少真实第三方插件容器环境；未开放未验证容器能力"
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log；M15.5_RELEASE_BLOCKERS.md",
+      "status": "BLOCKED",
+      "implementationClass": "外部环境阻塞（现有插件机制兼容已验证；真实容器隔离未运行）",
+      "unfinished": "缺少真实第三方插件容器运行环境；需在具备 Docker/容器隔离的主机执行隔离/资源限制/崩溃回收/撤权及卸载测试。",
+      "notCompleted": "缺少真实第三方插件容器运行环境；需在具备 Docker/容器隔离的主机执行隔离/资源限制/崩溃回收/撤权及卸载测试。",
+      "blocker": "缺少真实第三方插件容器环境",
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "S08",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "PASS",
+      "requirement": "扩展认知探针；通过条件：动机、目标、兴趣、注意力、行为预留核销、关系、记忆纠正、反思、媒体撤权各有真实调用链和结果证据，非仅数据库存在",
+      "scenario": "扩展认知探针",
+      "passCondition": "动机、目标、兴趣、注意力、行为预留核销、关系、记忆纠正、反思、媒体撤权各有真实调用链和结果证据，非仅数据库存在",
+      "files": "apps/server/src/domain/{cognitive-orchestrator,cognitive-runtime,conversation-turn-service,turn-coordinator,growth-autonomy-service,growth-day-service,proactive-service,reflection-service,goal-relationship-service,proposal-service,owner-interaction-coordinator}.ts；media/multimodal-service.ts；knowledge/{knowledge,research}-service.ts；context/{builder,cognitive-context,professional-context}.ts",
+      "keyFunctions": "apps/server/src/domain/{cognitive-orchestrator,cognitive-runtime,conversation-turn-service,turn-coordinator,growth-autonomy-service,growth-day-service,proactive-service,reflection-service,goal-relationship-service,proposal-service,owner-interaction-coordinator}.ts；media/multimodal-service.ts；knowledge/{knowledge,research}-service.ts；context/{builder,cognitive-context,professional-context}.ts",
+      "productionEntry": "Web/QQ/Worker 生产入口均接入：对话轮次、混合认知、上下文预算、兴趣/动机/目标/反思/主动表达、媒体撤权、成长日记、主人协调器",
+      "entry": "Web/QQ/Worker 生产入口均接入：对话轮次、混合认知、上下文预算、兴趣/动机/目标/反思/主动表达、媒体撤权、成长日记、主人协调器",
+      "dataFlow": "输入→L0-L3 规划/执行→上下文分区→记忆/经历/反思写入与召回→兴趣/路径依赖→行为门→主动表达/受控动作；每环节具生产调用链和状态变更，不仅数据库字段/孤立单测",
+      "stateChanges": "输入→L0-L3 规划/执行→上下文分区→记忆/经历/反思写入与召回→兴趣/路径依赖→行为门→主动表达/受控动作；每环节具生产调用链和状态变更，不仅数据库字段/孤立单测",
+      "testMethod": "m15.5-cognitive-verify 21/21 + m15.5-closeout-runtime-verify 8/8 + m15.5-composite-replay 19/19 + UI-7 全链路；verify.sh 全量回归",
+      "test": "m15.5-cognitive-verify 21/21 + m15.5-closeout-runtime-verify 8/8 + m15.5-composite-replay 19/19 + UI-7 全链路；verify.sh 全量回归",
+      "evidence": "M15.5_COGNITIVE_TRACE.json；M15.5_IMPLEMENTATION_AUDIT.md；M15.5_COMPOSITE_REPLAY.json；docs/progress/m15.5-ui-verify.json",
       "expected": {
-        "probes": "runtime+DB"
+        "scenario": "扩展认知探针",
+        "passCondition": "动机、目标、兴趣、注意力、行为预留核销、关系、记忆纠正、反思、媒体撤权各有真实调用链和结果证据，非仅数据库存在"
       },
       "actual": [
-        "R3核心认知审计7/7 + M15.5服务13/13：分级、轮次、兴趣、路径依赖、B站证据、代理、L0"
+        "m15.5-cognitive-verify 21/21 + m15.5-closeout-runtime-verify 8/8 + m15.5-composite-replay 19/19 + UI-7 全链路；verify.sh 全量回归"
       ],
-      "artifacts": "docs/progress/m15.4.2-closeout-cognitive.json; docs/progress/m15.5-cognitive-verify.json",
-      "blocker": null
+      "artifacts": "M15.5_COGNITIVE_TRACE.json；M15.5_IMPLEMENTATION_AUDIT.md；M15.5_COMPOSITE_REPLAY.json；docs/progress/m15.5-ui-verify.json",
+      "status": "PASS",
+      "implementationClass": "完整实现（生产调用链 + 隔离实测）",
+      "unfinished": "真实云模型/真实平台长期行为未测（S10）；受控/固定时钟与真实 PG/API/Worker 已覆盖。",
+      "notCompleted": "真实云模型/真实平台长期行为未测（S10）；受控/固定时钟与真实 PG/API/Worker 已覆盖。",
+      "blocker": null,
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "S09",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "BLOCKED",
+      "requirement": "CI 与 NAS 候选门禁；通过条件：授权后记录真实 Actions SHA/链接、备份恢复、迁移、启动、历史与配置、回滚；无授权分别 BLOCKED/NOT_RUN",
+      "scenario": "CI 与 NAS 候选门禁",
+      "passCondition": "授权后记录真实 Actions SHA/链接、备份恢复、迁移、启动、历史与配置、回滚；无授权分别 BLOCKED/NOT_RUN",
+      "files": "scripts/verify.sh；scripts/m15.4.2-isolated-run.mjs；docs/progress/M15.5_BASELINE.md；本地备份恢复演练脚本",
+      "keyFunctions": "scripts/verify.sh；scripts/m15.4.2-isolated-run.mjs；docs/progress/M15.5_BASELINE.md；本地备份恢复演练脚本",
+      "productionEntry": "本地全量 verify + 隔离迁移/备份恢复演练；GitHub Actions/NAS 部署/回滚未授权未执行",
+      "entry": "本地全量 verify + 隔离迁移/备份恢复演练；GitHub Actions/NAS 部署/回滚未授权未执行",
+      "dataFlow": "本地：fresh/legacy 升级、回滚、历史配置保留通过；全量 verify 中备份恢复演练因 PATH 跳过（未验证），另以 pg 客户端入 PATH 对隔离 verify 库独立执行 restore-drill.sh exit 0（10 张核心表计数一致）；发布门禁：GitHub Actions 真实 SHA/链接、NAS 备份恢复/部署/回滚未执行（禁止 push/merge/release/deploy）",
+      "stateChanges": "本地：fresh/legacy 升级、回滚、历史配置保留通过；全量 verify 中备份恢复演练因 PATH 跳过（未验证），另以 pg 客户端入 PATH 对隔离 verify 库独立执行 restore-drill.sh exit 0（10 张核心表计数一致）；发布门禁：GitHub Actions 真实 SHA/链接、NAS 备份恢复/部署/回滚未执行（禁止 push/merge/release/deploy）",
+      "testMethod": "scripts/verify.sh exit 0（本地）；0054/0055 迁移升级/回滚；scripts/restore-drill.sh 单独执行 exit 0（docs/progress/m155_closeout_evidence/restore-drill.log）；无 Actions/NAS 实际执行证据",
+      "test": "scripts/verify.sh exit 0（本地）；0054/0055 迁移升级/回滚；scripts/restore-drill.sh 单独执行 exit 0（docs/progress/m155_closeout_evidence/restore-drill.log）；无 Actions/NAS 实际执行证据",
+      "evidence": "docs/progress/m155_closeout_evidence/verify.sh.log；docs/progress/m155_closeout_evidence/restore-drill.log；M15.5_ROLLBACK.md；M15.5_RELEASE_BLOCKERS.md",
       "expected": {
-        "ciUrl": true,
-        "nasRollback": true
+        "scenario": "CI 与 NAS 候选门禁",
+        "passCondition": "授权后记录真实 Actions SHA/链接、备份恢复、迁移、启动、历史与配置、回滚；无授权分别 BLOCKED/NOT_RUN"
       },
       "actual": [
-        "本地回退/迁移演练通过；GitHub Actions真实结果、NAS备份+部署+回滚均未获授权"
+        "scripts/verify.sh exit 0（本地）；0054/0055 迁移升级/回滚；scripts/restore-drill.sh 单独执行 exit 0（docs/progress/m155_closeout_evidence/restore-drill.log）；无 Actions/NAS 实际执行证据"
       ],
-      "artifacts": "docs/progress/M15.5_ROLLBACK.md",
-      "blocker": "未授权push/CI/NAS部署"
+      "artifacts": "docs/progress/m155_closeout_evidence/verify.sh.log；docs/progress/m155_closeout_evidence/restore-drill.log；M15.5_ROLLBACK.md；M15.5_RELEASE_BLOCKERS.md",
+      "status": "BLOCKED",
+      "implementationClass": "外部环境阻塞（本地回退/迁移已演练，CI/NAS 未获授权）",
+      "unfinished": "未授权推送 GitHub/合并 main/发布/NAS 部署；需负责人另行授权后记录真实 Actions SHA/链接、NAS 备份恢复、迁移启动与回滚。",
+      "notCompleted": "未授权推送 GitHub/合并 main/发布/NAS 部署；需负责人另行授权后记录真实 Actions SHA/链接、NAS 备份恢复、迁移启动与回滚。",
+      "blocker": "未授权 push/CI/NAS 部署",
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "S10",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "BLOCKED",
+      "requirement": "真实平台与长期采样；通过条件：授权模型/账单/TTS/QQ/B站逐项验证；记录 24h/7d/30d 实际时长、队列、死信、费用未知率及资源；未跑不计通过",
+      "scenario": "真实平台与长期采样",
+      "passCondition": "授权模型/账单/TTS/QQ/B站逐项验证；记录 24h/7d/30d 实际时长、队列、死信、费用未知率及资源；未跑不计通过",
+      "files": "真实云模型连接/真实 TTS/QQ/B站账号集成路径；受控本地 provider；media/multimodal fake adapter；runtime stability 脚本",
+      "keyFunctions": "真实云模型连接/真实 TTS/QQ/B站账号集成路径；受控本地 provider；media/multimodal fake adapter；runtime stability 脚本",
+      "productionEntry": "真实云模型/TTS/QQ/B站需要外部凭据/账号授权；本环境仅运行受控本地 provider、本地代理、受控 OneBot 夹具和固定时钟模拟",
+      "entry": "真实云模型/TTS/QQ/B站需要外部凭据/账号授权；本环境仅运行受控本地 provider、本地代理、受控 OneBot 夹具和固定时钟模拟",
+      "dataFlow": "受控验证：路由/次数/账本/取消/代理/渠道/固定时钟七日；真实环境：无真实账单/模型质量/TTS/账号写操作/24h-7d-30d 采样",
+      "stateChanges": "受控验证：路由/次数/账本/取消/代理/渠道/固定时钟七日；真实环境：无真实账单/模型质量/TTS/账号写操作/24h-7d-30d 采样",
+      "testMethod": "verify.sh 与综合回放三（固定时钟模拟 7 日）仅证明本地可执行逻辑；真实平台/长期采样未执行",
+      "test": "verify.sh 与综合回放三（固定时钟模拟 7 日）仅证明本地可执行逻辑；真实平台/长期采样未执行",
+      "evidence": "M15.5_COST_QUALITY.md；M15.5_RELEASE_BLOCKERS.md；M15.5_COMPOSITE_REPLAY_REPORT.md",
       "expected": {
-        "realPlatform": true,
-        "24h": true
+        "scenario": "真实平台与长期采样",
+        "passCondition": "授权模型/账单/TTS/QQ/B站逐项验证；记录 24h/7d/30d 实际时长、队列、死信、费用未知率及资源；未跑不计通过"
       },
       "actual": [
-        "全部使用受控本地provider/代理/夹具；真实云模型账单/TTS/QQ/B站写操作/24h-7d-30d采样未运行"
+        "verify.sh 与综合回放三（固定时钟模拟 7 日）仅证明本地可执行逻辑；真实平台/长期采样未执行"
       ],
-      "artifacts": "-",
-      "blocker": "缺真实凭据、授权账号与持续运行环境"
+      "artifacts": "M15.5_COST_QUALITY.md；M15.5_RELEASE_BLOCKERS.md；M15.5_COMPOSITE_REPLAY_REPORT.md",
+      "status": "BLOCKED",
+      "implementationClass": "外部环境阻塞（真实凭据/账号/长期运行环境缺失）",
+      "unfinished": "缺真实云模型 API Key 与账单、真实 TTS 供应商、真实 QQ/B站授权账号/外发授权及 24h/7d/30d 持续运行环境；固定时钟模拟不等于真实长期运行。",
+      "notCompleted": "缺真实云模型 API Key 与账单、真实 TTS 供应商、真实 QQ/B站授权账号/外发授权及 24h/7d/30d 持续运行环境；固定时钟模拟不等于真实长期运行。",
+      "blocker": "缺真实凭据、授权账号与持续运行环境",
+      "environment": "隔离真实 PostgreSQL 16.2 + API/Worker + 本地受控模型/受控代理/受控渠道夹具 + Chromium（按用例）；非真实云模型/真实外部平台/实体设备",
+      "commit": "feat/m15.5 本地开发分支（基线 0b7b68f + 收尾修复）"
     },
     {
       "cid": "REPLAY1",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "NOT_RUN",
+      "requirement": "综合回放一：Web 与 QQ 跨入口交流；真实 PostgreSQL、API、Worker、受控模型及渠道夹具，验证连续输入、合并与可见域隔离、跨入口改口、生成期间打断、任务取消/迟到结果拒绝、消息持久化与投递一致性、不重复工具/外部动作",
+      "scenario": "综合回放一：Web 与 QQ 跨入口交流；真实 PostgreSQL、API、Worker、受控模型及渠道夹具，验证连续输入、合并与可见域隔离、跨入口改口、生成期间打断、任务取消/迟到结果拒绝、消息持久化与投递一致性、不重复工具/外部动作",
+      "passCondition": "综合回放脚本逐项断言通过并生成事件时间线/状态证据；不把组件单独通过当整条通过",
+      "files": "scripts/m15.5-composite-replay.mjs（场景一）；apps/server/src/http/routes-chat.ts；domain/conversation-turn-service.ts；channels/channel-service.ts；jobs/worker.ts；domain/turn-coordinator.ts",
+      "keyFunctions": "scripts/m15.5-composite-replay.mjs（场景一）；apps/server/src/http/routes-chat.ts；domain/conversation-turn-service.ts；channels/channel-service.ts；jobs/worker.ts；domain/turn-coordinator.ts",
+      "productionEntry": "composite script 启动独立真实 PG/API/Worker + 本地受控 OpenAI 兼容模型 + 自建 m155-composite-channel-fixture input_channel 插件（deliver 写 jsonl 夹具）",
+      "entry": "composite script 启动独立真实 PG/API/Worker + 本地受控 OpenAI 兼容模型 + 自建 m155-composite-channel-fixture input_channel 插件（deliver 写 jsonl 夹具）",
+      "dataFlow": "Web 两输入 700ms 窗口合并同一 turn 仅一次模型→群秘密消息不泄漏到 Web/QQ 私聊 prompt→QQ 私聊跨入口改口持久化并被后续 Web 输入继承→Worker 异步 channel.deliver 返回 receipt 且重复投递幂等→Web 慢流生成期间 /stop 取消且迟到结果不落库→API 取消未到期 memory.decay.daily→打断后新对话正常落库",
+      "stateChanges": "Web 两输入 700ms 窗口合并同一 turn 仅一次模型→群秘密消息不泄漏到 Web/QQ 私聊 prompt→QQ 私聊跨入口改口持久化并被后续 Web 输入继承→Worker 异步 channel.deliver 返回 receipt 且重复投递幂等→Web 慢流生成期间 /stop 取消且迟到结果不落库→API 取消未到期 memory.decay.daily→打断后新对话正常落库",
+      "testMethod": "scripts/m15.5-composite-replay.mjs 场景一（7/7 PASS）；verify.sh 通过 COMPOSITE_REPORT 汇总；日志/事件时间线在 docs/progress/m155_closeout_evidence/composite/",
+      "test": "scripts/m15.5-composite-replay.mjs 场景一（7/7 PASS）；verify.sh 通过 COMPOSITE_REPORT 汇总；日志/事件时间线在 docs/progress/m155_closeout_evidence/composite/",
+      "evidence": "M15.5_COMPOSITE_REPLAY.json（scenarios[0]）；M15.5_COMPOSITE_REPLAY_REPORT.md",
       "expected": {
-        "draft": 1,
-        "externalSends": 0
+        "scenario": "综合回放一：Web 与 QQ 跨入口交流；真实 PostgreSQL、API、Worker、受控模型及渠道夹具，验证连续输入、合并与可见域隔离、跨入口改口、生成期间打断、任务取消/迟到结果拒绝、消息持久化与投递一致性、不重复工具/外部动作",
+        "passCondition": "7/7 或 5/5 联合断言通过"
       },
       "actual": [
-        "组件证据：B03纠正保留、B06取消不复活、A03不自动发布、消息输出/动作确认回归通过；未串行执行完整Web+QQ双入口联合回放"
+        "scripts/m15.5-composite-replay.mjs 场景一（7/7 PASS）；verify.sh 通过 COMPOSITE_REPORT 汇总；日志/事件时间线在 docs/progress/m155_closeout_evidence/composite/"
       ],
-      "artifacts": "docs/progress/m15.5-cognitive-verify.json",
-      "blocker": "缺跨Web/QQ双入口联合回放编排；组件已测，不冒充整条场景通过"
+      "artifacts": "M15.5_COMPOSITE_REPLAY.json（scenarios[0]）；M15.5_COMPOSITE_REPLAY_REPORT.md",
+      "status": "PASS",
+      "implementationClass": "完整实现（受控模型/渠道夹具 + 真实 PG/API/Worker）",
+      "unfinished": "未使用真实 QQ 平台账号与真实云模型；受控本地 provider + 自建渠道夹具不等同真实 QQ 外发/平台回执。",
+      "notCompleted": "未使用真实 QQ 平台账号与真实云模型；受控本地 provider + 自建渠道夹具不等同真实 QQ 外发/平台回执。",
+      "blocker": null,
+      "environment": "独立真实 PostgreSQL + API/Worker + 受控本地模型/受控渠道夹具/受控图片与固定时钟（各场景）；非真实外部平台/真实长期运行",
+      "commit": "feat/m15.5 本地开发分支"
     },
     {
       "cid": "REPLAY2",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "NOT_RUN",
+      "requirement": "综合回放二：跨日共同经历；受控图片、固定时钟及测试数据，验证第一天共同经历及用户纠正、注入一万条模拟群聊、跨日/服务重启、更换模型、第二天召回经历/应用偏好、不泄露私聊内容、媒体撤权后不继续使用且不假装看到失效图片",
+      "scenario": "综合回放二：跨日共同经历；受控图片、固定时钟及测试数据，验证第一天共同经历及用户纠正、注入一万条模拟群聊、跨日/服务重启、更换模型、第二天召回经历/应用偏好、不泄露私聊内容、媒体撤权后不继续使用且不假装看到失效图片",
+      "passCondition": "综合回放脚本逐项断言通过并生成事件时间线/状态证据；不把组件单独通过当整条通过",
+      "files": "scripts/m15.5-composite-replay.mjs（场景二）；media/multimodal-service.ts::assertMediaConsentActive；context/builder.ts；proposal-service.ts；preference-service.ts；domain/reflection-service.ts",
+      "keyFunctions": "scripts/m15.5-composite-replay.mjs（场景二）；media/multimodal-service.ts::assertMediaConsentActive；context/builder.ts；proposal-service.ts；preference-service.ts；domain/reflection-service.ts",
+      "productionEntry": "独立真实 PG + API/Worker 以 FAKE_NOW=2026-12-20 启动；multipart 上传受控 1x1 PNG（media.image consent）；fake vision adapter；记忆/提案审批；SQL 注入 10,000 条 group 消息；停/启进程切 FAKE_NOW=2026-12-21 与 mock-model-day2；撤权后再发旧 mediaId",
+      "entry": "独立真实 PG + API/Worker 以 FAKE_NOW=2026-12-20 启动；multipart 上传受控 1x1 PNG（media.image consent）；fake vision adapter；记忆/提案审批；SQL 注入 10,000 条 group 消息；停/启进程切 FAKE_NOW=2026-12-21 与 mock-model-day2；撤权后再发旧 mediaId",
+      "dataFlow": "Day1 视觉 observation→共同经历记忆 MEMORY_DAY1_LIGHTHOUSE_MARKER→用户纠正偏好提案审批生效→10k 群消息入库但 group 可见域隔离→重启换模型 Day2 prompt 含记忆+偏好、无群标记→撤权后 assertMediaConsentActive 抛 CONSENT_REQUIRED、observation 不增、prompt 标记失败且无旧视觉内容、回复如实说明",
+      "stateChanges": "Day1 视觉 observation→共同经历记忆 MEMORY_DAY1_LIGHTHOUSE_MARKER→用户纠正偏好提案审批生效→10k 群消息入库但 group 可见域隔离→重启换模型 Day2 prompt 含记忆+偏好、无群标记→撤权后 assertMediaConsentActive 抛 CONSENT_REQUIRED、observation 不增、prompt 标记失败且无旧视觉内容、回复如实说明",
+      "testMethod": "scripts/m15.5-composite-replay.mjs 场景二（5/5 PASS）；verify.sh 通过 COMPOSITE_REPORT 汇总",
+      "test": "scripts/m15.5-composite-replay.mjs 场景二（5/5 PASS）；verify.sh 通过 COMPOSITE_REPORT 汇总",
+      "evidence": "M15.5_COMPOSITE_REPLAY.json（scenarios[1]）；M15.5_COMPOSITE_REPLAY_REPORT.md",
       "expected": {
-        "crossDay": true,
-        "groupLeak": 0,
-        "revokeNoOldImage": true
+        "scenario": "综合回放二：跨日共同经历；受控图片、固定时钟及测试数据，验证第一天共同经历及用户纠正、注入一万条模拟群聊、跨日/服务重启、更换模型、第二天召回经历/应用偏好、不泄露私聊内容、媒体撤权后不继续使用且不假装看到失效图片",
+        "passCondition": "7/7 或 5/5 联合断言通过"
       },
       "actual": [
-        "组件证据：上下文隔离/偏好作用域/删除传播/媒体回归；未执行含真实图片、10k群噪声、模型切换与重启的跨日联合回放"
+        "scripts/m15.5-composite-replay.mjs 场景二（5/5 PASS）；verify.sh 通过 COMPOSITE_REPORT 汇总"
       ],
-      "artifacts": "verify.sh log",
-      "blocker": "缺跨日图片/重启联合回放夹具"
+      "artifacts": "M15.5_COMPOSITE_REPLAY.json（scenarios[1]）；M15.5_COMPOSITE_REPLAY_REPORT.md",
+      "status": "PASS",
+      "implementationClass": "完整实现（受控图片/fake 视觉/受控模型 + 真实 PG/API/Worker 重启）",
+      "unfinished": "非真实云视觉/云模型；未触发真实浏览器附件上传 UI（附件链路经 API/媒体服务真实执行）。",
+      "notCompleted": "非真实云视觉/云模型；未触发真实浏览器附件上传 UI（附件链路经 API/媒体服务真实执行）。",
+      "blocker": null,
+      "environment": "独立真实 PostgreSQL + API/Worker + 受控本地模型/受控渠道夹具/受控图片与固定时钟（各场景）；非真实外部平台/真实长期运行",
+      "commit": "feat/m15.5 本地开发分支"
     },
     {
       "cid": "REPLAY3",
-      "commit": "working-tree@feat/m15.5 (base bc3b2f3)",
-      "environment": "isolated-pg16 + api/worker + controlled-local-provider",
-      "provider": "controlled-local",
-      "transport": "http/local",
-      "clock": "real-or-fake-by-test",
-      "status": "NOT_RUN",
+      "requirement": "综合回放三：七日自主生活模拟；固定时钟模拟七日，验证兴趣驱动活动、真实活动证据、重复行为检测、替代探索、主动表达/联系频率、休眠/资源限制、预算耗尽降级、主人交互优先、暂停/恢复/服务重启、记忆反思影响后续行为；模拟七日不等于真实长期运行",
+      "scenario": "综合回放三：七日自主生活模拟；固定时钟模拟七日，验证兴趣驱动活动、真实活动证据、重复行为检测、替代探索、主动表达/联系频率、休眠/资源限制、预算耗尽降级、主人交互优先、暂停/恢复/服务重启、记忆反思影响后续行为；模拟七日不等于真实长期运行",
+      "passCondition": "综合回放脚本逐项断言通过并生成事件时间线/状态证据；不把组件单独通过当整条通过",
+      "files": "scripts/m15.5-composite-replay.mjs（场景三）；domain/growth-autonomy-service.ts；growth-day-service.ts；bilibili-service.ts；domain/owner-interaction-coordinator.ts；settings/cognitive-policy-service.ts；jobs/worker.ts",
+      "keyFunctions": "scripts/m15.5-composite-replay.mjs（场景三）；domain/growth-autonomy-service.ts；growth-day-service.ts；bilibili-service.ts；domain/owner-interaction-coordinator.ts；settings/cognitive-policy-service.ts；jobs/worker.ts",
+      "productionEntry": "固定 FAKE_NOW 2026-12-24…30 + 真实 PG/API/Worker 重启 + 真实 growth-day/growth-autonomy/bilibili/owner-interaction 服务 + 受控模型；B站插件实例/stable 兴趣/活动/字幕消费/联系控制夹具",
+      "entry": "固定 FAKE_NOW 2026-12-24…30 + 真实 PG/API/Worker 重启 + 真实 growth-day/growth-autonomy/bilibili/owner-interaction 服务 + 受控模型；B站插件实例/stable 兴趣/活动/字幕消费/联系控制夹具",
+      "dataFlow": "第 1 日建立 self_interest/user_interest/user_delegation 与活动→createGrowthActivity + consumeBilibiliSubtitleRanges 生成真实字幕证据（watchedClaim=false，topicKey 保留）→第 3 日三次胶片触发 PATH_CONCENTRATED_ALTERNATE_AVAILABLE 并实际选天文学（非 user_delegation）→第 4 日暂停 resumeAfter 被 respect_pause，主人协调器 start/finish，服务重启后活动/日记持久化，到期 resumeDueGrowthActivities 恢复→第 5 日 sleepMode/autonomyEnabled=false 分别 blocked modelCalls=0，目标预算/联系日上限/联系控制/静默时段门→第 6 日成长日记/记忆 DAY1_MEMORY_MARKER 注入真实 Web 对话影响回复→第 7 日重启校验持久化",
+      "stateChanges": "第 1 日建立 self_interest/user_interest/user_delegation 与活动→createGrowthActivity + consumeBilibiliSubtitleRanges 生成真实字幕证据（watchedClaim=false，topicKey 保留）→第 3 日三次胶片触发 PATH_CONCENTRATED_ALTERNATE_AVAILABLE 并实际选天文学（非 user_delegation）→第 4 日暂停 resumeAfter 被 respect_pause，主人协调器 start/finish，服务重启后活动/日记持久化，到期 resumeDueGrowthActivities 恢复→第 5 日 sleepMode/autonomyEnabled=false 分别 blocked modelCalls=0，目标预算/联系日上限/联系控制/静默时段门→第 6 日成长日记/记忆 DAY1_MEMORY_MARKER 注入真实 Web 对话影响回复→第 7 日重启校验持久化",
+      "testMethod": "scripts/m15.5-composite-replay.mjs 场景三（7/7 PASS）；m15.5-cognitive-verify D03/E01/E02；m15.5-closeout-runtime-verify；verify.sh 通过 COMPOSITE_REPORT 汇总",
+      "test": "scripts/m15.5-composite-replay.mjs 场景三（7/7 PASS）；m15.5-cognitive-verify D03/E01/E02；m15.5-closeout-runtime-verify；verify.sh 通过 COMPOSITE_REPORT 汇总",
+      "evidence": "M15.5_COMPOSITE_REPLAY.json（scenarios[2]）；M15.5_COMPOSITE_REPLAY_REPORT.md",
       "expected": {
-        "days": 7,
-        "realCost": false
+        "scenario": "综合回放三：七日自主生活模拟；固定时钟模拟七日，验证兴趣驱动活动、真实活动证据、重复行为检测、替代探索、主动表达/联系频率、休眠/资源限制、预算耗尽降级、主人交互优先、暂停/恢复/服务重启、记忆反思影响后续行为；模拟七日不等于真实长期运行",
+        "passCondition": "7/7 或 5/5 联合断言通过"
       },
       "actual": [
-        "组件证据：路径依赖/暂停/替代探索单测与服务、B站字幕证据、预算本地定价；未执行七日固定时钟全流程与模拟私聊分享联合脚本"
+        "scripts/m15.5-composite-replay.mjs 场景三（7/7 PASS）；m15.5-cognitive-verify D03/E01/E02；m15.5-closeout-runtime-verify；verify.sh 通过 COMPOSITE_REPORT 汇总"
       ],
-      "artifacts": "apps/server/test/unit/m15_5.test.ts; docs/progress/m15.5-cognitive-verify.json",
-      "blocker": "缺七日固定时钟联合回放编排；真实费用不可得"
+      "artifacts": "M15.5_COMPOSITE_REPLAY.json（scenarios[2]）；M15.5_COMPOSITE_REPLAY_REPORT.md",
+      "status": "PASS",
+      "implementationClass": "完整实现（固定时钟脚本模拟 + 真实 PG/API/Worker；非真实七日长期运行）",
+      "unfinished": "固定时钟/受控模型脚本模拟≠真实连续 7 日长期运行；DB now() 与 FAKE_NOW 不完全一致，日期已对齐真实系统日；真实费用与真实平台活动未测（S10）。",
+      "notCompleted": "固定时钟/受控模型脚本模拟≠真实连续 7 日长期运行；DB now() 与 FAKE_NOW 不完全一致，日期已对齐真实系统日；真实费用与真实平台活动未测（S10）。",
+      "blocker": null,
+      "environment": "独立真实 PostgreSQL + API/Worker + 受控本地模型/受控渠道夹具/受控图片与固定时钟（各场景）；非真实外部平台/真实长期运行",
+      "commit": "feat/m15.5 本地开发分支"
     }
   ]
 }

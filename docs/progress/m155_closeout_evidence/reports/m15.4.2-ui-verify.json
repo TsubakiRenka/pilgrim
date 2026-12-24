@@ -1,0 +1,163 @@
+{
+  "generatedAt": "2026-12-24T03:44:37.237Z",
+  "head": "0b7b68fddca990cfcee47ce0f39bccdad87096fb31ebcfffdfd5e0b2d12c28d2",
+  "scopeNote": "真实 Chromium/Playwright 点击 + 真实 API/Worker + 真实 PostgreSQL + 本机受控 OneBot HTTP 网关 + 真实 B站 passport 二维码生成/取消接口。不含真实账号手机扫码确认、真实 QQ 平台、真实模型/TTS。",
+  "total": 30,
+  "passed": 30,
+  "failed": 0,
+  "failures": [],
+  "pageErrors": [],
+  "api5xx": [],
+  "results": [
+    {
+      "name": "M15.4.1 UI：普通插件页默认隐藏开发者维护区、manifest 与实例标识",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：插件卡片仅有一个详情入口",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：插件详情 URL 深链接且首次连接向导展示可复制反向 WS 地址与 TLS/令牌说明",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：通过真实按钮保存凭据并调用已认证 OneBot 读取机器人账号",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：连接测试结果与页面不泄漏访问令牌",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：机器人 QQ 号保存且连接凭据加密落库（非明文）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：从 OneBot 好友列表选择后填入主人 QQ",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：主人 QQ 绑定真实落库",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：从 OneBot 群列表选择后填入群号与群名",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：选择 OneBot 群后授权真实落库",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：返回后保留插件列表筛选状态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：浏览器后退关闭插件详情并返回原列表位置",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：B站二维码本地 SVG 展示，无外链/图片/下载导航",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：B站二维码显示等待扫码与手机确认说明",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：待扫码状态刷新页面后可从服务端恢复二维码",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：取消扫码后二维码消失且回到未登录态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：人设卡版本历史显示当前使用/历史状态与真实修改摘要",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：人设版本详情可展开查看字段与差异摘要",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：点击归档后 v1 归档状态真实落库且当前版本不变",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：点击恢复归档后 v1 恢复为可切换历史版本",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：点击切换到此版本生成 v4 并恢复 v1 内容，v3 历史仍保留",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：未引用历史版本 v2 删除经服务端确认后软删除并从列表移除",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：被历史上下文引用的版本删除时显示服务端拒绝原因并保留该版本",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：开发者模式默认关闭",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：全局开发者模式开启后维护区可见，插件卡片展示技术信息",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：开发者模式下插件详情出现“开发者维护”分组",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：390px 移动端 QQ 向导无横向溢出",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 UI：390px 移动端 B站面板无横向溢出",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 无未捕获前端异常（pageerror）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4.1 无 API 5xx 响应",
+      "ok": true,
+      "detail": ""
+    }
+  ]
+}

@@ -878,7 +878,14 @@ async function applyInterest(
       tenantId,
       agentId,
       userId,
-      { topicKey, displayName, evidenceRefs, ownerType: 'agent' },
+      {
+        topicKey,
+        displayName,
+        evidenceRefs,
+        ownerType: patch.ownerType === 'user' || patch.ownerType === 'joint' ? patch.ownerType : 'agent',
+        sourceKind: typeof patch.sourceKind === 'string' ? (patch.sourceKind as never) : undefined,
+        sourceText: `${displayName} ${topicKey} ${typeof patch.summary === 'string' ? patch.summary : ''}`,
+      },
       correlationId,
       client,
     )) as Record<string, unknown>;

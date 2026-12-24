@@ -2,6 +2,7 @@
 
 export type CognitiveTaskType =
   | 'conversation'
+  | 'professional'
   | 'proactive'
   | 'planning'
   | 'interest_review'

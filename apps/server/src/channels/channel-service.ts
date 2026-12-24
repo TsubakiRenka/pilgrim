@@ -19,7 +19,20 @@ import { buildUnifiedConversationContext } from '../context/cognitive-context.js
 import { recordMemoryRecall } from '../domain/memory-decay-service.js';
 import { completeChat } from '../capabilities/gateway.js';
 import { registerConversationTurn, completeConversationTurn } from '../domain/conversation-turn-service.js';
-import { classifyCognitiveTask, attachDecisionToContextPackage } from '../domain/cognitive-orchestrator.js';
+import { attachDecisionToContextPackage } from '../domain/cognitive-orchestrator.js';
+import {
+  planCognitiveRun,
+  beginCognitiveTrace,
+  finishCognitiveTrace,
+  runPlannedInternalSteps,
+  runStandaloneCognitiveStep,
+  traceStepFromResult,
+} from '../domain/cognitive-runtime.js';
+import {
+  coordinateOwnerInteractionStart,
+  coordinateOwnerInteractionFinish,
+} from '../domain/owner-interaction-coordinator.js';
+import { assertCurrentJobActive, currentJobContext } from '../jobs/job-execution-context.js';
 import { deliverViaPluginInstance } from '../plugins/manager.js';
 import { ingestQqGroupEnvelope, preflightQqGroupSend } from '../domain/qq-group-service.js';
 
@@ -339,6 +352,7 @@ export async function ingestChannelEnvelope(
     const job = await enqueueJob(client, {
       tenantId,
       jobType: 'channel.reply',
+      priority: 10,
       idempotencyKey: `channel-reply:${messageId}`,
       payload: {
         tenantId,
@@ -501,6 +515,11 @@ export async function evaluateChannelDeliveryPolicy(
   };
 }
 
+
+/** 当前渠道回复 Job 的取消信号（非 Worker 直接调用时为空）。 */
+function currentReplySignal(): AbortSignal | undefined {
+  return currentJobContext()?.signal;
+}
 /** channel.reply worker 主体：构建上下文、调用 llm.chat、落库助手消息并入队投递。 */
 export async function handleChannelReplyJob(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
   const tenantId = String(payload.tenantId ?? '');
@@ -546,6 +565,7 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
         inbound.rows[0].visibility_scope === 'group' && inbound.rows[0].group_id
           ? ({ scope: 'group', groupId: inbound.rows[0].group_id } as const)
           : null;
+      const isGroupChannel = visibility?.scope === 'group' || conversationType === 'group';
       // M15.5：私聊渠道消息与 Web 共用持久化连续对话协调；群聊仍走各自隔离流水线，不混合来源/可见域。
       const turn = conversationType === 'group'
         ? null
@@ -560,82 +580,242 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
       }
       // 单条输入保持原契约 triggerMessageId: messageId；窗口合并时使用 turn 最后一条输入作为触发。
       const triggerMessageId = turn?.triggerMessageId ?? messageId;
-      const context =
-        visibility?.scope === 'group'
-          ? await buildUnifiedConversationContext({
-              tenantId,
-              agentId,
-              userId,
-              conversationId,
-              triggerMessageId,
-              visibility,
-            })
-          : await buildConversationContext({
-              tenantId,
-              agentId,
-              userId,
-              conversationId,
-              triggerMessageId,
-              visibility,
-            });
-      const decision = classifyCognitiveTask({
-        taskType: 'conversation',
-        source: 'channel',
-        text: turn?.mergedContent?.trim() || inbound.rows[0].content,
+      const turnText = turn?.mergedContent?.trim() || inbound.rows[0].content;
+      const cognitiveRun = await planCognitiveRun({
+        tenantId, taskType: 'conversation', source: 'channel', text: turnText,
       });
-      await attachDecisionToContextPackage(tenantId, context.contextPackageId, decision);
-      const result = await completeChat(
-        tenantId,
-        {
-          userId, agentId, taskType: 'conversation', source: 'channel', correlationId,
-          cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId, reasonCode: decision.reasonCode,
-        },
-        { messages: context.messages, taskType: 'conversation' },
-      );
-      // R08：实际模型请求已返回后才记录召回统计。
-      if (context.selectedMemoryRefs.length > 0) {
-        await recordMemoryRecall(tenantId, context.selectedMemoryRefs, { userId, agentId }).catch(() => undefined);
-      }
-      const normalized = normalizeAssistantOutput(result.text);
-      if (!normalized.content.trim()) {
-        if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'failed', reason: 'EMPTY_OUTPUT' }).catch(() => undefined);
-        await writeAudit(getPool(), {
-          tenantId,
-          actorType: 'system',
-          actorId: 'channel.reply',
-          action: 'channel.reply.suppressed',
-          targetType: 'conversation',
-          targetId: conversationId,
-          outcome: 'denied',
-          reasonCode: 'EMPTY_OUTPUT',
-          correlationId,
-          metadata: { messageId, channel, rawLength: normalized.raw.length },
+      const decision = cognitiveRun.decision;
+      const plan = cognitiveRun.plan;
+      if (!isGroupChannel) {
+        await coordinateOwnerInteractionStart({
+          tenantId, agentId, userId, conversationId,
         }).catch(() => undefined);
-        return { assistantMessageId: null, delivered: false, decision: 'silent', reason: 'EMPTY_OUTPUT', suppressed: true };
       }
-      const saved = await recordAssistantMessage({
-        tenantId,
-        agentId,
-        userId,
-        conversationId,
-        replyToMessageId: triggerMessageId,
-        content: normalized.content,
-        rawContent: result.text,
-        contextPackageId: context.contextPackageId,
-        provider: result.meta.connectionKey,
-        connectionId: result.meta.connectionId,
-        capabilityKey: 'llm.chat',
-        model: result.model,
-        usage: result.usage,
-        finishReason: result.finishReason,
-        correlationId: correlationId ?? undefined,
-        extraMeta: {
-          ...(turn ? { turnId: turn.turnId, turnGeneration: turn.generation, mergedInputIds: turn.inputMessageIds } : {}),
-          cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId, reasonCode: decision.reasonCode,
-        },
+      const finishOwner = async (outcome: 'completed' | 'cancelled' | 'failed') => {
+        if (!isGroupChannel) {
+          await coordinateOwnerInteractionFinish({
+            tenantId, agentId, userId, conversationId, outcome, userText: turnText,
+          }).catch(() => undefined);
+        }
+      };
+      const traceSession = await beginCognitiveTrace({
+        tenantId, agentId, userId, conversationId,
+        turnId: turn?.turnId ?? null, triggerMessageId, run: cognitiveRun,
       });
-      assistantMessageId = saved.id;
-      if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'completed', assistantMessageId }).catch(() => undefined);
+      let terminalFinalized = false;
+      try {
+        // L0：规则直接读取进度/状态，零模型调用；群聊不泄露主人私人活动进度。
+        if (decision.tier === 'L0' && decision.reasonCode === 'local_routine_rule') {
+          let routineText = '这个涉及到私人进度，不方便在群里展开，晚点私下告诉你。';
+          if (!isGroupChannel) {
+            const active = await query<{ title: string; state: string; step: string | null }>(
+              `SELECT title, state, step FROM growth_activities
+                WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND state IN ('active','paused','watching')
+                ORDER BY updated_at DESC LIMIT 3`,
+              [tenantId, agentId, userId],
+            ).catch(() => ({ rows: [] as Array<{ title: string; state: string; step: string | null }> }));
+            const stateLabel: Record<string, string> = { active: '进行中', paused: '已暂停', watching: '进行中' };
+            routineText = active.rows.length
+              ? `当前进度：${active.rows.map((r) => `「${r.title}」（${stateLabel[r.state] ?? '进行中'}${r.step ? ` · ${r.step}` : ''}）`).join('；')}。`
+              : '目前没有正在进行的活动。';
+          }
+          const zeroUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimated: true };
+          const saved = await recordAssistantMessage({
+            tenantId, agentId, userId, conversationId,
+            replyToMessageId: triggerMessageId,
+            content: routineText,
+            contextPackageId: null,
+            provider: 'local-rule', capabilityKey: 'local.routine', model: 'local-rule',
+            usage: zeroUsage, finishReason: 'stop', correlationId: correlationId ?? undefined,
+            skipMemoryExtract: true,
+            extraMeta: {
+              ...(turn ? { turnId: turn.turnId, turnGeneration: turn.generation } : {}),
+              cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId,
+              reasonCode: decision.reasonCode, cognitiveMode: plan.mode,
+            },
+          });
+          assistantMessageId = saved.id;
+          if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'completed', assistantMessageId }).catch(() => undefined);
+          await finishCognitiveTrace({ tenantId, session: traceSession, run: cognitiveRun, status: 'completed', finalTier: 'L0', resultMessageId: assistantMessageId });
+          await finishOwner('completed');
+        } else if (plan.mode === 'l1_standalone') {
+          // L1：最小专业上下文直接完成，不加载人格/关系/私人记忆。
+          const l1 = await runStandaloneCognitiveStep({
+            tenantId, agentId, userId, conversationId, triggerMessageId, visibility,
+            run: cognitiveRun, session: traceSession, inputText: turnText, source: 'channel',
+            signal: currentReplySignal(),
+          });
+          assertCurrentJobActive();
+          if (l1.cancelled || currentReplySignal()?.aborted) {
+            if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'cancelled', reason: 'cancelled' }).catch(() => undefined);
+            await finishCognitiveTrace({ tenantId, session: traceSession, run: cognitiveRun, status: 'cancelled', finalTier: 'L1' });
+            await finishOwner('cancelled');
+            terminalFinalized = true;
+            throw new AppError('EXPIRED', '渠道回复任务已取消');
+          }
+          if (!l1.ok || !l1.text?.trim()) {
+            throw new AppError((l1.errorCode ?? 'PROVIDER_UNAVAILABLE') as never, '专业任务模型调用失败');
+          }
+          if (l1.contextPackageId) {
+            await attachDecisionToContextPackage(tenantId, l1.contextPackageId, decision, { mode: plan.mode });
+          }
+          const l1Usage = l1.usage ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimated: true };
+          const normalizedL1 = normalizeAssistantOutput(l1.text);
+          const saved = await recordAssistantMessage({
+            tenantId, agentId, userId, conversationId,
+            replyToMessageId: triggerMessageId,
+            content: normalizedL1.content,
+            rawContent: l1.text,
+            contextPackageId: l1.contextPackageId ?? null,
+            provider: l1.meta?.connectionKey ?? 'unknown',
+            connectionId: l1.meta?.connectionId,
+            capabilityKey: 'llm.chat',
+            model: l1.meta?.model ?? 'unknown',
+            usage: l1Usage,
+            finishReason: l1.finishReason ?? 'stop',
+            correlationId: correlationId ?? undefined,
+            skipMemoryExtract: true,
+            extraMeta: {
+              ...(turn ? { turnId: turn.turnId, turnGeneration: turn.generation, mergedInputIds: turn.inputMessageIds } : {}),
+              cognitiveTier: 'L1', taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId,
+              reasonCode: decision.reasonCode, cognitiveMode: plan.mode,
+            },
+          });
+          assistantMessageId = saved.id;
+          if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'completed', assistantMessageId }).catch(() => undefined);
+          await finishCognitiveTrace({ tenantId, session: traceSession, run: cognitiveRun, status: 'completed', finalTier: 'L1', resultMessageId: assistantMessageId });
+          await finishOwner('completed');
+        } else {
+          const context =
+            visibility?.scope === 'group'
+              ? await buildUnifiedConversationContext({
+                  tenantId, agentId, userId, conversationId, triggerMessageId, visibility,
+                  cognitiveTier: decision.tier, traceId: decision.traceId,
+                })
+              : await buildConversationContext({
+                  tenantId, agentId, userId, conversationId, triggerMessageId, visibility,
+                  cognitiveTier: decision.tier, traceId: decision.traceId,
+                });
+          await attachDecisionToContextPackage(tenantId, context.contextPackageId, decision, {
+            mode: plan.mode, degradedReason: plan.degradedReason ?? null,
+          });
+          let finalMessages = context.messages;
+          let consultFailed = false;
+          let consultErrorCode: string | undefined;
+          if (plan.mode === 'l2_with_l1' || plan.mode === 'l3_then_l2') {
+            const internal = await runPlannedInternalSteps({
+              tenantId, agentId, userId, conversationId, triggerMessageId, visibility,
+              currentContext: context, run: cognitiveRun, session: traceSession,
+              inputText: turnText, source: 'channel', signal: currentReplySignal(),
+            });
+            assertCurrentJobActive();
+            if (internal.cancelled) {
+              if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'cancelled', reason: 'cancelled' }).catch(() => undefined);
+              await finishCognitiveTrace({ tenantId, session: traceSession, run: cognitiveRun, status: 'cancelled', finalTier: 'L2' });
+              await finishOwner('cancelled');
+              terminalFinalized = true;
+              throw new AppError('EXPIRED', '渠道回复任务已取消');
+            }
+            finalMessages = internal.messages;
+            consultFailed = internal.consultFailed;
+            consultErrorCode = internal.errorCode;
+          }
+          const remainingMs = traceSession.deadlineAt - Date.now();
+          if (remainingMs <= 250) {
+            if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'failed', reason: 'TURN_DEADLINE' }).catch(() => undefined);
+            await finishCognitiveTrace({ tenantId, session: traceSession, run: cognitiveRun, status: 'budget_stopped', finalTier: 'L2' });
+            await finishOwner('failed');
+            throw new AppError('PROVIDER_TIMEOUT', '渠道回复超过认知时间预算');
+          }
+          const result = await completeChat(
+            tenantId,
+            {
+              userId, agentId, taskType: 'conversation', source: 'channel', correlationId,
+              signal: currentReplySignal(),
+              priorityClass: isGroupChannel ? 'background' : 'foreground',
+              cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId, reasonCode: decision.reasonCode,
+            },
+            {
+              messages: finalMessages, taskType: 'conversation',
+              timeoutMs: Math.min(plan.policy.maxDurationMs, remainingMs),
+              maxOutputTokens: plan.policy.maxOutputTokens,
+            },
+          );
+          assertCurrentJobActive();
+          // R08：实际模型请求已返回后才记录召回统计。
+          if (context.selectedMemoryRefs.length > 0) {
+            await recordMemoryRecall(tenantId, context.selectedMemoryRefs, { userId, agentId }).catch(() => undefined);
+          }
+          const normalized = normalizeAssistantOutput(result.text);
+          if (!normalized.content.trim()) {
+            if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'failed', reason: 'EMPTY_OUTPUT' }).catch(() => undefined);
+            await finishCognitiveTrace({ tenantId, session: traceSession, run: cognitiveRun, status: 'failed', finalTier: 'L2' });
+            await finishOwner('failed');
+            await writeAudit(getPool(), {
+              tenantId, actorType: 'system', actorId: 'channel.reply',
+              action: 'channel.reply.suppressed', targetType: 'conversation', targetId: conversationId,
+              outcome: 'denied', reasonCode: 'EMPTY_OUTPUT', correlationId,
+              metadata: { messageId, channel, rawLength: normalized.raw.length },
+            }).catch(() => undefined);
+            return { assistantMessageId: null, delivered: false, decision: 'silent', reason: 'EMPTY_OUTPUT', suppressed: true };
+          }
+          const saved = await recordAssistantMessage({
+            tenantId, agentId, userId, conversationId,
+            replyToMessageId: triggerMessageId,
+            content: normalized.content,
+            rawContent: result.text,
+            contextPackageId: context.contextPackageId,
+            provider: result.meta.connectionKey,
+            connectionId: result.meta.connectionId,
+            capabilityKey: 'llm.chat',
+            model: result.model,
+            usage: result.usage,
+            finishReason: result.finishReason,
+            correlationId: correlationId ?? undefined,
+            extraMeta: {
+              ...(turn ? { turnId: turn.turnId, turnGeneration: turn.generation, mergedInputIds: turn.inputMessageIds } : {}),
+              cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId,
+              reasonCode: decision.reasonCode, cognitiveMode: plan.mode,
+              ...(plan.degraded ? { degradedReason: plan.degradedReason ?? null } : {}),
+            },
+          });
+          assistantMessageId = saved.id;
+          if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'completed', assistantMessageId }).catch(() => undefined);
+          const finalStep = plan.steps[plan.steps.length - 1];
+          if (finalStep) {
+            traceSession.steps.push(traceStepFromResult({
+              index: plan.steps.length - 1, step: finalStep, status: 'succeeded',
+              durationMs: Date.now() - traceSession.startedAt, text: normalized.content,
+              usage: result.usage, meta: result.meta,
+              reasonCode: consultFailed ? `CONSULT_DEGRADED:${consultErrorCode ?? 'SPECIALIST_FAILED'}` : undefined,
+            }));
+          }
+          await finishCognitiveTrace({
+            tenantId, session: traceSession, run: cognitiveRun,
+            status: consultFailed || plan.degraded ? 'degraded' : 'completed',
+            finalTier: 'L2', resultMessageId: assistantMessageId,
+          });
+          await finishOwner('completed');
+        }
+      } catch (err) {
+        if (err instanceof AppError && err.code === 'EXPIRED') {
+          if (terminalFinalized) throw err;
+          if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'cancelled', reason: 'cancelled' }).catch(() => undefined);
+          await finishCognitiveTrace({ tenantId, session: traceSession, run: cognitiveRun, status: 'cancelled', finalTier: decision.tier === 'L1' ? 'L1' : 'L2' });
+          await finishOwner('cancelled');
+          throw err;
+        }
+        if (err instanceof Error && err.name === 'AbortError') {
+          if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'cancelled', reason: 'cancelled' }).catch(() => undefined);
+          await finishCognitiveTrace({ tenantId, session: traceSession, run: cognitiveRun, status: 'cancelled', finalTier: decision.tier === 'L1' ? 'L1' : 'L2' });
+          await finishOwner('cancelled');
+          throw err;
+        }
+        if (turn) await completeConversationTurn({ tenantId, turnId: turn.turnId, status: 'failed', reason: err instanceof AppError ? err.code : 'PROVIDER_UNAVAILABLE' }).catch(() => undefined);
+        await finishCognitiveTrace({ tenantId, session: traceSession, run: cognitiveRun, status: 'failed', finalTier: decision.tier === 'L1' ? 'L1' : 'L2' });
+        await finishOwner('failed');
+        throw err;
+      }
     }
     if (!assistantMessageId) throw new AppError('INTERNAL_ERROR', '渠道助手回复未能落库');
     // 助手回复与触发消息保持相同可见域与外部线程，群聊回复只回该群。
@@ -691,6 +871,7 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
       enqueueJob(client, {
         tenantId,
         jobType: 'channel.deliver',
+        priority: 5,
         idempotencyKey: `channel-delivery-job:${assistantMessageId}`,
         payload: {
           tenantId,
@@ -770,6 +951,7 @@ export async function handleChannelDeliverJob(payload: Record<string, unknown>):
     }
   }
 
+  assertCurrentJobActive();
   const receipt = await withTransaction(async (client) => {
     const receiptId = newId();
     // R02：用稳定幂等唯一键原子领取执行权；只有真正插入成功的 Worker 才能外发。

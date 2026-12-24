@@ -887,7 +887,7 @@ export async function handleSocialBatchJob(payload: Record<string, unknown>): Pr
   try {
     const result = await completeChat(
       tenantId,
-      { userId: ownerId, agentId, taskType: 'conversation', source: 'channel' },
+      { userId: ownerId, agentId, taskType: 'conversation', source: 'channel', priorityClass: 'background', cognitiveTier: 'L2', taskPurpose: 'conversation', reasonCode: 'qq_group_background_decision' },
       {
         taskType: 'conversation',
         messages: groupDecisionMessages(groupId, lines, {
@@ -1061,7 +1061,7 @@ export async function handleSocialReplyJob(payload: Record<string, unknown>): Pr
     } else {
       const result = await completeChat(
         tenantId,
-        { userId: ownerId, agentId, taskType: 'conversation', source: 'channel' },
+        { userId: ownerId, agentId, taskType: 'conversation', source: 'channel', priorityClass: 'background', cognitiveTier: 'L2', taskPurpose: 'conversation', reasonCode: 'qq_group_background_decision' },
         {
           taskType: 'conversation',
           messages: groupDecisionMessages(groupId, lines, {

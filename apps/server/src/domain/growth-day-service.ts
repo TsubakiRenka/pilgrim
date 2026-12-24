@@ -475,3 +475,116 @@ export async function transitionGrowthActivity(
   );
   return res.rows[0];
 }
+/* ============================================================================
+ * M15.5 收尾：主人实时交互与后台自主活动的协调
+ * 主人发来消息时先保存真实活动进度并暂停；对话结束后再按当前情况决定恢复/保持暂停/取消。
+ * ========================================================================== */
+
+export interface InteractionPauseResult {
+  pausedIds: string[];
+  preserved: Array<{ id: string; step: string | null; progress: Record<string, unknown> }>;
+}
+
+export async function pauseActiveGrowthActivitiesForOwnerInteraction(input: {
+  tenantId: string;
+  agentId: string;
+  userId: string;
+  conversationId: string;
+  reason?: string;
+}): Promise<InteractionPauseResult> {
+  const rows = await query<{ id: string; step: string | null; progress: unknown; state: string }>(
+    `SELECT id, step, progress, state FROM growth_activities
+      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND state='active'
+      ORDER BY updated_at DESC`,
+    [input.tenantId, input.agentId, input.userId],
+  );
+  const pausedIds: string[] = [];
+  const preserved: InteractionPauseResult['preserved'] = [];
+  for (const row of rows.rows) {
+    const progress = row.progress && typeof row.progress === 'object' ? (row.progress as Record<string, unknown>) : {};
+    const snapshot = {
+      ...progress,
+      interactionPause: {
+        conversationId: input.conversationId,
+        pausedAt: new Date().toISOString(),
+        previousStep: row.step,
+        previousState: row.state,
+        reason: input.reason ?? 'owner_interaction',
+      },
+    };
+    const upd = await query<{ id: string }>(
+      `UPDATE growth_activities
+          SET state='paused', pause_reason=$4, resume_after=NULL,
+              progress=$5::jsonb, updated_at=now()
+        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id=$6 AND state='active'
+        RETURNING id`,
+      [input.tenantId, input.agentId, input.userId, input.reason ?? 'owner_interaction', JSON.stringify(snapshot), row.id],
+    );
+    if (upd.rows[0]) {
+      pausedIds.push(row.id);
+      preserved.push({ id: row.id, step: row.step, progress: { ...progress } });
+    }
+  }
+  return { pausedIds, preserved };
+}
+
+export async function resumeGrowthActivitiesAfterOwnerTurn(input: {
+  tenantId: string;
+  agentId: string;
+  userId: string;
+  conversationId: string;
+  outcome: 'completed' | 'cancelled' | 'failed';
+  userText?: string | null;
+}): Promise<{ decision: 'resumed' | 'stayed_paused' | 'cancelled' | 'none'; affectedIds: string[] }> {
+  const paused = await query<{ id: string; progress: unknown }>(
+    `SELECT id, progress FROM growth_activities
+      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
+        AND state='paused' AND pause_reason='owner_interaction'`,
+    [input.tenantId, input.agentId, input.userId],
+  );
+  if (paused.rows.length === 0) return { decision: 'none', affectedIds: [] };
+  const ids = paused.rows.map((r) => String(r.id));
+  if (input.outcome !== 'completed') {
+    await query(
+      `UPDATE growth_activities
+          SET pause_reason='interaction_interrupted',
+              progress=COALESCE(progress,'{}'::jsonb) || $4::jsonb, updated_at=now()
+        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id = ANY($5::uuid[])`,
+      [input.tenantId, input.agentId, input.userId, JSON.stringify({ lastInteractionOutcome: input.outcome }), ids],
+    );
+    return { decision: 'stayed_paused', affectedIds: ids };
+  }
+  const text = String(input.userText ?? '').trim();
+  if (/(取消|不做了|别继续|不用继续|停止这个活动|不要做了)/.test(text)) {
+    await query(
+      `UPDATE growth_activities
+          SET state='cancelled', pause_reason='user_cancelled_after_interaction',
+              progress=COALESCE(progress,'{}'::jsonb) || $4::jsonb, updated_at=now()
+        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id = ANY($5::uuid[])`,
+      [input.tenantId, input.agentId, input.userId, JSON.stringify({ lastInteractionOutcome: 'user_cancelled' }), ids],
+    );
+    return { decision: 'cancelled', affectedIds: ids };
+  }
+  if (/(先停|暂停|等一下|先别继续|先歇会|先休息)/.test(text)) {
+    await query(
+      `UPDATE growth_activities
+          SET pause_reason='user_paused',
+              progress=COALESCE(progress,'{}'::jsonb) || $4::jsonb, updated_at=now()
+        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id = ANY($5::uuid[])`,
+      [input.tenantId, input.agentId, input.userId, JSON.stringify({ lastInteractionOutcome: 'user_paused' }), ids],
+    );
+    return { decision: 'stayed_paused', affectedIds: ids };
+  }
+  const resumed = await query<{ id: string }>(
+    `UPDATE growth_activities
+        SET state='active', pause_reason=NULL, resume_after=NULL,
+            progress=(COALESCE(progress,'{}'::jsonb) - 'interactionPause')
+              || jsonb_build_object('resumedAfterInteractionAt', now(), 'interactionConversationId', $4::text),
+            updated_at=now()
+      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
+        AND state='paused' AND pause_reason='owner_interaction' AND id = ANY($5::uuid[])
+      RETURNING id`,
+    [input.tenantId, input.agentId, input.userId, input.conversationId, ids],
+  );
+  return { decision: 'resumed', affectedIds: resumed.rows.map((r) => String(r.id)) };
+}

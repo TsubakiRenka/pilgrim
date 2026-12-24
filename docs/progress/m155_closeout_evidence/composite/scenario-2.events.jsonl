@@ -1,0 +1,5 @@
+{"at":"2026-12-24T03:36:30.878Z","simulatedClock":null,"phase":"s2","description":"开始综合回放二：跨日共同经历"}
+{"at":"2026-12-24T03:36:37.849Z","simulatedClock":null,"phase":"s2","description":"第一天：上传受控图片并发送带附件消息，形成视觉观察"}
+{"at":"2026-12-24T03:36:39.141Z","simulatedClock":null,"phase":"s2","description":"注入 10,000 条模拟群聊消息到同一会话（group 可见域）"}
+{"at":"2026-12-24T03:36:46.570Z","simulatedClock":null,"phase":"s2","description":"跨日与服务重启：第二天更换模型 mock-model-day2"}
+{"at":"2026-12-24T03:36:47.175Z","simulatedClock":null,"phase":"s2","description":"撤销 media.image 授权后用旧 mediaId 再发消息"}

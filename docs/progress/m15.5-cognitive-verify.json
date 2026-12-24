@@ -1,11 +1,11 @@
 {
-  "generatedAt": "2026-12-23T16:38:40.618Z",
-  "head": "bc3b2f3",
+  "generatedAt": "2026-12-24T03:35:27.313Z",
+  "head": null,
   "verificationLevel": "real-postgresql + real-api-worker + controlled-local-provider",
   "realCloudModel": false,
   "realPlatform": false,
-  "total": 13,
-  "passed": 13,
+  "total": 21,
+  "passed": 21,
   "failed": 0,
   "checks": [
     {
@@ -30,6 +30,46 @@
     },
     {
       "name": "A01/F04 助手消息保存 turnId/traceId 且表达意图不授权自动外发",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "A01/R02 简单问候「晚安」由 L2 主体直接完成：仅一次 L2 调用，零强制 L1/L3 调用，回复不丢失",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R02 L1 专业任务独立完成：仅一次 L1 调用、无 L2 人格模型、最小专业上下文且不加载人格/关系/私人记忆",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R02 L2 主体按需调用 L1 专业能力：L1 独立最小上下文 → 内部参考进入 L2 不可信材料 → 最终由同一 L2 主体对外表达",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R02 L3 深度认知先内部完成再返回 L2 主体整合：一次 L3 + 一次 L2、禁止递归升级循环、最终正文由 L2 对外且不泄露内部标记",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R02 策略关闭 L3 时：仅一次 L2 调用、模式降级 l2_direct、记录 L3_DISABLED_BY_POLICY 与 degraded，零 L3 调用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R02 调用次数预算=1 时 L2+L1 任务降级为单次 L2：零 L1 调用、记录 MODEL_CALL_BUDGET/degraded、请求 max_tokens 遵守策略上限",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "F02/R03 休眠模式可持久化切换且主人实时 Web 对话保持可用（前台不被后台休眠阻塞）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "R03/R04 主人对话自动暂停活动并保存真实进度：用户要求“先停一下”保持暂停，普通对话后自动恢复且保留进度",
       "ok": true,
       "detail": ""
     },

@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { AssistantOutputNormalizer, createConversationSchema, sendMessageSchema } from '@pilgrim/contracts';
+import { AssistantOutputNormalizer, createConversationSchema, normalizeAssistantOutput, sendMessageSchema } from '@pilgrim/contracts';
 import { parse } from './validate.js';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
 import {
@@ -36,7 +36,20 @@ import {
   cancelConversationTurns,
   type TurnRegistration,
 } from '../domain/conversation-turn-service.js';
-import { classifyCognitiveTask, expressionIntentForTurn, attachDecisionToContextPackage } from '../domain/cognitive-orchestrator.js';
+import { expressionIntentForTurn, attachDecisionToContextPackage } from '../domain/cognitive-orchestrator.js';
+import {
+  planCognitiveRun,
+  beginCognitiveTrace,
+  finishCognitiveTrace,
+  runPlannedInternalSteps,
+  runStandaloneCognitiveStep,
+  traceStepFromResult,
+  type CognitiveTraceSession,
+} from '../domain/cognitive-runtime.js';
+import {
+  coordinateOwnerInteractionStart,
+  coordinateOwnerInteractionFinish,
+} from '../domain/owner-interaction-coordinator.js';
 
 /** 正在生成的流式响应 AbortController 注册表（供 POST /conversations/:id/stop 主动取消）。 */
 const activeGenerations = new Map<string, Set<AbortController>>();
@@ -59,19 +72,28 @@ export function isConversationGenerating(conversationId: string): boolean {
 }
 
 async function stopConversationGeneration(tenantId: string, id: string): Promise<{ ok: true; stopped: number; cancelledTurns: number }> {
-  const set = activeGenerations.get(id);
+  // M15.5 收尾：停止请求可能先于“注册 turn / 注册 AbortController”到达（用户在发送后的数百毫秒内立即打断）。
+  // 短暂轮询等待在途请求完成注册并取消，避免 stop 静默落空后整段生成继续直到超时。
+  const deadline = Date.now() + 1000;
   let stopped = 0;
-  if (set) {
-    for (const controller of [...set]) {
-      if (!controller.signal.aborted) {
-        controller.abort('client_stop');
-        stopped++;
+  let cancelledTurns = 0;
+  while (true) {
+    const set = activeGenerations.get(id);
+    if (set) {
+      for (const controller of [...set]) {
+        if (!controller.signal.aborted) {
+          controller.abort('client_stop');
+          stopped++;
+        }
       }
     }
+    // M15.5：跨进程停止以数据库 turn 状态为准；即使生成本进程不是当前 API 进程也能在流检查点中止。
+    const cancelled = await cancelConversationTurns(tenantId, id, 'user_stopped').catch(() => ({ turnIds: [] as string[], assistantMessageIds: [] as string[] }));
+    cancelledTurns = Math.max(cancelledTurns, cancelled.turnIds.length);
+    if (stopped > 0 || cancelledTurns > 0 || Date.now() >= deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  // M15.5：跨进程停止以数据库 turn 状态为准；即使生成本进程不是当前 API 进程也能在流检查点中止。
-  const cancelled = await cancelConversationTurns(tenantId, id, 'user_stopped').catch(() => ({ turnIds: [] as string[], assistantMessageIds: [] as string[] }));
-  return { ok: true, stopped, cancelledTurns: cancelled.turnIds.length };
+  return { ok: true, stopped, cancelledTurns };
 }
 
 export default async function chatRoutes(app: FastifyInstance): Promise<void> {
@@ -486,9 +508,23 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       return;
     }
     // M15.5 连续输入合并时以 turn 最后一条输入为触发；单条输入保持原契约 triggerMessageId: String(userMessage.id)
-    const context = existingReply
+    const turnText = turn?.mergedContent?.trim() || messageContent;
+    // 规则层先分级/规划，L1 专业任务无需加载完整人格、关系与私人记忆。
+    const cognitiveRun = existingReply
       ? null
-      : await buildConversationContext({
+      : await planCognitiveRun({
+          tenantId: auth.tenantId,
+          taskType: 'conversation',
+          source: 'web',
+          text: turnText,
+          hasTranscription: Boolean(processed?.transcripts.length),
+        });
+    const decision = cognitiveRun?.decision ?? null;
+    const plan = cognitiveRun?.plan ?? null;
+    const standaloneProfessional = Boolean(decision && decision.tier === 'L1' && plan?.mode === 'l1_standalone');
+    const needsFullContext = Boolean(!existingReply && decision && decision.tier !== 'L0' && !standaloneProfessional);
+    const context = needsFullContext
+      ? await buildConversationContext({
           tenantId: auth.tenantId,
           agentId,
           userId: auth.userId,
@@ -496,7 +532,16 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           triggerMessageId: turn?.triggerMessageId ?? String(userMessage.id),
           currentObservations: processed?.observations ?? [],
           mediaFailures: processed?.failures ?? [],
-        });
+          cognitiveTier: decision?.tier,
+          traceId: decision?.traceId,
+        })
+      : null;
+    // 主人新输入进入：暂停进行中的自主活动、请求中止运行中的后台认知任务（已完成 turn 不重复）。
+    if (!existingReply && turn) {
+      await coordinateOwnerInteractionStart({
+        tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId,
+      }).catch(() => undefined);
+    }
 
     reply.hijack();
     const raw = reply.raw;
@@ -534,22 +579,24 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       });
     }
 
-    // M15.5：入口即记录认知分级；默认日常对话为 L2 主体模型，不能因消息短而交给轻量模型。
-    const turnText = turn?.mergedContent?.trim() || messageContent;
-    const decision = classifyCognitiveTask({
-      taskType: 'conversation',
-      source: 'web',
-      text: turnText,
-      hasTranscription: Boolean(processed?.transcripts.length),
-    });
+    // M15.5：默认日常对话由 L2 主体模型承担；L0/L1/L3 由实际执行计划落地。
     const expressionIntent = expressionIntentForTurn({ text: turnText, hasActionProposal: false });
-    if (context) {
+    const triggerForRun = turn?.triggerMessageId ?? String(userMessage.id);
+    const traceSession: CognitiveTraceSession | null = cognitiveRun
+      ? await beginCognitiveTrace({
+          tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId,
+          turnId: turn?.turnId ?? null, triggerMessageId: triggerForRun, run: cognitiveRun,
+        })
+      : null;
+    if (context && decision) {
       await attachDecisionToContextPackage(auth.tenantId, context.contextPackageId, decision, {
         expressionIntent: expressionIntent.intent,
         proactiveExpression: expressionIntent.proactiveExpression,
+        mode: plan?.mode,
+        degradedReason: plan?.degradedReason ?? null,
       });
     }
-    if (turn && decision.tier === 'L0' && decision.reasonCode === 'local_routine_rule') {
+    if (turn && decision && decision.tier === 'L0' && decision.reasonCode === 'local_routine_rule') {
       // L0：只读取已存在的活动进度并做确定性汇总，零模型请求、零外发、不伪造用量记录。
       const active = await query<{ title: string; state: string; step: string | null }>(
         `SELECT title, state, step FROM growth_activities
@@ -579,16 +626,23 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
         extraMeta: { turnId: turn.turnId, turnGeneration: turn.generation, cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId },
       });
       await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'completed', assistantMessageId: saved.id });
+      if (traceSession && cognitiveRun) {
+        await finishCognitiveTrace({ tenantId: auth.tenantId, session: traceSession, run: cognitiveRun, status: 'completed', finalTier: 'L0', resultMessageId: saved.id });
+      }
+      await coordinateOwnerInteractionFinish({
+        tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'completed', userText: turnText,
+      }).catch(() => undefined);
       send('delta', { text: routineText });
       send('done', {
         duplicate: saved.duplicate, cancelled: false, assistantMessageId: saved.id || null, citations: saved.citations ?? [],
         provider: 'local-rule', model: 'local-rule', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimated: true }, finishReason: 'stop',
-        contextPackageId: context?.contextPackageId ?? null, turnId: turn.turnId, cognitiveTier: decision.tier,
+        contextPackageId: context?.contextPackageId ?? null, turnId: turn.turnId, cognitiveTier: decision.tier, finalTier: 'L0',
+        cognitiveMode: plan?.mode ?? 'l0_local', taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId, reasonCode: decision.reasonCode,
       });
       raw.end();
       return;
     }
-    if (turn && decision.tier === 'L0' && decision.reasonCode === 'transcription_only_ready' && processed?.transcripts.length) {
+    if (turn && decision && decision.tier === 'L0' && decision.reasonCode === 'transcription_only_ready' && processed?.transcripts.length) {
       // L0：转写结果已由受控媒体处理产生，只需返回文字，不再调用主体模型。
       const transcriptText = processed.transcripts.map((t) => t.text).filter(Boolean).join('\n');
       const zeroUsage: Usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimated: true };
@@ -610,11 +664,18 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
         extraMeta: { turnId: turn.turnId, turnGeneration: turn.generation, cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId },
       });
       await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'completed', assistantMessageId: saved.id });
+      if (traceSession && cognitiveRun) {
+        await finishCognitiveTrace({ tenantId: auth.tenantId, session: traceSession, run: cognitiveRun, status: 'completed', finalTier: 'L0', resultMessageId: saved.id });
+      }
+      await coordinateOwnerInteractionFinish({
+        tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'completed', userText: turnText,
+      }).catch(() => undefined);
       send('delta', { text: transcriptText });
       send('done', {
         duplicate: saved.duplicate, cancelled: false, assistantMessageId: saved.id || null, citations: saved.citations ?? [],
         provider: 'local-transcription', model: 'local-transcription', usage: zeroUsage, finishReason: 'stop',
-        contextPackageId: context?.contextPackageId ?? null, turnId: turn.turnId, cognitiveTier: decision.tier,
+        contextPackageId: context?.contextPackageId ?? null, turnId: turn.turnId, cognitiveTier: decision.tier, finalTier: 'L0',
+        cognitiveMode: plan?.mode ?? 'l0_local', taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId, reasonCode: decision.reasonCode,
       });
       raw.end();
       return;
@@ -637,7 +698,117 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       raw.end();
       return;
     }
-    if (!context) {
+    if (decision && plan && standaloneProfessional && traceSession && cognitiveRun) {
+      // L1 独立专业任务：最小专业上下文直接完成，不进入 L2 主体模型，也不加载人格/关系/私人记忆。
+      const l1Controller = new AbortController();
+      registerController(conversationId, l1Controller);
+      let l1Checking = false;
+      const l1Watcher = turn
+        ? setInterval(() => {
+            if (l1Checking || l1Controller.signal.aborted) return;
+            l1Checking = true;
+            void isConversationTurnActive(turn!.turnId, auth.tenantId)
+              .then((active) => { if (!active) l1Controller.abort('user_stopped'); })
+              .catch(() => undefined)
+              .finally(() => { l1Checking = false; });
+          }, 250)
+        : null;
+      const l1OnClose = () => { if (!raw.writableEnded) l1Controller.abort('disconnect'); };
+      raw.on('close', l1OnClose);
+      let l1Result: Awaited<ReturnType<typeof runStandaloneCognitiveStep>>;
+      try {
+        l1Result = await runStandaloneCognitiveStep({
+          tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId,
+          triggerMessageId: triggerForRun, run: cognitiveRun, session: traceSession,
+          inputText: turnText, source: 'chat', signal: l1Controller.signal,
+        });
+      } finally {
+        if (l1Watcher) clearInterval(l1Watcher);
+        raw.off('close', l1OnClose);
+        unregisterController(conversationId, l1Controller);
+      }
+      if (l1Controller.signal.aborted || l1Result.cancelled) {
+        const reason = String(l1Controller.signal.reason ?? 'cancelled');
+        if (turn) await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'cancelled', reason: reason || 'user_stopped' }).catch(() => undefined);
+        await finishCognitiveTrace({ tenantId: auth.tenantId, session: traceSession, run: cognitiveRun, status: 'cancelled', finalTier: 'L1' });
+        if (turn) await coordinateOwnerInteractionFinish({ tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'cancelled', userText: turnText }).catch(() => undefined);
+        send('cancelled', { cancelled: true, reason: reason || 'cancelled' });
+        raw.end();
+        return;
+      }
+      if (!l1Result.ok || !l1Result.text?.trim()) {
+        if (turn) await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'failed', reason: l1Result.errorCode ?? 'PROVIDER_UNAVAILABLE' }).catch(() => undefined);
+        await finishCognitiveTrace({ tenantId: auth.tenantId, session: traceSession, run: cognitiveRun, status: 'failed', finalTier: 'L1' });
+        if (turn) await coordinateOwnerInteractionFinish({ tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'failed', userText: turnText }).catch(() => undefined);
+        send('error', { code: l1Result.errorCode ?? 'PROVIDER_UNAVAILABLE', message: '专业任务模型调用失败', retryable: true });
+        raw.end();
+        return;
+      }
+      if (turn && !(await isConversationTurnActive(turn.turnId, auth.tenantId).catch(() => false))) {
+        await finishCognitiveTrace({ tenantId: auth.tenantId, session: traceSession, run: cognitiveRun, status: 'cancelled', finalTier: 'L1' });
+        await coordinateOwnerInteractionFinish({ tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'cancelled', userText: turnText }).catch(() => undefined);
+        send('cancelled', { cancelled: true, reason: 'user_stopped', turnId: turn.turnId });
+        raw.end();
+        return;
+      }
+      if (l1Result.contextPackageId && decision) {
+        await attachDecisionToContextPackage(auth.tenantId, l1Result.contextPackageId, decision, {
+          expressionIntent: expressionIntent.intent,
+          mode: plan.mode,
+        });
+      }
+      const normalizedL1 = normalizeAssistantOutput(l1Result.text);
+      if (!normalizedL1.content.trim()) {
+        if (turn) await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'failed', reason: 'CAPABILITY_OUTPUT_INVALID' }).catch(() => undefined);
+        await finishCognitiveTrace({ tenantId: auth.tenantId, session: traceSession, run: cognitiveRun, status: 'failed', finalTier: 'L1' });
+        if (turn) await coordinateOwnerInteractionFinish({ tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'failed', userText: turnText }).catch(() => undefined);
+        send('error', { code: 'CAPABILITY_OUTPUT_INVALID', message: '模型未生成可展示内容', retryable: false });
+        raw.end();
+        return;
+      }
+      const l1Usage: Usage = l1Result.usage ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimated: true };
+      const l1Saved = await recordAssistantMessage({
+        tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId,
+        replyToMessageId: turn?.triggerMessageId ?? String(userMessage.id),
+        content: normalizedL1.content,
+        rawContent: l1Result.text,
+        contextPackageId: l1Result.contextPackageId ?? null,
+        provider: l1Result.meta?.connectionKey ?? 'unknown',
+        connectionId: l1Result.meta?.connectionId,
+        capabilityKey: 'llm.chat',
+        model: l1Result.meta?.model ?? 'unknown',
+        usage: l1Usage,
+        finishReason: l1Result.finishReason ?? 'stop',
+        correlationId: req.correlationId,
+        skipMemoryExtract: true,
+        extraMeta: {
+          ...(turn ? { turnId: turn.turnId, turnGeneration: turn.generation } : {}),
+          cognitiveTier: 'L1', taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId,
+          reasonCode: decision.reasonCode, cognitiveMode: plan.mode,
+        },
+      });
+      if (turn) {
+        await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'completed', assistantMessageId: l1Saved.id }).catch(() => undefined);
+      }
+      await finishCognitiveTrace({ tenantId: auth.tenantId, session: traceSession, run: cognitiveRun, status: 'completed', finalTier: 'L1', resultMessageId: l1Saved.id });
+      if (turn) await coordinateOwnerInteractionFinish({ tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'completed', userText: turnText }).catch(() => undefined);
+      send('delta', { text: normalizedL1.content });
+      send('done', {
+        duplicate: l1Saved.duplicate, cancelled: false, assistantMessageId: l1Saved.id || null, citations: l1Saved.citations ?? [],
+        provider: l1Result.meta?.connectionKey ?? 'unknown', model: l1Result.meta?.model ?? 'unknown', usage: l1Usage,
+        finishReason: l1Result.finishReason ?? 'stop', contextPackageId: l1Result.contextPackageId ?? null,
+        ...(turn ? { turnId: turn.turnId, mergedInputCount: turn.inputMessageIds.length } : {}),
+        cognitiveTier: 'L1', finalTier: 'L1', cognitiveMode: plan.mode, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId,
+        reasonCode: decision.reasonCode, expressionIntent: expressionIntent.intent,
+      });
+      raw.end();
+      return;
+    }
+    if (!context || !decision || !cognitiveRun || !traceSession) {
+      if (traceSession && cognitiveRun) {
+        await finishCognitiveTrace({ tenantId: auth.tenantId, session: traceSession, run: cognitiveRun, status: 'failed' });
+      }
+      if (turn) await coordinateOwnerInteractionFinish({ tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'failed', userText: turnText }).catch(() => undefined);
       send('error', { code: 'INTERNAL_ERROR', message: '上下文构建失败', retryable: true });
       raw.end();
       return;
@@ -673,71 +844,102 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     let streamError: { code: string; message: string; retryable: boolean } | null = null;
     let lastConsentCheck = Date.now();
     let lastTurnCheck = Date.now();
+    let finalMessages = context.messages;
+    let consultFailed = false;
+    let consultErrorCode: string | undefined;
+    let deadlineExceeded = false;
 
     try {
-      const handle = await streamChatCapability(
-        auth.tenantId,
-        {
-          userId: auth.userId, agentId, taskType: 'conversation', source: 'chat', correlationId: req.correlationId,
-          cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId, reasonCode: decision.reasonCode,
-        },
-        { messages: context.messages, taskType: 'conversation', signal: controller.signal },
-      );
-      // R08：请求已真实交给供应商后才记录本轮实际装包发送的记忆 ID。
-      if (context.selectedMemoryRefs.length > 0) {
-        await recordMemoryRecall(auth.tenantId, context.selectedMemoryRefs, { userId: auth.userId, agentId }).catch(
-          () => undefined,
-        );
+      // L2→L1 专业咨询 / L3 深度分析→L2 整合：内部步骤先执行，不直接对外发言。
+      if (!controller.signal.aborted && (plan!.mode === 'l2_with_l1' || plan!.mode === 'l3_then_l2')) {
+        const internal = await runPlannedInternalSteps({
+          tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId,
+          triggerMessageId: triggerForRun, currentContext: context, run: cognitiveRun,
+          session: traceSession, inputText: turnText, source: 'chat', signal: controller.signal,
+        });
+        if (internal.cancelled) {
+          controller.abort('user_stopped');
+        } else {
+          finalMessages = internal.messages;
+          consultFailed = internal.consultFailed;
+          consultErrorCode = internal.errorCode;
+        }
       }
-      for await (const chunk of handle.stream) {
-        if (controller.signal.aborted) break;
-        // M15.5：多进程/显式停止以数据库 turn 状态为准；每个检查点发现已取消就立即中止，不再写助手消息。
-        if (turn && Date.now() - lastTurnCheck >= 250) {
-          lastTurnCheck = Date.now();
-          const stillActive = await isConversationTurnActive(turn.turnId, auth.tenantId).catch(() => false);
-          if (!stillActive) {
-            controller.abort('user_stopped');
-            break;
+      if (!controller.signal.aborted) {
+        const remainingMs = traceSession.deadlineAt - Date.now();
+        if (remainingMs <= 250) {
+          deadlineExceeded = true;
+          streamError = { code: 'TURN_DEADLINE', message: '本轮认知处理超过时间预算，已停止等待', retryable: true };
+        } else {
+          const handle = await streamChatCapability(
+            auth.tenantId,
+            {
+              userId: auth.userId, agentId, taskType: 'conversation', source: 'chat', correlationId: req.correlationId,
+              cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId, reasonCode: decision.reasonCode,
+            },
+            {
+              messages: finalMessages, taskType: 'conversation', signal: controller.signal,
+              timeoutMs: Math.min(plan!.policy.maxDurationMs, remainingMs),
+              maxOutputTokens: plan!.policy.maxOutputTokens,
+            },
+          );
+          // R08：请求已真实交给供应商后才记录本轮实际装包发送的记忆 ID。
+          if (context.selectedMemoryRefs.length > 0) {
+            await recordMemoryRecall(auth.tenantId, context.selectedMemoryRefs, { userId: auth.userId, agentId }).catch(
+              () => undefined,
+            );
           }
-        }
-        const mNow = handle.current();
-        if (mNow) {
-          currentMeta = mNow;
-          if (mNow.model) model = mNow.model;
-        }
-        // FIX-15：流式过程中周期性复查同意；撤销后立即中止且不落库助手消息。
-        if (Date.now() - lastConsentCheck >= 1200) {
-          lastConsentCheck = Date.now();
-          try {
-            await handle.assertConsent();
-          } catch (err) {
-            controller.abort('consent_revoked');
-            streamError = {
-              code: 'CONSENT_REQUIRED',
-              message:
-                err instanceof AppError ? err.message : '同意已撤销，生成已中止',
-              retryable: false,
-            };
-            break;
+          for await (const chunk of handle.stream) {
+            if (controller.signal.aborted) break;
+            // M15.5：多进程/显式停止以数据库 turn 状态为准；每个检查点发现已取消就立即中止，不再写助手消息。
+            if (turn && Date.now() - lastTurnCheck >= 250) {
+              lastTurnCheck = Date.now();
+              const stillActive = await isConversationTurnActive(turn.turnId, auth.tenantId).catch(() => false);
+              if (!stillActive) {
+                controller.abort('user_stopped');
+                break;
+              }
+            }
+            const mNow = handle.current();
+            if (mNow) {
+              currentMeta = mNow;
+              if (mNow.model) model = mNow.model;
+            }
+            // FIX-15：流式过程中周期性复查同意；撤销后立即中止且不落库助手消息。
+            if (Date.now() - lastConsentCheck >= 1200) {
+              lastConsentCheck = Date.now();
+              try {
+                await handle.assertConsent();
+              } catch (err) {
+                controller.abort('consent_revoked');
+                streamError = {
+                  code: 'CONSENT_REQUIRED',
+                  message:
+                    err instanceof AppError ? err.message : '同意已撤销，生成已中止',
+                  retryable: false,
+                };
+                break;
+              }
+            }
+            if (chunk.type === 'delta') {
+              rawFull += chunk.text;
+              const pieces = outputNormalizer.push(chunk.text);
+              for (const piece of pieces) {
+                if (!piece) continue;
+                full += piece;
+                send('delta', { text: piece });
+              }
+            } else if (chunk.type === 'done') {
+              usage = chunk.usage;
+              finishReason = chunk.finishReason;
+              model = chunk.model;
+              const mDone = handle.current();
+              if (mDone) currentMeta = mDone;
+            } else if (chunk.type === 'error') {
+              if (controller.signal.aborted) break;
+              streamError = { code: chunk.code, message: chunk.message, retryable: chunk.retryable };
+            }
           }
-        }
-        if (chunk.type === 'delta') {
-          rawFull += chunk.text;
-          const pieces = outputNormalizer.push(chunk.text);
-          for (const piece of pieces) {
-            if (!piece) continue;
-            full += piece;
-            send('delta', { text: piece });
-          }
-        } else if (chunk.type === 'done') {
-          usage = chunk.usage;
-          finishReason = chunk.finishReason;
-          model = chunk.model;
-          const mDone = handle.current();
-          if (mDone) currentMeta = mDone;
-        } else if (chunk.type === 'error') {
-          if (controller.signal.aborted) break;
-          streamError = { code: chunk.code, message: chunk.message, retryable: chunk.retryable };
         }
       }
     } catch (err) {
@@ -759,6 +961,8 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       if (turn) {
         await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'cancelled', reason: stopReason === 'client_stop' ? 'user_stopped' : stopReason || 'cancelled' }).catch(() => undefined);
       }
+      await finishCognitiveTrace({ tenantId: auth.tenantId, session: traceSession, run: cognitiveRun, status: 'cancelled', finalTier: 'L2' });
+      if (turn) await coordinateOwnerInteractionFinish({ tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'cancelled', userText: turnText }).catch(() => undefined);
       if (streamError?.code === 'CONSENT_REQUIRED') {
         send('error', streamError);
       } else {
@@ -772,6 +976,11 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     }
     if (streamError) {
       if (turn) await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'failed', reason: streamError.code }).catch(() => undefined);
+      await finishCognitiveTrace({
+        tenantId: auth.tenantId, session: traceSession, run: cognitiveRun,
+        status: deadlineExceeded ? 'budget_stopped' : 'failed', finalTier: 'L2',
+      });
+      if (turn) await coordinateOwnerInteractionFinish({ tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'failed', userText: turnText }).catch(() => undefined);
       send('error', streamError);
       raw.end();
       return;
@@ -787,6 +996,8 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     full = normalizedOutput.content;
     if (!full.trim()) {
       if (turn) await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'failed', reason: 'CAPABILITY_OUTPUT_INVALID' }).catch(() => undefined);
+      await finishCognitiveTrace({ tenantId: auth.tenantId, session: traceSession, run: cognitiveRun, status: 'failed', finalTier: 'L2' });
+      await coordinateOwnerInteractionFinish({ tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'failed', userText: turnText }).catch(() => undefined);
       send('error', {
         code: 'CAPABILITY_OUTPUT_INVALID',
         message: '模型未生成可展示内容',
@@ -797,6 +1008,8 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     }
     // 保存前最后核对当前 turn；跨进程停止已把 turn 标记 cancelled 时绝不写助手消息。
     if (turn && !(await isConversationTurnActive(turn.turnId, auth.tenantId).catch(() => false))) {
+      await finishCognitiveTrace({ tenantId: auth.tenantId, session: traceSession, run: cognitiveRun, status: 'cancelled', finalTier: 'L2' });
+      await coordinateOwnerInteractionFinish({ tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'cancelled', userText: turnText }).catch(() => undefined);
       send('cancelled', { cancelled: true, reason: 'user_stopped', turnId: turn.turnId });
       raw.end();
       return;
@@ -809,7 +1022,15 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       ? ((((existingUserMsg?.meta ?? {}) as Record<string, unknown>).mediaIds as unknown[]).map(String))
       : [];
     const replyMediaIds = Array.from(new Set([...mediaIds, ...existingMediaIds]));
-    if (usage) {
+    if (!usage) {
+      if (turn) await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'failed', reason: 'CAPABILITY_USAGE_MISSING' }).catch(() => undefined);
+      await finishCognitiveTrace({ tenantId: auth.tenantId, session: traceSession, run: cognitiveRun, status: 'failed', finalTier: 'L2' });
+      await coordinateOwnerInteractionFinish({ tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'failed', userText: turnText }).catch(() => undefined);
+      send('error', { code: 'CAPABILITY_OUTPUT_INVALID', message: '模型未返回完整结果，本轮未保存', retryable: true });
+      raw.end();
+      return;
+    }
+    {
       try {
         const saved = await recordAssistantMessage({
           tenantId: auth.tenantId,
@@ -834,13 +1055,34 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
             ...(replyMediaIds.length > 0 ? { mediaIds: replyMediaIds, mediaDerived: true } : {}),
             ...(turn ? { turnId: turn.turnId, turnGeneration: turn.generation, mergedInputIds: turn.inputMessageIds } : {}),
             cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId, reasonCode: decision.reasonCode,
+            cognitiveMode: plan!.mode, ...(plan!.degraded ? { degradedReason: plan!.degradedReason ?? null } : {}),
           },
         });
         assistantMessageId = saved.id || null;
         savedDuplicate = saved.duplicate;
         assistantCitations = saved.citations ?? [];
         if (turn) await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'completed', assistantMessageId }).catch(() => undefined);
+        const finalStep = plan!.steps[plan!.steps.length - 1];
+        if (finalStep) {
+          traceSession.steps.push(traceStepFromResult({
+            index: plan!.steps.length - 1, step: finalStep, status: 'succeeded',
+            durationMs: Date.now() - traceSession.startedAt, text: full,
+            usage: usage ?? undefined, meta: currentMeta,
+            reasonCode: consultFailed ? `CONSULT_DEGRADED:${consultErrorCode ?? 'SPECIALIST_FAILED'}` : undefined,
+          }));
+        }
+        await finishCognitiveTrace({
+          tenantId: auth.tenantId, session: traceSession, run: cognitiveRun,
+          status: consultFailed || plan!.degraded ? 'degraded' : 'completed',
+          finalTier: 'L2', resultMessageId: assistantMessageId,
+        });
+        await coordinateOwnerInteractionFinish({
+          tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'completed', userText: turnText,
+        }).catch(() => undefined);
       } catch (err) {
+        if (turn) await completeConversationTurn({ tenantId: auth.tenantId, turnId: turn.turnId, status: 'failed', reason: 'INTERNAL_ERROR' }).catch(() => undefined);
+        await finishCognitiveTrace({ tenantId: auth.tenantId, session: traceSession, run: cognitiveRun, status: 'failed', finalTier: 'L2' });
+        await coordinateOwnerInteractionFinish({ tenantId: auth.tenantId, agentId, userId: auth.userId, conversationId, outcome: 'failed', userText: turnText }).catch(() => undefined);
         send('error', { code: 'INTERNAL_ERROR', message: '回复保存失败', retryable: true });
         req.log.error({ err }, '保存助手消息失败');
         raw.end();
@@ -911,7 +1153,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       selectedPreferenceRefs: context.selectedPreferenceRefs ?? [],
       proposals: proposalsOut,
       ...(turn ? { turnId: turn.turnId, mergedInputCount: turn.inputMessageIds.length } : {}),
-      cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId,
+      cognitiveTier: decision.tier, finalTier: 'L2', cognitiveMode: plan!.mode, taskPurpose: decision.purpose, traceId: decision.traceId,
       expressionIntent: expressionIntent.intent,
     });
     raw.end();

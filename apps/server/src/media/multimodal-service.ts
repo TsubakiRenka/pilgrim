@@ -127,6 +127,30 @@ export async function analyzeMediaBuffer(
   return { observationType: 'transcript', content: direct.text, model: direct.model };
 }
 
+/** R05：读取/分析前先校验媒体授权仍有效；撤权后不得读取内容、调用视觉/转写模型或返回旧观察。 */
+async function assertMediaConsentActive(tenantId: string, userId: string, mediaId: string): Promise<void> {
+  const res = await query<{
+    deleted_at: Date | null;
+    consent_ref: string | null;
+    consent_active: string | null;
+  }>(
+    `SELECT m.deleted_at, m.consent_ref,
+            (SELECT c.id FROM consent_grants c
+              WHERE c.id=m.consent_ref AND c.tenant_id=m.tenant_id AND c.user_id=m.user_id
+                AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at > now())
+              LIMIT 1) AS consent_active
+       FROM media_objects m
+      WHERE m.id=$1 AND m.tenant_id=$2 AND m.user_id=$3
+      LIMIT 1`,
+    [mediaId, tenantId, userId],
+  );
+  const row = res.rows[0];
+  if (!row || row.deleted_at) throw new AppError('MEDIA_NOT_FOUND', '媒体不存在或已删除');
+  if (row.consent_ref && !row.consent_active) {
+    throw new AppError('CONSENT_REQUIRED', '媒体授权已撤销，无法读取或分析');
+  }
+}
+
 async function persistObservation(input: {
   tenantId: string;
   agentId: string;
@@ -269,6 +293,7 @@ export async function processChatMedia(
     let buffer: Buffer;
     let mimeType: string;
     try {
+      await assertMediaConsentActive(tenantId, userId, mediaId);
       if (opts?.beforeRead) await opts.beforeRead(mediaId);
       const loaded = await readOwnedMedia(tenantId, userId, mediaId, agentId);
       row = loaded.row;
@@ -427,6 +452,7 @@ export async function transcribeOwnedMedia(
   correlationId?: string | null,
   processorInstanceId?: string | null,
 ) {
+  await assertMediaConsentActive(tenantId, userId, mediaId);
   const { row, buffer, mimeType } = await readOwnedMedia(tenantId, userId, mediaId, agentId);
   if (String(row.kind) !== 'audio') throw new AppError('MEDIA_UNSUPPORTED', '仅音频可转写');
   const convId = row.conversation_id ? String(row.conversation_id) : null;

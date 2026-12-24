@@ -3,6 +3,7 @@
  * 执行前复检开关/静默时段/频控/关系/同意；全部通过才调用 Provider；写消息前先写 received audit/event，
  * 再在同一事务内以事件幂等键防重写入 assistant 消息（meta.proactive=true）。
  */
+import { assertCurrentJobActive } from '../jobs/job-execution-context.js';
 import { z } from 'zod';
 import { normalizeAssistantOutput } from '@pilgrim/contracts';
 import { query, withTransaction } from '../db/pool.js';
@@ -525,6 +526,7 @@ export async function runProactiveMessage(
         userId,
         taskType: 'proactive',
         source: 'proactive.message',
+        priorityClass: 'background',
         correlationId: correlationId ?? null,
       },
       'llm.chat',
@@ -619,6 +621,7 @@ export async function runProactiveMessage(
         taskType: 'proactive',
         usageTaskType: 'proactive_message',
         source: 'proactive.message',
+        priorityClass: 'background',
         correlationId: correlationId ?? null,
       },
       { messages, taskType: 'proactive', timeoutMs: 30000 },
@@ -647,6 +650,8 @@ export async function runProactiveMessage(
   // 写前事务：锁 + 复检 + 幂等 + 先写 requested 审计/事件，再写消息与 created 事件。
   try {
     const result = await withTransaction(async (client) => {
+      // 取锁写库前最后确认后台任务仍有效；取消后的迟到模型输出不创建主动消息。
+      assertCurrentJobActive();
       // M14：锁顺序统一为 contact-control 用户锁 → 频率窗口锁 → execution/candidate 行锁。
       // 联系控制创建/恢复也先取该用户锁，保证最终复检看到的控制状态在写入期间稳定。
       await lockContactControl(client, tenantId, agentId, userId);

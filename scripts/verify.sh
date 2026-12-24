@@ -61,7 +61,11 @@ node --check scripts/m15.4.2-closeout-security-verify.mjs
 node --check scripts/m15.4.2-closeout-bilibili-qr-race.mjs
 node --check scripts/test-migration-0053-upgrade.mjs
 node --check scripts/test-migration-0054-upgrade.mjs
+node --check scripts/test-migration-0055-upgrade.mjs
 node --check scripts/m15.5-cognitive-verify.mjs
+node --check scripts/m15.5-closeout-runtime-verify.mjs
+node --check scripts/m15.5-composite-replay.mjs
+node --check scripts/m15.5-closeout-ui-verify.mjs
 node --check scripts/m15.5-proxy-verify.mjs
 node --check tests-ui/m15.3.2-ui-smoke.mjs
 node --check scripts/pack-plugin.mjs
@@ -101,6 +105,8 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
     node scripts/test-migration-0053-upgrade.mjs
     echo "==> M15.5 迁移 0054 升级/幂等/回滚/重升级与旧数据保留（真实隔离 PostgreSQL）"
     ADMIN_DATABASE_URL="${ADMIN_DATABASE_URL:-$DATABASE_URL}" node scripts/test-migration-0054-upgrade.mjs
+    echo "==> M15.5 迁移 0055 升级/幂等/回滚/重升级与旧数据保留（真实隔离 PostgreSQL）"
+    ADMIN_DATABASE_URL="${ADMIN_DATABASE_URL:-$DATABASE_URL}" node scripts/test-migration-0055-upgrade.mjs
   else
     echo "==> 迁移升级兼容测试已由调用方步骤单独执行（跳过重复执行）"
   fi
@@ -130,10 +136,14 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
   else
     echo "==> 未设置 RUN_REAL_BILIBILI=1，跳过真实 B站 passport 接口验证（真实账号扫码仍为未验证）"
   fi
-  echo "==> M15.5 认知协调与自主成长服务级验证（真实 PG + API/Worker + 受控本地模型；非真实云模型/平台）"
-  M155_VERIFY_REPORT_PATH=/tmp/m15.5-cognitive-verify.json node scripts/m15.5-cognitive-verify.mjs > /tmp/m15.5-cognitive-verify.out
-  echo "==> M15.5 本地受控代理路由/失败关闭/凭据隔离/重定向策略验证（非真实外部网络）"
-  M155_PROXY_REPORT_PATH=/tmp/m15.5-proxy-verify.json node scripts/m15.5-proxy-verify.mjs > /tmp/m15.5-proxy-verify.out
+  echo "==> M15.5 认知协调与自主成长服务级验证（隔离真实 PG + API/Worker + 受控本地模型；非真实云模型/平台）"
+  M155_VERIFY_REPORT_PATH=/tmp/m15.5-cognitive-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5-cognitive-verify.mjs > /tmp/m15.5-cognitive-verify.out
+  echo "==> M15.5 收尾运行时验证（隔离真实 PG + API/Worker：认知预算/任务控制/休眠/成长/成本不确定状态/本地资源限制）"
+  M155_RUNTIME_REPORT_PATH=/tmp/m15.5-closeout-runtime-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5-closeout-runtime-verify.mjs > /tmp/m15.5-closeout-runtime-verify.out
+  echo "==> M15.5 三项综合回放（每场景独立真实 PG + API/Worker + 受控本地模型/渠道夹具：Web 与 QQ 跨入口 / 跨日共同经历 / 固定时钟七日自主生活模拟）"
+  COMPOSITE_REPORT=/tmp/M15.5_COMPOSITE_REPLAY.json COMPOSITE_LOG_DIR=/tmp/m155-composite-logs node scripts/m15.5-composite-replay.mjs > /tmp/m15.5-composite-replay.out
+  echo "==> M15.5 本地受控代理路由/失败关闭/凭据隔离/重定向策略验证（隔离真实 PG + 本机环回受控端点；非真实外部网络）"
+  M155_PROXY_REPORT_PATH=/tmp/m15.5-proxy-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5-proxy-verify.mjs > /tmp/m15.5-proxy-verify.out
   echo "==> M15.3 R05 插件额度真实 PG 20 并发争用（每日/后台每小时额度各 1 名额）"
   node scripts/m15.3-budget-concurrency.mjs > /tmp/m15.3-budget-concurrency.json
   echo "==> M15.3 R12 费用与效果对照（真实 PG 账本 + 确定性模拟供应商，非真实模型质量）"
@@ -148,20 +158,22 @@ else
   echo "==> 未设置 DATABASE_URL，跳过集成测试与备份恢复演练（未验证；请在隔离库执行）"
 fi
 if [[ "${RUN_BROWSER_E2E:-0}" == "1" ]]; then
-  echo "==> npm run test:e2e（Playwright + Chromium：PWA/导航/聊天/375px/axe）"
-  npm run test:e2e
-  echo "==> M15.3.1 UI 浏览器验证（真实点击 + 桌面/移动截图 + 五视口无横向溢出；非真实模型/容器）"
-  node scripts/m15.3.1-ui-verify.mjs
+  echo "==> npm run test:e2e（隔离真实 PostgreSQL + API/Worker + Chromium：PWA/导航/聊天/375px/axe；每个浏览器套件独立临时库，避免前序媒体会话/队列残留）"
+  E2E_REPORT_PATH=/tmp/e2e-browser-report.json node scripts/m15.4.2-isolated-run.mjs --script scripts/e2e-browser.mjs > /tmp/e2e-browser.out
+  echo "==> M15.3.1 UI 浏览器验证（隔离真实 PG + 真实点击 + 桌面/移动截图 + 五视口无横向溢出；非真实模型/容器）"
+  UI_VERIFY_REPORT_PATH=/tmp/m15.3.1-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.3.1-ui-verify.mjs > /tmp/m15.3.1-ui-verify.out
   echo "==> M15.3.2 UI 模拟 API smoke（构建产物 + 模拟 API；非真实后端/平台）"
   SCREENSHOT_DIR=/tmp/m15.3.2-ui-smoke CHROMIUM_PATH="${PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH:-}" node tests-ui/m15.3.2-ui-smoke.mjs
-  echo "==> M15.3.2 真实栈浏览器验证（真实 PostgreSQL + API/Worker + Chromium 点击；不含真实模型/TTS/平台账号/第三方容器）"
-  M1532_VERIFY_REPORT_PATH=/tmp/m15.3.2-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.3.2-ui-verify.mjs
-  echo "==> M15.3.3 UI 规范 v1.2 真实栈浏览器验证（真实 PostgreSQL + API/Worker + Chromium 点击；不含真实模型/TTS/平台账号/第三方容器）"
-  M1533_VERIFY_REPORT_PATH=/tmp/m15.3.3-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.3.3-ui-verify.mjs
-  echo "==> M15.4 / M15.4.2 R2 QQ/B站插件专项 UI 真实栈浏览器验证（真实 PostgreSQL + API/Worker + Chromium 点击；不含真实平台账号/模型/TTS/容器）"
-  M154_UI_REPORT_PATH=/tmp/m15.4.2-plugin-special-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4-plugin-special-ui-verify.mjs
-  echo "==> M15.4.1 / M15.4.2 R2 QQ 首次连接向导/OneBot 好友群列表/开发者模式隔离/B站本地二维码 UI 验证（真实 PG+API/Worker+Chromium+受控 OneBot 网关+真实 B站二维码接口）"
-  M1541_UI_REPORT_PATH=/tmp/m15.4.2-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.1-ui-verify.mjs
+  echo "==> M15.3.2 真实栈浏览器验证（隔离真实 PostgreSQL + API/Worker + Chromium 点击；不含真实模型/TTS/平台账号/第三方容器）"
+  M1532_VERIFY_REPORT_PATH=/tmp/m15.3.2-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.3.2-ui-verify.mjs > /tmp/m15.3.2-ui-verify.out
+  echo "==> M15.3.3 UI 规范 v1.2 真实栈浏览器验证（隔离真实 PostgreSQL + API/Worker + Chromium 点击；不含真实模型/TTS/平台账号/第三方容器）"
+  M1533_VERIFY_REPORT_PATH=/tmp/m15.3.3-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.3.3-ui-verify.mjs > /tmp/m15.3.3-ui-verify.out
+  echo "==> M15.4 / M15.4.2 R2 QQ/B站插件专项 UI 真实栈浏览器验证（隔离真实 PostgreSQL + API/Worker + Chromium 点击；不含真实平台账号/模型/TTS/容器）"
+  M154_UI_REPORT_PATH=/tmp/m15.4.2-plugin-special-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4-plugin-special-ui-verify.mjs > /tmp/m15.4.2-plugin-special-ui-verify.out
+  echo "==> M15.4.1 / M15.4.2 R2 QQ 首次连接向导/OneBot 好友群列表/开发者模式隔离/B站本地二维码 UI 验证（隔离真实 PG+API/Worker+Chromium+受控 OneBot 网关+真实 B站二维码接口）"
+  M1541_UI_REPORT_PATH=/tmp/m15.4.2-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.1-ui-verify.mjs > /tmp/m15.4.2-ui-verify.out
+  echo "==> M15.5 收尾 UI 实测（隔离真实 PG + API/Worker + Chromium：模型用途/代理/本地定价与资源限制、认知策略/自主偏好、任务暂停恢复取消、成长活动暂停恢复、开发者模式隔离、生成中键盘打断并发送、移动端/暗色）"
+  M155_UI_REPORT_PATH=/tmp/m15.5-ui-verify.json M155_UI_SCREENSHOT_DIR=/tmp/m155_closeout_ui_shots node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5-closeout-ui-verify.mjs > /tmp/m15.5-ui-verify.out
   echo "==> M15.4.2 closeout F2 B站扫码竞态复验 QR01–QR05（真实 PG+API/Chromium 点击+受控延迟；真实账号扫码见 RUN_REAL_BILIBILI/单独人工验证）"
   M1542_QR_REPORT_PATH=/tmp/m15.4.2-closeout-bilibili-qr-race.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.2-closeout-bilibili-qr-race.mjs > /tmp/m15.4.2-closeout-bilibili-qr-race.out
 else

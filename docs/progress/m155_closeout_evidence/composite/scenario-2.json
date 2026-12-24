@@ -1,0 +1,87 @@
+{
+  "ok": true,
+  "scenario": "2",
+  "checks": [
+    {
+      "name": "综合回放二/1：第一天受控图片经真实上传/授权/视觉链路生成观察",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "综合回放二/2：第一天共同经历记忆与用户纠正偏好经审批流生效",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "综合回放二/3：1 万条模拟群聊消息真实注入数据库",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "综合回放二/4：跨日重启并更换模型后召回共同经历与有效偏好，不泄露群聊内容",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "综合回放二/5：媒体撤权后不再读取/调用视觉模型，不伪造仍能看到失效图片",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "timeline": [
+    {
+      "at": "2026-12-24T03:36:30.878Z",
+      "simulatedClock": null,
+      "phase": "s2",
+      "description": "开始综合回放二：跨日共同经历"
+    },
+    {
+      "at": "2026-12-24T03:36:37.849Z",
+      "simulatedClock": null,
+      "phase": "s2",
+      "description": "第一天：上传受控图片并发送带附件消息，形成视觉观察"
+    },
+    {
+      "at": "2026-12-24T03:36:39.141Z",
+      "simulatedClock": null,
+      "phase": "s2",
+      "description": "注入 10,000 条模拟群聊消息到同一会话（group 可见域）"
+    },
+    {
+      "at": "2026-12-24T03:36:46.570Z",
+      "simulatedClock": null,
+      "phase": "s2",
+      "description": "跨日与服务重启：第二天更换模型 mock-model-day2"
+    },
+    {
+      "at": "2026-12-24T03:36:47.175Z",
+      "simulatedClock": null,
+      "phase": "s2",
+      "description": "撤销 media.image 授权后用旧 mediaId 再发消息"
+    }
+  ],
+  "summary": {
+    "day1": {
+      "model": "mock-model-day1",
+      "observationCount": 1,
+      "visionDirectCalls": 0
+    },
+    "day2": {
+      "requestModel": "mock-model-day2",
+      "promptHasMemory": true,
+      "promptHasPreference": true,
+      "promptHasGroupLeak": false
+    },
+    "revoked": {
+      "visionCallsBefore": 0,
+      "visionCallsAfter": 0,
+      "obsCountBefore": 1,
+      "obsCountAfter": 1,
+      "promptHasConsentFailure": true,
+      "promptHasVisionMarker": false,
+      "reply": "这张图片的授权已经撤销，我现在无法读取或看到它，不想假装还能看到。"
+    },
+    "requests": 4
+  },
+  "logsTail": "083406569,\"pid\":14222,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-6\",\"res\":{\"statusCode\":200},\"responseTime\":38.18237299937755,\"msg\":\"request completed\"}\n{\"level\":30,\"time\":1798083406572,\"pid\":14222,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-7\",\"req\":{\"method\":\"POST\",\"url\":\"/api/conversations/01a2a61f-4876-7ccb-9ab7-3ad4d6924bb8/messages\",\"hostname\":\"127.0.0.1:46429\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":59120},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798083406974,\"pid\":14222,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-7\",\"res\":{\"statusCode\":200},\"responseTime\":401.5793160004541,\"msg\":\"request completed\"}\n{\"level\":30,\"time\":1798083407178,\"pid\":14222,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-8\",\"req\":{\"method\":\"POST\",\"url\":\"/api/consents/01a2a61f-4884-7ccb-9ab7-56ba575113a8/revoke\",\"hostname\":\"127.0.0.1:46429\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":59120},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798083407202,\"pid\":14222,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-8\",\"res\":{\"statusCode\":200},\"responseTime\":24.567999999970198,\"msg\":\"request completed\"}\n{\"level\":30,\"time\":1798083407206,\"pid\":14222,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-9\",\"req\":{\"method\":\"POST\",\"url\":\"/api/conversations/01a2a61f-4876-7ccb-9ab7-3ad4d6924bb8/messages\",\"hostname\":\"127.0.0.1:46429\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":59120},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798083407351,\"pid\":14222,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-9\",\"res\":{\"statusCode\":200},\"responseTime\":144.97811500076205,\"msg\":\"request completed\"}\n{\"time\":\"2026-12-24T03:36:47.560Z\",\"level\":\"info\",\"msg\":\"worker 退出中\",\"signal\":\"SIGTERM\"}\n{\"time\":\"2026-12-24T03:36:47.560Z\",\"level\":\"info\",\"msg\":\"收到退出信号，关闭 API\",\"signal\":\"SIGTERM\"}\n"
+}

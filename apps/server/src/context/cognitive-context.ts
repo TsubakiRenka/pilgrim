@@ -5,7 +5,7 @@
  */
 import { formatInternalContextEntry } from '@pilgrim/contracts';
 import { getConfig } from '../config.js';
-import { query } from '../db/pool.js';
+import { getPool, query } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';
 import { estimateTokens, type ChatMessage } from '../llm/gateway.js';
@@ -15,6 +15,7 @@ import {
   MEMORY_CARD_BUDGET_TOKENS,
 } from '../domain/memory-card-service.js';
 import { getMessageForContext, getRecentMessages } from '../domain/chat-service.js';
+import { getInternalState } from '../domain/internal-state-service.js';
 import { retrieveKnowledge } from '../knowledge/retrieval-service.js';
 import { planContextPartition } from './partition.js';
 import { messageContentForPrompt, messageContentForPromptSlice } from './message-content.js';
@@ -266,6 +267,8 @@ export async function persistCognitiveContextPackage(params: {
   userId: string;
   sessionId?: string | null;
   snapshot: CognitiveContextSnapshot;
+  cognitiveTier?: string | null;
+  traceId?: string | null;
 }): Promise<string> {
   const id = newId();
   const snapshot = params.snapshot;
@@ -315,8 +318,8 @@ export async function persistCognitiveContextPackage(params: {
     policyVersion: snapshot.policyVersion,
   };
   await query(
-    `INSERT INTO context_packages(id, tenant_id, agent_id, user_id, session_id, task_type, policy_version, package)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+    `INSERT INTO context_packages(id, tenant_id, agent_id, user_id, session_id, task_type, policy_version, package, cognitive_tier, trace_id)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
     [
       id,
       params.tenantId,
@@ -326,6 +329,8 @@ export async function persistCognitiveContextPackage(params: {
       snapshot.taskType,
       snapshot.policyVersion,
       JSON.stringify(pkg),
+      params.cognitiveTier ?? null,
+      params.traceId ?? null,
     ],
   );
   snapshot.contextPackageId = id;
@@ -367,6 +372,43 @@ async function optionalLoad<T>(
 }
 
 
+
+/**
+ * M15.5 收尾：保护私人经历预算，第三方知识上限不得高于私人记忆，且私人记忆保留可选预算的 20% 下限。
+ * 仅在可选预算内重新平衡，不改变总预算。
+ */
+function protectPrivateMemoryBudget(
+  budgets: Record<string, number>,
+  optionalBudget: number,
+  taskClass: string,
+): void {
+  if (taskClass === 'greeting' || optionalBudget <= 0) return;
+  const memoryKey = 'memories';
+  const memoryBudget = budgets[memoryKey] ?? 0;
+  const knowledgeKey = 'knowledge';
+  const knowledgeBudget = budgets[knowledgeKey] ?? 0;
+  const knowledgeCap = Math.min(Math.floor(optionalBudget * 0.1), memoryBudget);
+  if (knowledgeBudget > knowledgeCap) {
+    const excess = knowledgeBudget - knowledgeCap;
+    budgets[knowledgeKey] = knowledgeCap;
+    budgets[memoryKey] = memoryBudget + excess;
+  }
+  const floor = Math.floor(optionalBudget * 0.2);
+  let memoryNow = budgets[memoryKey] ?? 0;
+  if (memoryNow < floor) {
+    let need = floor - memoryNow;
+    for (const key of ['identity_extras', 'world_state', 'interests', 'preferences', 'goals', 'recent_messages']) {
+      if (need <= 0) break;
+      const available = budgets[key] ?? 0;
+      const take = Math.min(available, need);
+      budgets[key] = available - take;
+      budgets[memoryKey] = (budgets[memoryKey] ?? 0) + take;
+      need -= take;
+    }
+    memoryNow = budgets[memoryKey] ?? 0;
+  }
+}
+
 export async function buildUnifiedConversationContext(params: {
   tenantId: string;
   agentId: string;
@@ -376,6 +418,9 @@ export async function buildUnifiedConversationContext(params: {
   visibility?: { scope: 'group'; groupId: string } | null;
   currentObservations?: Array<{ id: string; modality: string; content: string; label: string; mediaId: string }>;
   mediaFailures?: Array<{ mediaId: string; code: string; message: string }>;
+  /** M15.5：由认知协调器传入的调用等级与追踪 ID（仅审计，不改变可见域）。 */
+  cognitiveTier?: 'L0' | 'L1' | 'L2' | 'L3' | null;
+  traceId?: string | null;
 }): Promise<BuiltUnifiedConversationContext> {
   const cfg = getConfig();
   const budget = cfg.CONTEXT_TOKEN_BUDGET;
@@ -466,6 +511,7 @@ export async function buildUnifiedConversationContext(params: {
     budgets.goals = 0;
     budgets.interests = 0;
   }
+  protectPrivateMemoryBudget(budgets, mandatory.optionalBudget, partition.taskClass);
   // R01：群聊受众只允许公开人格、当前场合资料和命中当前受众的知识；
   // 私域偏好/关系/世界/目标/兴趣不加载；memories 保留预算但由 loadMemoryCardForContext 按 group 受众
   // 二次过滤，仅允许 public/同群记忆，绝不读 private/他人记忆（保留既有同群记忆卡行为）。
@@ -1012,11 +1058,41 @@ export async function buildUnifiedConversationContext(params: {
   const currentInputBudget = estimateTokens(currentTag);
   sections.push(sectionMeta('current_input', currentTag, currentInputBudget, [`message:${trigger.id}`]));
 
+  // M15.5 收尾：短期内在状态（活动水平/认知负荷/未过期情绪）参与当前表达，不泄露私人引用正文。
+  let internalStateText = '';
+  try {
+    const state = await getInternalState(
+      getPool() as unknown as Parameters<typeof getInternalState>[0],
+      {
+        tenantId: params.tenantId,
+        agentId: params.agentId,
+        userId: params.userId,
+        visibilityScope: audience.scope === 'group' ? 'group' : 'private',
+        groupId: audience.scope === 'group' ? audience.groupId : null,
+      },
+    );
+    if (state) {
+      const moodActive = state.expressiveMood && new Date(state.expressiveMood.expiresAt).getTime() > Date.now();
+      const lines = [
+        `- 活动水平 ${Math.max(0, Math.min(1, state.activityLevel)).toFixed(2)}（0=安静低耗，1=活跃）`,
+        `- 认知负荷 ${Math.max(0, Math.min(1, state.cognitiveLoad)).toFixed(2)}（较高时表达更简短、避免强行展开复杂话题）`,
+        moodActive
+          ? `- 当前短期情绪：${state.expressiveMood!.label}（强度 ${Math.max(0, Math.min(1, state.expressiveMood!.intensity)).toFixed(2)}）`
+          : '- 当前短期情绪：无显著波动',
+      ];
+      internalStateText = `[当前内在状态 | 这是系统推断的内部状态，不是用户事实；用于自然影响语气与精力，不要机械复述或当作借口]\n${lines.join('\n')}`;
+      sections.push(sectionMeta('internal_state', internalStateText, estimateTokens(internalStateText), [`internal_state:${state.id}:v${state.version}`], false));
+      provenanceRefs.push(`internal_state:${state.id}:v${state.version}`);
+    }
+  } catch {
+    // 内在状态是可选来源，失败不阻断对话上下文。
+  }
   const trustedSystem = [
     UNIFIED_SYSTEM_POLICY,
     rendered.identityText ? `[TRUSTED IDENTITY ANCHOR | 可信身份快照]\n${rendered.identityText}` : '',
     rendered.relationshipText ? `[TRUSTED RELATIONSHIP ANCHOR | 可信关系状态]\n${rendered.relationshipText}` : '',
     preferenceText,
+    internalStateText,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -1073,6 +1149,8 @@ export async function buildUnifiedConversationContext(params: {
     userId: params.userId,
     sessionId: params.conversationId,
     snapshot,
+    cognitiveTier: params.cognitiveTier ?? null,
+    traceId: params.traceId ?? null,
   });
 
   if (mandatoryOverflow) {

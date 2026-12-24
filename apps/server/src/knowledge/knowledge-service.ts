@@ -119,6 +119,7 @@ export async function extractKnowledgeForJob(
       correlationId,
       taskType: 'knowledge_extract',
       source: 'knowledge.extract',
+      priorityClass: 'background',
       goalId: null,
       timeoutMs: 30_000,
     },

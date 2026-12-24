@@ -1,0 +1,313 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-24T03:24:26.547Z",
+  "evidenceBoundary": "合成夹具模拟回放；非真实模型自然度/识别准确度/真实账单；未知项须在验收表单列。",
+  "fixture": "scripts/fixtures/m15.2-cost-compare.json",
+  "baseline": {
+    "calls": 35,
+    "inputTokens": 43400,
+    "outputTokens": 3400,
+    "cacheInputTokens": 0,
+    "mediaSeconds": 62,
+    "frames": 12,
+    "cost": 0.08,
+    "unknown": 2,
+    "latencyMs": [
+      310,
+      410,
+      390,
+      430,
+      420,
+      500,
+      480,
+      530,
+      510,
+      900,
+      1100,
+      1000,
+      700,
+      760,
+      720
+    ],
+    "p50LatencyMs": 510,
+    "p95LatencyMs": 1100
+  },
+  "current": {
+    "calls": 19,
+    "inputTokens": 18620,
+    "outputTokens": 2300,
+    "cacheInputTokens": 1800,
+    "mediaSeconds": 50,
+    "frames": 4,
+    "cost": 0.036,
+    "unknown": 0,
+    "latencyMs": [
+      260,
+      360,
+      390,
+      350,
+      780,
+      820,
+      800,
+      300,
+      340,
+      320
+    ],
+    "p50LatencyMs": 350,
+    "p95LatencyMs": 820
+  },
+  "deltas": {
+    "calls": {
+      "diff": -16,
+      "pct": -45.71,
+      "note": "下降百分比分母为基线值"
+    },
+    "inputTokens": {
+      "diff": -24780,
+      "pct": -57.1,
+      "note": "下降百分比分母为基线值"
+    },
+    "outputTokens": {
+      "diff": -1100,
+      "pct": -32.35,
+      "note": "下降百分比分母为基线值"
+    },
+    "cost": {
+      "diff": -0.044,
+      "pct": -55,
+      "note": "下降百分比分母为基线值"
+    },
+    "unknown": {
+      "diff": -2,
+      "pct": -100,
+      "note": "下降百分比分母为基线值"
+    }
+  },
+  "scenarios": [
+    {
+      "id": "greeting-goodnight",
+      "label": "纯问候（晚安）×16 无关记忆",
+      "baseline": {
+        "calls": 4,
+        "inputTokens": 12800,
+        "outputTokens": 420,
+        "cacheInputTokens": 0,
+        "mediaSeconds": 0,
+        "frames": 0,
+        "cost": 0.0184,
+        "unknown": 0,
+        "latencyMs": [
+          310,
+          410,
+          390,
+          430
+        ],
+        "quality": {
+          "unrelatedMemoriesInjected": 16,
+          "keyFactsKept": true,
+          "boundariesKept": true,
+          "preferenceKept": true
+        }
+      },
+      "current": {
+        "calls": 1,
+        "inputTokens": 820,
+        "outputTokens": 60,
+        "cacheInputTokens": 0,
+        "mediaSeconds": 0,
+        "frames": 0,
+        "cost": 0.0012,
+        "unknown": 0,
+        "latencyMs": [
+          260
+        ],
+        "quality": {
+          "unrelatedMemoriesInjected": 0,
+          "keyFactsKept": true,
+          "boundariesKept": true,
+          "preferenceKept": true
+        }
+      },
+      "callsDelta": {
+        "diff": -3,
+        "pct": -75,
+        "note": "下降百分比分母为基线值"
+      },
+      "costDelta": {
+        "diff": -0.0172,
+        "pct": -93.48,
+        "note": "下降百分比分母为基线值"
+      }
+    },
+    {
+      "id": "daily-photo-preference",
+      "label": "摄影偏好日常对话（明确事实 + 直接相关记忆）",
+      "baseline": {
+        "calls": 5,
+        "inputTokens": 15600,
+        "outputTokens": 880,
+        "cacheInputTokens": 0,
+        "mediaSeconds": 0,
+        "frames": 0,
+        "cost": 0.0216,
+        "unknown": 0,
+        "latencyMs": [
+          420,
+          500,
+          480,
+          530,
+          510
+        ],
+        "quality": {
+          "lowWeightBlueHourHit": true,
+          "preferenceKept": true,
+          "boundariesKept": true,
+          "evidenceKept": true,
+          "counterexampleKept": true
+        }
+      },
+      "current": {
+        "calls": 3,
+        "inputTokens": 7200,
+        "outputTokens": 760,
+        "cacheInputTokens": 1800,
+        "mediaSeconds": 0,
+        "frames": 0,
+        "cost": 0.0098,
+        "unknown": 0,
+        "latencyMs": [
+          360,
+          390,
+          350
+        ],
+        "quality": {
+          "lowWeightBlueHourHit": true,
+          "preferenceKept": true,
+          "boundariesKept": true,
+          "evidenceKept": true,
+          "counterexampleKept": true
+        }
+      },
+      "callsDelta": {
+        "diff": -2,
+        "pct": -40,
+        "note": "下降百分比分母为基线值"
+      },
+      "costDelta": {
+        "diff": -0.0118,
+        "pct": -54.63,
+        "note": "下降百分比分母为基线值"
+      }
+    },
+    {
+      "id": "voice-ten-turns",
+      "label": "十轮语音（静音/重复帧/按需 TTS 复用）",
+      "baseline": {
+        "calls": 14,
+        "inputTokens": 9000,
+        "outputTokens": 1200,
+        "cacheInputTokens": 0,
+        "mediaSeconds": 62,
+        "frames": 0,
+        "cost": 0.028,
+        "unknown": 2,
+        "latencyMs": [
+          900,
+          1100,
+          1000
+        ],
+        "quality": {
+          "tenNewSegments": 10,
+          "shortUtteranceKept": true,
+          "stopWins": true
+        }
+      },
+      "current": {
+        "calls": 11,
+        "inputTokens": 8600,
+        "outputTokens": 1180,
+        "cacheInputTokens": 0,
+        "mediaSeconds": 50,
+        "frames": 0,
+        "cost": 0.021,
+        "unknown": 0,
+        "latencyMs": [
+          780,
+          820,
+          800
+        ],
+        "quality": {
+          "tenNewSegments": 10,
+          "shortUtteranceKept": true,
+          "stopWins": true
+        }
+      },
+      "callsDelta": {
+        "diff": -3,
+        "pct": -21.43,
+        "note": "下降百分比分母为基线值"
+      },
+      "costDelta": {
+        "diff": -0.007,
+        "pct": -25,
+        "note": "下降百分比分母为基线值"
+      }
+    },
+    {
+      "id": "camera-similar-frames",
+      "label": "摄像头相似帧与突变帧（模拟）",
+      "baseline": {
+        "calls": 12,
+        "inputTokens": 6000,
+        "outputTokens": 900,
+        "cacheInputTokens": 0,
+        "mediaSeconds": 0,
+        "frames": 12,
+        "cost": 0.012,
+        "unknown": 0,
+        "latencyMs": [
+          700,
+          760,
+          720
+        ],
+        "quality": {
+          "similarFramesDropped": 0,
+          "obviousChangeKept": true
+        }
+      },
+      "current": {
+        "calls": 4,
+        "inputTokens": 2000,
+        "outputTokens": 300,
+        "cacheInputTokens": 0,
+        "mediaSeconds": 0,
+        "frames": 4,
+        "cost": 0.004,
+        "unknown": 0,
+        "latencyMs": [
+          300,
+          340,
+          320
+        ],
+        "quality": {
+          "similarFramesDropped": 8,
+          "obviousChangeKept": true
+        }
+      },
+      "callsDelta": {
+        "diff": -8,
+        "pct": -66.67,
+        "note": "下降百分比分母为基线值"
+      },
+      "costDelta": {
+        "diff": -0.008,
+        "pct": -66.67,
+        "note": "下降百分比分母为基线值"
+      }
+    }
+  ],
+  "qualityGate": {
+    "passed": true,
+    "failures": []
+  }
+}

@@ -27,6 +27,52 @@ import {
   formatDate,
 } from '../components/ui';
 
+interface CognitivePolicy {
+  allowL3: boolean;
+  allowL1Consultation: boolean;
+  maxModelCallsPerTurn: number;
+  maxDurationMs: number;
+  maxOutputTokens: number;
+  l1ContextBudget: number;
+  maxCognitiveDepth: number;
+}
+
+interface AutonomyPolicy {
+  autonomousActivityEnabled: boolean;
+  allowProactiveShare: boolean;
+  explorationPreference: 'cautious' | 'balanced' | 'exploratory';
+  sleepMode: boolean;
+}
+
+interface CognitiveTraceStep {
+  index: number;
+  tier: string;
+  role: string;
+  taskType: string;
+  status: string;
+  reasonCode?: string;
+  provider?: string | null;
+  model?: string | null;
+  inputTokens?: number;
+  outputTokens?: number;
+  costUsd?: number | null;
+  costKnown?: boolean;
+  durationMs?: number;
+}
+
+interface CognitiveTraceItem {
+  id: string;
+  traceId: string;
+  taskId: string;
+  mode: string;
+  decision?: Record<string, unknown>;
+  steps?: CognitiveTraceStep[];
+  finalTier?: string | null;
+  status: string;
+  durationMs?: number | null;
+  createdAt: string;
+}
+
 /* ================= 隐私与数据 ================= */
 
 interface ExportItem {
@@ -253,6 +299,7 @@ export function Audit() {
     <div>
       <PageHeader title="审计日志" description="记录认证、授权、等待确认、操作执行与删除等关键操作（仅所有者可见）。" />
       <DeveloperModeCard />
+      <DeveloperCognitiveTracesCard />
       <div className="mb-4">
         <Input
           className="max-w-xs"
@@ -655,6 +702,24 @@ export function Ops() {
     }
   };
 
+  const [jobNotice, setJobNotice] = useState<string | null>(null);
+  const [jobError, setJobError] = useState<unknown>(null);
+  const [jobBusy, setJobBusy] = useState<string | null>(null);
+  const jobAction = async (id: string, action: 'pause' | 'resume' | 'cancel', label: string) => {
+    setJobNotice(null);
+    setJobError(null);
+    setJobBusy(`${id}:${action}`);
+    try {
+      await api.post(`/ops/jobs/${id}/${action}`);
+      setJobNotice(action === 'cancel' ? '已请求取消任务；运行中的任务会在安全检查点停止且不再触发后续动作。' : `任务已${label}`);
+    } catch (e) {
+      setJobError(e);
+    } finally {
+      setJobBusy(null);
+      await qc.invalidateQueries({ queryKey: ['ops-jobs'] });
+    }
+  };
+
   const flatStats: [string, string][] = [];
   if (stats.data) {
     for (const [k, v] of Object.entries(stats.data)) {
@@ -692,6 +757,11 @@ export function Ops() {
 
       <Card className="overflow-x-auto p-0">
         <div className="px-5 pt-5 text-base font-semibold text-slate-800">任务队列</div>
+        <p className="px-5 pt-1 text-xs text-slate-600">等待中的后台任务可暂停、恢复或取消；运行中的任务可请求取消，取消后的迟到结果不会触发消息或外部动作。主人实时对话与系统关键任务优先处理。</p>
+        <div className="px-5 pt-2">
+          <ErrorText error={jobError} />
+          {jobNotice && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700">{jobNotice}</div>}
+        </div>
         {jobs.data?.items?.length ? (
           <table className="w-full text-sm">
             <thead className="text-left text-xs text-slate-600">
@@ -701,6 +771,7 @@ export function Ops() {
                 <th className="px-5 py-2">尝试</th>
                 <th className="px-5 py-2">错误码</th>
                 <th className="px-5 py-2">时间</th>
+                <th className="px-5 py-2">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -719,6 +790,26 @@ export function Ops() {
                   </td>
                   <td className="whitespace-nowrap px-5 py-2 text-xs text-slate-600">
                     {formatDate(j.updatedAt)}
+                  </td>
+                  <td className="px-5 py-2">
+                    <div className="flex flex-wrap gap-1.5">
+                      {j.status === 'pending' && (
+                        <Button variant="secondary" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={jobBusy === `${j.id}:pause`} onClick={() => void jobAction(j.id, 'pause', '暂停')}>
+                          暂停
+                        </Button>
+                      )}
+                      {j.status === 'paused' && (
+                        <Button variant="secondary" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={jobBusy === `${j.id}:resume`} onClick={() => void jobAction(j.id, 'resume', '恢复')}>
+                          恢复
+                        </Button>
+                      )}
+                      {['pending', 'paused', 'running'].includes(j.status) && (
+                        <Button variant="danger" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={jobBusy === `${j.id}:cancel`} onClick={() => void jobAction(j.id, 'cancel', '取消')}>
+                          取消
+                        </Button>
+                      )}
+                      {!['pending', 'paused', 'running'].includes(j.status) && <span className="text-xs text-slate-400">—</span>}
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -996,6 +1087,194 @@ export function BudgetDefaultsCard() {
 
 /* ================= 模型设置 ================= */
 
+export function CognitivePolicyCard() {
+  const qc = useQueryClient();
+  const q = useQuery({
+    queryKey: ['settings-cognitive-policy'],
+    queryFn: () => api.get<CognitivePolicy>('/settings/cognitive-policy'),
+  });
+  const [form, setForm] = useState<CognitivePolicy | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<unknown>(null);
+  const [saved, setSaved] = useState(false);
+  useEffect(() => { if (q.data) setForm(q.data); }, [q.data]);
+  if (q.isLoading || !form) return <Card><Spinner text="加载认知策略…" /></Card>;
+  const save = async () => {
+    setBusy(true); setMsg(null); setSaved(false);
+    try {
+      const next = await api.put<CognitivePolicy>('/settings/cognitive-policy', {
+        allowL3: form.allowL3,
+        allowL1Consultation: form.allowL1Consultation,
+        maxModelCallsPerTurn: Number(form.maxModelCallsPerTurn),
+        maxDurationMs: Number(form.maxDurationMs),
+        maxOutputTokens: Number(form.maxOutputTokens),
+        l1ContextBudget: Number(form.l1ContextBudget),
+        maxCognitiveDepth: Number(form.maxCognitiveDepth),
+      });
+      setForm(next);
+      setSaved(true);
+      await qc.invalidateQueries({ queryKey: ['settings-cognitive-policy'] });
+    } catch (e) { setMsg(e); } finally { setBusy(false); }
+  };
+  return (
+    <Card className="space-y-3">
+      <div>
+        <div className="text-base font-semibold text-slate-800">认知策略与资源预算</div>
+        <p className="mt-1 text-xs leading-5 text-slate-600">日常陪伴始终由主体模型承担，不会因消息简短而交给轻量模型。这里只控制深度协作与专业能力的额外模型调用、时长和输出上限；未单独配置路由时沿用通用模型。</p>
+      </div>
+      <ErrorText error={msg} />
+      {saved && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">已保存认知策略与资源预算</div>}
+      <div className="grid gap-3 md:grid-cols-2">
+        <Field label="允许深度认知协作（L3）" hint="关闭后复杂问题直接由主体模型处理，不调用深度协作者">
+          <label className="flex min-h-[44px] items-center gap-2 text-sm text-slate-600">
+            <input type="checkbox" checked={form.allowL3} onChange={(e) => setForm({ ...form, allowL3: e.target.checked })} />
+            {form.allowL3 ? '已开启' : '已关闭（降级为主体处理）'}
+          </label>
+        </Field>
+        <Field label="允许主体按需调用专业能力（L1）" hint="用于摘要、整理、提取等明确专业子任务">
+          <label className="flex min-h-[44px] items-center gap-2 text-sm text-slate-600">
+            <input type="checkbox" checked={form.allowL1Consultation} onChange={(e) => setForm({ ...form, allowL1Consultation: e.target.checked })} />
+            {form.allowL1Consultation ? '已开启' : '已关闭'}
+          </label>
+        </Field>
+        <Field label="每轮最多模型调用次数" hint="1–4 次；包含主体模型与内部协作调用">
+          <Input type="number" min={1} max={4} value={form.maxModelCallsPerTurn} onChange={(e) => setForm({ ...form, maxModelCallsPerTurn: Number(e.target.value) })} />
+        </Field>
+        <Field label="单轮最长处理时间（毫秒）" hint="1000–120000；超时停止等待并保留取消语义">
+          <Input type="number" min={1000} max={120000} step={500} value={form.maxDurationMs} onChange={(e) => setForm({ ...form, maxDurationMs: Number(e.target.value) })} />
+        </Field>
+        <Field label="单次输出上限（Token）" hint="128–4096；同时作用于预算估算与实际请求">
+          <Input type="number" min={128} max={4096} value={form.maxOutputTokens} onChange={(e) => setForm({ ...form, maxOutputTokens: Number(e.target.value) })} />
+        </Field>
+        <Field label="L1 专业任务上下文预算（Token）" hint="256–2048；只包含当前任务和少量近期消息，不加载人格与私人记忆">
+          <Input type="number" min={256} max={2048} value={form.l1ContextBudget} onChange={(e) => setForm({ ...form, l1ContextBudget: Number(e.target.value) })} />
+        </Field>
+        <Field label="最大认知协作深度" hint="1–2 层；限制内部协作链长度，防止模型循环调用">
+          <Select value={String(form.maxCognitiveDepth)} onChange={(e) => setForm({ ...form, maxCognitiveDepth: Number(e.target.value) })}>
+            <option value="1">1 层（推荐：主体 + 单次内部协作）</option>
+            <option value="2">2 层（允许更深的协作链）</option>
+          </Select>
+        </Field>
+      </div>
+      <Button onClick={() => void save()} loading={busy}>保存认知策略</Button>
+    </Card>
+  );
+}
+
+export function AutonomyPolicyCard() {
+  const qc = useQueryClient();
+  const q = useQuery({
+    queryKey: ['settings-autonomy-policy'],
+    queryFn: () => api.get<AutonomyPolicy>('/settings/autonomy-policy'),
+  });
+  const [form, setForm] = useState<AutonomyPolicy | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<unknown>(null);
+  const [saved, setSaved] = useState(false);
+  useEffect(() => { if (q.data) setForm(q.data); }, [q.data]);
+  if (q.isLoading || !form) return <Card><Spinner text="加载自主活动偏好…" /></Card>;
+  const save = async () => {
+    setBusy(true); setMsg(null); setSaved(false);
+    try {
+      const next = await api.put<AutonomyPolicy>('/settings/autonomy-policy', form);
+      setForm(next);
+      setSaved(true);
+      await qc.invalidateQueries({ queryKey: ['settings-autonomy-policy'] });
+    } catch (e) { setMsg(e); } finally { setBusy(false); }
+  };
+  return (
+    <Card className="space-y-3">
+      <div>
+        <div className="text-base font-semibold text-slate-800">自主活动、主动联系与休眠</div>
+        <p className="mt-1 text-xs leading-5 text-slate-600">控制她是否可以自主探索、根据真实经历主动分享，以及是否进入休眠。休眠时后台认知与主动行为暂缓，主人实时对话仍优先处理；关闭自主探索后不会以自动化名义调用模型。</p>
+      </div>
+      <ErrorText error={msg} />
+      {saved && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">已保存自主活动与主动联系偏好</div>}
+      <div className="grid gap-3 md:grid-cols-2">
+        <Field label="允许自主探索与活动">
+          <label className="flex min-h-[44px] items-center gap-2 text-sm text-slate-600">
+            <input type="checkbox" checked={form.autonomousActivityEnabled} onChange={(e) => setForm({ ...form, autonomousActivityEnabled: e.target.checked })} />
+            {form.autonomousActivityEnabled ? '已开启' : '已关闭（不发起自主活动）'}
+          </label>
+        </Field>
+        <Field label="允许基于真实经历主动分享" hint="仍受关系状态、联系控制与主动消息频控约束">
+          <label className="flex min-h-[44px] items-center gap-2 text-sm text-slate-600">
+            <input type="checkbox" checked={form.allowProactiveShare} onChange={(e) => setForm({ ...form, allowProactiveShare: e.target.checked })} />
+            {form.allowProactiveShare ? '已开启' : '已关闭'}
+          </label>
+        </Field>
+        <Field label="探索偏好" hint="影响重复路径检测后是否更容易换题，不会随机伪造行为">
+          <Select value={form.explorationPreference} onChange={(e) => setForm({ ...form, explorationPreference: e.target.value as AutonomyPolicy['explorationPreference'] })}>
+            <option value="cautious">更专注熟悉主题</option>
+            <option value="balanced">均衡（推荐）</option>
+            <option value="exploratory">更愿意探索替代主题</option>
+          </Select>
+        </Field>
+        <Field label="休眠模式" hint="暂停后台认知/主动行为，保留主人实时对话与关键维护">
+          <label className="flex min-h-[44px] items-center gap-2 text-sm text-slate-600">
+            <input type="checkbox" checked={form.sleepMode} onChange={(e) => setForm({ ...form, sleepMode: e.target.checked })} />
+            {form.sleepMode ? '休眠中（后台延后）' : '正常运行'}
+          </label>
+        </Field>
+      </div>
+      <Button onClick={() => void save()} loading={busy}>保存自主偏好</Button>
+    </Card>
+  );
+}
+
+function DeveloperCognitiveTracesCard() {
+  const [enabled] = useDeveloperMode();
+  const traces = useQuery({
+    queryKey: ['dev-cognitive-traces'],
+    queryFn: () => api.get<{ traces: CognitiveTraceItem[] }>('/dev/cognitive-traces?limit=20'),
+    enabled,
+  });
+  if (!enabled) return null;
+  const items = traces.data?.traces ?? [];
+  return (
+    <Card className="mb-4 space-y-3" data-testid="developer-cognitive-traces">
+      <div>
+        <div className="text-base font-semibold text-slate-900">认知调用链（开发者模式）</div>
+        <p className="mt-1 text-xs leading-5 text-slate-600">只展示调用等级、用途、模型、状态、Token 与耗时等脱敏结构，不包含提示词、消息正文或隐私引用。</p>
+      </div>
+      {traces.isLoading ? <Spinner text="加载认知调用链…" /> : traces.isError ? <ErrorText error={traces.error} /> : items.length === 0 ? (
+        <Empty text="暂无认知调用记录" />
+      ) : (
+        <div className="space-y-2">
+          {items.map((t) => (
+            <details key={t.id} className="rounded-lg border border-slate-200 px-3 py-2">
+              <summary className="cursor-pointer text-sm text-slate-700">
+                <span className="font-medium">{t.finalTier ?? '—'} · {t.mode}</span>
+                <span className="ml-2 text-xs text-slate-500">{t.status} · {t.durationMs ?? 0}ms · {formatDate(t.createdAt)}</span>
+              </summary>
+              <div className="mt-2 space-y-1 text-xs text-slate-600">
+                <div className="flex flex-wrap gap-1.5">
+                  <Badge>{t.decision?.tier ? String(t.decision.tier) : '—'}</Badge>
+                  {t.decision?.taskPurpose ? <Badge>{String(t.decision.taskPurpose)}</Badge> : null}
+                  {t.decision?.reasonCode ? <Badge>{String(t.decision.reasonCode)}</Badge> : null}
+                  <span className="font-mono text-[11px] text-slate-400">{t.traceId.slice(0, 8)}</span>
+                </div>
+                {(t.steps ?? []).length === 0 ? <div className="text-slate-500">无模型调用（本地规则处理）</div> : (t.steps ?? []).map((s) => (
+                  <div key={`${t.id}-${s.index}`} className="flex flex-wrap gap-x-3 gap-y-1 rounded bg-slate-50 px-2 py-1.5">
+                    <span className="font-medium">{s.tier} · {s.role} · {s.taskType}</span>
+                    <span>{s.status}</span>
+                    {s.model ? <span>模型：{s.model}</span> : null}
+                    {s.inputTokens !== undefined ? <span>{s.inputTokens}+{s.outputTokens ?? 0} Token</span> : null}
+                    {s.costKnown ? <span>${Number(s.costUsd ?? 0).toFixed(4)}</span> : null}
+                    {!s.costKnown && s.status === 'succeeded' ? <span>费用未知</span> : null}
+                    {s.reasonCode ? <span>原因：{s.reasonCode}</span> : null}
+                    {s.durationMs !== undefined ? <span>{s.durationMs}ms</span> : null}
+                  </div>
+                ))}
+              </div>
+            </details>
+          ))}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 export function Settings() {
   const { me } = useAuth();
   const qc = useQueryClient();
@@ -1159,6 +1438,8 @@ export function Settings() {
 
       {tab === 'behavior' && (
         <>
+          <CognitivePolicyCard />
+          <AutonomyPolicyCard />
           <ProactiveSettingsCard />
           <BudgetDefaultsCard />
         </>

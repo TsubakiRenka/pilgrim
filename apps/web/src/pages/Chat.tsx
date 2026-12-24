@@ -194,7 +194,8 @@ export default function Chat() {
   const historyTokenRef = useRef(0);
   const sendTokenRef = useRef(0);
   const sendAbortRef = useRef<AbortController | null>(null);
-  const sendRef = useRef<() => Promise<void>>(async () => {});
+  const sendRef = useRef<(options?: { content?: string }) => Promise<void>>(async () => {});
+  const interruptPendingRef = useRef<{ agentId: string; conversationId: string; content: string } | null>(null);
   const uploadTokenRef = useRef(0);
   const uploadAbortRef = useRef<AbortController | null>(null);
   const agentRef = useRef<string | null>(agentId);
@@ -677,8 +678,8 @@ export default function Chat() {
   };
 
   const mediaIdsKey = attached.map((a) => a.mediaId).join(',');
-  const send = async () => {
-    const content = draft.trim();
+  const send = async (options?: { content?: string }) => {
+    const content = (options?.content ?? draft).trim();
     const targetAgent = agentId;
     const targetConv = conversationId;
     const targetAttached = attached;
@@ -710,7 +711,8 @@ export default function Chat() {
     const controller = new AbortController();
     sendAbortRef.current = controller;
     const mediaIds = targetAttached.map((a) => a.mediaId);
-    setDraft('');
+    // 打断并发送时可能已有更新的草稿正在输入，自动补发不覆盖新草稿。
+    if (options?.content === undefined) setDraft('');
     setSendError(null);
     setProposals([]);
     setPendingUser(content || (targetAttached.some((a) => a.kind === 'image') ? '发送了图片附件' : '发送了语音/文件附件'));
@@ -745,9 +747,16 @@ export default function Chat() {
       );
       if (!stillSame()) return;
       const stopped = finalData?.cancelled === true || finalData?.reason === 'user_stopped';
+      const autoSending = Boolean(
+        interruptPendingRef.current &&
+        interruptPendingRef.current.agentId === targetAgent &&
+        interruptPendingRef.current.conversationId === targetConv,
+      );
       if (stopped) {
-        setSendError('已停止生成，本轮回复未保存；再次发送将重试同一消息。');
-        restoreDraft();
+        if (!autoSending) {
+          setSendError('已停止生成，本轮回复未保存；再次发送将重试同一消息。');
+          restoreDraft();
+        }
       } else {
         pendingByScopeRef.current.delete(scopeKey);
         for (const a of targetAttached) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
@@ -755,15 +764,20 @@ export default function Chat() {
       }
       await refreshConversation();
     } catch (err) {
+      const autoSending = Boolean(
+        interruptPendingRef.current &&
+        interruptPendingRef.current.agentId === targetAgent &&
+        interruptPendingRef.current.conversationId === targetConv,
+      );
       if (!stillSame()) {
         // 发送中被切换伙伴/离开会话/主动取消导致中止：A 槽位的草稿必须恢复。
-        if (controller.signal.aborted || agentRef.current !== targetAgent || convRef.current !== targetConv) {
+        if (!autoSending && (controller.signal.aborted || agentRef.current !== targetAgent || convRef.current !== targetConv)) {
           restoreDraft();
         }
         return;
       }
       if (controller.signal.aborted) {
-        restoreDraft();
+        if (!autoSending) restoreDraft();
         return;
       }
       const code = err instanceof ApiError ? err.code : '';
@@ -790,6 +804,19 @@ export default function Chat() {
   };
   sendRef.current = send;
 
+  // 生成期间点击“打断并发送”或按 Enter：当前轮停止后，自动发送已暂存的新输入。
+  useEffect(() => {
+    if (busy) return;
+    const pending = interruptPendingRef.current;
+    if (!pending) return;
+    if (agentRef.current !== pending.agentId || convRef.current !== pending.conversationId) {
+      interruptPendingRef.current = null;
+      return;
+    }
+    interruptPendingRef.current = null;
+    void sendRef.current({ content: pending.content });
+  }, [busy]);
+
   const stop = async () => {
     const targetAgent = agentRef.current;
     const targetConv = convRef.current;
@@ -802,9 +829,29 @@ export default function Chat() {
           : `/agents/${targetAgent}/conversation/stop`,
       );
     } catch (err) {
+      const pending = interruptPendingRef.current;
+      if (pending && pending.conversationId === targetConv) {
+        interruptPendingRef.current = null;
+        setDrafts((cur) => ({ ...cur, [pending.agentId]: cur[pending.agentId]?.trim() ? cur[pending.agentId] : pending.content }));
+      }
       setSendError(err instanceof Error ? err.message : '停止生成失败');
       setStopping(false);
     }
+  };
+
+  const interruptAndSend = async () => {
+    const content = draft.trim();
+    const targetAgent = agentRef.current;
+    const targetConv = convRef.current;
+    if (!content || !targetAgent || !targetConv || !busy || stopping) return;
+    if (pendingUploads.length > 0 || uploading) {
+      setSendError('请先处理当前附件，再打断并发送文字。');
+      return;
+    }
+    interruptPendingRef.current = { agentId: targetAgent, conversationId: targetConv, content };
+    setDraft('');
+    setSendError(null);
+    await stop();
   };
 
   const loadOlder = async () => {
@@ -1461,8 +1508,8 @@ export default function Chat() {
           </button>
           <textarea
             aria-label="输入消息"
-            className="max-h-32 min-h-[44px] flex-1 resize-none rounded-xl border border-slate-300 px-3 py-2.5 text-base outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 md:text-sm"
-            placeholder={switching ? '正在切换伙伴，确认身份与对话后即可发送…' : conversationId ? '输入消息；Enter 发送，Shift+Enter 换行' : '正在准备对话…'}
+            className="max-h-32 min-h-[44px] min-w-0 flex-1 resize-none rounded-xl border border-slate-300 px-3 py-2.5 text-base outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 md:text-sm"
+            placeholder={switching ? '正在切换伙伴，确认身份与对话后即可发送…' : conversationId ? (busy ? '可以继续输入；Enter 或“打断并发送”会停止当前回复并发送新内容' : '输入消息；Enter 发送，Shift+Enter 换行') : '正在准备对话…'}
             value={draft}
             disabled={!conversationId || switching}
             onChange={(e) => setDraft(e.target.value)}
@@ -1471,19 +1518,33 @@ export default function Chat() {
               // IME 组合输入期间 Enter 只确认候选，不发送消息。
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               e.preventDefault();
-              void send();
+              if (busy) void interruptAndSend();
+              else void send();
             }}
           />
           {busy ? (
-            <button
-              type="button"
-              data-testid="stop-generation"
-              onClick={() => void stop()}
-              disabled={stopping}
-              className="min-h-[44px] min-w-[56px] shrink-0 rounded-xl border border-slate-300 bg-white px-3 text-sm font-medium text-slate-700 disabled:opacity-50"
-            >
-              {stopping ? '停止中…' : '停止'}
-            </button>
+            <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+              {draft.trim() && (
+                <button
+                  type="button"
+                  data-testid="interrupt-send"
+                  onClick={() => void interruptAndSend()}
+                  disabled={stopping || uploading || pendingUploads.length > 0}
+                  className="min-h-[44px] shrink-0 rounded-xl bg-sky-700 px-3 text-sm font-medium text-white hover:bg-sky-800 disabled:opacity-40"
+                >
+                  {stopping ? '停止中…' : '打断并发送'}
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="stop-generation"
+                onClick={() => void stop()}
+                disabled={stopping}
+                className="min-h-[44px] min-w-[56px] shrink-0 rounded-xl border border-slate-300 bg-white px-3 text-sm font-medium text-slate-700 disabled:opacity-50"
+              >
+                {stopping ? '停止中…' : '停止'}
+              </button>
+            </div>
           ) : (
             <button
               type="button"

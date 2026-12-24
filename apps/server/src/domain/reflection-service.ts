@@ -391,6 +391,7 @@ export async function generateReflection(
         taskType: 'reflection',
         usageTaskType: 'reflection',
         source: 'reflection',
+        priorityClass: 'background',
         correlationId: correlationId ?? null,
       },
       { taskType: 'reflection', messages, timeoutMs: 45_000 },

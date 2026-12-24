@@ -304,6 +304,7 @@ export async function handleMemoryExtractJob(job: JobLike): Promise<void> {
         taskType: 'memory_extraction',
         usageTaskType: 'memory_extraction',
         source: 'memory.extract',
+        priorityClass: 'background',
         correlationId: job.correlation_id ?? job.id,
       },
       {

@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-23T14:18:08.181Z",
+  "generatedAt": "2026-12-24T03:45:44.282Z",
   "scope": "真实 PostgreSQL + 真实 API + 真实 Chromium 点击；浏览器延迟用受控路由注入；公开 passport 二维码接口另由 m15.4.1-bilibili-real-qr.mjs 验证；真实账号扫码/写操作未授权未运行",
   "checks": [
     {

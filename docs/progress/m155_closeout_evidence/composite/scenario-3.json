@@ -1,0 +1,407 @@
+{
+  "ok": true,
+  "scenario": "3",
+  "checks": [
+    {
+      "name": "综合回放三/1：兴趣驱动活动并形成真实、可追溯的活动证据（字幕覆盖不冒充完整观看）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "综合回放三/2：重复行为检测触发路径依赖并实际选择替代探索，用户委托不会自动成为主体兴趣",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "综合回放三/3：替代探索活动落库且保留主题与字幕证据（不强制每日活动，主体可选择）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "综合回放三/4：主人交互优先暂停活动、暂停状态被尊重，到期恢复后解除 respect_pause；服务重启后活动/日记持久化",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "综合回放三/5：休眠、策略禁用与预算/联系频率耗尽按规则降级，不调用模型也不强制每日活动",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "综合回放三/6：主动联系边界（pause_all/静默时段）按规则阻止联系",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "综合回放三/7：成长日记/反思与记忆持久化并实际注入后续对话，受控回复体现记忆影响",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "timeline": [
+    {
+      "at": "2026-12-24T03:36:59.388Z",
+      "simulatedClock": null,
+      "phase": "s3",
+      "description": "开始综合回放三：七日自主生活模拟（固定时钟 + 受控模型；不等同真实长期运行）"
+    },
+    {
+      "at": "2026-12-24T03:37:06.671Z",
+      "simulatedClock": "2026-12-24T10:00:00+08:00",
+      "phase": "day1",
+      "description": "兴趣驱动：胶片摄影活动与真实字幕证据；生成成长日记与记忆",
+      "activityId": "01a2a61f-b88d-7112-823e-cfcc52da3d08",
+      "evidenceCount": 1
+    },
+    {
+      "at": "2026-12-24T03:37:06.701Z",
+      "simulatedClock": "2026-12-29T10:00:00+08:00",
+      "phase": "day2",
+      "description": "继续原有兴趣：胶片摄影第二条活动，路径依赖尚未触发",
+      "activityId": "01a2a61f-b970-7112-823e-e3d102d517f9",
+      "dependency": {
+        "concentrated": false,
+        "dominantTopic": "film-photo",
+        "ratio": 1,
+        "sampleCount": 2,
+        "suggestion": "none",
+        "alternate": null,
+        "reasonCode": "PATH_BALANCED"
+      }
+    },
+    {
+      "at": "2026-12-24T03:37:06.716Z",
+      "simulatedClock": "2026-12-30T10:00:00+08:00",
+      "phase": "day3",
+      "description": "重复行为检测触发路径依赖，实际选择替代探索主题",
+      "dependency": {
+        "concentrated": true,
+        "dominantTopic": "film-photo",
+        "ratio": 1,
+        "sampleCount": 3,
+        "suggestion": "explore_alternate",
+        "alternate": {
+          "topicKey": "astronomy",
+          "displayName": "天文摄影"
+        },
+        "reasonCode": "PATH_CONCENTRATED_ALTERNATE_AVAILABLE"
+      },
+      "nextStep": {
+        "action": "explore_alternate",
+        "topicKey": "astronomy",
+        "reasonCode": "PATH_DEPENDENCY_ALTERNATE_SELECTED",
+        "externalSideEffectAllowed": false,
+        "modelCalls": 0
+      },
+      "alternateActivityId": "01a2a61f-b996-7112-823f-17bac7f46a39"
+    },
+    {
+      "at": "2026-12-24T03:37:13.966Z",
+      "simulatedClock": "2026-12-27T10:05:00+08:00",
+      "phase": "day4",
+      "description": "服务重启 + 暂停/恢复 + 主人交互优先 + 路径依赖保持",
+      "pauseNextStep": {
+        "action": "respect_pause",
+        "topicKey": null,
+        "reasonCode": "ACTIVITY_PAUSED_RESPECTED",
+        "externalSideEffectAllowed": false,
+        "modelCalls": 0
+      },
+      "persistedActivities": 4,
+      "diaryPersisted": true
+    },
+    {
+      "at": "2026-12-24T03:37:13.973Z",
+      "simulatedClock": "2026-12-29T10:30:00+08:00",
+      "phase": "day4",
+      "description": "到期暂停恢复后 planner 不再 respect_pause",
+      "resumed": {
+        "resumed": 1,
+        "pausedForMedia": 0,
+        "cancelledForGoal": 0
+      },
+      "nextStep": {
+        "action": "explore_alternate",
+        "topicKey": "astronomy",
+        "reasonCode": "PATH_DEPENDENCY_ALTERNATE_SELECTED",
+        "externalSideEffectAllowed": false,
+        "modelCalls": 0
+      }
+    },
+    {
+      "at": "2026-12-24T03:37:14.169Z",
+      "simulatedClock": "2026-12-28T11:00:00+08:00",
+      "phase": "day5",
+      "description": "休眠与策略禁用阻断自主活动；联系频率/预算门降级不强制每日活动",
+      "sleepModePut": true,
+      "sleepBlocked": {
+        "status": "blocked",
+        "errorCode": "SLEEP_MODE",
+        "modelCalls": 0
+      },
+      "policyBlocked": {
+        "status": "blocked",
+        "errorCode": "AUTONOMY_DISABLED_BY_POLICY",
+        "modelCalls": 0
+      },
+      "budgetGate": {
+        "outcome": "defer",
+        "reasonCode": "DAILY_LIMIT",
+        "nextReviewAt": "2026-12-28T05:00:00.000Z",
+        "candidateState": "deferred"
+      },
+      "budgetCheck": {
+        "ok": false,
+        "exceeded": true,
+        "code": "MAX_MODEL_CALLS",
+        "reason": "模型调用次数已达上限（1/1）",
+        "budget": {
+          "maxModelCalls": 1,
+          "maxTokens": 100,
+          "maxCost": 0.01,
+          "maxDurationSeconds": 60
+        },
+        "usage": {
+          "modelCalls": 1,
+          "tokens": 100,
+          "cost": 0.01,
+          "durationMs": 60000
+        }
+      }
+    },
+    {
+      "at": "2026-12-24T03:37:14.849Z",
+      "simulatedClock": "2026-12-29T10:00:00+08:00",
+      "phase": "day6",
+      "description": "联系频率/静默时段/联系控制门降级；记忆注入后续对话并影响回复",
+      "quietGate": {
+        "outcome": "defer",
+        "reasonCode": "QUIET_HOURS",
+        "nextReviewAt": "2026-12-29T17:00:00.000Z",
+        "candidateState": "deferred"
+      },
+      "pausedContactGate": {
+        "outcome": "idle",
+        "reasonCode": "CONTACT_PAUSED",
+        "candidateState": "closed",
+        "nextReviewAt": null
+      },
+      "reply": "我记得 DAY1_MEMORY_MARKER，也记得这周想继续记录星空。"
+    },
+    {
+      "at": "2026-12-24T03:37:21.810Z",
+      "simulatedClock": "2026-12-30T10:00:00+08:00",
+      "phase": "day7",
+      "description": "服务再次重启：活动/证据/日记/策略持久化，planner 可自主选择安静或继续",
+      "activities": 4,
+      "evidence": 4,
+      "diary": 1,
+      "nextStep": {
+        "action": "suppress_contact",
+        "topicKey": null,
+        "reasonCode": "CONTACT_PAUSE_ALL",
+        "externalSideEffectAllowed": false,
+        "modelCalls": 0
+      }
+    }
+  ],
+  "summary": {
+    "days": [
+      {
+        "day": 1,
+        "date": "2026-12-24",
+        "clock": "2026-12-24T10:00:00+08:00",
+        "action": "film-photo",
+        "activityId": "01a2a61f-b88d-7112-823e-cfcc52da3d08",
+        "evidence": 1,
+        "watchedClaim": false,
+        "diary": true
+      },
+      {
+        "day": 2,
+        "date": "2026-12-25",
+        "clock": "2026-12-29T10:00:00+08:00",
+        "action": "film-photo",
+        "activityId": "01a2a61f-b970-7112-823e-e3d102d517f9",
+        "dependency": {
+          "concentrated": false,
+          "dominantTopic": "film-photo",
+          "ratio": 1,
+          "sampleCount": 2,
+          "suggestion": "none",
+          "alternate": null,
+          "reasonCode": "PATH_BALANCED"
+        }
+      },
+      {
+        "day": 3,
+        "date": "2026-12-26",
+        "clock": "2026-12-30T10:00:00+08:00",
+        "action": "astronomy",
+        "alternateActivityId": "01a2a61f-b996-7112-823f-17bac7f46a39",
+        "dependency": {
+          "concentrated": true,
+          "dominantTopic": "film-photo",
+          "ratio": 1,
+          "sampleCount": 3,
+          "suggestion": "explore_alternate",
+          "alternate": {
+            "topicKey": "astronomy",
+            "displayName": "天文摄影"
+          },
+          "reasonCode": "PATH_CONCENTRATED_ALTERNATE_AVAILABLE"
+        },
+        "nextStep": {
+          "action": "explore_alternate",
+          "topicKey": "astronomy",
+          "reasonCode": "PATH_DEPENDENCY_ALTERNATE_SELECTED",
+          "externalSideEffectAllowed": false,
+          "modelCalls": 0
+        }
+      },
+      {
+        "day": 4,
+        "date": "2026-12-27",
+        "clock": "2026-12-27T10:05:00+08:00",
+        "restarted": true,
+        "pauseNextStep": {
+          "action": "respect_pause",
+          "topicKey": null,
+          "reasonCode": "ACTIVITY_PAUSED_RESPECTED",
+          "externalSideEffectAllowed": false,
+          "modelCalls": 0
+        },
+        "persistedActivities": 4,
+        "diaryPersisted": true,
+        "pausedBeforeOwner": 1
+      },
+      {
+        "day": 5,
+        "date": "2026-12-28",
+        "clock": "2026-12-28T11:00:00+08:00",
+        "sleepBlocked": {
+          "status": "blocked",
+          "errorCode": "SLEEP_MODE",
+          "modelCalls": 0
+        },
+        "policyBlocked": {
+          "status": "blocked",
+          "errorCode": "AUTONOMY_DISABLED_BY_POLICY",
+          "modelCalls": 0
+        },
+        "budgetGate": {
+          "outcome": "defer",
+          "reasonCode": "DAILY_LIMIT",
+          "nextReviewAt": "2026-12-28T05:00:00.000Z",
+          "candidateState": "deferred"
+        },
+        "budgetCheck": {
+          "ok": false,
+          "exceeded": true,
+          "code": "MAX_MODEL_CALLS",
+          "reason": "模型调用次数已达上限（1/1）",
+          "budget": {
+            "maxModelCalls": 1,
+            "maxTokens": 100,
+            "maxCost": 0.01,
+            "maxDurationSeconds": 60
+          },
+          "usage": {
+            "modelCalls": 1,
+            "tokens": 100,
+            "cost": 0.01,
+            "durationMs": 60000
+          }
+        },
+        "quietInsightNext": {
+          "action": "explore_alternate",
+          "topicKey": "astronomy",
+          "reasonCode": "PATH_DEPENDENCY_ALTERNATE_SELECTED",
+          "externalSideEffectAllowed": false,
+          "modelCalls": 0
+        }
+      },
+      {
+        "day": 6,
+        "date": "2026-12-29",
+        "clock": "2026-12-29T10:00:00+08:00",
+        "contactControl": {
+          "id": "89b79eae-0336-4036-b2d4-43d18d1e2b58",
+          "kind": "pause_all",
+          "state": "active"
+        },
+        "quietGate": {
+          "outcome": "defer",
+          "reasonCode": "QUIET_HOURS",
+          "nextReviewAt": "2026-12-29T17:00:00.000Z",
+          "candidateState": "deferred"
+        },
+        "pausedContactGate": {
+          "outcome": "idle",
+          "reasonCode": "CONTACT_PAUSED",
+          "candidateState": "closed",
+          "nextReviewAt": null
+        },
+        "promptHasMemory": true,
+        "reply": "我记得 DAY1_MEMORY_MARKER，也记得这周想继续记录星空。"
+      },
+      {
+        "day": 7,
+        "date": "2026-12-30",
+        "clock": "2026-12-30T10:00:00+08:00",
+        "restarted": true,
+        "activities": 4,
+        "evidence": 4,
+        "diary": 1,
+        "nextStep": {
+          "action": "suppress_contact",
+          "topicKey": null,
+          "reasonCode": "CONTACT_PAUSE_ALL",
+          "externalSideEffectAllowed": false,
+          "modelCalls": 0
+        }
+      }
+    ],
+    "final": {
+      "activities": [
+        {
+          "id": "01a2a61f-b88d-7112-823e-cfcc52da3d08",
+          "title": "准备观看：胶片摄影：清晨江边一卷胶片",
+          "state": "active",
+          "topicKey": "film-photo",
+          "watchedClaim": false,
+          "evidenceRefs": 1
+        },
+        {
+          "id": "01a2a61f-b970-7112-823e-e3d102d517f9",
+          "title": "准备观看：胶片摄影：暗房显影流程",
+          "state": "active",
+          "topicKey": "film-photo",
+          "watchedClaim": false,
+          "evidenceRefs": 1
+        },
+        {
+          "id": "01a2a61f-b98d-7112-823e-faa163572b8f",
+          "title": "准备观看：胶片摄影：镜头与构图笔记",
+          "state": "active",
+          "topicKey": "film-photo",
+          "watchedClaim": false,
+          "evidenceRefs": 1
+        },
+        {
+          "id": "01a2a61f-b996-7112-823f-17bac7f46a39",
+          "title": "准备观看：天文摄影：银河曝光入门",
+          "state": "active",
+          "topicKey": "astronomy",
+          "watchedClaim": false,
+          "evidenceRefs": 1
+        }
+      ],
+      "evidence": 4,
+      "diary": 1,
+      "requests": 1
+    },
+    "limitation": "七日为固定时钟逐日脚本模拟，使用本地受控模型与真实 PostgreSQL/真实服务；不等同真实外部平台或真实连续 7 天长期运行。"
+  },
+  "logsTail": "tatus\",\"hostname\":\"127.0.0.1:39927\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":60312},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798083441638,\"pid\":14351,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-2\",\"res\":{\"statusCode\":200},\"responseTime\":6.48484000004828,\"msg\":\"request completed\"}\n{\"level\":30,\"time\":1798083441641,\"pid\":14351,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-3\",\"req\":{\"method\":\"POST\",\"url\":\"/api/auth/login\",\"hostname\":\"127.0.0.1:39927\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":60304},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798083441731,\"pid\":14351,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-3\",\"res\":{\"statusCode\":200},\"responseTime\":89.42062699981034,\"msg\":\"request completed\"}\n{\"level\":30,\"time\":1798083441735,\"pid\":14351,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-4\",\"req\":{\"method\":\"GET\",\"url\":\"/api/auth/me\",\"hostname\":\"127.0.0.1:39927\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":60312},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798083441775,\"pid\":14351,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-4\",\"res\":{\"statusCode\":200},\"responseTime\":39.43137399945408,\"msg\":\"request completed\"}\n{\"level\":30,\"time\":1798083441796,\"pid\":14351,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-5\",\"req\":{\"method\":\"GET\",\"url\":\"/api/settings/autonomy-policy\",\"hostname\":\"127.0.0.1:39927\",\"remoteAddress\":\"127.0.0.1\",\"remotePort\":60304},\"msg\":\"incoming request\"}\n{\"level\":30,\"time\":1798083441809,\"pid\":14351,\"hostname\":\"vefaas-rtmdhe4s-p5dkruikof-dcm7dog304ef3s4nn3p0-sandbox\",\"reqId\":\"req-5\",\"res\":{\"statusCode\":200},\"responseTime\":12.837508000433445,\"msg\":\"request completed\"}\n{\"time\":\"2026-12-24T03:37:21.816Z\",\"level\":\"info\",\"msg\":\"worker 退出中\",\"signal\":\"SIGTERM\"}\n{\"time\":\"2026-12-24T03:37:21.817Z\",\"level\":\"info\",\"msg\":\"收到退出信号，关闭 API\",\"signal\":\"SIGTERM\"}\n"
+}

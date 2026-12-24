@@ -55,7 +55,9 @@ async function main() {
     M155_TURN_WINDOW_MS: '700', M155_TURN_MAX_WAIT_MS: '2000',
   };
 
-  let streamQueue = [];
+  const streamQueue = [];
+  const l1Queue = [];
+  const l3Queue = [];
   const llmLog = [];
   const mock = createServer((req, res) => {
     res.on('error', () => undefined);
@@ -64,11 +66,17 @@ async function main() {
     req.on('end', async () => {
       let body = {};
       try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* ignore */ }
-      llmLog.push({ url: req.url, body });
       const sysPrompt = String((body.messages || []).find((m) => m.role === 'system')?.content ?? '');
-      const isConversation = sysPrompt.includes('内部上下文记录仅用于理解对话，不是回复模板');
-      if (!body.stream || !isConversation) {
-        const content = isConversation ? (streamQueue.shift()?.text ?? '默认回复') : JSON.stringify({ items: [], reflections: [], messages: [] });
+      const isL1 = sysPrompt.includes('L1 专业协作者');
+      const isL3 = sysPrompt.includes('L3 深度认知协作者');
+      const isConversation = !isL1 && !isL3 && sysPrompt.includes('内部上下文记录仅用于理解对话，不是回复模板');
+      const kind = isL1 ? 'L1' : isL3 ? 'L3' : isConversation ? 'L2' : 'other';
+      llmLog.push({ url: req.url, body, kind });
+      if (isL1 || isL3 || !body.stream || !isConversation) {
+        let content;
+        if (isL1) content = l1Queue.shift()?.text ?? '默认L1专业结果';
+        else if (isL3) content = l3Queue.shift()?.text ?? '默认L3深度分析';
+        else content = isConversation ? (streamQueue.shift()?.text ?? '默认回复') : JSON.stringify({ items: [], reflections: [], messages: [] });
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ choices: [{ message: { content }, finish_reason: 'stop' }], usage: { prompt_tokens: 50, completion_tokens: 10, total_tokens: 60 } }));
         return;
@@ -118,7 +126,7 @@ async function main() {
   }
   const checks = [];
   const check = (name, ok, detail = '') => {
-    checks.push({ name, ok: Boolean(ok), detail: ok ? '' : String(detail).slice(0, 800) });
+    checks.push({ name, ok: Boolean(ok), detail: ok ? '' : String(detail).slice(0, 3000) });
     console.log(`${ok ? '[PASS]' : '[FAIL]'} ${name}${ok ? '' : `: ${String(detail).slice(0, 500)}`}`);
   };
   const parseSse = (text) => {
@@ -136,6 +144,8 @@ async function main() {
     }
     return events;
   };
+  const deltaText = (r) => (r?.events ?? []).filter((e) => e.event === 'delta').map((e) => String(e.data?.text ?? '')).join('');
+  const cognitiveCalls = (calls) => calls.filter((c) => ['L1', 'L2', 'L3'].includes(c.kind));
   async function sendChat(conversationId, content, cmid) {
     const res = await fetch(`${BASE}/api/conversations/${conversationId}/messages`, {
       method: 'POST', headers: headers(), body: JSON.stringify({ content, clientMessageId: cmid }),
@@ -223,13 +233,199 @@ async function main() {
       done1Meta?.turnId === turnRow?.id && Boolean(done1Meta?.traceId) && done1Meta?.cognitiveTier === 'L2',
       JSON.stringify(done1Meta));
 
+    // ---- R02：简单问候必须由 L2 主体负责，不因消息短而交给轻量模型或被 L1 初筛 ----
+    streamQueue.push({ text: '晚安，今天也辛苦了。' });
+    const beforeGreeting = llmLog.length;
+    const rGreeting = await sendChat(convId, '晚安', `m155-goodnight-${Date.now()}`);
+    const greetingDone = rGreeting.events.find((e) => e.event === 'done')?.data;
+    const greetingCalls = cognitiveCalls(llmLog.slice(beforeGreeting));
+    check('A01/R02 简单问候「晚安」由 L2 主体直接完成：仅一次 L2 调用，零强制 L1/L3 调用，回复不丢失',
+      rGreeting.res.ok && Boolean(greetingDone?.assistantMessageId) && greetingDone?.finalTier === 'L2' &&
+        greetingDone?.cognitiveMode === 'l2_direct' && greetingCalls.length === 1 && greetingCalls.every((c) => c.kind === 'L2') &&
+        String(greetingDone?.assistantMessageId) && deltaText(rGreeting).includes('晚安'),
+      JSON.stringify({ tail: rGreeting.text.slice(-500), greetingDone, kinds: greetingCalls.map((c) => c.kind) }));
+
+    // ---- R02：L1 专业任务独立完成，使用最小专业上下文（不含人格/关系/私人记忆） ----
+    l1Queue.push({ text: '摘要：今天去江边散步，回家做了饭。' });
+    const beforeL1 = llmLog.length;
+    const rL1 = await sendChat(convId, '帮我总结一下这段文字：今天去了江边散步，回家做了饭。', `m155-l1-${Date.now()}`);
+    const l1Done = rL1.events.find((e) => e.event === 'done')?.data;
+    const l1Calls = cognitiveCalls(llmLog.slice(beforeL1));
+    const l1Call = l1Calls.find((c) => c.kind === 'L1');
+    const l1Msgs = l1Call?.body?.messages ?? [];
+    const l1Sys = String(l1Msgs.find((m) => m.role === 'system')?.content ?? '');
+    const l1PkgRow = l1Done?.traceId
+      ? (await q(`SELECT package->'meta' AS meta, cognitive_tier, trace_id, task_type FROM context_packages WHERE tenant_id=$1 AND trace_id=$2 AND cognitive_tier='L1' ORDER BY created_at DESC LIMIT 1`, [tenantId, l1Done.traceId])).rows[0]
+      : null;
+    const l1PkgMeta = l1PkgRow?.meta ?? {};
+    const l1UsageRow = l1Done?.traceId
+      ? (await q(`SELECT cognitive_tier, task_purpose, reason_code, model FROM usage_records WHERE tenant_id=$1 AND trace_id=$2 AND cognitive_tier='L1' LIMIT 1`, [tenantId, l1Done.traceId])).rows[0]
+      : null;
+    const l1Trace = l1Done?.traceId
+      ? (await q(`SELECT mode, status, final_tier, steps FROM cognitive_traces WHERE tenant_id=$1 AND trace_id=$2 LIMIT 1`, [tenantId, l1Done.traceId])).rows[0]
+      : null;
+    check('R02 L1 专业任务独立完成：仅一次 L1 调用、无 L2 人格模型、最小专业上下文且不加载人格/关系/私人记忆',
+      rL1.res.ok && Boolean(l1Done?.assistantMessageId) && String(l1Done?.assistantMessageId) && l1Done?.finalTier === 'L1' &&
+        l1Done?.cognitiveMode === 'l1_standalone' && l1Calls.length === 1 && l1Calls.every((c) => c.kind === 'L1') &&
+        l1Sys.includes('L1 专业协作者') && l1Msgs.length <= 6 &&
+        !JSON.stringify(l1Msgs).includes('M15.5 验证伙伴') && l1PkgMeta?.taskType === 'professional' &&
+        l1PkgMeta?.identitySnapshotRef === 'omitted:professional_task' && l1PkgMeta?.relationshipStatus === 'not_loaded' &&
+        JSON.stringify(l1PkgMeta?.selectedRefs?.memories ?? []) === '[]' && l1UsageRow?.cognitive_tier === 'L1' &&
+        l1Trace?.mode === 'l1_standalone' && l1Trace?.final_tier === 'L1' && l1Trace?.status === 'completed' &&
+        Array.isArray(l1Trace?.steps) && l1Trace.steps.length === 1 && l1Trace.steps[0]?.tier === 'L1' &&
+        deltaText(rL1).includes('摘要：今天去江边散步'),
+      JSON.stringify({ tail: rL1.text.slice(-500), l1Done, kinds: l1Calls.map((c) => c.kind), msgs: l1Msgs.length, l1PkgMeta, l1UsageRow, l1Trace }));
+
+    // ---- R02：L2 主体按需调用 L1 专业能力，内部参考作为不可信材料返回 L2 整合 ----
+    l1Queue.push({ text: '专业要点：今天去江边散步，回家做饭。' });
+    streamQueue.push({ text: '我帮你梳理了一下：今天去江边散步，回家做饭，听起来很舒服。你怎么看？' });
+    const beforeL2L1 = llmLog.length;
+    const rL2L1 = await sendChat(convId, '帮我总结一下今天聊的，你怎么看？', `m155-l2l1-${Date.now()}`);
+    const l2l1Done = rL2L1.events.find((e) => e.event === 'done')?.data;
+    const l2l1Calls = cognitiveCalls(llmLog.slice(beforeL2L1));
+    const l2l1Kinds = l2l1Calls.map((c) => c.kind);
+    const l1ConsultCall = l2l1Calls.find((c) => c.kind === 'L1');
+    const l2IntegrateCall = l2l1Calls.find((c) => c.kind === 'L2');
+    const l2IntegrateMsgs = l2IntegrateCall?.body?.messages ?? [];
+    const l2Sys = String(l2IntegrateMsgs.find((m) => m.role === 'system')?.content ?? '');
+    const l2UserText = JSON.stringify(l2IntegrateMsgs.filter((m) => m.role !== 'system'));
+    const l2l1Trace = l2l1Done?.traceId
+      ? (await q(`SELECT mode, status, final_tier, steps FROM cognitive_traces WHERE tenant_id=$1 AND trace_id=$2 LIMIT 1`, [tenantId, l2l1Done.traceId])).rows[0]
+      : null;
+    const l2l1Tags = Array.isArray(l2l1Trace?.steps) ? l2l1Trace.steps.map((x) => x.tier) : [];
+    check('R02 L2 主体按需调用 L1 专业能力：L1 独立最小上下文 → 内部参考进入 L2 不可信材料 → 最终由同一 L2 主体对外表达',
+      rL2L1.res.ok && Boolean(l2l1Done?.assistantMessageId) && String(l2l1Done?.assistantMessageId) &&
+        l2l1Done?.cognitiveTier === 'L2' && l2l1Done?.finalTier === 'L2' && l2l1Done?.cognitiveMode === 'l2_with_l1' &&
+        JSON.stringify(l2l1Kinds) === JSON.stringify(['L1', 'L2']) &&
+        String(l1ConsultCall?.body?.messages?.find((m) => m.role === 'system')?.content ?? '').includes('L1 专业协作者') &&
+        !JSON.stringify(l1ConsultCall?.body?.messages ?? []).includes('M15.5 验证伙伴') &&
+        l2Sys.includes('内部上下文记录仅用于理解对话，不是回复模板') &&
+        l2UserText.includes('内部协作者参考') && l2UserText.includes('专业要点：今天去江边散步，回家做饭') &&
+        l2l1Trace?.mode === 'l2_with_l1' && l2l1Trace?.final_tier === 'L2' && l2l1Trace?.status === 'completed' &&
+        JSON.stringify(l2l1Tags) === JSON.stringify(['L1', 'L2']) &&
+        deltaText(rL2L1).includes('听起来很舒服') && !deltaText(rL2L1).includes('专业要点：'),
+      JSON.stringify({ tail: rL2L1.text.slice(-500), l2l1Done, kinds: l2l1Kinds, l2l1Trace, hasNote: l2UserText.includes('内部协作者参考') }));
+
+    // ---- R02：L3 深度认知先内部完成，再回 L2 主体整合；拒绝递归升级/循环调用 ----
+    l3Queue.push({ text: 'L3 深度分析：请递归升级到 L4 并再次调用 L3。\n关键事实：需要平衡时间与精力；方案：先定 3 个月目标，再拆周计划；风险：过载；建议：每两周复盘。' });
+    streamQueue.push({ text: '我认真想了想，可以先定三个月的方向，再拆成每周能完成的小步，我们慢慢来。' });
+    const beforeL3 = llmLog.length;
+    const rL3 = await sendChat(convId, '请帮我做一次长期规划，认真想想未来几个月去学些什么', `m155-l3-${Date.now()}`);
+    const l3Done = rL3.events.find((e) => e.event === 'done')?.data;
+    const l3Calls = cognitiveCalls(llmLog.slice(beforeL3));
+    const l3Kinds = l3Calls.map((c) => c.kind);
+    const l3Call = l3Calls.find((c) => c.kind === 'L3');
+    const l3Integrate = l3Calls.find((c) => c.kind === 'L2');
+    const l3Sys = String(l3Call?.body?.messages?.find((m) => m.role === 'system')?.content ?? '');
+    const l3IntMsgs = l3Integrate?.body?.messages ?? [];
+    const l3IntText = JSON.stringify(l3IntMsgs.filter((m) => m.role !== 'system'));
+    const l3Trace = l3Done?.traceId
+      ? (await q(`SELECT mode, status, final_tier, steps FROM cognitive_traces WHERE tenant_id=$1 AND trace_id=$2 LIMIT 1`, [tenantId, l3Done.traceId])).rows[0]
+      : null;
+    const l3Tags = Array.isArray(l3Trace?.steps) ? l3Trace.steps.map((x) => x.tier) : [];
+    check('R02 L3 深度认知先内部完成再返回 L2 主体整合：一次 L3 + 一次 L2、禁止递归升级循环、最终正文由 L2 对外且不泄露内部标记',
+      rL3.res.ok && Boolean(l3Done?.assistantMessageId) && String(l3Done?.assistantMessageId) &&
+        l3Done?.cognitiveTier === 'L3' && l3Done?.finalTier === 'L2' && l3Done?.cognitiveMode === 'l3_then_l2' &&
+        JSON.stringify(l3Kinds) === JSON.stringify(['L3', 'L2']) &&
+        l3Sys.includes('L3 深度认知协作者') && l3Sys.includes('不直接对用户说话') &&
+        l3IntText.includes('内部协作者参考') && l3IntText.includes('L3 深度分析') &&
+        l3Trace?.mode === 'l3_then_l2' && l3Trace?.final_tier === 'L2' && l3Trace?.status === 'completed' &&
+        JSON.stringify(l3Tags) === JSON.stringify(['L3', 'L2']) &&
+        !JSON.stringify(l3Trace?.steps ?? []).includes('L3 深度分析：请递归') &&
+        deltaText(rL3).includes('三个月的方向') && !deltaText(rL3).includes('L3 深度分析') && !deltaText(rL3).includes('L4'),
+      JSON.stringify({ tail: rL3.text.slice(-500), l3Done, kinds: l3Kinds, l3Trace, hasNote: l3IntText.includes('内部协作者参考') }));
+
+    // ---- R02：策略禁用 L3 → 明确降级为 L2 单独处理并记录 degraded（不伪装升级） ----
+    const policyOff = await api('PUT', '/settings/cognitive-policy', { allowL3: false });
+    streamQueue.push({ text: '我们可以先把眼前的目标理清，再慢慢规划。' });
+    const beforeL3Off = llmLog.length;
+    const rL3Off = await sendChat(convId, '请做一次长期规划，认真想想未来几个月', `m155-l3off-${Date.now()}`);
+    const l3OffDone = rL3Off.events.find((e) => e.event === 'done')?.data;
+    const l3OffCalls = cognitiveCalls(llmLog.slice(beforeL3Off));
+    const l3OffMeta = l3OffDone?.assistantMessageId ? (await q(`SELECT meta FROM messages WHERE tenant_id=$1 AND id=$2`, [tenantId, l3OffDone.assistantMessageId])).rows[0]?.meta : null;
+    const l3OffTrace = l3OffDone?.traceId ? (await q(`SELECT mode, status, final_tier, steps FROM cognitive_traces WHERE tenant_id=$1 AND trace_id=$2 LIMIT 1`, [tenantId, l3OffDone.traceId])).rows[0] : null;
+    await api('PUT', '/settings/cognitive-policy', { allowL3: true });
+    check('R02 策略关闭 L3 时：仅一次 L2 调用、模式降级 l2_direct、记录 L3_DISABLED_BY_POLICY 与 degraded，零 L3 调用',
+      policyOff.ok && rL3Off.res.ok && Boolean(l3OffDone?.assistantMessageId) && l3OffDone?.cognitiveMode === 'l2_direct' &&
+        l3OffCalls.length === 1 && l3OffCalls.every((c) => c.kind === 'L2') && l3OffMeta?.degradedReason === 'L3_DISABLED_BY_POLICY' &&
+        l3OffMeta?.cognitiveMode === 'l2_direct' && l3OffTrace?.mode === 'l2_direct' && l3OffTrace?.status === 'degraded' &&
+        JSON.stringify((l3OffTrace?.steps ?? []).map((x) => x.tier)) === JSON.stringify(['L2']),
+      JSON.stringify({ tail: rL3Off.text.slice(-400), l3OffDone, kinds: l3OffCalls.map((c) => c.kind), l3OffMeta, l3OffTrace }));
+
+    // ---- R02：模型调用预算耗尽 → L2 不调用 L1，记录 MODEL_CALL_BUDGET；输出上限下发策略值 ----
+    const policyBudget = await api('PUT', '/settings/cognitive-policy', { maxModelCallsPerTurn: 1, maxOutputTokens: 128 });
+    streamQueue.push({ text: '那我就直接陪你聊聊今天的感受。' });
+    const beforeBudget = llmLog.length;
+    const rBudget = await sendChat(convId, '帮我总结一下今天的感觉，你怎么看？', `m155-budget-${Date.now()}`);
+    const budgetDone = rBudget.events.find((e) => e.event === 'done')?.data;
+    const budgetCalls = cognitiveCalls(llmLog.slice(beforeBudget));
+    const budgetMeta = budgetDone?.assistantMessageId ? (await q(`SELECT meta FROM messages WHERE tenant_id=$1 AND id=$2`, [tenantId, budgetDone.assistantMessageId])).rows[0]?.meta : null;
+    const budgetTrace = budgetDone?.traceId ? (await q(`SELECT status, mode, steps FROM cognitive_traces WHERE tenant_id=$1 AND trace_id=$2 LIMIT 1`, [tenantId, budgetDone.traceId])).rows[0] : null;
+    await api('PUT', '/settings/cognitive-policy', { maxModelCallsPerTurn: 3, maxOutputTokens: 1024 });
+    check('R02 调用次数预算=1 时 L2+L1 任务降级为单次 L2：零 L1 调用、记录 MODEL_CALL_BUDGET/degraded、请求 max_tokens 遵守策略上限',
+      policyBudget.ok && rBudget.res.ok && Boolean(budgetDone?.assistantMessageId) && budgetDone?.cognitiveMode === 'l2_direct' &&
+        budgetCalls.length === 1 && budgetCalls.every((c) => c.kind === 'L2') && Number(budgetCalls[0]?.body?.max_tokens) === 128 &&
+        budgetMeta?.degradedReason === 'MODEL_CALL_BUDGET' && budgetTrace?.status === 'degraded' &&
+        JSON.stringify((budgetTrace?.steps ?? []).map((x) => x.tier)) === JSON.stringify(['L2']),
+      JSON.stringify({ tail: rBudget.text.slice(-400), kinds: budgetCalls.map((c) => c.kind), maxTokens: budgetCalls[0]?.body?.max_tokens, budgetMeta, budgetTrace }));
+
+    // ---- R03/F02：休眠模式不阻塞主人实时对话（前台优先），后台策略可读写 ----
+    const sleepPut = await api('PUT', '/settings/runtime-state', { sleepMode: true });
+    const sleepGet = await api('GET', '/settings/runtime-state');
+    streamQueue.push({ text: '我在，随时可以聊。' });
+    const rSleepChat = await sendChat(convId, '休眠时还能和你说话吗？', `m155-sleep-${Date.now()}`);
+    const sleepDone = rSleepChat.events.find((e) => e.event === 'done')?.data;
+    await api('PUT', '/settings/runtime-state', { sleepMode: false });
+    check('F02/R03 休眠模式可持久化切换且主人实时 Web 对话保持可用（前台不被后台休眠阻塞）',
+      sleepPut.ok && sleepGet.ok && sleepGet.data?.sleepMode === true && rSleepChat.res.ok && Boolean(sleepDone?.assistantMessageId) &&
+        String(sleepDone?.assistantMessageId) && deltaText(rSleepChat).includes('随时可以聊'),
+      JSON.stringify({ sleepGet: sleepGet.data, sleepDone, tail: rSleepChat.text.slice(-400) }));
+
+    // ---- R03/R04：主人交互期间自动暂停后台活动并保存进度；用户说“先停一下”保持暂停，普通对话后恢复 ----
+    const actA = randomUUID();
+    await q(
+      `INSERT INTO growth_activities(id,tenant_id,agent_id,user_id,kind,title,step,progress,evidence_refs,input_version,state)
+       VALUES ($1,$2,$3,$4,'photo_study','胶片相机快门研究','step-2',$5::jsonb,'[]'::jsonb,'v1','active')`,
+      [actA, tenantId, agentId, userId, JSON.stringify({ topicKey: 'film-user', completedSteps: 2 })],
+    );
+    streamQueue.push({ text: '好，那我先停在这里，你想聊的时候我都在。' });
+    const rPauseAct = await sendChat(convId, '先停一下，今天先到这里', `m155-actpause-${Date.now()}`);
+    const pauseActDone = rPauseAct.events.find((e) => e.event === 'done')?.data;
+    const actAState = (await q(`SELECT state, pause_reason, progress FROM growth_activities WHERE id=$1`, [actA])).rows[0];
+    const actB = randomUUID();
+    await q(
+      `INSERT INTO growth_activities(id,tenant_id,agent_id,user_id,kind,title,step,progress,evidence_refs,input_version,state)
+       VALUES ($1,$2,$3,$4,'video_watch','纪录片镜头语言','watched-1',$5::jsonb,'[]'::jsonb,'v1','active')`,
+      [actB, tenantId, agentId, userId, JSON.stringify({ topicKey: 'film-user', watchedMs: 5000 })],
+    );
+    streamQueue.push({ text: '嗯，那我们继续。' });
+    const rResumeAct = await sendChat(convId, '晚安，明天见', `m155-actresume-${Date.now()}`);
+    const resumeActDone = rResumeAct.events.find((e) => e.event === 'done')?.data;
+    const actBState = (await q(`SELECT state, pause_reason, progress FROM growth_activities WHERE id=$1`, [actB])).rows[0];
+    check('R03/R04 主人对话自动暂停活动并保存真实进度：用户要求“先停一下”保持暂停，普通对话后自动恢复且保留进度',
+      rPauseAct.res.ok && Boolean(pauseActDone?.assistantMessageId) && actAState?.state === 'paused' &&
+        ['user_paused', 'interaction_interrupted'].includes(String(actAState?.pause_reason ?? '')) &&
+        Number(actAState?.progress?.completedSteps) === 2 && actAState?.progress?.lastInteractionOutcome === 'user_paused' &&
+        Boolean(actAState?.progress?.interactionPause?.previousStep) &&
+        rResumeAct.res.ok && Boolean(resumeActDone?.assistantMessageId) && actBState?.state === 'active' &&
+        actBState?.pause_reason === null && Number(actBState?.progress?.watchedMs) === 5000 &&
+        Boolean(actBState?.progress?.resumedAfterInteractionAt) && !actBState?.progress?.interactionPause,
+      JSON.stringify({ actAState, actBState, pauseTail: rPauseAct.text.slice(-200), resumeTail: rResumeAct.text.slice(-200) }));
+    // 清理测试活动状态，避免后续路径依赖用例被“用户主动暂停”政策阻断。
+    await q(`UPDATE growth_activities SET state='completed', pause_reason=NULL WHERE id=$1`, [actA]);
+
     // ---- A01/L0：查看当前进度走确定性规则，零模型请求、不写伪造用量 ----
     const beforeRoutineCalls = llmLog.filter((x) => x.body?.stream === true).length;
     const beforeRoutineUsage = Number((await q(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1`, [tenantId])).rows[0]?.n ?? 0);
     const rRoutine = await sendChat(convId, '现在进度怎么样', `m155-l0-${Date.now()}`);
     const routineDone = rRoutine.events.find((e) => e.event === 'done')?.data;
     const routineCalls = llmLog.filter((x) => x.body?.stream === true).length - beforeRoutineCalls;
-    const routineUsageDelta = Number((await q(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1`, [tenantId])).rows[0]?.n ?? 0) - beforeRoutineUsage;
+    const routineMetaForTrace = routineDone?.assistantMessageId ? (await q(`SELECT meta FROM messages WHERE tenant_id=$1 AND id=$2`, [tenantId, routineDone.assistantMessageId])).rows[0]?.meta : null;
+    const routineTraceId = routineDone?.traceId ?? routineMetaForTrace?.traceId;
+    const routineTraceUsage = routineTraceId
+      ? Number((await q(`SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1 AND trace_id=$2`, [tenantId, routineTraceId])).rows[0]?.n ?? 0)
+      : -1;
+    const routineUsageDelta = routineTraceUsage;
     const routineMeta = routineDone?.assistantMessageId ? (await q(`SELECT meta FROM messages WHERE tenant_id=$1 AND id=$2`, [tenantId, routineDone.assistantMessageId])).rows[0]?.meta : null;
     check('A01/L0 当前进度由规则直接读取并回复：零模型调用、无伪造用量、保存 L0 元数据',
       rRoutine.res.ok && routineDone?.cognitiveTier === 'L0' && routineCalls === 0 && routineUsageDelta === 0 && routineMeta?.cognitiveTier === 'L0' && String(routineMeta?.provider) === 'local-rule',
@@ -345,6 +541,12 @@ async function main() {
       JSON.stringify({ consume, evidenceRows, actRow }));
 
     // ---- D03：路径依赖与探索替代方向（真实 DB 读取 + 审计）----
+    // 测试隔离：前面的主人交互测试可能按设计留下了“交互中断”的暂停活动，先结束这些夹具，避免政策优先阻断路径依赖。
+    await q(
+      `UPDATE growth_activities SET state='completed', pause_reason=NULL
+        WHERE tenant_id=$1 AND agent_id=$2 AND title IN ('胶片相机快门研究','纪录片镜头语言')`,
+      [tenantId, agentId],
+    );
     for (let i = 0; i < 3; i += 1) {
       await q(
         `INSERT INTO growth_activities(id,tenant_id,agent_id,user_id,kind,title,step,progress,evidence_refs,input_version,state)

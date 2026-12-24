@@ -1,0 +1,62 @@
+{
+  "generatedAt": "2026-12-24T03:37:34.012Z",
+  "verificationLevel": "real-local-services + controlled-local-proxies (no real external network)",
+  "total": 6,
+  "passed": 6,
+  "failed": 0,
+  "checks": [
+    {
+      "id": "E04/S02 HTTP CONNECT 代理实际路由并隔离目标/代理凭据",
+      "ok": true,
+      "detail": {
+        "connectHits": 1,
+        "targetHits": 1,
+        "lastTargetAuth": "Bearer provider-secret",
+        "lastTargetPath": "/v1/chat"
+      }
+    },
+    {
+      "id": "E04/S02 SOCKS5 代理实际路由并绑定已校验 IP",
+      "ok": true,
+      "detail": {
+        "socksHits": 1,
+        "targetHits": 2,
+        "lastTargetPath": "/v1/stream"
+      }
+    },
+    {
+      "id": "S02 本地/私网连接禁止借代理外送（策略拒绝且零请求）",
+      "ok": true,
+      "detail": {
+        "code": "POLICY_DENIED",
+        "before": 4
+      }
+    },
+    {
+      "id": "S03 代理认证错误 fail-closed（PROXY_UNAVAILABLE，无直连降级）",
+      "ok": true,
+      "detail": {
+        "code": "PROXY_UNAVAILABLE",
+        "directHits": 0,
+        "targetHits": 2
+      }
+    },
+    {
+      "id": "S02 代理场景重定向逐跳重验并拒绝私网目标",
+      "ok": true,
+      "detail": {
+        "code": "POLICY_DENIED",
+        "targetHits": 3
+      }
+    },
+    {
+      "id": "S03 代理断开后零直连命中并明确失败",
+      "ok": true,
+      "detail": {
+        "code": "PROXY_UNAVAILABLE",
+        "directHits": 0,
+        "targetHits": 0
+      }
+    }
+  ]
+}

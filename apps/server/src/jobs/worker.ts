@@ -1,3 +1,4 @@
+import { isForegroundJobType } from './job-priority.js';
 import os from 'node:os';
 import { getPool, withTransaction } from '../db/pool.js';
 import { getConfig } from '../config.js';
@@ -9,6 +10,8 @@ import { now as clockNow } from '../lib/clock.js';
 import { scanSchedulesForTenant, recordSchedulerError } from '../domain/scheduler-service.js';
 import { resumeDueGrowthActivities } from '../domain/growth-day-service.js';
 import { sweepMediaSessions } from '../media/media-session-service.js';
+import { isSleepMode } from '../settings/cognitive-policy-service.js';
+import { runWithJobContext } from './job-execution-context.js';
 
 export interface JobRow {
   id: string;
@@ -25,9 +28,10 @@ export interface JobRow {
 }
 
 export interface JobContext {
-  /** 续租；返回 false 表示租约已被回收（fencing 失败），调用方应停止工作。 */
+  /** 续租；返回 false 表示租约已被回收（fencing 失败）或任务已被请求取消，调用方应停止工作。 */
   heartbeat: () => Promise<boolean>;
   isLeaseValid: () => boolean;
+  signal: AbortSignal;
 }
 
 export type JobHandler = (job: JobRow, ctx: JobContext) => Promise<void>;
@@ -212,17 +216,19 @@ async function processOneJob(workerId: string): Promise<boolean> {
   const cfg = getConfig();
   const pool = getPool();
 
-  const claim = await pool.query<JobRow>(
+  const claim = await pool.query<JobRow & { cancel_requested_at?: Date | null }>(
     `UPDATE jobs SET status='running', locked_by=$1,
             locked_until=now() + make_interval(secs => $2),
             attempts=attempts+1, updated_at=now()
      WHERE id = (
        SELECT id FROM jobs
        WHERE (
-         (status='pending' AND available_at <= now() AND (expires_at IS NULL OR expires_at > now()))
+         (status='pending' AND available_at <= now() AND cancel_requested_at IS NULL
+           AND (expires_at IS NULL OR expires_at > now()))
          OR (status='running' AND locked_until IS NOT NULL AND locked_until < now())
        )
-       ORDER BY priority, available_at
+       -- 低优先级任务随等待时间获得老化提升（每等 10 秒提升 1 优先级，最多 1000），防止持续高优先级流量造成永久饥饿。
+       ORDER BY GREATEST(0, priority - LEAST(1000, FLOOR(EXTRACT(EPOCH FROM (now() - available_at)) / 10))) ASC, available_at ASC
        FOR UPDATE SKIP LOCKED LIMIT 1
      )
      RETURNING *`,
@@ -256,17 +262,43 @@ async function processOneJob(workerId: string): Promise<boolean> {
     return true;
   }
 
+  if (job.cancel_requested_at) {
+    await pool.query(
+      `UPDATE jobs SET status='cancelled', locked_by=NULL, locked_until=NULL, updated_at=now()
+       WHERE id=$1 AND locked_by=$2 AND status='running'`,
+      [job.id, workerId],
+    );
+    return true;
+  }
+
+  // 休眠模式：后台认知/主动任务延后，不消耗模型调用；主人实时对话（channel.reply/deliver）不受影响。
+  if (!isForegroundJobType(job.job_type) && job.job_type !== 'sleep.probe') {
+    const sleeping = await isSleepMode(job.tenant_id).catch(() => false);
+    if (sleeping) {
+      await pool.query(
+        `UPDATE jobs SET status='pending', locked_by=NULL, locked_until=NULL,
+                available_at=now() + interval '60 seconds',
+                attempts=GREATEST(attempts-1, 0), updated_at=now()
+         WHERE id=$1 AND locked_by=$2 AND status='running'`,
+        [job.id, workerId],
+      ).catch(() => undefined);
+      return true;
+    }
+  }
+
   let leaseValid = true;
+  const abortController = new AbortController();
   const heartbeat = async (): Promise<boolean> => {
     const res = await pool
       .query(
         `UPDATE jobs SET locked_until=now() + make_interval(secs => $3), updated_at=now()
-         WHERE id=$1 AND locked_by=$2 AND status='running'`,
+         WHERE id=$1 AND locked_by=$2 AND status='running' AND cancel_requested_at IS NULL`,
         [job.id, workerId, cfg.JOB_LEASE_SECONDS],
       )
       .catch(() => null);
     if (!res || (res.rowCount ?? 0) === 0) {
       leaseValid = false;
+      if (!abortController.signal.aborted) abortController.abort('cancelled');
       return false;
     }
     return true;
@@ -281,9 +313,17 @@ async function processOneJob(workerId: string): Promise<boolean> {
     // 旧任务/显式 payload 关联：持久化根优先，缺省使用任务自身 id，重启接续保持一致。
     const payloadCorr = typeof job.payload?.correlationId === 'string' ? job.payload.correlationId : null;
     if (!job.correlation_id) job.correlation_id = payloadCorr ?? job.id;
-    await handler(job, { heartbeat, isLeaseValid: () => leaseValid });
+    await runWithJobContext(
+      { jobId: job.id, signal: abortController.signal, isCancelled: () => !leaseValid || abortController.signal.aborted },
+      () => handler(job, { heartbeat, isLeaseValid: () => leaseValid, signal: abortController.signal }),
+    );
     if (!leaseValid) {
-      logger.warn('job 租约已丢失，跳过成功写回（fencing）', { jobId: job.id, type: job.job_type });
+      logger.warn('job 租约已丢失或已取消，跳过成功写回（fencing）', { jobId: job.id, type: job.job_type });
+      await pool.query(
+        `UPDATE jobs SET status='cancelled', locked_by=NULL, locked_until=NULL, updated_at=now()
+         WHERE id=$1 AND locked_by=$2 AND status='running' AND cancel_requested_at IS NOT NULL`,
+        [job.id, workerId],
+      ).catch(() => undefined);
       return true;
     }
     const done = await pool.query(
@@ -296,7 +336,12 @@ async function processOneJob(workerId: string): Promise<boolean> {
     }
   } catch (err) {
     if (!leaseValid) {
-      logger.warn('job 失败但租约已丢失，不覆盖当前持有者状态', { jobId: job.id });
+      logger.warn('job 失败但租约已丢失或已取消，不覆盖当前持有者状态', { jobId: job.id });
+      await pool.query(
+        `UPDATE jobs SET status='cancelled', locked_by=NULL, locked_until=NULL, updated_at=now()
+         WHERE id=$1 AND locked_by=$2 AND status='running' AND cancel_requested_at IS NOT NULL`,
+        [job.id, workerId],
+      ).catch(() => undefined);
       return true;
     }
     const nonRetryable = err instanceof NonRetryableError;

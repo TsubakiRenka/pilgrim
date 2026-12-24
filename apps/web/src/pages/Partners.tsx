@@ -13,7 +13,7 @@ import { api, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { activatePartnerAndRefresh } from '../partners/partner-actions';
 import { CharacterAppearancePanel } from '../components/CharacterAppearancePanel';
-import { ProactiveSettingsCard } from './System';
+import { AutonomyPolicyCard, CognitivePolicyCard, ProactiveSettingsCard } from './System';
 import {
   Badge,
   Button,
@@ -1264,7 +1264,13 @@ export default function Partners() {
               {tab === 'appearance' && (
                 <CharacterAppearancePanel agentId={detailData.id} avatarUrl={detailData.avatarUrl} name={detailData.name} />
               )}
-              {tab === 'behavior' && <ProactiveSettingsCard />}
+              {tab === 'behavior' && (
+                <div className="space-y-4">
+                  <CognitivePolicyCard />
+                  <AutonomyPolicyCard />
+                  <ProactiveSettingsCard />
+                </div>
+              )}
               {tab === 'settings' && <DangerTab detail={detailData} />}
             </Card>
           )}

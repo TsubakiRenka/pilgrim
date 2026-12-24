@@ -1298,6 +1298,7 @@ async function executeResearchRun(
             correlationId: correlationId ?? null,
             taskType: 'research_answer',
             source: 'research.answer',
+            priorityClass: 'background',
             goalId: null,
             timeoutMs: 30_000,
           },

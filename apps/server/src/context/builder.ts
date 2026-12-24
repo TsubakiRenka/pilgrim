@@ -640,6 +640,8 @@ export async function buildConversationContext(params: {
   visibility?: { scope: 'group'; groupId: string } | null;
   currentObservations?: Array<{ id: string; modality: string; content: string; label: string; mediaId: string }>;
   mediaFailures?: Array<{ mediaId: string; code: string; message: string }>;
+  cognitiveTier?: 'L0' | 'L1' | 'L2' | 'L3' | null;
+  traceId?: string | null;
 }): Promise<BuiltContext> {
   if (getConfig().CONTEXT_ENGINE === 'legacy') {
     return buildConversationContextLegacy(params);

@@ -28,6 +28,8 @@ import { localNetworkPolicyForUrl } from '../connections/model-network-policy.js
 import { resolveConnectionProxy, type OutboundProxy } from '../connections/network-proxy.js';
 import { getCapabilityRouteRow, type CapabilityRouteRecord } from '../capability-routes/route-service.js';
 import { callOperationCapability } from '../operations/operation-service.js';
+import { acquireLocalModelSlot, releaseLocalModelSlot, isLocalOnlyConnection, resolveLocalModelLimits, type AcquiredLocalSlot } from './local-model-limits.js';
+import { withJobSignal } from '../jobs/job-execution-context.js';
 
 export interface CapabilityCallContext {
   agentId?: string | null;
@@ -861,6 +863,7 @@ export async function callCapability<T = unknown>(
   }
   const desc = getCapabilityDescriptor(capabilityKey);
   if (!desc) throw new AppError('CAPABILITY_NOT_FOUND', `未知能力：${capabilityKey}`);
+  const effectiveSignal = withJobSignal(ctx.signal);
   const parsedInput = desc.inputZod.safeParse(input);
   if (!parsedInput.success) {
     throw new AppError(
@@ -888,7 +891,7 @@ export async function callCapability<T = unknown>(
     let effectiveInput: Record<string, unknown> = {};
     try {
       conn = await checkCandidate(tenantId, ctx, route, capabilityKey, candidate);
-      if (ctx.signal?.aborted) throw new AppError('EXPIRED', '生成已取消');
+      if (effectiveSignal?.aborted) throw new AppError('EXPIRED', '生成已取消');
       const constraints = (route.constraints ?? {}) as Record<string, unknown>;
       const routeParams = candidate.params ?? {};
       const mergedParams: Record<string, unknown> = {
@@ -932,16 +935,33 @@ export async function callCapability<T = unknown>(
         });
       }
       reservationId = reservation?.id ?? null;
+      const isLocal = isLocalOnlyConnection(conn);
+      const localLimits = isLocal ? resolveLocalModelLimits(conn) : null;
+      const callTimeoutMs = localLimits ? Math.min(timeoutMs, localLimits.maxDurationMs) : timeoutMs;
+      let localSlot: AcquiredLocalSlot | null = null;
+      if (localLimits) {
+        localSlot = await acquireLocalModelSlot({
+          tenantId,
+          connectionId: conn.id,
+          attemptId,
+          limits: localLimits,
+        });
+      }
       started = Date.now();
       adapterInvoked = true;
-      const rawOutput = await invokeAdapter(
-        conn,
-        capabilityKey,
-        model,
-        effectiveInput,
-        timeoutMs,
-        ctx.signal,
-      );
+      let rawOutput: unknown;
+      try {
+        rawOutput = await invokeAdapter(
+          conn,
+          capabilityKey,
+          model,
+          effectiveInput,
+          callTimeoutMs,
+          effectiveSignal,
+        );
+      } finally {
+        if (localSlot) await releaseLocalModelSlot({ tenantId, attemptId: localSlot.attemptId });
+      }
       const parsedOutput = desc.outputZod.safeParse(rawOutput);
       if (!parsedOutput.success) {
         throw new AppError(
@@ -1006,6 +1026,7 @@ export async function callCapability<T = unknown>(
           appErr.code === 'POLICY_DENIED' ||
           appErr.code === 'CAPABILITY_INPUT_INVALID' ||
           appErr.code === 'CONSENT_REQUIRED' ||
+          appErr.code === 'RESOURCE_BUDGET_EXCEEDED' ||
           (appErr.code === 'PROVIDER_UNAVAILABLE' && (causeCode === 'ECONNREFUSED' || causeCode === 'ENOTFOUND'));
         if (adapterInvoked && conn && !knownNotSent) {
           const pendingReconcile = isUnknownExternalOutcome(appErr);
@@ -1194,6 +1215,7 @@ export async function streamChatCapability(
       : undefined) ??
     desc.timeoutMs;
   const callId = ctx.callId ?? newId();
+  const effectiveSignal = withJobSignal(args.signal ?? ctx.signal);
   let currentMeta: CapabilityCallMeta | null = null;
   let currentConn: ConnectionRecord | null = null;
 
@@ -1206,7 +1228,7 @@ export async function streamChatCapability(
       let reservationId: string | null = null;
       try {
         conn = await checkCandidate(tenantId, ctx, route, 'llm.chat', candidate);
-        if (ctx.signal?.aborted || args.signal?.aborted) throw new AppError('EXPIRED', '生成已取消');
+        if (effectiveSignal?.aborted) throw new AppError('EXPIRED', '生成已取消');
         const constraints = (route.constraints ?? {}) as Record<string, unknown>;
         const routeParams = candidate.params ?? {};
         const candidateModel =
@@ -1260,17 +1282,29 @@ export async function streamChatCapability(
           });
         }
         reservationId = reservation?.id ?? null;
+        const isLocal = isLocalOnlyConnection(conn);
+        const localLimits = isLocal ? resolveLocalModelLimits(conn) : null;
+        const callTimeoutMs = localLimits ? Math.min(timeoutMs, localLimits.maxDurationMs) : timeoutMs;
+        let localSlot: AcquiredLocalSlot | null = null;
         const provider = toResolvedProvider(conn, 'llm.chat', model);
         const llm = getLlm(provider);
         let emittedDelta = false;
         let streamedText = '';
         const startedAt = Date.now();
         try {
+          if (localLimits) {
+            localSlot = await acquireLocalModelSlot({
+              tenantId,
+              connectionId: conn.id,
+              attemptId,
+              limits: localLimits,
+            });
+          }
           for await (const chunk of llm.streamChat({
             messages: args.messages,
             taskType,
-            signal: args.signal,
-            timeoutMs,
+            signal: effectiveSignal,
+            timeoutMs: callTimeoutMs,
             ...(temperature !== undefined ? { temperature } : {}),
             ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
           })) {
@@ -1354,6 +1388,7 @@ export async function streamChatCapability(
               appErr.code === 'POLICY_DENIED' ||
               appErr.code === 'CAPABILITY_INPUT_INVALID' ||
               appErr.code === 'CONSENT_REQUIRED' ||
+              appErr.code === 'RESOURCE_BUDGET_EXCEEDED' ||
               (appErr.code === 'PROVIDER_UNAVAILABLE' && (causeCode === 'ECONNREFUSED' || causeCode === 'ENOTFOUND'));
             if (conn && !knownNotSent) {
               try {
@@ -1387,6 +1422,7 @@ export async function streamChatCapability(
           yield { type: 'error', code: appErr.code, message: appErr.message, retryable: appErr.retryable };
           return;
         } finally {
+          if (localSlot) await releaseLocalModelSlot({ tenantId, attemptId: localSlot.attemptId }).catch(() => undefined);
           // 消费者提前退出（routes-chat abort/断开 break）不会进入 catch，但会触发 generator.return()
           // 并执行 finally：此刻必须结算或释放仍挂着的预留，避免占用预算直到 UTC 日切。
           if (reservationId && conn) {

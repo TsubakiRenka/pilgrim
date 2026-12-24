@@ -42,6 +42,16 @@ const SAMPLE_INPUTS: Record<CapabilityKey, string> = {
 };
 
 const PROCESSING_LOCATIONS = ['approved_cloud', 'local_only', 'either'] as const;
+const TASK_TYPE_LABELS: Record<string, string> = {
+  conversation: '日常陪伴 / 主体对话（默认由主体模型承担）',
+  summarization: 'L1 专业任务：摘要、整理、提取（专业模型）',
+  planning: 'L3 深度认知：规划与复杂推理（深度模型）',
+  research_answer: 'L3 深度认知：研究回答（深度模型）',
+  reflection: '反思与复盘',
+  memory_extraction: '记忆提取',
+  knowledge_extract: '知识整理',
+  proactive: '主动表达',
+};
 
 function allowedCapabilitiesForAdapter(adapter: string): string[] {
   return [...(((adapterCapabilities as Record<string, readonly string[]>)[adapter]) ?? [])];
@@ -70,6 +80,17 @@ interface ConnectionFormState {
   processingLocation: string;
   allowPrivateNetwork: boolean;
   enabled: boolean;
+  proxyMode: 'inherit' | 'direct' | 'proxy';
+  proxyProtocol: 'http' | 'socks5';
+  proxyUrl: string;
+  pricingKind: 'unset' | 'free' | 'custom';
+  pricingVersion: string;
+  pricingCurrency: string;
+  pricingInputPer1k: string;
+  pricingOutputPer1k: string;
+  localMaxConcurrent: string;
+  localMaxDurationMs: string;
+  localMaxDailyCalls: string;
 }
 
 const EMPTY_CONNECTION: ConnectionFormState = {
@@ -87,10 +108,25 @@ const EMPTY_CONNECTION: ConnectionFormState = {
   processingLocation: 'approved_cloud',
   allowPrivateNetwork: false,
   enabled: true,
+  proxyMode: 'inherit',
+  proxyProtocol: 'http',
+  proxyUrl: '',
+  pricingKind: 'unset',
+  pricingVersion: 'v1',
+  pricingCurrency: 'USD',
+  pricingInputPer1k: '',
+  pricingOutputPer1k: '',
+  localMaxConcurrent: '',
+  localMaxDurationMs: '',
+  localMaxDailyCalls: '',
 };
 
 function connectionToForm(c: ConnectionDTO): ConnectionFormState {
   const cfg = c.config ?? {};
+  const limits = cfg.localLimits && typeof cfg.localLimits === 'object' ? (cfg.localLimits as Record<string, unknown>) : {};
+  const p = c.pricing;
+  const zeroPriced = Boolean(p && (p.inputPer1k ?? 0) === 0 && (p.outputPer1k ?? 0) === 0);
+  const proxy = c.networkProxy ?? { mode: 'inherit' as const };
   return {
     connectionKey: c.connectionKey,
     displayName: c.displayName,
@@ -106,6 +142,17 @@ function connectionToForm(c: ConnectionDTO): ConnectionFormState {
     processingLocation: c.dataPolicy?.processingLocation ?? 'approved_cloud',
     allowPrivateNetwork: !!c.dataPolicy?.allowPrivateNetwork,
     enabled: c.enabled,
+    proxyMode: proxy.mode,
+    proxyProtocol: proxy.protocol ?? 'http',
+    proxyUrl: '',
+    pricingKind: p ? (zeroPriced ? 'free' : 'custom') : 'unset',
+    pricingVersion: p?.version ?? 'v1',
+    pricingCurrency: p?.currency ?? 'USD',
+    pricingInputPer1k: p?.inputPer1k !== undefined ? String(p.inputPer1k) : '',
+    pricingOutputPer1k: p?.outputPer1k !== undefined ? String(p.outputPer1k) : '',
+    localMaxConcurrent: limits.maxConcurrent !== undefined ? String(limits.maxConcurrent) : '',
+    localMaxDurationMs: limits.maxDurationMs !== undefined ? String(limits.maxDurationMs) : '',
+    localMaxDailyCalls: limits.maxDailyCalls !== undefined && limits.maxDailyCalls !== null ? String(limits.maxDailyCalls) : '',
   };
 }
 
@@ -183,10 +230,66 @@ export function ModelCapabilitiesPanel() {
       if (connForm.adapter !== 'fake' && !connForm.baseUrl.trim()) throw new Error('请填写 API 地址');
       if (connForm.secret.trim() && connForm.clearSecret) throw new Error('不能同时填写和清除密钥');
       if (editingConn?.hasSecret && (editingConn.baseUrl !== connForm.baseUrl.trim() || editingConn.adapter !== connForm.adapter) && !connForm.secret.trim() && !connForm.clearSecret) throw new Error('服务地址或协议已更改，请重新填写密钥或明确清除旧密钥');
+      const isFake = connForm.adapter === 'fake';
       const cfg: Record<string, unknown> = { ...editingConn?.config };
       delete cfg.chatModel; delete cfg.embeddingModel;
       if (connForm.chatModel.trim()) cfg.chatModel = connForm.chatModel.trim();
       if (connForm.embeddingModel.trim()) cfg.embeddingModel = connForm.embeddingModel.trim();
+      // 代理：本地处理禁用；编辑既有代理且未填写新 URL 时保持既有密文，不误清除。
+      let networkProxy: Record<string, unknown> | undefined;
+      if (!isFake) {
+        if (connForm.processingLocation === 'local_only' && connForm.proxyMode === 'proxy') {
+          throw new Error('仅本地处理的连接不能配置网络代理，请选择继承或直连');
+        }
+        if (connForm.proxyMode !== 'proxy') {
+          networkProxy = { mode: connForm.proxyMode };
+        } else if (connForm.proxyUrl.trim()) {
+          networkProxy = { mode: 'proxy', protocol: connForm.proxyProtocol, url: connForm.proxyUrl.trim() };
+        } else if (editingConn?.networkProxy?.mode === 'proxy' && editingConn.networkProxy.protocol === connForm.proxyProtocol) {
+          networkProxy = undefined; // 保持既有代理与凭据
+        } else {
+          throw new Error('指定代理时请填写包含主机与端口的代理地址（可含凭据）');
+        }
+      }
+      // 本地模型独立资源限制（并发/单次时长/每日调用次数），与云端货币预算分离。
+      delete cfg.localLimits;
+      if (!isFake && connForm.processingLocation === 'local_only') {
+        const limits: Record<string, number> = {};
+        const parseLimit = (raw: string, label: string): number | undefined => {
+          if (!raw.trim()) return undefined;
+          const n = Number(raw);
+          if (!Number.isInteger(n) || n <= 0) throw new Error(`${label}必须为正整数`);
+          return n;
+        };
+        const concurrency = parseLimit(connForm.localMaxConcurrent, '本地最大并发');
+        const duration = parseLimit(connForm.localMaxDurationMs, '本地单次最长时间');
+        const daily = parseLimit(connForm.localMaxDailyCalls, '本地每日调用上限');
+        if (concurrency !== undefined) limits.maxConcurrent = concurrency;
+        if (duration !== undefined) limits.maxDurationMs = duration;
+        if (daily !== undefined) limits.maxDailyCalls = daily;
+        if (Object.keys(limits).length) cfg.localLimits = limits;
+      }
+      // 定价：未知不伪造为零；本地免费写显式 0 价；自定义按每 1K Token 填写。
+      let pricing: Record<string, unknown> | null | undefined;
+      if (!isFake) {
+        if (connForm.pricingKind === 'unset') {
+          pricing = editingConn ? null : undefined;
+        } else if (connForm.pricingKind === 'free') {
+          pricing = { version: 'local-free', currency: 'USD', inputPer1k: 0, outputPer1k: 0 };
+        } else {
+          const inputPrice = Number(connForm.pricingInputPer1k);
+          const outputPrice = Number(connForm.pricingOutputPer1k);
+          if (!Number.isFinite(inputPrice) || inputPrice < 0 || !Number.isFinite(outputPrice) || outputPrice < 0) {
+            throw new Error('自定义定价的输入/输出单价必须为不小于 0 的数字');
+          }
+          pricing = {
+            version: connForm.pricingVersion.trim() || 'v1',
+            currency: connForm.pricingCurrency.trim().toUpperCase() || 'USD',
+            inputPer1k: inputPrice,
+            outputPer1k: outputPrice,
+          };
+        }
+      }
       const common = {
         displayName: connForm.displayName.trim(),
         kind: connForm.kind,
@@ -200,6 +303,8 @@ export function ModelCapabilitiesPanel() {
           allowPrivateNetwork: connForm.allowPrivateNetwork,
         },
         enabled: connForm.enabled,
+        ...(networkProxy !== undefined ? { networkProxy } : {}),
+        ...(pricing !== undefined ? { pricing } : {}),
       };
       if (editingConn) {
         const body: Record<string, unknown> = { ...common, expectedVersion: editingConn.version };
@@ -541,7 +646,10 @@ export function ModelCapabilitiesPanel() {
             <Field label="处理位置策略">
               <Select
                 value={connForm.processingLocation}
-                onChange={(e) => setConnForm((s) => ({ ...s, processingLocation: e.target.value }))}
+                onChange={(e) => {
+                  const location = e.target.value;
+                  setConnForm((s) => ({ ...s, processingLocation: location, ...(location === 'local_only' ? { proxyMode: 'inherit' as const } : {}) }));
+                }}
               >
                 {PROCESSING_LOCATIONS.map((loc) => (
                   <option key={loc} value={loc}>
@@ -616,7 +724,85 @@ export function ModelCapabilitiesPanel() {
             )}
           </div>
 
-          <details className="rounded-lg border border-slate-200 px-3"><summary className="cursor-pointer py-3 text-sm font-medium text-slate-600">高级连接设置</summary><div className="grid gap-3 pb-3 md:grid-cols-2">
+          <details className="rounded-lg border border-slate-200 px-3"><summary className="cursor-pointer py-3 text-sm font-medium text-slate-600">高级连接设置（代理 · 计费 · 本地资源限制）</summary><div className="grid gap-3 pb-3 md:grid-cols-2">
+            <Field label="网络代理" hint={connForm.processingLocation === 'local_only' ? '仅本地处理连接不使用远程代理' : '继承全局代理、直连或仅对此模型连接指定代理'}>
+              <Select
+                value={connForm.processingLocation === 'local_only' ? 'inherit' : connForm.proxyMode}
+                disabled={connForm.adapter === 'fake' || connForm.processingLocation === 'local_only'}
+                onChange={(e) => setConnForm((s) => ({ ...s, proxyMode: e.target.value as ConnectionFormState['proxyMode'] }))}
+              >
+                <option value="inherit">继承全局代理</option>
+                <option value="direct">直连（不走代理）</option>
+                <option value="proxy">指定代理</option>
+              </Select>
+            </Field>
+            {connForm.proxyMode === 'proxy' && connForm.processingLocation !== 'local_only' && (
+              <>
+                <Field label="代理协议">
+                  <Select
+                    value={connForm.proxyProtocol}
+                    onChange={(e) => setConnForm((s) => ({ ...s, proxyProtocol: e.target.value as 'http' | 'socks5' }))}
+                  >
+                    <option value="http">HTTP</option>
+                    <option value="socks5">SOCKS5</option>
+                  </Select>
+                </Field>
+                <Field
+                  label="代理地址"
+                  hint={editingConn?.networkProxy?.mode === 'proxy'
+                    ? `当前：${editingConn.networkProxy.endpointLabel ?? `${editingConn.networkProxy.host ?? ''}:${editingConn.networkProxy.port ?? ''}`}${editingConn.networkProxy.hasCredential ? '（已有凭据）' : ''}；留空保持既有代理`
+                    : '格式：http://用户:密码@主机:端口（凭据加密保存，不回显）'}
+                >
+                  <Input
+                    type="password"
+                    autoComplete="new-password"
+                    value={connForm.proxyUrl}
+                    onChange={(e) => setConnForm((s) => ({ ...s, proxyUrl: e.target.value }))}
+                    placeholder="http://127.0.0.1:7890"
+                  />
+                </Field>
+              </>
+            )}
+            <Field label="本地模型定价" hint="未知价格不会被当作免费；本地免费需显式选择免费或填 0">
+              <Select
+                value={connForm.adapter === 'fake' ? 'free' : connForm.pricingKind}
+                disabled={connForm.adapter === 'fake'}
+                onChange={(e) => setConnForm((s) => ({ ...s, pricingKind: e.target.value as ConnectionFormState['pricingKind'] }))}
+              >
+                <option value="unset">未知价格（停止换算预算）</option>
+                <option value="free">本地免费（0 费用）</option>
+                <option value="custom">自定义定价（每 1K Token）</option>
+              </Select>
+            </Field>
+            {connForm.pricingKind === 'custom' && connForm.adapter !== 'fake' && (
+              <>
+                <Field label="价格版本">
+                  <Input value={connForm.pricingVersion} onChange={(e) => setConnForm((s) => ({ ...s, pricingVersion: e.target.value }))} placeholder="v1" />
+                </Field>
+                <Field label="币种">
+                  <Input value={connForm.pricingCurrency} onChange={(e) => setConnForm((s) => ({ ...s, pricingCurrency: e.target.value }))} placeholder="USD" />
+                </Field>
+                <Field label="输入单价 / 1K Token">
+                  <Input type="number" min="0" step="0.0001" value={connForm.pricingInputPer1k} onChange={(e) => setConnForm((s) => ({ ...s, pricingInputPer1k: e.target.value }))} placeholder="0.0015" />
+                </Field>
+                <Field label="输出单价 / 1K Token">
+                  <Input type="number" min="0" step="0.0001" value={connForm.pricingOutputPer1k} onChange={(e) => setConnForm((s) => ({ ...s, pricingOutputPer1k: e.target.value }))} placeholder="0.006" />
+                </Field>
+              </>
+            )}
+            {connForm.processingLocation === 'local_only' && connForm.adapter !== 'fake' && (
+              <>
+                <Field label="本地最大并发" hint="默认 2；与云端货币预算独立">
+                  <Input type="number" min="1" max="32" value={connForm.localMaxConcurrent} onChange={(e) => setConnForm((s) => ({ ...s, localMaxConcurrent: e.target.value }))} placeholder="2" />
+                </Field>
+                <Field label="本地单次最长时间（毫秒）" hint="默认 60000；超时中止释放槽位">
+                  <Input type="number" min="1000" max="600000" value={connForm.localMaxDurationMs} onChange={(e) => setConnForm((s) => ({ ...s, localMaxDurationMs: e.target.value }))} placeholder="60000" />
+                </Field>
+                <Field label="本地每日调用上限（可选）" hint="留空表示不限制每日次数">
+                  <Input type="number" min="1" value={connForm.localMaxDailyCalls} onChange={(e) => setConnForm((s) => ({ ...s, localMaxDailyCalls: e.target.value }))} placeholder="不限制" />
+                </Field>
+              </>
+            )}
             <Field label="连接标识（自动生成）" hint="小写字母、数字、点、下划线、连字符">
               <Input
                 value={connForm.connectionKey}
@@ -716,8 +902,13 @@ export function ModelCapabilitiesPanel() {
                         <div>接口地址：{c.baseUrl ?? '本地离线/无外部地址'}</div>
                         <div>
                           {c.pricing
-                            ? `价格版本 ${c.pricing.version}（${c.pricing.currency}）`
+                            ? `价格版本 ${c.pricing.version}（${c.pricing.currency}${(c.pricing.inputPer1k ?? 0) === 0 && (c.pricing.outputPer1k ?? 0) === 0 ? ' · 免费/零价' : ''}）`
                             : '尚未配置价格：预算无法换算时会停止调用，避免超支'}
+                        </div>
+                        <div>
+                          网络代理：{c.networkProxy?.mode === 'proxy'
+                            ? `${c.networkProxy.protocol === 'socks5' ? 'SOCKS5' : 'HTTP'} · ${c.networkProxy.endpointLabel ?? `${c.networkProxy.host ?? ''}:${c.networkProxy.port ?? ''}`}${c.networkProxy.hasCredential ? '（凭据已保存）' : ''}`
+                            : c.networkProxy?.mode === 'direct' ? '直连' : '继承全局代理'}
                         </div>
                       </div>
                     </details>
@@ -775,7 +966,7 @@ export function ModelCapabilitiesPanel() {
         <div>
           <div className="text-base font-semibold text-slate-800">模型与默认路由</div>
           <p className="mt-1 text-xs text-slate-600">
-            路由把能力绑定到主连接与回退链，并可设置该能力的默认路由。只有 llm.chat 支持按任务类型细分路由（如 conversation / reflection / planning）；无合规默认路由时停止，不会任取第一条启用路由。
+            路由把能力绑定到主连接与回退链，并可设置该能力的默认路由。llm.chat 支持按任务类型细分：日常陪伴（conversation）由主模型承担，L1 专业任务（summarization）与 L3 深度认知（planning / research_answer）可单独选择模型；未单独配置时继承通用默认路由，不会任取第一条启用路由。
           </p>
         </div>
 
@@ -807,7 +998,7 @@ export function ModelCapabilitiesPanel() {
               <option value="">通用（不限定任务类型）</option>
               {capabilityTaskTypes.map((t) => (
                 <option key={t} value={t}>
-                  {t}
+                  {TASK_TYPE_LABELS[t] ?? t}
                 </option>
               ))}
             </Select>
@@ -924,7 +1115,7 @@ export function ModelCapabilitiesPanel() {
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium text-slate-800">{r.routeName}</span>
                       <Badge>{r.capabilityKey}</Badge>
-                      {r.taskType ? <Badge tone="amber">{r.taskType}</Badge> : <Badge>通用</Badge>}
+                      {r.taskType ? <Badge tone="amber">{TASK_TYPE_LABELS[r.taskType] ?? r.taskType}</Badge> : <Badge>通用</Badge>}
                       {r.isDefault && <Badge tone="green">默认</Badge>}
                       <Badge tone={r.enabled ? 'green' : 'gray'}>{r.enabled ? '启用' : '停用'}</Badge>
                     </div>

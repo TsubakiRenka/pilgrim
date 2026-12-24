@@ -1,0 +1,160 @@
+{
+  "generatedAt": "2026-12-24T03:45:44.282Z",
+  "scope": "真实 PostgreSQL + 真实 API + 真实 Chromium 点击；浏览器延迟用受控路由注入；公开 passport 二维码接口另由 m15.4.1-bilibili-real-qr.mjs 验证；真实账号扫码/写操作未授权未运行",
+  "checks": [
+    {
+      "id": "QR-API01",
+      "name": "旧世代取消请求返回 superseded，不取消也不覆盖当前二维码",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR-API02",
+      "name": "旧世代退出请求返回 superseded，不清除当前待扫码会话",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR-API03",
+      "name": "同世代取消失败当前待扫码流程并推进世代；之后轮询无待扫码不访问外部",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR-API04",
+      "name": "已被替代的旧世代退出不会再次变更状态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR-API05",
+      "name": "新二维码已推进世代后，携带旧世代的取消/退出均 superseded 且新二维码保持不变",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR-UI01",
+      "name": "浏览器真实点击生成二维码：本地 SVG 渲染，无外链/图片/第三方二维码服务",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR03 轮询进行中按钮 loading 且定时器不产生并行有效轮询",
+      "name": "QR03 轮询进行中按钮 loading 且定时器不产生并行有效轮询",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR01 取消后旧轮询迟到不恢复二维码，取消结果不被旧扫码状态覆盖",
+      "name": "QR01 取消后旧轮询迟到不恢复二维码，取消结果不被旧扫码状态覆盖",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR02/轮询迟到 旧轮询响应迟到返回时，不覆盖新一次扫码生成的状态与二维码",
+      "name": "QR02/轮询迟到 旧轮询响应迟到返回时，不覆盖新一次扫码生成的状态与二维码",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR02/取消迟到 取消 A 后立即创建 B：A 的迟到取消响应不隐藏/覆盖 B，也不显示旧的已取消提示",
+      "name": "QR02/取消迟到 取消 A 后立即创建 B：A 的迟到取消响应不隐藏/覆盖 B，也不显示旧的已取消提示",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR02/世代冲突 服务端返回 superseded 时提示未覆盖新流程，并从服务端状态恢复最新二维码",
+      "name": "QR02/世代冲突 服务端返回 superseded 时提示未覆盖新流程，并从服务端状态恢复最新二维码",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR05/刷新",
+      "name": "待扫码状态刷新页面后可恢复二维码，且仍为本地 SVG",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR04 切换页面/离开面板后旧状态不写入，也不留下旧轮询计时器",
+      "name": "QR04 切换页面/离开面板后旧状态不写入，也不留下旧轮询计时器",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR05/过期 轮询返回过期后清除二维码并明确提示，不伪装成功",
+      "name": "QR05/过期 轮询返回过期后清除二维码并明确提示，不伪装成功",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR05/网络失败 轮询网络失败显示错误且不伪造登录成功",
+      "name": "QR05/网络失败 轮询网络失败显示错误且不伪造登录成功",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR05/退出 退出登录成功后清除二维码并展示已退出状态",
+      "name": "QR05/退出 退出登录成功后清除二维码并展示已退出状态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR05/退出世代 退出请求携带当前世代；superseded 时不覆盖新流程并恢复最新二维码",
+      "name": "QR05/退出世代 退出请求携带当前世代；superseded 时不覆盖新流程并恢复最新二维码",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "QR-UI07",
+      "name": "浏览器取消请求均携带 expectedGeneration，页面/日志不泄漏凭据或二维码密钥",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "passed": 18,
+  "total": 18,
+  "failed": [],
+  "uiLog": {
+    "startCount": 9,
+    "pollCount": 5,
+    "cancel": [
+      {
+        "body": {
+          "expectedGeneration": 1
+        },
+        "genAtCall": 1
+      },
+      {
+        "body": {
+          "expectedGeneration": 4
+        },
+        "genAtCall": 4
+      },
+      {
+        "body": {
+          "expectedGeneration": 5
+        },
+        "genAtCall": 6
+      },
+      {
+        "body": {
+          "expectedGeneration": 10
+        },
+        "genAtCall": 10
+      }
+    ],
+    "logout": [
+      {
+        "body": {
+          "expectedGeneration": 12
+        }
+      },
+      {
+        "body": {
+          "expectedGeneration": 14
+        }
+      }
+    ],
+    "statusCount": 17
+  }
+}

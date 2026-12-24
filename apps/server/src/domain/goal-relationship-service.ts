@@ -1,6 +1,7 @@
 import type pg from 'pg';
 import { query, withTransaction } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
+import { classifyInterestOwnership, type InterestSourceKind } from './interest-ownership.js';
 import { camelRows, camelRow } from '../lib/mapper.js';
 import { AppError } from '../lib/errors.js';
 import { appendEvent } from '../events/outbox.js';
@@ -58,7 +59,7 @@ export function goalPlanJobKey(goalId: string, planVersion: number, triggerAt: D
 
 export const INTEREST_COLUMNS = `id, tenant_id, agent_id, user_id, topic_key, display_name, state,
   affinity, curiosity, evidence_refs, exploration_count, last_explored_at,
-  next_review_at, owner_type, owner_user_id, version, created_at, updated_at`;
+  next_review_at, owner_type, owner_user_id, source_kind, version, created_at, updated_at`;
 
 export const REL_COLUMNS = `id, tenant_id, agent_id, user_id, status, communication_preferences,
   boundaries, shared_context_refs, commitments, last_interaction_at, version,
@@ -555,21 +556,30 @@ export async function createInterest(
     topicKey: string; displayName: string; evidenceRefs?: string[]; affinity?: number; curiosity?: number;
     /** 归属：用户自述/伙伴自主探索/共同约定；未知历史保留 unknown，不凭一次委托写成长期偏好。 */
     ownerType?: 'user' | 'agent' | 'joint';
+    /** 来源细分：用户兴趣/用户委托/共同兴趣/自身兴趣/临时好奇。 */
+    sourceKind?: InterestSourceKind;
+    sourceText?: string;
   },
   correlationId?: string,
   client?: pg.PoolClient,
 ) {
   const run = async (c: pg.PoolClient) => {
     const id = newId();
+    const sourceKind = classifyInterestOwnership({
+      explicitSourceKind: input.sourceKind ?? null,
+      ownerType: input.ownerType ?? null,
+      text: input.sourceText ?? `${input.displayName} ${input.topicKey}`,
+    });
     const { rows } = await c.query(
       `INSERT INTO interest_profiles(
          id, tenant_id, agent_id, user_id, topic_key, display_name, state,
-         affinity, curiosity, evidence_refs, owner_type, owner_user_id, next_review_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,'discovered',$7,$8,$9,$10,$11, now() + interval '1 day')
+         affinity, curiosity, evidence_refs, owner_type, owner_user_id, source_kind, next_review_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,'discovered',$7,$8,$9,$10,$11,$12, now() + interval '1 day')
        ON CONFLICT (tenant_id, agent_id, (COALESCE(user_id, '00000000-0000-0000-0000-000000000000'::uuid)), topic_key) DO UPDATE SET
          evidence_refs = EXCLUDED.evidence_refs,
          owner_type = CASE WHEN interest_profiles.owner_type='unknown' THEN EXCLUDED.owner_type ELSE interest_profiles.owner_type END,
          owner_user_id = COALESCE(interest_profiles.owner_user_id, EXCLUDED.owner_user_id),
+         source_kind = CASE WHEN interest_profiles.source_kind='unknown' THEN EXCLUDED.source_kind ELSE interest_profiles.source_kind END,
          version = interest_profiles.version + 1,
          updated_at = now()
        RETURNING ${INTEREST_COLUMNS}`,
@@ -585,6 +595,7 @@ export async function createInterest(
         JSON.stringify(input.evidenceRefs ?? []),
         input.ownerType ?? 'agent',
         userId,
+        sourceKind,
       ],
     );
     const row = camelRow(rows[0] as Record<string, unknown>);
