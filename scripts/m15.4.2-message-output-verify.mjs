@@ -444,17 +444,30 @@ rl.on('line', (line) => {
       JSON.stringify({ channelResult, channelAssistant }));
 
     const jobRow = (await q(
-      `SELECT payload FROM jobs WHERE tenant_id=$1 AND job_type='channel.deliver' AND aggregate_id=$2 ORDER BY created_at DESC LIMIT 1`,
+      `SELECT id, payload FROM jobs WHERE tenant_id=$1 AND job_type='channel.deliver' AND aggregate_id=$2 ORDER BY created_at DESC LIMIT 1`,
       [tenantId, channelResult.assistantMessageId],
     )).rows[0];
-    const deliverResult = await channelMod.handleChannelDeliverJob(jobRow?.payload ?? {});
-    const deliveredRecords = existsSync(recordPath)
+    let deliverResult = await channelMod.handleChannelDeliverJob(jobRow?.payload ?? {});
+    const readRecords = async () => existsSync(recordPath)
       ? (await import('node:fs/promises')).readFile(recordPath, 'utf8').then((s) => s.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)))
       : [];
-    const records = await deliveredRecords;
+    let records = await readRecords();
+    let finalJob = null;
+    // Worker 与直接调用可能并发认领同一 channel.deliver job：in_progress 表示另一执行者持有租约，
+    // 此处等待真实 Worker 完成并核对不可逆发送事实，而不是把 in_progress 当成功或重复触发插件。
+    if (deliverResult.status === 'in_progress' && jobRow?.id) {
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        await sleep(100);
+        finalJob = (await q(`SELECT status, last_error FROM jobs WHERE id=$1`, [jobRow.id])).rows[0] ?? null;
+        records = await readRecords();
+        if (finalJob && ['completed', 'failed', 'dead_letter', 'cancelled'].includes(String(finalJob.status))) break;
+      }
+      if (finalJob?.status === 'completed' && records.length === 1) deliverResult = { ...deliverResult, status: 'sent', completedBy: 'worker' };
+    }
     check('MSG07 QQ 渠道最终投递夹具收到的文本就是规范正文（无来源头、无消息 ID、无重复段）',
       deliverResult.status === 'sent' && records.length === 1 && records[0].text === expectedBody && !JSON.stringify(records).includes('来源：AI生成'),
-      JSON.stringify({ deliverResult, records }));
+      JSON.stringify({ deliverResult, finalJob, records }));
 
     // 历史遗留含头消息投递前再次规范化；纯头消息应被抑制且不调用插件
     const legacyDeliverMsg = randomUUID();

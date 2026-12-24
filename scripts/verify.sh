@@ -62,6 +62,8 @@ node --check scripts/m15.4.2-closeout-bilibili-qr-race.mjs
 node --check scripts/test-migration-0053-upgrade.mjs
 node --check scripts/test-migration-0054-upgrade.mjs
 node --check scripts/test-migration-0055-upgrade.mjs
+node --check scripts/test-migration-0056-upgrade.mjs
+node --check scripts/m15.5.1-verify.mjs
 node --check scripts/m15.5-cognitive-verify.mjs
 node --check scripts/m15.5-closeout-runtime-verify.mjs
 node --check scripts/m15.5-composite-replay.mjs
@@ -107,6 +109,8 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
     ADMIN_DATABASE_URL="${ADMIN_DATABASE_URL:-$DATABASE_URL}" node scripts/test-migration-0054-upgrade.mjs
     echo "==> M15.5 迁移 0055 升级/幂等/回滚/重升级与旧数据保留（真实隔离 PostgreSQL）"
     ADMIN_DATABASE_URL="${ADMIN_DATABASE_URL:-$DATABASE_URL}" node scripts/test-migration-0055-upgrade.mjs
+    echo "==> M15.5.1 迁移 0056 升级/幂等/历史数据治理/回滚/重升级（真实隔离 PostgreSQL）"
+    ADMIN_DATABASE_URL="${ADMIN_DATABASE_URL:-$DATABASE_URL}" node scripts/test-migration-0056-upgrade.mjs
   else
     echo "==> 迁移升级兼容测试已由调用方步骤单独执行（跳过重复执行）"
   fi
@@ -142,6 +146,8 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
   M155_RUNTIME_REPORT_PATH=/tmp/m15.5-closeout-runtime-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5-closeout-runtime-verify.mjs > /tmp/m15.5-closeout-runtime-verify.out
   echo "==> M15.5 三项综合回放（每场景独立真实 PG + API/Worker + 受控本地模型/渠道夹具：Web 与 QQ 跨入口 / 跨日共同经历 / 固定时钟七日自主生活模拟）"
   COMPOSITE_REPORT=/tmp/M15.5_COMPOSITE_REPLAY.json COMPOSITE_LOG_DIR=/tmp/m155-composite-logs node scripts/m15.5-composite-replay.mjs > /tmp/m15.5-composite-replay.out
+  echo "==> M15.5.1 自主行动闭环与外部感知验收（隔离真实 PG + API/Worker + 受控模型 + 受控B站上游/媒体夹具；非真实B站/云模型）"
+  M1551_REPORT=/tmp/M15.5.1_VERIFY_REPORT.json M1551_LOG_DIR=/tmp/m1551-verify-logs DATABASE_URL="$DATABASE_URL" node scripts/m15.5.1-verify.mjs > /tmp/m15.5.1-verify.out
   echo "==> M15.5 本地受控代理路由/失败关闭/凭据隔离/重定向策略验证（隔离真实 PG + 本机环回受控端点；非真实外部网络）"
   M155_PROXY_REPORT_PATH=/tmp/m15.5-proxy-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5-proxy-verify.mjs > /tmp/m15.5-proxy-verify.out
   echo "==> M15.3 R05 插件额度真实 PG 20 并发争用（每日/后台每小时额度各 1 名额）"

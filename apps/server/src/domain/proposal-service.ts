@@ -905,12 +905,26 @@ async function applyInterest(
   }
   const oldEvidence = Array.isArray(interest.evidence_refs) ? (interest.evidence_refs as string[]) : [];
   const mergedEvidence = [...new Set([...oldEvidence, ...evidenceRefs, String(proposal.id)])];
+  const affinity = typeof patch.affinity === 'number' && Number.isFinite(patch.affinity)
+    ? Math.min(1, Math.max(0, patch.affinity))
+    : null;
+  const affinityDelta = typeof patch.affinityDelta === 'number' && Number.isFinite(patch.affinityDelta)
+    ? Math.max(-0.2, Math.min(0.2, patch.affinityDelta))
+    : null;
+  const explorationDelta = typeof patch.explorationCountDelta === 'number' && Number.isFinite(patch.explorationCountDelta)
+    ? Math.max(0, Math.min(10, Math.trunc(patch.explorationCountDelta)))
+    : 0;
   const upd = await client.query(
     `UPDATE interest_profiles
-     SET display_name=$4, evidence_refs=$5::jsonb, version=version+1, updated_at=now()
+     SET display_name=$4, evidence_refs=$5::jsonb,
+         affinity = CASE WHEN $7::double precision IS NOT NULL THEN $7::double precision
+                         WHEN $8::double precision IS NOT NULL THEN LEAST(1, GREATEST(0, affinity + $8::double precision))
+                         ELSE affinity END,
+         exploration_count = COALESCE(exploration_count,0) + $9::int,
+         version=version+1, updated_at=now()
      WHERE tenant_id=$1 AND agent_id=$2 AND id=$3 AND version=$6
      RETURNING version`,
-    [tenantId, agentId, interest.id, displayName, JSON.stringify(mergedEvidence), interest.version],
+    [tenantId, agentId, interest.id, displayName, JSON.stringify(mergedEvidence), interest.version, affinity, affinityDelta, explorationDelta],
   );
   if ((upd.rowCount ?? 0) === 0) throw AppError.conflict('VERSION_CONFLICT', '兴趣版本冲突');
   await appendEvent(client, {

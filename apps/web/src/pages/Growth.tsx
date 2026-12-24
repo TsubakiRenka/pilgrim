@@ -415,6 +415,33 @@ function formatClock(value: string): string {
   }
 }
 
+interface RecentBilibiliActivity {
+  id: string;
+  pluginInstanceId: string | null;
+  title: string;
+  bvid: string | null;
+  lifecycle: string;
+  lifecycleLabel: string;
+  state: string;
+  pauseReason: string | null;
+  resumeAfter: string | null;
+  canPause: boolean;
+  canResume: boolean;
+  canCancel: boolean;
+  canRetry: boolean;
+  perceptionSummary: {
+    subtitleCoverageMs: number;
+    subtitleCoverageRatio: number;
+    subtitleLines: number;
+    frameCount: number;
+    audioStatus: string;
+    fullWatch: boolean;
+    experienceFormed: boolean;
+  };
+  outcome: { kind: string | null; experienceFormed: boolean; reasonCode: string | null };
+  usage: { modelCalls?: number; totalTokens?: number; knownCostUsd?: number; unknownCostAttempts?: number; downloadBytes?: number };
+}
+
 interface GrowthDayData {
   date: string;
   timeZone: string;
@@ -461,6 +488,10 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
     queryFn: () =>
       api.get<GrowthDayData>(`/growth/day?date=${encodeURIComponent(date)}&tz=${encodeURIComponent(tz)}`),
   });
+  const recentActivities = useQuery({
+    queryKey: ['growth-bilibili-activities'],
+    queryFn: () => api.get<{ items: RecentBilibiliActivity[] }>('/growth/bilibili/activities?limit=10'),
+  });
   const autonomy = useQuery({
     queryKey: ['growth-autonomy'],
     queryFn: () => api.get<{
@@ -505,8 +536,24 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
       await api.post(`/growth/activities/${id}/${action}`, {});
       await qc.invalidateQueries({ queryKey: ['growth-day', date, tz] });
       await qc.invalidateQueries({ queryKey: ['growth-autonomy'] });
+      await qc.invalidateQueries({ queryKey: ['growth-bilibili-activities'] });
     } catch (err) {
       setActivityError(err instanceof Error ? err.message : '操作失败，请稍后再试');
+    } finally {
+      setActivityBusy(null);
+    }
+  };
+
+  const retryBilibiliActivity = async (item: RecentBilibiliActivity) => {
+    if (!isOwner || activityBusy || !item.pluginInstanceId) return;
+    setActivityBusy(`${item.id}:retry`);
+    setActivityError(null);
+    try {
+      await api.post(`/plugins/instances/${item.pluginInstanceId}/bilibili/activities/${item.id}/retry`, {});
+      await qc.invalidateQueries({ queryKey: ['growth-bilibili-activities'] });
+      await qc.invalidateQueries({ queryKey: ['growth-day', date, tz] });
+    } catch (err) {
+      setActivityError(err instanceof Error ? err.message : '重试失败，请稍后再试');
     } finally {
       setActivityBusy(null);
     }
@@ -620,6 +667,69 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
                           </Button>
                         )}
                       </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </Card>
+
+            <Card data-testid="growth-bilibili-activities" className="space-y-2.5">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">自主探索活动</h2>
+                <p className="text-xs text-slate-500">只展示真实活动状态与感知范围；获取元数据或有限抽帧不等于完整观看。</p>
+              </div>
+              {recentActivities.isLoading ? (
+                <p className="text-sm text-slate-500">正在读取活动…</p>
+              ) : recentActivities.isError ? (
+                <p className="text-sm text-rose-700">读取自主活动失败。</p>
+              ) : (recentActivities.data?.items?.length ?? 0) === 0 ? (
+                <p className="text-sm text-slate-500">最近还没有B站自主探索活动。</p>
+              ) : (
+                <ul className="divide-y divide-slate-100 text-sm">
+                  {(recentActivities.data?.items ?? []).slice(0, 6).map((item) => (
+                    <li key={item.id} className="space-y-2 py-3">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="break-words font-medium text-slate-800">{stripMessageProvenance(item.title || item.bvid || 'B站视频')}</div>
+                          <div className="mt-1 text-xs text-slate-500">
+                            感知范围：字幕覆盖 {Math.round((item.perceptionSummary.subtitleCoverageRatio || 0) * 100)}%（{item.perceptionSummary.subtitleLines} 行）
+                            {item.perceptionSummary.frameCount > 0 ? ` · 抽看 ${item.perceptionSummary.frameCount} 帧` : ' · 未抽看画面'}
+                            {' '}· 音频{item.perceptionSummary.audioStatus === 'disabled' ? '未启用' : item.perceptionSummary.audioStatus}
+                            {' '}· 完整观看：否
+                          </div>
+                          <div className="mt-1 text-xs text-slate-500">
+                            调用 {Number(item.usage?.modelCalls ?? 0)} 次 / {Number(item.usage?.totalTokens ?? 0)} tokens
+                            {Number(item.usage?.unknownCostAttempts ?? 0) > 0 ? ` · ${Number(item.usage?.unknownCostAttempts)} 次费用未知` : item.usage?.knownCostUsd !== undefined ? ` · 已知费用 $${Number(item.usage.knownCostUsd).toFixed(4)}` : ''}
+                            {item.outcome?.experienceFormed ? ' · 已形成经历' : ''}
+                            {item.outcome?.reasonCode ? ` · ${item.outcome.reasonCode}` : ''}
+                          </div>
+                        </div>
+                        <Badge tone={item.lifecycle === 'completed' ? 'green' : item.lifecycle === 'failed' || item.lifecycle === 'unsupported' ? 'amber' : item.lifecycle === 'cancelled' || item.lifecycle === 'superseded' ? 'gray' : 'blue'}>
+                          {item.lifecycleLabel}
+                        </Badge>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isOwner && item.canPause && (
+                          <Button variant="secondary" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={activityBusy === `${item.id}:pause`} onClick={() => void activityAction(item.id, 'pause')}>
+                            暂停
+                          </Button>
+                        )}
+                        {isOwner && item.canResume && (
+                          <Button variant="secondary" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={activityBusy === `${item.id}:resume`} onClick={() => void activityAction(item.id, 'resume')}>
+                            恢复
+                          </Button>
+                        )}
+                        {isOwner && item.canCancel && (
+                          <Button variant="danger" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={activityBusy === `${item.id}:cancel`} onClick={() => void activityAction(item.id, 'cancel')}>
+                            取消
+                          </Button>
+                        )}
+                        {isOwner && item.canRetry && item.pluginInstanceId && (
+                          <Button variant="secondary" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={activityBusy === `${item.id}:retry`} onClick={() => void retryBilibiliActivity(item)}>
+                            重试此活动
+                          </Button>
+                        )}
+                      </div>
                     </li>
                   ))}
                 </ul>

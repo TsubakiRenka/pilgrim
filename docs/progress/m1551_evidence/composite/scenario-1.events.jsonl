@@ -1,0 +1,4 @@
+{"at":"2026-12-24T07:48:28.463Z","simulatedClock":null,"phase":"s1","description":"开始综合回放一：Web 与 QQ 跨入口交流"}
+{"at":"2026-12-24T07:48:34.488Z","simulatedClock":null,"phase":"s1","description":"Web 连续输入两条消息（窗口内合并）","convId":"01a2a705-f231-7cc7-90b4-60d7f0bf8f17"}
+{"at":"2026-12-24T07:48:35.764Z","simulatedClock":null,"phase":"s1","description":"QQ 私聊跨入口改口输入"}
+{"at":"2026-12-24T07:48:38.722Z","simulatedClock":null,"phase":"s1","description":"Web 生成慢流期间调用 stop 打断，等待迟到结果不落库"}

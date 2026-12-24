@@ -62,6 +62,12 @@ export default async function m155CloseoutRoutes(app: FastifyInstance): Promise<
       patch.explorationPreference = body.explorationPreference;
     }
     if (typeof body.sleepMode === 'boolean') patch.sleepMode = body.sleepMode;
+    for (const key of [
+      'backgroundMaxModelCallsPerActivity', 'backgroundMaxTokensPerActivity', 'backgroundMaxDurationMs',
+      'backgroundMaxDownloadBytes', 'backgroundMaxActivitiesPerDay', 'backgroundMaxFramesPerVideo',
+    ] as const) {
+      if (body[key] !== undefined) patch[key] = Number(body[key]);
+    }
     return updateAutonomyPolicy(a.tenantId, patch, { userId: a.userId, correlationId: req.correlationId ?? null });
   });
   app.get('/settings/runtime-state', async (req) => {

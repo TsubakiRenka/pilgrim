@@ -518,13 +518,24 @@ async function main() {
       [randomUUID(), tenantId, install, JSON.stringify({ accountKey: 'main', activityMode: 'manual', allowComment: false, allowLike: false, allowFavorite: false, allowFollow: false })],
     )).rows[0];
     const inst = instRow.id;
+    // M15.5.1 新契约：消费仅引用服务端验证票据，不信任客户端字幕文本；此处写入受控已验证字幕轨票据后消费。
+    const growthSvc = await import(path.join(dist, 'domain/growth-day-service.js'));
+    const e01Act = await growthSvc.createGrowthActivity(tenantId, agentId, userId, {
+      kind: 'video_watch', title: '准备观看：胶片冲洗入门', step: 'selected',
+      progress: { topicKey: 'film-photo', selectionReason: 'interest_driven', watchedClaim: false },
+    });
+    const e01TrackId = randomUUID();
+    await q(
+      `INSERT INTO bilibili_subtitle_tracks(id,tenant_id,plugin_instance_id,agent_id,bvid,cid,part_ref,duration_ms,track_id,language,normalized_hash,lines,line_count,coverage_ms,verification_state,fetched_at,expires_at)
+       VALUES ($1,$2,$3,$4,'BV1xx411c7mD','123456','p1',60000,'legacy-e01','ai-zh',$5,$6::jsonb,2,20000,'verified',now(),now()+interval '1 day')`,
+      [e01TrackId, tenantId, inst, agentId, createHash('sha256').update('legacy-e01').digest('hex'), JSON.stringify([
+        { fromMs: 0, toMs: 10_000, content: '第一段字幕：装片与显影。' },
+        { fromMs: 10_000, toMs: 20_000, content: '第二段字幕：停显与定影。' },
+      ])],
+    );
     const consume = await bili.consumeBilibiliSubtitleRanges({
-      tenantId, instanceId: inst, agentId, userId,
-      videoRef: 'BV1xx411c7mD', cid: '123456', title: '胶片冲洗入门', durationMs: 60_000,
-      subtitles: [
-        { startMs: 0, endMs: 10_000, text: '第一段字幕：装片与显影。' },
-        { startMs: 10_000, endMs: 20_000, text: '第二段字幕：停显与定影。' },
-      ],
+      tenantId, instanceId: inst, agentId, userId, activityId: e01Act.id,
+      videoRef: 'BV1xx411c7mD', cid: '123456', verificationId: e01TrackId,
     });
     const evidenceRows = consume.status === 'success'
       ? (await q(`SELECT id, source_type, start_ms, end_ms, content_hash, limitations FROM bilibili_evidence WHERE id = ANY($1::uuid[])`, [consume.evidenceIds])).rows

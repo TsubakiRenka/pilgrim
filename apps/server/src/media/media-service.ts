@@ -9,12 +9,15 @@ import { logger } from '../lib/logger.js';
 import { findActiveConsent } from '../privacy/consent-service.js';
 import { enqueueJob } from '../jobs/queue.js';
 import type { MediaRef } from '@pilgrim/contracts';
+import { probeVideoFile } from './video-probe.js';
 
 export const MEDIA_LIMITS = {
   image: 10 * 1024 * 1024,
   audio: 25 * 1024 * 1024,
+  video: 64 * 1024 * 1024,
   file: 20 * 1024 * 1024,
   audioMaxDurationMs: 60_000,
+  videoMaxDurationMs: 30 * 60_000,
 } as const;
 
 const MIME_EXT: Record<string, string> = {
@@ -24,6 +27,7 @@ const MIME_EXT: Record<string, string> = {
   'image/gif': 'gif',
   'audio/mp4': 'm4a',
   'audio/x-m4a': 'm4a',
+  'video/mp4': 'mp4',
   'audio/mpeg': 'mp3',
   'audio/wav': 'wav',
   'audio/ogg': 'ogg',
@@ -34,9 +38,10 @@ const MIME_EXT: Record<string, string> = {
 };
 
 export interface SniffedMedia {
-  kind: 'image' | 'audio' | 'file';
+  kind: 'image' | 'audio' | 'video' | 'file';
   mimeType: string;
   ext: string;
+  needsProbe?: boolean;
 }
 
 function startsWith(buf: Buffer, bytes: number[], offset = 0): boolean {
@@ -75,7 +80,9 @@ export function sniffMedia(buf: Buffer, filename = ''): SniffedMedia | null {
   }
   if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
     const brand = buf.subarray(8, 12).toString('ascii');
-    if (/^(M4A|M4B|mp4|isom)/.test(brand)) return { kind: 'audio', mimeType: 'audio/mp4', ext: 'm4a' };
+    // ftyp 仅作候选分类；真正音频/视频轨道由 storeMedia 中受限 ffprobe 确认，不凭品牌直接信任。
+    if (/^(M4A|M4B)/.test(brand)) return { kind: 'audio', mimeType: 'audio/mp4', ext: 'm4a', needsProbe: true };
+    if (/^(mp4|isom|iso2|mp41|avc1|M4V)/i.test(brand)) return { kind: 'video', mimeType: 'video/mp4', ext: 'mp4', needsProbe: true };
   }
   // 文档（Phase 4 来源解析）
   if (startsWith(buf, [0x25, 0x50, 0x44, 0x46])) return { kind: 'file', mimeType: 'application/pdf', ext: 'pdf' };
@@ -196,7 +203,7 @@ export interface UploadMediaInput {
   captureSource?: 'file' | 'camera' | 'screen' | 'microphone';
   capturePurpose?: 'chat' | 'research' | 'record' | 'other';
   /** 服务端生成音频（TTS）时已知真实时长/格式。 */
-  trustedKind?: 'image' | 'audio' | 'file';
+  trustedKind?: 'image' | 'audio' | 'video' | 'file';
   trustedMime?: string;
   durationMs?: number | null;
   metadata?: Record<string, unknown>;
@@ -216,10 +223,11 @@ export async function storeMedia(input: UploadMediaInput) {
   const capturePurpose = input.capturePurpose ?? 'chat';
   validateCaptureCombination(sniffed.kind, captureSource, capturePurpose);
   const limit = MEDIA_LIMITS[sniffed.kind];
-  if (input.buffer.length > (input.retentionMaxBytes ?? limit)) {
-    throw new AppError('MEDIA_TOO_LARGE', `文件超出大小限制（最大 ${Math.round(limit / 1024 / 1024)}MB）`);
+  const effectiveLimit = Math.min(limit, input.retentionMaxBytes ?? limit);
+  if (input.buffer.length > effectiveLimit) {
+    throw new AppError('MEDIA_TOO_LARGE', `文件超出大小限制（最大 ${Math.round(effectiveLimit / 1024 / 1024)}MB）`);
   }
-  if (sniffed.kind === 'audio') {
+  if (sniffed.kind === 'audio' && !sniffed.needsProbe) {
     const duration = input.durationMs ?? estimateWavDurationMs(input.buffer);
     if (duration !== null && duration !== undefined && duration > MEDIA_LIMITS.audioMaxDurationMs) {
       throw new AppError('MEDIA_TOO_LARGE', '音频时长超过 60 秒限制');
@@ -256,10 +264,46 @@ export async function storeMedia(input: UploadMediaInput) {
   await mkdir(dirname(fullPath), { recursive: true });
   await writeFile(fullPath, input.buffer, { mode: 0o600 });
 
-  const durationMs =
-    input.durationMs ?? (sniffed.kind === 'audio' ? estimateWavDurationMs(input.buffer) : null);
+  let durationMs: number | null =
+    input.durationMs ?? (sniffed.kind === 'audio' && !sniffed.needsProbe ? estimateWavDurationMs(input.buffer) : null);
   const retentionClass = input.retentionClass ?? 'session';
   try {
+    if (sniffed.needsProbe) {
+      // MP4/M4A 不能仅凭 ftyp 品牌判定：使用受限 ffprobe 确认容器、轨道与时长。
+      let probe;
+      try {
+        probe = await probeVideoFile(fullPath);
+      } catch {
+        await unlink(fullPath).catch(() => undefined);
+        throw new AppError('MEDIA_UNSUPPORTED', '媒体容器或轨道校验失败（需要有效 MP4/M4A）');
+      }
+      const mp4Family = /mp4|mov|m4a|3gp/i.test(probe.container);
+      if (!mp4Family) {
+        await unlink(fullPath).catch(() => undefined);
+        throw new AppError('MEDIA_UNSUPPORTED', '不支持的媒体容器');
+      }
+      if (sniffed.kind === 'video') {
+        if (!probe.hasVideo) {
+          await unlink(fullPath).catch(() => undefined);
+          throw new AppError('MEDIA_UNSUPPORTED', '文件不包含视频轨道');
+        }
+        if (probe.durationMs > MEDIA_LIMITS.videoMaxDurationMs) {
+          await unlink(fullPath).catch(() => undefined);
+          throw new AppError('MEDIA_TOO_LARGE', '视频时长超过限制');
+        }
+      } else if (sniffed.kind === 'audio') {
+        if (!probe.hasAudio || probe.hasVideo) {
+          await unlink(fullPath).catch(() => undefined);
+          throw new AppError('MEDIA_UNSUPPORTED', 'M4A 文件轨道与音频类型不符');
+        }
+        if (probe.durationMs > MEDIA_LIMITS.audioMaxDurationMs) {
+          await unlink(fullPath).catch(() => undefined);
+          throw new AppError('MEDIA_TOO_LARGE', '音频时长超过 60 秒限制');
+        }
+      }
+      durationMs = probe.durationMs;
+      input.metadata = { ...(input.metadata ?? {}), probe: { container: probe.container, hasVideo: probe.hasVideo, hasAudio: probe.hasAudio, videoCodec: probe.videoCodec, audioCodec: probe.audioCodec, width: probe.width, height: probe.height } };
+    }
     const row = await withTransaction(async (client) => {
       const inserted = await client.query(
         `INSERT INTO media_objects(

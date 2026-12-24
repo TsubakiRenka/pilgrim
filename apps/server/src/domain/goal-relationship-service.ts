@@ -570,6 +570,12 @@ export async function createInterest(
       ownerType: input.ownerType ?? null,
       text: input.sourceText ?? `${input.displayName} ${input.topicKey}`,
     });
+    // 归属必须与来源一致：unknown 不能默认写成 agent/自身兴趣；只有显式 self_interest 才是主体自身兴趣。
+    const derivedOwnerType: 'user' | 'agent' | 'joint' | 'unknown' = input.ownerType
+      ?? (sourceKind === 'self_interest' ? 'agent'
+        : sourceKind === 'user_interest' ? 'user'
+          : sourceKind === 'joint_interest' ? 'joint'
+            : 'unknown');
     const { rows } = await c.query(
       `INSERT INTO interest_profiles(
          id, tenant_id, agent_id, user_id, topic_key, display_name, state,
@@ -579,7 +585,8 @@ export async function createInterest(
          evidence_refs = EXCLUDED.evidence_refs,
          owner_type = CASE WHEN interest_profiles.owner_type='unknown' THEN EXCLUDED.owner_type ELSE interest_profiles.owner_type END,
          owner_user_id = COALESCE(interest_profiles.owner_user_id, EXCLUDED.owner_user_id),
-         source_kind = CASE WHEN interest_profiles.source_kind='unknown' THEN EXCLUDED.source_kind ELSE interest_profiles.source_kind END,
+         source_kind = CASE WHEN interest_profiles.source_kind='unknown' AND EXCLUDED.source_kind <> 'unknown' THEN EXCLUDED.source_kind ELSE interest_profiles.source_kind END,
+         affinity = CASE WHEN interest_profiles.source_kind='unknown' THEN GREATEST(interest_profiles.affinity, EXCLUDED.affinity) ELSE interest_profiles.affinity END,
          version = interest_profiles.version + 1,
          updated_at = now()
        RETURNING ${INTEREST_COLUMNS}`,
@@ -593,8 +600,8 @@ export async function createInterest(
         input.affinity ?? 0.5,
         input.curiosity ?? 0.5,
         JSON.stringify(input.evidenceRefs ?? []),
-        input.ownerType ?? 'agent',
-        userId,
+        derivedOwnerType,
+        derivedOwnerType === 'unknown' ? null : userId,
         sourceKind,
       ],
     );

@@ -320,6 +320,28 @@ try {
   check('UI-5：成长页当前活动可暂停并恢复，状态真实持久化',
     actPaused?.state === 'paused' && actResumed?.state === 'active', JSON.stringify({ actPaused, actResumed }));
 
+  // 5b) M15.5.1 自主探索活动卡片：真实状态/有限感知边界/费用与经历信息、操作入口
+  const uiInstallId = randomUUID(), uiInstId = randomUUID(), uiActId = randomUUID();
+  await db.query(`INSERT INTO plugin_installations(id,tenant_id,plugin_id,version,manifest,source,trust_level) VALUES ($1,$2,'bilibili','1.0.0','{}'::jsonb,'builtin','first_party')`, [uiInstallId, tenantId]);
+  await db.query(`INSERT INTO plugin_instances(id,tenant_id,installation_id,instance_key,display_name,enabled) VALUES ($1,$2,$3,'m1551-ui-bili','B站 UI 验证',true)`, [uiInstId, tenantId, uiInstallId]);
+  await db.query(`INSERT INTO growth_activities(id,tenant_id,agent_id,user_id,kind,title,step,state,lifecycle_state,plugin_instance_id,content_key,session_key,activity_generation,progress,evidence_refs)
+     VALUES ($1,$2,$3,$4,'video_watch','B站 UI 有限感知验证','interpreting','active','interpreting',$5,'BV1u7UQzYEuc:44700796322:p1','m1551-ui-session',1,$6::jsonb,'[]'::jsonb)`,
+    [uiActId, tenantId, agentId, userId, uiInstId, JSON.stringify({
+      title: 'B站 UI 有限感知验证', bvid: 'BV1u7UQzYEuc', cid: '44700796322', partRef: 'p1', topicKey: 'film-photo',
+      perception: { actual: { subtitle: { status: 'understood', lines: 3, coverageMs: 38000, coverageRatio: 0.8636 }, vision: { status: 'disabled', frameCount: 0 }, audio: { status: 'disabled', listened: false }, fullWatch: false } },
+      outcome: { experienceFormed: true, reasonCode: 'LIMITED_EXPLORATION' }, usage: { modelCalls: 3, totalTokens: 1200, knownCostUsd: 0.0021, unknownCostAttempts: 0 },
+    })]);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  const biliCard = page.getByTestId('growth-bilibili-activities');
+  await biliCard.waitFor({ timeout: 15000 });
+  const biliCardText = await biliCard.innerText();
+  check('UI-5b：成长页自主探索活动卡片展示有限感知范围/费用/经历状态并提供暂停入口',
+    biliCardText.includes('B站 UI 有限感知验证') && biliCardText.includes('字幕覆盖 86%') && biliCardText.includes('未抽看画面') &&
+      biliCardText.includes('完整观看：否') && biliCardText.includes('已形成经历') && biliCardText.includes('已知费用 $0.0021') &&
+      await biliCard.locator('li', { hasText: 'B站 UI 有限感知验证' }).getByRole('button', { name: '暂停' }).isVisible(),
+    biliCardText.slice(0, 600));
+  await shot(page, 'growth-bilibili-activities.png');
+
   // 6) 开发者模式隔离与脱敏认知调用链
   await page.goto(`${WEB}/audit`, { waitUntil: 'domcontentloaded' });
   await page.getByTestId('developer-mode-card').waitFor({ timeout: 15000 });

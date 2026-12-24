@@ -1,0 +1,236 @@
+{
+  "ok": true,
+  "checks": [
+    {
+      "id": "A00",
+      "name": "受控上游登录凭据导入与账号会话有效（夹具环境）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A02",
+      "name": "Scheduler→Worker 自动完成有字幕探索：证据、L1/L2 调用、经历、终态齐全",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A04",
+      "name": "有限感知边界：仅字幕实际覆盖范围可被声称；无音频/无画面抽看时经历与 UI 不宣称完整观看",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A07",
+      "name": "字幕内容理解不授予工具、注入内容仅视为第三方数据；L1 专业理解交回同一主体 L2 整合，无外写动作",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A17",
+      "name": "跨日经历可用：前一日形成的自主经历仍可按日期范围与关键词召回，且保留证据引用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A15",
+      "name": "受控嵌入路由可用时 memory.embed 完成 ready 并记录向量，重放/幂等不重复",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A15b",
+      "name": "重复 embedding 重放幂等：向量记录不重复增长",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A16a",
+      "name": "缺少 embedding 路由时 memory.embed 明确 blocked/failed 且不伪造向量正常",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A16b",
+      "name": "删除/撤权记忆的迟到 embedding 结果被拒绝，不复活向量或状态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A03",
+      "name": "L0 确定性规则预检：休眠/策略关闭/主人实时交互优先阻断，全程 0 模型调用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A05",
+      "name": "无字幕视频明确 unsupported NO_VERIFIED_PERCEPTION，不生成经历/记忆与伪造证据",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A06a",
+      "name": "字幕只读预览不写证据；客户端字幕/伪造票据被拒绝",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A06b",
+      "name": "服务端 WBI 验证票据消费：BVID/CID/时长错配拒绝，重复/并发消费幂等且保留来源追踪",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A08",
+      "name": "手工/客户端上传字幕证据强制 quarantined，不可冒充已验证证据",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A09",
+      "name": "重复/并发活动幂等：相同活动复用同一记录，并发推进不产生重复经历、观察或字幕证据副作用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A18",
+      "name": "群聊/私聊/记忆可见域隔离：私聊上下文不能读取群聊消息，群聊只读同群消息，记忆按用户隔离",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A10a",
+      "name": "主人交互暂停：活动暂停、世代递增保留检查点；暂停期间直接推进不调用模型不改状态；交互后可恢复排队",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A10b",
+      "name": "活动取消持久化 cancel_intent 并递增世代；取消后的迟到推进/字幕消费被拒且不生成经历",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A11",
+      "name": "任务运行期间插件撤权后进一步处理被拒（0 模型调用），不写经历/记忆",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A12a",
+      "name": "外部 412 风控失败不绕过：有界重试后进入 failed 终态，保留重试记录且不产生经历",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A12b",
+      "name": "通过生产重试入口恢复同一活动（generation 递增、不新建重复活动），完成后再次重试被拒",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A12c",
+      "name": "不可重试失败进入 Worker dead_letters，死信错误与任务标识可见",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A13",
+      "name": "活动创建与进度使用注入时钟（无直接 Date.now/now() 漂移），跨日/预算窗口可复现",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A14",
+      "name": "单活动后台模型调用预算硬上限生效：超限停止并明确记录原因，不继续调用或伪造经历",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A19",
+      "name": "B站发现治理：搜索词脱敏且有效登录态调用、412 写冷却不绕过、推荐 -400 明确降级、关注动态按正确结构解析；发现阶段 0 模型调用",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A20",
+      "name": "兴趣提案受审批/版本边界约束：主体信号创建 self_interest/agent，用户兴趣只在原归属内反馈，不自动变成主体兴趣",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A21",
+      "name": "路径依赖检测实际影响探索候选：主题集中时筛选替代主题候选，并向主体提供替代主题提示",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A22",
+      "name": "轻量视觉 v0 真实抽帧并逐帧调用视觉能力，以受限帧证据参与理解；仍不宣称完整观看或音频感知",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A23",
+      "name": "视觉路由不可用/媒体非法/取消/超限时合理降级并阻断：不伪造帧证据或看过画面，临时目录清理",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A24",
+      "name": "开放审计/诊断信息不泄露模型密钥、代理凭据或 B站 Cookie；仅暴露受限能力/生命周期状态",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "id": "A25",
+      "name": "休眠/资源不足时后台活动合理降级：休眠阻断 0 模型调用，不产生新活动或外部动作",
+      "ok": true,
+      "detail": ""
+    }
+  ],
+  "timeline": [
+    {
+      "at": "2026-12-24T07:50:01.684Z",
+      "simulatedClock": null,
+      "phase": "A02",
+      "description": "等待真实 Scheduler 投递并 Worker 自动完成自主探索"
+    },
+    {
+      "at": "2026-12-24T07:50:02.243Z",
+      "simulatedClock": null,
+      "phase": "A02",
+      "description": "自动探索终态",
+      "status": "succeeded",
+      "lifecycle": "completed",
+      "evidence": 3,
+      "memoryId": "01a2a707-47d5-7dd5-8f68-86a852ff32f0"
+    }
+  ],
+  "summary": {
+    "A02": {
+      "jobId": "01a2a707-4625-7dd5-8f67-928fd6efc1f1",
+      "status": "succeeded",
+      "activityId": "01a2a707-470a-7dd5-8f67-e0eef747de94",
+      "lifecycle": "completed",
+      "evidence": 3,
+      "memory": "01a2a707-47d5-7dd5-8f68-86a852ff32f0",
+      "proposalIds": [
+        "01a2a707-47ec-7dd5-8f68-a647284c7bba"
+      ],
+      "modelCalls": 3,
+      "fixtureCalls": {
+        "nav": 3,
+        "detail": 30,
+        "wbi": 18,
+        "subtitle": 13,
+        "playurl": 2,
+        "media": 1,
+        "popular": 3,
+        "search": 2,
+        "following": 1,
+        "recommend": 1
+      }
+    }
+  },
+  "durationMs": 28245
+}

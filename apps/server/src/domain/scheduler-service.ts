@@ -476,10 +476,10 @@ export async function scanSchedulesForTenant(
     });
   }
 
-  // 3.8) M15.4 B站自主活动：仅 autonomous 且已启用实例；30 分钟窗口幂等入队，由核心 worker 执行。
+  // 3.8) M15.5.1 B站自主活动：可配置唤醒桶只负责唤醒；已有未终止活动通过幂等 resume 任务恢复，避免并行选片。
   try {
-    const biliInstances = await db.query<{ id: string; agent_id: string | null }>(
-      `SELECT i.id, (
+    const biliInstances = await db.query<{ id: string; agent_id: string | null; config: Record<string, unknown> | null }>(
+      `SELECT i.id, i.config, (
          SELECT b.agent_id FROM channel_agent_bindings b
          WHERE b.tenant_id=i.tenant_id AND b.plugin_instance_id=i.id AND b.enabled=true
          ORDER BY b.created_at ASC LIMIT 1
@@ -491,20 +491,48 @@ export async function scanSchedulesForTenant(
        LIMIT 50`,
       [tenantId],
     );
-    const bucket = Math.floor(now.getTime() / (30 * 60_000));
     for (const row of biliInstances.rows) {
       if (!row.agent_id) continue;
-      result.bilibiliActivities += 1;
+      const cfg = (row.config ?? {}) as Record<string, unknown>;
+      const intervalMinutes = Math.min(1440, Math.max(5, Math.floor(Number(cfg.wakeIntervalMinutes) || 30)));
+      const bucket = Math.floor(now.getTime() / (intervalMinutes * 60_000));
+      const active = await db.query<{ id: string; activity_generation: number }>(
+        `SELECT id, activity_generation FROM growth_activities
+         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND kind='video_watch' AND state='active'
+           AND COALESCE(lifecycle_state,'selected') IN ('selected','queued','acquiring','interpreting','reflecting','waiting_retry')
+         ORDER BY created_at ASC LIMIT 5`,
+        [tenantId, row.id],
+      );
+      if (active.rows.length > 0) {
+        for (const act of active.rows) {
+          const gen = Number(act.activity_generation ?? 1);
+          const ok = await enqueueJob(db, {
+            tenantId,
+            jobType: 'bilibili.activity',
+            idempotencyKey: `bilibili.activity.resume:${act.id}:g${gen}`,
+            payload: { tenantId, pluginInstanceId: row.id, activityId: act.id, triggerSource: 'scheduler_resume', mode: 'resume' },
+            aggregateId: row.id,
+            partitionKey: `bilibili:${row.id}`,
+            availableAt: now,
+          });
+          if (ok) { result.bilibiliActivities += 1; result.enqueued += 1; }
+        }
+        continue;
+      }
+      const configuredModes = Array.isArray(cfg.discoveryModes)
+        ? (cfg.discoveryModes as unknown[]).map(String).filter((m) => ['popular','search','following','recommend'].includes(m))
+        : [];
+      const mode = configuredModes.length ? configuredModes[bucket % configuredModes.length]! : 'popular';
       const ok = await enqueueJob(db, {
         tenantId,
         jobType: 'bilibili.activity',
-        idempotencyKey: `bilibili.activity:${row.id}:${bucket}`,
-        payload: { tenantId, pluginInstanceId: row.id, triggerSource: 'scheduler', mode: 'popular' },
+        idempotencyKey: `bilibili.activity:${row.id}:${bucket}:${mode}`,
+        payload: { tenantId, pluginInstanceId: row.id, triggerSource: 'scheduler', mode },
         aggregateId: row.id,
         partitionKey: `bilibili:${row.id}`,
         availableAt: now,
       });
-      if (ok) result.enqueued += 1;
+      if (ok) { result.bilibiliActivities += 1; result.enqueued += 1; }
     }
   } catch (err) {
     logger.warn('B站自主活动扫描失败', { tenantId, error: err instanceof Error ? err.message : String(err) });

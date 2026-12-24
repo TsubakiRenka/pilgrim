@@ -403,7 +403,15 @@ export async function transitionGrowthActivity(
   if (row.state === 'cancelled') throw AppError.conflict('IDEMPOTENCY_CONFLICT', '已取消活动不能恢复或修改');
   if (action === 'cancel') {
     const res = await query(
-      `UPDATE growth_activities SET state='cancelled', pause_reason=$4, updated_at=now()
+      `UPDATE growth_activities
+       SET state='cancelled', lifecycle_state='cancelled', step='cancelled',
+           cancel_intent=true, cancel_requested_at=now(), activity_generation=activity_generation+1,
+           pause_reason=$4, completed_at=now(),
+           progress=COALESCE(progress,'{}'::jsonb) || jsonb_build_object(
+             'lifecycle','cancelled','cancelledAt',now(),'cancelReason',$4::text,
+             'lifecycleHistory', COALESCE(progress->'lifecycleHistory','[]'::jsonb) || jsonb_build_array(jsonb_build_object('lifecycle','cancelled','at',now(),'reasonCode',$4::text))
+           ),
+           updated_at=now()
        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id=$5 RETURNING *`,
       [tenantId, agentId, userId, input.reason ?? 'user_cancelled', activityId],
     );
@@ -412,8 +420,12 @@ export async function transitionGrowthActivity(
   if (action === 'pause') {
     const res = await query(
       `UPDATE growth_activities
-       SET state='paused', pause_reason=$4, resume_after=$6,
-           step=COALESCE($7, step), progress=COALESCE($8::jsonb, progress), updated_at=now()
+       SET state='paused', lifecycle_state='paused', pause_reason=$4, resume_after=$6::timestamptz,
+           activity_generation=activity_generation+1,
+           step=COALESCE($7::text, step), progress=COALESCE($8::jsonb, progress) || jsonb_build_object(
+             'lifecycle','paused','resumeAfter', $6::timestamptz,
+             'pausedFromLifecycle', COALESCE(lifecycle_state, step, 'selected')
+           ), updated_at=now()
        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id=$5 RETURNING *`,
       [
         tenantId, agentId, userId, input.reason ?? 'paused', activityId,
@@ -431,7 +443,10 @@ export async function transitionGrowthActivity(
     const g = goal.rows[0];
     if (g && (g.deleted_at || ['cancelled', 'archived'].includes(String(g.state)))) {
       const cancelled = await query(
-        `UPDATE growth_activities SET state='cancelled', pause_reason='goal_cancelled', updated_at=now()
+        `UPDATE growth_activities
+         SET state='cancelled', lifecycle_state='cancelled', step='cancelled',
+             cancel_intent=true, cancel_requested_at=now(), activity_generation=activity_generation+1,
+             pause_reason='goal_cancelled', completed_at=now(), updated_at=now()
          WHERE tenant_id=$1 AND id=$2 RETURNING *`,
         [tenantId, activityId],
       );
@@ -449,8 +464,9 @@ export async function transitionGrowthActivity(
     if (mediaIds.some((id) => !liveSet.has(id))) {
       const paused = await query(
         `UPDATE growth_activities
-         SET state='paused', pause_reason='media_expired', resume_after=NULL,
-             progress = COALESCE(progress, '{}'::jsonb) || '{"requiresReselect":true}'::jsonb,
+         SET state='paused', lifecycle_state='paused', pause_reason='media_expired', resume_after=NULL,
+             activity_generation=activity_generation+1,
+             progress = COALESCE(progress, '{}'::jsonb) || '{"requiresReselect":true,"lifecycle":"paused","pausedFromLifecycle":"acquiring"}'::jsonb,
              updated_at=now()
          WHERE tenant_id=$1 AND id=$2 RETURNING *`,
         [tenantId, activityId],
@@ -460,8 +476,15 @@ export async function transitionGrowthActivity(
   }
   const res = await query(
     `UPDATE growth_activities
-     SET state='active', pause_reason=NULL, resume_after=$4, step=COALESCE($5, step),
-         progress=COALESCE($6::jsonb, progress), updated_at=now()
+     SET state='active', lifecycle_state=CASE WHEN kind='video_watch' AND plugin_instance_id IS NOT NULL THEN 'queued' ELSE COALESCE(lifecycle_state,'selected') END,
+         pause_reason=NULL, resume_after=$4,
+         step=CASE WHEN kind='video_watch' AND plugin_instance_id IS NOT NULL THEN 'queued' ELSE COALESCE($5, step) END,
+         activity_generation=CASE WHEN state='paused' THEN activity_generation+1 ELSE activity_generation END,
+         progress=COALESCE($6::jsonb, progress) || jsonb_build_object(
+           'lifecycle', CASE WHEN kind='video_watch' AND plugin_instance_id IS NOT NULL THEN 'queued' ELSE COALESCE(progress->>'lifecycle','selected') END,
+           'resumedAt', now(),
+           'lifecycleHistory', COALESCE(progress->'lifecycleHistory','[]'::jsonb) || jsonb_build_array(jsonb_build_object('lifecycle','queued','at',now(),'reasonCode','activity_resumed'))
+         ), updated_at=now()
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id=$7 RETURNING *`,
     [
       tenantId,
@@ -514,8 +537,11 @@ export async function pauseActiveGrowthActivitiesForOwnerInteraction(input: {
     };
     const upd = await query<{ id: string }>(
       `UPDATE growth_activities
-          SET state='paused', pause_reason=$4, resume_after=NULL,
-              progress=$5::jsonb, updated_at=now()
+          SET state='paused', lifecycle_state='paused', pause_reason=$4, resume_after=NULL,
+              activity_generation=activity_generation+1,
+              progress=$5::jsonb || jsonb_build_object('lifecycle','paused','interactionPause',
+                COALESCE($5::jsonb->'interactionPause','{}'::jsonb) || jsonb_build_object('previousLifecycle', COALESCE(lifecycle_state, step, 'selected'))),
+              updated_at=now()
         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id=$6 AND state='active'
         RETURNING id`,
       [input.tenantId, input.agentId, input.userId, input.reason ?? 'owner_interaction', JSON.stringify(snapshot), row.id],
@@ -547,7 +573,7 @@ export async function resumeGrowthActivitiesAfterOwnerTurn(input: {
   if (input.outcome !== 'completed') {
     await query(
       `UPDATE growth_activities
-          SET pause_reason='interaction_interrupted',
+          SET pause_reason='interaction_interrupted', lifecycle_state='paused',
               progress=COALESCE(progress,'{}'::jsonb) || $4::jsonb, updated_at=now()
         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id = ANY($5::uuid[])`,
       [input.tenantId, input.agentId, input.userId, JSON.stringify({ lastInteractionOutcome: input.outcome }), ids],
@@ -558,28 +584,33 @@ export async function resumeGrowthActivitiesAfterOwnerTurn(input: {
   if (/(取消|不做了|别继续|不用继续|停止这个活动|不要做了)/.test(text)) {
     await query(
       `UPDATE growth_activities
-          SET state='cancelled', pause_reason='user_cancelled_after_interaction',
+          SET state='cancelled', lifecycle_state='cancelled', step='cancelled',
+              cancel_intent=true, cancel_requested_at=now(), activity_generation=activity_generation+1,
+              pause_reason='user_cancelled_after_interaction', completed_at=now(),
               progress=COALESCE(progress,'{}'::jsonb) || $4::jsonb, updated_at=now()
         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id = ANY($5::uuid[])`,
-      [input.tenantId, input.agentId, input.userId, JSON.stringify({ lastInteractionOutcome: 'user_cancelled' }), ids],
+      [input.tenantId, input.agentId, input.userId, JSON.stringify({ lastInteractionOutcome: 'user_cancelled', lifecycle: 'cancelled' }), ids],
     );
     return { decision: 'cancelled', affectedIds: ids };
   }
   if (/(先停|暂停|等一下|先别继续|先歇会|先休息)/.test(text)) {
     await query(
       `UPDATE growth_activities
-          SET pause_reason='user_paused',
+          SET pause_reason='user_paused', lifecycle_state='paused',
               progress=COALESCE(progress,'{}'::jsonb) || $4::jsonb, updated_at=now()
         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id = ANY($5::uuid[])`,
-      [input.tenantId, input.agentId, input.userId, JSON.stringify({ lastInteractionOutcome: 'user_paused' }), ids],
+      [input.tenantId, input.agentId, input.userId, JSON.stringify({ lastInteractionOutcome: 'user_paused', lifecycle: 'paused' }), ids],
     );
     return { decision: 'stayed_paused', affectedIds: ids };
   }
   const resumed = await query<{ id: string }>(
     `UPDATE growth_activities
-        SET state='active', pause_reason=NULL, resume_after=NULL,
+        SET state='active', lifecycle_state='queued', step=CASE WHEN kind='video_watch' AND plugin_instance_id IS NOT NULL THEN 'queued' ELSE step END,
+            pause_reason=NULL, resume_after=NULL, activity_generation=activity_generation+1,
             progress=(COALESCE(progress,'{}'::jsonb) - 'interactionPause')
-              || jsonb_build_object('resumedAfterInteractionAt', now(), 'interactionConversationId', $4::text),
+              || jsonb_build_object('resumedAfterInteractionAt', now(), 'interactionConversationId', $4::text,
+                   'lifecycle','queued',
+                   'lifecycleHistory', COALESCE(progress->'lifecycleHistory','[]'::jsonb) || jsonb_build_array(jsonb_build_object('lifecycle','queued','at',now(),'reasonCode','owner_interaction_completed'))),
             updated_at=now()
       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
         AND state='paused' AND pause_reason='owner_interaction' AND id = ANY($5::uuid[])

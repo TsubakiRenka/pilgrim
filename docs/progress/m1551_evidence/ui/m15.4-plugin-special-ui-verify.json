@@ -1,0 +1,64 @@
+{
+  "generatedAt": "2026-12-24T07:56:34.281Z",
+  "head": "b52cb32804a5c2aa811fdbc0285acb273c2719d370856e4db93530c510c2fdea",
+  "database": "isolated PostgreSQL 16 + pgvector (VM)",
+  "scopeNote": "真实 Chromium/Playwright 点击 + 真实 API/Worker + 真实 PostgreSQL；不含真实 QQ OneBot 网关、真实 QQ/B站账号、真实模型/TTS 或第三方容器沙箱。",
+  "total": 10,
+  "passed": 10,
+  "failed": 0,
+  "failures": [],
+  "pageErrors": [],
+  "api5xx": [],
+  "results": [
+    {
+      "name": "M15.4 UI：QQ 插件详情显示群授权面板与真实未验证边界",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4 UI：浏览器真实点击授权 QQ 群并落库",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4 UI：浏览器切换群为仅旁听并递增版本",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4 UI：浏览器真实点击拉黑 QQ 用户并落库",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4 UI：B站详情显示未登录/默认写关闭/真实平台未验证",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4 UI：B站设置真实保存活动模式与兴趣词，写开关保持默认关闭",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.5.1 UI：B站面板显示唤醒间隔/发现模式/感知能力边界并保存配置",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4 UI：390px 移动端插件详情无横向溢出",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4 无未捕获前端异常（pageerror）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "M15.4 无 API 5xx 响应",
+      "ok": true,
+      "detail": ""
+    }
+  ]
+}

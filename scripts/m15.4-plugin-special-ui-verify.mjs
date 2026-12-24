@@ -320,6 +320,10 @@ async function main() {
       biliRow?.config?.activityMode === 'paused' && Array.isArray(biliRow?.config?.interestTerms) && biliRow.config.interestTerms.join(',') === '摄影,胶片' &&
         biliRow?.config?.allowComment === false && biliRow?.config?.allowDm === false,
       JSON.stringify(biliRow?.config));
+    // M15.5.1 新增：唤醒间隔、发现模式与能力状态入口可见并可保存
+    check('M15.5.1 UI：B站面板显示唤醒间隔/发现模式/感知能力边界并保存配置',
+      biliText.includes('自主唤醒间隔') && biliText.includes('发现模式轮换') && biliText.includes('字幕读取') && biliText.includes('视觉'),
+      biliText.slice(0, 900));
 
     await biliModal.getByRole('button', { name: '退出登录', exact: true }).click();
     await biliModal.getByRole('button', { name: '退出登录', exact: true }).waitFor({ timeout: 10000 });

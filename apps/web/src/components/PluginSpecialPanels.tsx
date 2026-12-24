@@ -867,6 +867,10 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
         ? form.interestTerms
         : String(form.interestTerms ?? '').split(/[,，\n]/).map((s) => s.trim()).filter(Boolean),
       maxMediaBytes: Math.min(64 * 1024 * 1024, Math.max(1024, Number(form.maxMediaBytes) || 64 * 1024 * 1024)),
+      wakeIntervalMinutes: Math.min(1440, Math.max(5, Math.floor(Number(form.wakeIntervalMinutes) || 30))),
+      discoveryModes: Array.isArray(form.discoveryModes)
+        ? (form.discoveryModes as unknown[]).map(String).filter((m) => ['popular', 'search', 'following', 'recommend'].includes(m))
+        : ['popular'],
     };
     await api.put(`/plugins/instances/${instance.id}`, { expectedVersion: instance.version, config: next });
     setFormDirty(false);
@@ -899,6 +903,13 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
   };
   const caps = (status?.capabilityStatus as Record<string, unknown> | undefined) ?? {};
   const qrActive = Boolean(qr && (qr.status === 'qr_pending' || qr.status === 'qr_scanned'));
+  const discoveryModes = Array.isArray(form.discoveryModes)
+    ? (form.discoveryModes as unknown[]).map(String)
+    : ['popular'];
+  const toggleDiscoveryMode = (mode: string) => {
+    const next = discoveryModes.includes(mode) ? discoveryModes.filter((m) => m !== mode) : [...discoveryModes, mode];
+    applyFormPatch({ discoveryModes: next.length ? next : ['popular'] });
+  };
 
   return (
     <div className="space-y-4" data-testid="bilibili-panel">
@@ -914,6 +925,10 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
         <div>真实平台状态：公开读取/登录/写入尚未在真实账号 E2E 验收；本页如实显示未验证</div>
         <div>评论写入：{String(caps.commentWrite ?? '未验证')}</div>
         <div>私信/历史同步：{String(caps.dmWrite ?? '仅草稿/不支持')} / {String(caps.historySync ?? '不支持')}</div>
+        <div>字幕读取：{String(caps.subtitleRead ?? '服务端验证票据消费；预览只读不写证据')}</div>
+        <div>视觉/音频：{String(caps.vision ?? '默认关闭')} / {String(caps.audio ?? 'ASR 未启用')}</div>
+        <div>发现模式：{String(caps.discovery ?? '默认热门；关注需登录；推荐降级不绕过')}</div>
+        <div>外部写入：{String(caps.externalWrite ?? '默认关闭，需显式开关与逐稿审批')}</div>
       </div>
       <InfoBanner tone="amber">真实 QQ/B站平台端到端与真实模型/TTS 未在当前环境验证；页面上的登录态与错误均来自服务端真实请求，网络失败不会伪装成功。</InfoBanner>
       {err && <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">{err}</div>}
@@ -960,6 +975,20 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
               <option value="paused">暂停</option>
             </Select>
           </Field>
+          <Field label="自主唤醒间隔（分钟，5–1440）">
+            <Input aria-label="B站自主唤醒间隔分钟" type="number" min={5} max={1440} value={Number(form.wakeIntervalMinutes ?? 30)} onChange={(e) => applyFormPatch({ wakeIntervalMinutes: Number(e.target.value) })} />
+          </Field>
+          <div className="text-xs text-slate-600 md:col-span-2">
+            <span className="font-medium">发现模式轮换</span>（默认仅热门；推荐失败会明确降级，不绕过风控；搜索失败进入冷却）
+            <div className="mt-1 flex flex-wrap gap-3">
+              {[['popular', '热门'], ['search', '关键词搜索'], ['following', '关注动态'], ['recommend', '个性化推荐']].map(([mode, label]) => (
+                <label key={mode} className="flex items-center gap-1.5">
+                  <input type="checkbox" aria-label={`发现模式-${label}`} checked={discoveryModes.includes(mode)} onChange={() => toggleDiscoveryMode(mode)} />
+                  {label}
+                </label>
+              ))}
+            </div>
+          </div>
           <details><summary className="cursor-pointer text-sm">高级 · 补充兴趣词</summary><Field label="兴趣词（可选）">
             <Input aria-label="B站兴趣词" value={Array.isArray(form.interestTerms) ? (form.interestTerms as string[]).join(', ') : String(form.interestTerms ?? '')} onChange={(e) => applyFormPatch({ interestTerms: e.target.value })} placeholder="摄影, 胶片, 天文" />
           </Field></details>
@@ -996,10 +1025,10 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
             <Button variant="secondary" loading={busy === 'activity'} onClick={() => void run('activity', async () => {
               const res = await api.post<Record<string, unknown>>(`/plugins/instances/${instance.id}/bilibili/activity/run`, { mode: 'popular' });
               setResult(res);
-              if (res.status === 'planned') setNotice('已由主体从候选中选择一条内容并写入今日活动计划；真实观看证据仍需后续步骤补齐。');
+              if (['planned', 'completed', 'paused', 'unsupported'].includes(String(res.status))) setNotice(`自主活动结果：${String(res.lifecycleLabel ?? res.lifecycle ?? res.status)}；仅真实验证的字幕/抽帧才可作为感知证据。`);
               else if (res.status === 'skipped') setNotice(`主体选择暂不观看：${String(res.reason ?? res.errorCode ?? '暂无合适内容')}`);
               else setErr(`自主活动未执行：${String(res.errorCode ?? res.reason ?? res.status ?? '')}`);
-            })}>试运行一次自主选择</Button>
+            })}>试运行一次自主活动（会写入活动与经历）</Button>
           )}
         </div>
       </div>
@@ -1022,7 +1051,7 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
             const res = await api.get<Record<string, unknown>>(`/plugins/instances/${instance.id}/bilibili/subtitles?ref=${encodeURIComponent(testRef)}`);
             setResult(res);
             if (res.status !== 'success') setErr(`字幕读取结果：${String(res.errorCode ?? res.status ?? '')}`);
-          })}>测试字幕读取</Button>
+          })}>预览字幕读取（只读，不写证据）</Button>
         </div>
         {result && (
           <details className="mt-2 rounded-md border border-slate-200 p-2 text-xs text-slate-600">

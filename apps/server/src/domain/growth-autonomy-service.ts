@@ -1,4 +1,5 @@
 import { query } from '../db/pool.js';
+import { nowMs as clockNowMs } from '../lib/clock.js';
 import { writeAudit } from '../lib/audit.js';
 
 /**
@@ -20,9 +21,11 @@ export function activityTopic(activity: ActivitySlice): string {
   for (const key of ['topicKey', 'interestKey', 'topic', 'category']) {
     if (typeof p[key] === 'string' && p[key]!.trim()) return String(p[key]).trim().slice(0, 80);
   }
-  const m = /^[#「【]?\s*([^\s#」】]{2,16})/.exec(String(activity.title ?? ''));
-  if (activity.kind === 'video_watch') return 'video_watch';
-  return m?.[1] ?? activity.kind ?? 'other';
+  // 内容主题不能退化为活动类型字面量（如 video_watch），否则不同视频会被误判为同一主题。
+  const title = String(activity.title ?? '').replace(/^(准备探索|准备观看|观看)\s*[:：]\s*/, '').trim();
+  const m = /^[#「【]?\s*([^\s#」】]{2,16})/.exec(title);
+  if (m?.[1]) return `title:${m[1]}`;
+  return `unknown:${activity.id}`;
 }
 
 export function evaluatePathDependency(input: {
@@ -72,7 +75,7 @@ export function planAutonomousNextStep(input: {
   contactControls?: Array<{ kind: 'pause_all' | 'reduce_topic'; topicKey?: string | null }>;
   reducedTopics?: string[];
 }): {
-  action: 'respect_pause' | 'suppress_contact' | 'explore_alternate' | 'continue_existing';
+  action: 'respect_pause' | 'suppress_contact' | 'explore_alternate' | 'continue_existing' | 'choose_new';
   topicKey: string | null;
   reasonCode: string;
   externalSideEffectAllowed: false;
@@ -96,9 +99,19 @@ export function planAutonomousNextStep(input: {
     return { action: 'explore_alternate', topicKey: dependency.alternate.topicKey, reasonCode: 'PATH_DEPENDENCY_ALTERNATE_SELECTED', externalSideEffectAllowed: false, modelCalls: 0 };
   }
   const last = input.activities[input.activities.length - 1];
+  if (!last) {
+    // 没有任何可继续活动时不得返回 continue_existing，应由 L0 走新建/保持安静分支。
+    return {
+      action: 'choose_new',
+      topicKey: null,
+      reasonCode: 'NO_EXISTING_ACTIVITY_CHOOSE_NEW',
+      externalSideEffectAllowed: false,
+      modelCalls: 0,
+    };
+  }
   return {
     action: 'continue_existing',
-    topicKey: last ? activityTopic(last) : null,
+    topicKey: activityTopic(last),
     reasonCode: dependency.concentrated ? 'ALTERNATE_BLOCKED_OR_UNAVAILABLE' : 'NO_PATH_DEPENDENCY',
     externalSideEffectAllowed: false,
     modelCalls: 0,
@@ -138,7 +151,7 @@ export async function getGrowthAutonomyInsight(tenantId: string, agentId: string
     alternatives: insights.rows.map((x) => ({ topicKey: x.topic_key, displayName: x.display_name })),
   });
   const nextStep = planAutonomousNextStep({
-    nowMs: Date.now(),
+    nowMs: clockNowMs(),
     activities,
     alternatives: insights.rows.map((x) => ({ topicKey: x.topic_key, displayName: x.display_name })),
     contactControls: controls.rows.map((c) => ({ kind: c.kind, topicKey: c.topic_key })),

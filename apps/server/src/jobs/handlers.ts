@@ -110,7 +110,18 @@ registerJobHandler('memory.embed', async (job) => {
     [memoryId, job.tenant_id],
   );
   const row = mem.rows[0];
-  if (!row) return; // 已被删除/墓碑：幂等跳过
+  if (!row) return; // 已被删除/墓碑：幂等跳过，且不得复活向量
+  const markStatus = async (status: 'failed' | 'blocked' | 'skipped', error: string | null) => {
+    await query(
+      `UPDATE memory_records SET embedding_status=$3, embedding_error=$4, embedding_updated_at=now()
+       WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL AND status <> 'tombstoned'`,
+      [memoryId, job.tenant_id, status, error ? error.slice(0, 500) : null],
+    ).catch(() => undefined);
+  };
+  if (!row.content || !row.content.trim()) {
+    await markStatus('skipped', 'empty_content');
+    return;
+  }
 
   let embedding: number[];
   let model: string;
@@ -132,30 +143,38 @@ registerJobHandler('memory.embed', async (job) => {
     model = res.model;
     connectionKey = res.meta.connectionKey;
   } catch (err) {
+    const code = err instanceof AppError ? err.code : null;
     if (
       err instanceof AppError &&
-      (err.code === 'EXPIRED' ||
-        err.code === 'CONSENT_REQUIRED' ||
-        err.code === 'ROUTE_NOT_CONFIGURED' ||
-        err.code === 'CONNECTION_DISABLED' ||
-        err.code === 'CONNECTION_NOT_FOUND')
+      (code === 'EXPIRED' ||
+        code === 'CONSENT_REQUIRED' ||
+        code === 'ROUTE_NOT_CONFIGURED' ||
+        code === 'CONNECTION_DISABLED' ||
+        code === 'CONNECTION_NOT_FOUND')
     ) {
-      logger.info('缺少可用嵌入路由/同意，跳过嵌入', { memoryId, code: err.code });
+      await markStatus('blocked', code);
+      logger.info('缺少可用嵌入路由/同意，标记 embedding blocked', { memoryId, code });
       return;
     }
+    await markStatus('failed', err instanceof Error ? err.message : String(err));
     throw err;
   }
   if (embedding.length !== 1536) {
+    await markStatus('failed', `dimension_mismatch:${embedding.length}`);
     throw new NonRetryableError(`嵌入维度 ${embedding.length} 与向量列 1536 不一致`);
   }
   await withTransaction(async (client) => {
-    // 再次确认记忆未被并发删除（FIX-05：墓碑记忆不得再写入/保留 embedding）。
+    // 再次确认记忆未被并发删除/撤权（FIX-05：墓碑记忆不得再写入/保留 embedding）。
     const alive = await client.query(
       `SELECT 1 FROM memory_records
-       WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL AND status <> 'tombstoned'`,
+       WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL AND status <> 'tombstoned'
+         AND clarity <> 'forgotten'`,
       [memoryId, job.tenant_id],
     );
-    if (!alive.rows[0]) return;
+    if (!alive.rows[0]) {
+      // 删除/撤回后的迟到结果：直接丢弃，不复活向量。
+      return;
+    }
     const vec = `[${embedding.map((n) => Number(n.toFixed(6))).join(',')}]`;
     await client.query(
       `INSERT INTO memory_embeddings(id, tenant_id, memory_id, provider_id, model, dim, embedding)
@@ -163,6 +182,11 @@ registerJobHandler('memory.embed', async (job) => {
        ON CONFLICT (memory_id, model) DO UPDATE SET
          embedding=EXCLUDED.embedding, provider_id=EXCLUDED.provider_id`,
       [newId(), job.tenant_id, memoryId, connectionKey, model, vec],
+    );
+    await client.query(
+      `UPDATE memory_records SET embedding_status='ready', embedding_error=NULL, embedding_updated_at=now()
+       WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL AND status <> 'tombstoned'`,
+      [memoryId, job.tenant_id],
     );
     await writeAudit(client, {
       tenantId: job.tenant_id,
@@ -172,7 +196,7 @@ registerJobHandler('memory.embed', async (job) => {
       targetType: 'memory',
       targetId: memoryId,
       outcome: 'success',
-      metadata: { model },
+      metadata: { model, embeddingStatus: 'ready' },
     });
   });
 });

@@ -27,6 +27,13 @@ export interface AutonomyPolicy {
   explorationPreference: 'cautious' | 'balanced' | 'exploratory';
   /** 休眠模式：暂停后台认知/主动行为，仅保留主人实时对话。 */
   sleepMode: boolean;
+  /** M15.5.1 后台活动默认有限资源上限（不是用户付费金额）。 */
+  backgroundMaxModelCallsPerActivity: number;
+  backgroundMaxTokensPerActivity: number;
+  backgroundMaxDurationMs: number;
+  backgroundMaxDownloadBytes: number;
+  backgroundMaxActivitiesPerDay: number;
+  backgroundMaxFramesPerVideo: number;
 }
 
 export const DEFAULT_COGNITIVE_POLICY: CognitivePolicy = {
@@ -44,6 +51,12 @@ export const DEFAULT_AUTONOMY_POLICY: AutonomyPolicy = {
   allowProactiveShare: true,
   explorationPreference: 'balanced',
   sleepMode: false,
+  backgroundMaxModelCallsPerActivity: 8,
+  backgroundMaxTokensPerActivity: 12_000,
+  backgroundMaxDurationMs: 180_000,
+  backgroundMaxDownloadBytes: 64 * 1024 * 1024,
+  backgroundMaxActivitiesPerDay: 6,
+  backgroundMaxFramesPerVideo: 6,
 };
 
 type Queryable = Pick<pg.Pool, 'query'> | Pick<pg.PoolClient, 'query'>;
@@ -85,6 +98,12 @@ export function normalizeAutonomyPolicy(raw: unknown): AutonomyPolicy {
     allowProactiveShare: o.allowProactiveShare !== false,
     explorationPreference: pref === 'cautious' || pref === 'exploratory' ? pref : 'balanced',
     sleepMode: o.sleepMode === true,
+    backgroundMaxModelCallsPerActivity: intRange(o.backgroundMaxModelCallsPerActivity, DEFAULT_AUTONOMY_POLICY.backgroundMaxModelCallsPerActivity, 1, 16),
+    backgroundMaxTokensPerActivity: intRange(o.backgroundMaxTokensPerActivity, DEFAULT_AUTONOMY_POLICY.backgroundMaxTokensPerActivity, 512, 64_000),
+    backgroundMaxDurationMs: intRange(o.backgroundMaxDurationMs, DEFAULT_AUTONOMY_POLICY.backgroundMaxDurationMs, 10_000, 600_000),
+    backgroundMaxDownloadBytes: intRange(o.backgroundMaxDownloadBytes, DEFAULT_AUTONOMY_POLICY.backgroundMaxDownloadBytes, 1024 * 1024, 256 * 1024 * 1024),
+    backgroundMaxActivitiesPerDay: intRange(o.backgroundMaxActivitiesPerDay, DEFAULT_AUTONOMY_POLICY.backgroundMaxActivitiesPerDay, 1, 24),
+    backgroundMaxFramesPerVideo: intRange(o.backgroundMaxFramesPerVideo, DEFAULT_AUTONOMY_POLICY.backgroundMaxFramesPerVideo, 4, 8),
   };
 }
 

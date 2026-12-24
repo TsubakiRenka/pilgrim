@@ -1,5 +1,6 @@
 import type pg from 'pg';
 import { query, withTransaction } from '../db/pool.js';
+import { randomUUID } from 'node:crypto';
 import { newId } from '../lib/ids.js';
 import { camelRows, camelRow } from '../lib/mapper.js';
 import { AppError } from '../lib/errors.js';
@@ -11,7 +12,7 @@ import { pageParams, slicePage } from '../lib/pagination.js';
 export const MEMORY_COLUMNS = `id, tenant_id, agent_id, user_id, memory_type, status, content,
   normalized_claims, provenance_type, source_refs, evidence_refs, derived_from,
   relation_refs, confidence, importance, valid_from, valid_until, retention_class,
-  privacy_scope, version, created_at, updated_at`;
+  privacy_scope, version, created_at, updated_at, embedding_status, embedding_error, embedding_updated_at`;
 
 /**
  * 归属策略（FIX-05）：
@@ -101,6 +102,38 @@ export async function listMemories(
   );
   const sliced = slicePage(camelRows(rows), page.limit, page.offset, rows.length);
   return { items: sliced.items, nextCursor: sliced.nextCursor };
+}
+
+export async function requestMemoryEmbedding(
+  tenantId: string,
+  agentId: string,
+  userId: string,
+  memoryId: string,
+  correlationId?: string,
+): Promise<{ status: string; embeddingStatus: string; embeddingError: string | null }> {
+  const cur = await query<{ id: string; status: string; content: string; version: number }>(
+    `SELECT id, status, content, version FROM memory_records
+     WHERE id=$1 AND tenant_id=$2 AND agent_id=$3 AND user_id=$4
+       AND deleted_at IS NULL AND status <> 'tombstoned'`,
+    [memoryId, tenantId, agentId, userId],
+  );
+  const row = cur.rows[0];
+  if (!row) throw AppError.notFound('记忆不存在或已删除');
+  if (!row.content?.trim()) throw AppError.validation('空记忆无法生成嵌入');
+  await withTransaction(async (client) => {
+    await client.query(
+      `UPDATE memory_records SET embedding_status='pending', embedding_error=NULL, embedding_updated_at=now()
+       WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL AND status <> 'tombstoned'`,
+      [memoryId, tenantId],
+    );
+    await appendEvent(client, {
+      tenantId, userId, correlationId: correlationId ?? null, eventType: 'memory.validated',
+      aggregateType: 'memory', aggregateId: memoryId, aggregateVersion: Number(row.version ?? 1),
+      payload: { memoryId, agentId, userId, replay: true },
+      idempotencyKey: `memory.embed.request:${memoryId}:${randomUUID()}`,
+    });
+  });
+  return { status: 'queued', embeddingStatus: 'pending', embeddingError: null };
 }
 
 export async function getMemory(

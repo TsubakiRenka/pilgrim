@@ -16,7 +16,9 @@ import { storeMedia } from '../media/media-service.js';
 import { completeChat } from '../capabilities/gateway.js';
 import { planAutonomousNextStep, type ActivitySlice } from './growth-autonomy-service.js';
 import { getAutonomyPolicy } from '../settings/cognitive-policy-service.js';
-import { assertCurrentJobActive } from '../jobs/job-execution-context.js';
+import { assertCurrentJobActive, withJobSignal } from '../jobs/job-execution-context.js';
+import { now as clockNow } from '../lib/clock.js';
+import { probeVideoFile } from '../media/video-probe.js';
 
 const API_HOST = 'api.bilibili.com';
 const ALLOWED_API_HOSTS = [API_HOST];
@@ -100,7 +102,7 @@ export interface BilibiliInstance {
   generation: number;
 }
 
-async function getBilibiliInstance(tenantId: string, instanceId: string): Promise<BilibiliInstance> {
+export async function getBilibiliInstance(tenantId: string, instanceId: string): Promise<BilibiliInstance> {
   const res = await query<{
     enabled: boolean; config: Record<string, unknown>; platform_binding: Record<string, unknown>;
     trust_level: string; plugin_id: string;
@@ -166,6 +168,153 @@ function sanitizeErrorCode(err: unknown): ErrorCode {
   return 'PROVIDER_UNAVAILABLE';
 }
 
+
+/** 仅隔离验收/测试进程可显式指定受控上游 origin；生产未设置该环境变量时完全忽略。 */
+function testBilibiliUpstream(): URL | null {
+  const raw = process.env.PILGRIM_TEST_BILIBILI_UPSTREAM;
+  if (!raw || process.env.NODE_ENV === 'production') return null;
+  try {
+    const u = new URL(raw);
+    if (u.username || u.password) return null;
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return u;
+  } catch {
+    return null;
+  }
+}
+
+function localPolicyFor(url: URL, allowQuery: boolean) {
+  const port = url.port || (url.protocol === 'https:' ? '443' : '80');
+  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const origin = `${url.protocol}//${host.includes(':') ? `[${host}]` : host}${port === (url.protocol === 'https:' ? '443' : '80') ? '' : `:${port}`}`;
+  return {
+    protocol: url.protocol as 'http:' | 'https:',
+    hostname: host,
+    port,
+    origin,
+    allowedPaths: [url.pathname],
+    allowQuery,
+  };
+}
+
+function maybeRewriteTestOrigin(url: URL): { url: URL; localNetworkPolicy?: ReturnType<typeof localPolicyFor> } {
+  const base = testBilibiliUpstream();
+  if (!base) return { url };
+  if (url.origin === base.origin) {
+    return { url, localNetworkPolicy: localPolicyFor(url, true) };
+  }
+  // 测试上游返回的字幕/媒体地址通常指向同一受控 origin；生产环境不会进入该分支。
+  if (url.hostname === '127.0.0.1' || url.hostname === 'localhost') {
+    return { url, localNetworkPolicy: localPolicyFor(url, true) };
+  }
+  return { url };
+}
+
+async function platformFetch(
+  url: URL,
+  opts: { headers: Record<string, string>; timeoutMs: number; maxBytes: number; authenticated?: boolean; signal?: AbortSignal },
+): Promise<Response> {
+  const resolved = maybeRewriteTestOrigin(url);
+  const jobSignal = withJobSignal(opts.signal);
+  if (resolved.localNetworkPolicy) {
+    return safeFetch(resolved.url.toString(), {
+      method: 'GET',
+      headers: opts.headers,
+      signal: jobSignal,
+      timeoutMs: opts.timeoutMs,
+      maxBytes: opts.maxBytes,
+      maxRedirects: 0,
+      allowedHosts: [resolved.url.hostname],
+      allowPlatformCookie: opts.authenticated === true,
+      localNetworkPolicy: resolved.localNetworkPolicy,
+    });
+  }
+  return safeFetch(resolved.url.toString(), {
+    method: 'GET',
+    headers: opts.headers,
+    signal: jobSignal,
+    timeoutMs: opts.timeoutMs,
+    maxBytes: opts.maxBytes,
+    maxRedirects: 0,
+    allowedHosts: [resolved.url.hostname],
+    allowPlatformCookie: opts.authenticated === true,
+  });
+}
+
+const WBI_MIXIN_KEY_TAB = [
+  46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+  27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+  37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+  22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+];
+
+function md5Hex(text: string): string {
+  return createHash('md5').update(text).digest('hex');
+}
+
+export function mixinWbiKey(imgKey: string, subKey: string): string {
+  const raw = `${imgKey}${subKey}`;
+  return WBI_MIXIN_KEY_TAB.map((idx) => raw[idx] ?? '').join('').slice(0, 32);
+}
+
+/** Bilibili WBI 签名（wts + w_rid）；不依赖客户端上报，由服务端使用已授权登录态调用。 */
+export function signWbiQuery(params: Record<string, string | number>, imgKey: string, subKey: string, wtsSeconds = Math.floor(clockNow().getTime() / 1000)): string {
+  const mixinKey = mixinWbiKey(imgKey, subKey);
+  const signed: Record<string, string> = {};
+  for (const [k, v] of Object.entries(params)) signed[k] = String(v);
+  signed.wts = String(wtsSeconds);
+  const query = Object.keys(signed)
+    .sort()
+    .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(signed[k]).replace(/[!'()*]/g, ''))}`)
+    .join('&');
+  return `${query}&w_rid=${md5Hex(query + mixinKey)}`;
+}
+
+function wbiKeyFromUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !raw) return null;
+  const file = raw.split('/').pop()?.split('.')[0] ?? '';
+  return /^[0-9a-zA-Z_-]{8,64}$/.test(file) ? file : null;
+}
+
+const wbiKeyCache = new Map<string, { imgKey: string; subKey: string; expiresAt: number }>();
+
+async function getBilibiliWbiKeys(inst: BilibiliInstance): Promise<{ imgKey: string; subKey: string } | null> {
+  const cacheKey = `${inst.tenantId}:${inst.id}:${inst.uid ?? ''}`;
+  const cached = wbiKeyCache.get(cacheKey);
+  if (cached && cached.expiresAt > clockNow().getTime()) return cached;
+  const res = await biliFetch(inst, '/x/web-interface/nav', { authenticated: Boolean(inst.cookie), timeoutMs: 10_000 });
+  if (res.status === 412) return null;
+  const data = ((res.json ?? {}).data ?? {}) as Record<string, unknown>;
+  const wbi = (data.wbi_img && typeof data.wbi_img === 'object' ? data.wbi_img : {}) as Record<string, unknown>;
+  const imgKey = wbiKeyFromUrl(wbi.img_url);
+  const subKey = wbiKeyFromUrl(wbi.sub_url);
+  if (!imgKey || !subKey) return null;
+  wbiKeyCache.set(cacheKey, { imgKey, subKey, expiresAt: clockNow().getTime() + 10 * 60_000 });
+  return { imgKey, subKey };
+}
+
+async function readBilibiliCooldown(tenantId: string, instanceId: string, kind: string): Promise<Date | null> {
+  const res = await query<{ cooldown_until: Date | null }>(
+    `SELECT cooldown_until FROM bilibili_sync_state WHERE tenant_id=$1 AND plugin_instance_id=$2 AND kind=$3`,
+    [tenantId, instanceId, kind],
+  ).catch(() => ({ rows: [] as Array<{ cooldown_until: Date | null }> }));
+  const until = res.rows[0]?.cooldown_until;
+  if (!until) return null;
+  const d = new Date(String(until));
+  return d.getTime() > clockNow().getTime() ? d : null;
+}
+
+async function writeBilibiliCooldown(tenantId: string, instanceId: string, kind: 'comments'|'notifications'|'history'|'catalog', errorCode: string, minutes = 15): Promise<Date> {
+  const until = new Date(clockNow().getTime() + minutes * 60_000);
+  await query(
+    `INSERT INTO bilibili_sync_state(tenant_id, plugin_instance_id, kind, last_error, cooldown_until, updated_at)
+     VALUES ($1,$2,$3,$4,$5,now())
+     ON CONFLICT (tenant_id, plugin_instance_id, kind) DO UPDATE SET last_error=EXCLUDED.last_error, cooldown_until=EXCLUDED.cooldown_until, updated_at=now()`,
+    [tenantId, instanceId, kind, errorCode, until],
+  ).catch(() => undefined);
+  return until;
+}
+
 async function biliFetch(
   inst: BilibiliInstance,
   path: string,
@@ -187,21 +336,41 @@ async function biliFetch(
     body = new URLSearchParams(opts.form).toString();
   }
   try {
-    const res = await safeFetch(`https://${host}${path}`, {
-      method: opts.method ?? (opts.form ? 'POST' : 'GET'),
-      headers,
-      body,
-      timeoutMs: opts.timeoutMs ?? 12_000,
-      maxBytes: opts.maxBytes ?? 2 * 1024 * 1024,
-      maxRedirects: 0,
-      allowPlatformCookie: opts.authenticated === true,
-      allowedHosts: [host],
-    });
+    const base = testBilibiliUpstream();
+    const targetUrl = base ? new URL(path, base) : new URL(`https://${host}${path}`);
+    if (base && !targetUrl.pathname.startsWith('/x/') && base.origin === targetUrl.origin && !targetUrl.pathname.startsWith('/subtitle') && !targetUrl.pathname.startsWith('/media')) {
+      throw new AppError('POLICY_DENIED', '测试上游路径不在允许范围内');
+    }
+    const jitterSignal = withJobSignal();
+    let res: Response;
+    if (opts.form) {
+      // 当前所有会写平台的操作仅用于测试/未来授权流程；生产仅 GET 到只读接口或强制 0 重定向。
+      res = base
+        ? await safeFetch(targetUrl.toString(), {
+            method: opts.method ?? 'POST', headers, body,
+            signal: jitterSignal, timeoutMs: opts.timeoutMs ?? 12_000, maxBytes: opts.maxBytes ?? 2 * 1024 * 1024,
+            maxRedirects: 0, allowPlatformCookie: opts.authenticated === true, allowedHosts: [targetUrl.hostname],
+            localNetworkPolicy: localPolicyFor(targetUrl, true),
+          })
+        : await safeFetch(targetUrl.toString(), {
+            method: opts.method ?? 'POST', headers, body,
+            signal: jitterSignal, timeoutMs: opts.timeoutMs ?? 12_000, maxBytes: opts.maxBytes ?? 2 * 1024 * 1024,
+            maxRedirects: 0, allowPlatformCookie: opts.authenticated === true, allowedHosts: [host],
+          });
+    } else {
+      res = await platformFetch(targetUrl, {
+        headers, timeoutMs: opts.timeoutMs ?? 12_000, maxBytes: opts.maxBytes ?? 2 * 1024 * 1024,
+        authenticated: opts.authenticated === true, signal: jitterSignal,
+      });
+    }
     const rawText = await res.text().catch(() => '');
     let json: Record<string, unknown> | null = null;
     try { json = rawText ? JSON.parse(rawText) as Record<string, unknown> : null; } catch { json = null; }
     return { status: res.status, json, rawText, headers: res.headers };
   } catch (err) {
+    if (err instanceof AppError && err.code === 'EXPIRED') throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/abort|cancel/i.test(msg)) throw new AppError('EXPIRED', '任务已取消');
     throw new AppError(sanitizeErrorCode(err), 'B站平台请求失败（网络/策略错误）', { retryable: false });
   }
 }
@@ -248,18 +417,24 @@ async function upsertAccountSession(
 
 async function verifyCookieAndUid(cookie: string): Promise<{ ok: boolean; uid?: string; uname?: string; errorCode?: string; status?: string }> {
   try {
-    const res = await safeFetch(`https://${API_HOST}/x/web-interface/nav`, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; PilgrimBilibiliAdapter/1.0)',
-        Referer: 'https://www.bilibili.com/',
-        Cookie: cookie,
-      },
-      timeoutMs: 10_000,
-      maxBytes: 512 * 1024,
-      maxRedirects: 0,
-      allowPlatformCookie: true,
-      allowedHosts: ALLOWED_API_HOSTS,
-    });
+    const headers = {
+      'User-Agent': 'Mozilla/5.0 (compatible; PilgrimBilibiliAdapter/1.0)',
+      Referer: 'https://www.bilibili.com/',
+      Cookie: cookie,
+    };
+    const testBase = testBilibiliUpstream();
+    const res = testBase
+      ? await platformFetch(new URL('/x/web-interface/nav', testBase), {
+          headers, timeoutMs: 10_000, maxBytes: 512 * 1024, authenticated: true,
+        })
+      : await safeFetch(`https://${API_HOST}/x/web-interface/nav`, {
+          headers,
+          timeoutMs: 10_000,
+          maxBytes: 512 * 1024,
+          maxRedirects: 0,
+          allowPlatformCookie: true,
+          allowedHosts: ALLOWED_API_HOSTS,
+        });
     const data = await res.json().catch(() => null) as Record<string, unknown> | null;
     const code = Number(data?.code ?? -1);
     if (code !== 0 || !(data?.data as Record<string, unknown> | undefined)?.isLogin) {
@@ -665,7 +840,24 @@ export async function getBilibiliAccountStatus(tenantId: string, instanceId: str
       dmWrite: 'draft_only_unsupported_real_api',
       historySync: 'unsupported_not_verified',
       qqShare: 'draft_only_via_core_action',
+      subtitleRead: 'server_verified_ticket_required_untrusted_client_rejected',
+      vision: inst.config.allowVision ? 'enabled_requires_vision_route_and_budget' : 'disabled_default_off',
+      audio: 'unsupported_asr_not_enabled_m15_5_1',
+      discovery: 'popular_default_following_authenticated_search_rate_limited_recommend_degraded',
+      externalWrite: 'default_off_requires_explicit_switch_and_approval',
     },
+  };
+}
+
+export async function getBilibiliRuntimeInfo(tenantId: string, instanceId: string) {
+  const inst = await getBilibiliInstance(tenantId, instanceId);
+  return {
+    enabled: inst.enabled,
+    config: inst.config,
+    loginState: inst.loginState,
+    hasCookie: Boolean(inst.cookie),
+    uid: inst.uid,
+    uname: inst.uname,
   };
 }
 
@@ -799,39 +991,75 @@ function mapCandidate(item: Record<string, unknown>, source: string): VideoCandi
   };
 }
 
+export function sanitizeBilibiliSearchKeyword(raw: unknown): string {
+  let text = String(raw ?? '').trim().replace(/[\u0000-\u001f\u007f]/g, ' ');
+  text = text.replace(/<[^>]*>/g, ' ').replace(/[<>]/g, ' ').replace(/https?:\/\/\S+/gi, ' ').replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, ' ');
+  text = text.replace(/\s+/g, ' ').trim();
+  return text.slice(0, 40);
+}
+
 export async function discoverBilibiliVideos(
   tenantId: string, instanceId: string,
   input: { mode: 'recommend' | 'popular' | 'search' | 'following'; keyword?: string; maxCandidates?: number; interestTerms?: string[] },
 ) {
   const inst = await getBilibiliInstance(tenantId, instanceId);
-  if (!inst.enabled) return { status: 'blocked', errorCode: 'PLUGIN_DISABLED', items: [] };
-  if (inst.config.activityMode === 'paused') return { status: 'blocked', errorCode: 'ACTIVITY_PAUSED', items: [] };
-  const mode = ['recommend', 'popular', 'search', 'following'].includes(input.mode) ? input.mode : 'recommend';
+  if (!inst.enabled) return { status: 'blocked', errorCode: 'PLUGIN_DISABLED', items: [], modelCalls: 0 };
+  if (inst.config.activityMode === 'paused') return { status: 'blocked', errorCode: 'ACTIVITY_PAUSED', items: [], modelCalls: 0 };
+  const mode = (['recommend', 'popular', 'search', 'following'] as const).includes(input.mode) ? input.mode : 'popular';
+  const cooldown = await readBilibiliCooldown(tenantId, instanceId, 'catalog');
+  if (cooldown) {
+    return {
+      status: 'blocked', errorCode: 'RISK_CONTROL_BACKOFF', retryAfter: cooldown.toISOString(),
+      items: [], modelCalls: 0,
+    };
+  }
   let path = '/x/web-interface/popular?pn=1&ps=20';
-  const authenticated = mode === 'following';
-  if (mode === 'recommend') path = '/x/web-interface/index/top/rcmd?fresh_idx=1&ps=20';
-  else if (mode === 'search') {
-    const kw = String(input.keyword ?? '').trim();
-    if (!kw) return { status: 'failed', errorCode: 'KEYWORD_REQUIRED', items: [] };
-    path = `/x/web-interface/search/type?search_type=video&keyword=${encodeURIComponent(kw.slice(0, 80))}&page=1`;
-  } else if (mode === 'following') path = '/x/polymer/web-dynamic/v1/feed/all?type=video&page=1';
-  if (authenticated && (inst.loginState !== 'valid' || !inst.cookie)) {
-    return { status: 'blocked', errorCode: 'LOGIN_REQUIRED', items: [] };
+  // following 必须使用已授权登录态；search 在有有效登录态时优先使用登录态（避免匿名风控差异），recommend/popular 只在有登录态时带 Cookie。
+  const hasValidLogin = inst.loginState === 'valid' && Boolean(inst.cookie);
+  const authenticated = mode === 'following' ? hasValidLogin : hasValidLogin && mode !== 'popular';
+  if (mode === 'recommend') {
+    path = '/x/web-interface/index/top/rcmd?fresh_type=3&version=1&ps=20&fresh_idx=1&fresh_idx_1=1&feed_version=V8&web_location=333.1007';
+  } else if (mode === 'search') {
+    const kw = sanitizeBilibiliSearchKeyword(input.keyword);
+    if (!kw) return { status: 'failed', errorCode: 'KEYWORD_REQUIRED', items: [], modelCalls: 0 };
+    path = `/x/web-interface/search/type?search_type=video&keyword=${encodeURIComponent(kw)}&page=1`;
+  } else if (mode === 'following') {
+    path = '/x/polymer/web-dynamic/v1/feed/all?type=video&page=1';
+  }
+  if (mode === 'following' && !hasValidLogin) {
+    return { status: 'blocked', errorCode: 'LOGIN_REQUIRED', items: [], modelCalls: 0 };
   }
   try {
     const res = await biliFetch(inst, path, { authenticated });
+    if (res.status === 412 || (res.json && Number(res.json.code) === -412)) {
+      const until = await writeBilibiliCooldown(tenantId, instanceId, 'catalog', 'RISK_CONTROL_BACKOFF', 15);
+      return {
+        status: 'blocked', errorCode: 'RISK_CONTROL_BACKOFF', retryAfter: until.toISOString(),
+        items: [], modelCalls: 0,
+      };
+    }
     const json = res.json ?? {};
     const code = Number(json.code ?? -1);
     if (code !== 0) {
-      const mapped = mapBiliError(code, json.message);
-      return { status: mapped.status === 'expired' ? 'blocked' : 'failed', errorCode: mapped.errorCode, items: [] };
+      const mapped = mode === 'recommend' && code === -400
+        ? { status: 'failed', errorCode: 'RECOMMEND_DEGRADED' }
+        : mapBiliError(code, json.message);
+      return {
+        status: mapped.status === 'expired' || mapped.status === 'verification_required' ? 'blocked' : 'failed',
+        errorCode: mapped.errorCode, items: [], modelCalls: 0,
+      };
     }
     const data = json.data as Record<string, unknown> | undefined;
     let rawItems: Record<string, unknown>[] = [];
     if (mode === 'search') rawItems = Array.isArray(data?.result) ? data!.result as Record<string, unknown>[] : [];
     else if (mode === 'following') {
       const items = Array.isArray(data?.items) ? data!.items as Record<string, unknown>[] : [];
-      rawItems = items.map((it) => (it.modules && typeof it.modules === 'object' ? ((it.modules as Record<string, unknown>).major as Record<string, unknown> | undefined)?.archive as Record<string, unknown> : undefined)).filter(Boolean) as Record<string, unknown>[];
+      rawItems = items.map((it) => {
+        const modules = it.modules && typeof it.modules === 'object' ? it.modules as Record<string, unknown> : {};
+        const dyn = modules.module_dynamic && typeof modules.module_dynamic === 'object' ? modules.module_dynamic as Record<string, unknown> : {};
+        const major = (dyn.major && typeof dyn.major === 'object' ? dyn.major : modules.major) as Record<string, unknown> | undefined;
+        return major && typeof major === 'object' ? major.archive as Record<string, unknown> | undefined : undefined;
+      }).filter(Boolean) as Record<string, unknown>[];
     } else rawItems = Array.isArray(data?.list) ? data!.list as Record<string, unknown>[] : [];
     const candidates = rawItems.map((item) => mapCandidate(item, `bilibili.${mode}`)).filter((c) => c.bvid || c.aid);
     const ranked = rankVideoCandidates(candidates, {
@@ -840,25 +1068,24 @@ export async function discoverBilibiliVideos(
       maxPerTopic: 2,
       explorationRatio: 0.2,
     });
+    const at = clockNow().toISOString();
     await query(
-      `INSERT INTO bilibili_sync_state(tenant_id, plugin_instance_id, kind, cursor, last_success_at, last_error)
-       VALUES ($1,$2,'catalog',$3,now(),NULL)
-       ON CONFLICT (tenant_id, plugin_instance_id, kind) DO UPDATE SET cursor=EXCLUDED.cursor, last_success_at=now(), last_error=NULL, updated_at=now()`,
-      [tenantId, instanceId, JSON.stringify({ mode, count: ranked.length, at: new Date().toISOString() })],
+      `INSERT INTO bilibili_sync_state(tenant_id, plugin_instance_id, kind, cursor, last_success_at, last_error, cooldown_until)
+       VALUES ($1,$2,'catalog',$3,now(),NULL,NULL)
+       ON CONFLICT (tenant_id, plugin_instance_id, kind) DO UPDATE SET cursor=EXCLUDED.cursor, last_success_at=now(), last_error=NULL, cooldown_until=NULL, updated_at=now()`,
+      [tenantId, instanceId, JSON.stringify({ mode, count: ranked.length, at })],
     );
-    return { status: 'success', errorCode: null, items: ranked, rawCount: candidates.length, modelCalls: 0 };
+    return {
+      status: 'success', errorCode: null, items: ranked, rawCount: candidates.length, modelCalls: 0,
+      sourceMode: mode, authenticated, candidateMode: true,
+    };
   } catch (err) {
     const code = sanitizeErrorCode(err);
-    await query(
-      `INSERT INTO bilibili_sync_state(tenant_id, plugin_instance_id, kind, last_error)
-       VALUES ($1,$2,'catalog',$3)
-       ON CONFLICT (tenant_id, plugin_instance_id, kind) DO UPDATE SET last_error=$3, updated_at=now()`,
-      [tenantId, instanceId, code],
-    ).catch(() => undefined);
-    return { status: 'failed', errorCode: code, items: [] };
+    if (code === 'EXPIRED') return { status: 'blocked', errorCode: 'CANCELLED', items: [], modelCalls: 0 };
+    await writeBilibiliCooldown(tenantId, instanceId, 'catalog', code, 2);
+    return { status: 'failed', errorCode: code, items: [], modelCalls: 0 };
   }
 }
-
 export async function getBilibiliVideoDetail(tenantId: string, instanceId: string, rawRef: string) {
   const inst = await getBilibiliInstance(tenantId, instanceId);
   const parsed = parseBilibiliVideoRef(rawRef);
@@ -896,63 +1123,283 @@ function sha256(text: string | Buffer): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
-export async function getBilibiliSubtitles(tenantId: string, instanceId: string, rawRef: string, cidInput?: string) {
-  const inst = await getBilibiliInstance(tenantId, instanceId);
-  if (!inst.config.allowSubtitles) return { status: 'blocked', errorCode: 'SUBTITLES_DISABLED', lines: [] };
-  const detail = await getBilibiliVideoDetail(tenantId, instanceId, rawRef);
-  if (detail.status !== 'success' || !detail.video) return { status: detail.status, errorCode: detail.errorCode, lines: [] };
-  const bvid = detail.video.bvid;
-  const cid = cidInput || detail.video.cid || detail.parts?.[0]?.cid;
-  if (!bvid || !cid) return { status: 'failed', errorCode: 'CID_REQUIRED', lines: [] };
+export interface BilibiliSubtitleLine {
+  fromMs: number;
+  toMs: number;
+  content: string;
+  segmentHash?: string;
+}
+
+export interface SubtitleAssociationCheck {
+  ok: boolean;
+  reason: string | null;
+  requestedBvid: string;
+  requestedCid: string;
+  responseBvid: string | null;
+  responseCid: string | null;
+  responseDurationMs: number | null;
+  expectedDurationMs: number | null;
+}
+
+/** 交叉验证：平台返回的 BVID/CID/时长必须与已选内容一致，不凭字幕 URL 合法或时长合理证明归属。 */
+export function verifySubtitleTrackAssociation(input: {
+  bvid: string; cid: string; expectedDurationMs?: number | null;
+  responseBvid?: unknown; responseCid?: unknown; responseDurationMs?: number | null;
+}): SubtitleAssociationCheck {
+  const responseBvid = input.responseBvid === undefined || input.responseBvid === null || input.responseBvid === ''
+    ? null : String(input.responseBvid);
+  const responseCid = input.responseCid === undefined || input.responseCid === null || input.responseCid === ''
+    ? null : String(input.responseCid);
+  const expected = input.expectedDurationMs && input.expectedDurationMs > 0 ? Math.round(input.expectedDurationMs) : null;
+  const responseDuration = typeof input.responseDurationMs === 'number' && Number.isFinite(input.responseDurationMs) && input.responseDurationMs > 0
+    ? Math.round(input.responseDurationMs) : null;
+  const base = {
+    requestedBvid: input.bvid, requestedCid: input.cid, responseBvid, responseCid,
+    responseDurationMs: responseDuration, expectedDurationMs: expected,
+  };
+  if (responseBvid && responseBvid !== input.bvid) return { ...base, ok: false, reason: 'SUBTITLE_BVID_MISMATCH' };
+  if (responseCid && responseCid !== input.cid) return { ...base, ok: false, reason: 'SUBTITLE_CID_MISMATCH' };
+  if (expected && responseDuration && Math.abs(expected - responseDuration) > 2000) return { ...base, ok: false, reason: 'SUBTITLE_DURATION_MISMATCH' };
+  return { ...base, ok: true, reason: null };
+}
+
+export function validateSubtitleLines(rawLines: Array<Record<string, unknown>>, opts: { bvid: string; cid: string; partRef: string; trackId: string; language: string; durationMs: number; maxLines?: number; maxChars?: number }): {
+  lines: BilibiliSubtitleLine[];
+  normalizedHash: string;
+  coverageMs: number;
+  coverageRatio: number;
+  gaps: Array<{ fromMs: number; toMs: number; durationMs: number }>;
+  truncated: boolean;
+  valid: boolean;
+  reason: string | null;
+} {
+  const maxLines = Math.max(1, opts.maxLines ?? 2000);
+  const maxChars = Math.max(1000, opts.maxChars ?? 300_000);
+  const converted: BilibiliSubtitleLine[] = [];
+  let invalidReason: string | null = null;
+  for (const line of rawLines) {
+    const hasFromMs = line.fromMs !== undefined && line.fromMs !== null;
+    const hasToMs = line.toMs !== undefined && line.toMs !== null;
+    const fromMs = Math.round(hasFromMs ? Number(line.fromMs) : Number(line.from ?? NaN) * 1000);
+    const toMs = Math.round(hasToMs ? Number(line.toMs) : Number(line.to ?? NaN) * 1000);
+    const content = String(line.content ?? line.text ?? '').trim();
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) { invalidReason = 'SUBTITLE_TIMESTAMP_INVALID'; break; }
+    if (fromMs < 0 || toMs <= fromMs) { invalidReason = 'SUBTITLE_RANGE_INVALID'; break; }
+    if (opts.durationMs > 0 && toMs > opts.durationMs + 1000) { invalidReason = 'SUBTITLE_RANGE_OUT_OF_VIDEO'; break; }
+    if (!content || content.length > 2000) { invalidReason = 'SUBTITLE_TEXT_INVALID'; break; }
+    converted.push({ fromMs, toMs, content });
+  }
+  if (!converted.length && !invalidReason) invalidReason = 'SUBTITLE_EMPTY';
+  converted.sort((a, b) => a.fromMs - b.fromMs || a.toMs - b.toMs);
+  if (!invalidReason) {
+    for (let i = 1; i < converted.length; i++) {
+      if (converted[i]!.fromMs < converted[i - 1]!.toMs) { invalidReason = 'SUBTITLE_RANGE_OVERLAP'; break; }
+    }
+  }
+  let truncated = false;
+  let lines = converted;
+  if (lines.length > maxLines) { lines = lines.slice(0, maxLines); truncated = true; }
+  let chars = 0;
+  const capped: BilibiliSubtitleLine[] = [];
+  for (const l of lines) {
+    if (chars + l.content.length > maxChars) { truncated = true; break; }
+    chars += l.content.length;
+    capped.push(l);
+  }
+  lines = capped.map((l) => ({
+    ...l,
+    segmentHash: sha256(`${opts.bvid}:${opts.cid}:${opts.partRef}:${opts.trackId}:${opts.language}:${l.fromMs}:${l.toMs}:${l.content}`),
+  }));
+  const normalizedHash = sha256(JSON.stringify({
+    bvid: opts.bvid, cid: opts.cid, partRef: opts.partRef, trackId: opts.trackId, language: opts.language,
+    lines: lines.map((l) => [l.fromMs, l.toMs, l.content]),
+  }));
+  const coverageMs = lines.reduce((sum, l) => sum + (l.toMs - l.fromMs), 0);
+  const gaps: Array<{ fromMs: number; toMs: number; durationMs: number }> = [];
+  let cursor = 0;
+  for (const l of lines) {
+    if (l.fromMs > cursor) gaps.push({ fromMs: cursor, toMs: l.fromMs, durationMs: l.fromMs - cursor });
+    cursor = Math.max(cursor, l.toMs);
+  }
+  if (opts.durationMs > cursor) gaps.push({ fromMs: cursor, toMs: opts.durationMs, durationMs: opts.durationMs - cursor });
+  return {
+    lines, normalizedHash, coverageMs,
+    coverageRatio: opts.durationMs > 0 ? Math.min(1, coverageMs / opts.durationMs) : 0,
+    gaps, truncated, valid: invalidReason === null, reason: invalidReason,
+  };
+}
+
+function subtitleTrackHostAllowed(u: URL): boolean {
+  const base = testBilibiliUpstream();
+  if (base && u.origin === base.origin) return true;
+  if (u.protocol !== 'https:') return false;
+  const host = u.hostname.toLowerCase();
+  return host.endsWith('.hdslb.com') || host.endsWith('.bilibili.com');
+}
+
+async function fetchBilibiliSubtitleTrackFromPlatform(inst: BilibiliInstance, input: {
+  bvid: string; cid: string; partRef: string; durationMs: number;
+}) {
+  const requestId = `sub:${newId()}`;
+  if (!inst.config.allowSubtitles) return { status: 'blocked' as const, errorCode: 'SUBTITLES_DISABLED', lines: [], verificationState: 'quarantined' as const };
+  if (inst.loginState !== 'valid' || !inst.cookie) {
+    return { status: 'blocked' as const, errorCode: 'LOGIN_REQUIRED_FOR_SUBTITLE_VERIFICATION', lines: [], verificationState: 'quarantined' as const };
+  }
+  const keys = await getBilibiliWbiKeys(inst);
+  if (!keys) return { status: 'blocked' as const, errorCode: 'WBI_KEYS_UNAVAILABLE', lines: [], verificationState: 'quarantined' as const };
+  const signed = signWbiQuery({ bvid: input.bvid, cid: input.cid }, keys.imgKey, keys.subKey);
   try {
-    const res = await biliFetch(inst, `/x/player/v2?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}`, { authenticated: Boolean(inst.cookie) });
+    const res = await biliFetch(inst, `/x/player/wbi/v2?${signed}`, { authenticated: true, timeoutMs: 12_000 });
+    if (res.status === 412 || (res.json && Number(res.json.code) === -412)) {
+      const until = await writeBilibiliCooldown(inst.tenantId, inst.id, 'catalog', 'RISK_CONTROL_BACKOFF', 15);
+      return { status: 'blocked' as const, errorCode: 'RISK_CONTROL_BACKOFF', retryAfter: until.toISOString(), lines: [], verificationState: 'quarantined' as const };
+    }
     const json = res.json ?? {};
     if (Number(json.code ?? -1) !== 0) {
       const mapped = mapBiliError(Number(json.code ?? -1), json.message);
-      return { status: 'failed', errorCode: mapped.errorCode, lines: [] };
+      return { status: mapped.status === 'expired' ? 'blocked' as const : 'failed' as const, errorCode: mapped.errorCode, lines: [], verificationState: 'quarantined' as const };
     }
     const data = (json.data ?? {}) as Record<string, unknown>;
+    const responseDurationMs = typeof data.duration === 'number' ? Math.round(data.duration * 1000)
+      : typeof data.duration_ms === 'number' ? Math.round(data.duration_ms) : null;
+    const assoc = verifySubtitleTrackAssociation({
+      bvid: input.bvid, cid: input.cid, expectedDurationMs: input.durationMs,
+      responseBvid: data.bvid, responseCid: data.cid, responseDurationMs,
+    });
+    if (!assoc.ok) {
+      return { status: 'partial' as const, errorCode: assoc.reason, lines: [], verificationState: 'quarantined' as const, verificationReason: assoc.reason, association: assoc, requestId };
+    }
     const subtitle = (data.subtitle && typeof data.subtitle === 'object' ? data.subtitle : {}) as Record<string, unknown>;
     const tracks = Array.isArray(subtitle.subtitles) ? subtitle.subtitles as Record<string, unknown>[] : [];
-    if (!tracks.length) return { status: 'partial', errorCode: 'NO_SUBTITLE', lines: [], bvid, cid };
-    const preferred = tracks.find((t) => String(t.lan ?? '').startsWith('zh')) ?? tracks[0]!;
-    const rawUrl = String(preferred.subtitle_url ?? '');
-    if (!rawUrl) return { status: 'partial', errorCode: 'SUBTITLE_URL_MISSING', lines: [] };
-    const url = rawUrl.startsWith('//') ? `https:${rawUrl}` : rawUrl;
-    const parsed = new URL(url);
-    if (parsed.protocol !== 'https:' || !parsed.hostname.endsWith('.hdslb.com')) {
-      return { status: 'blocked', errorCode: 'SUBTITLE_HOST_NOT_ALLOWED', lines: [] };
-    }
-    const subRes = await safeFetch(parsed.toString(), {
-      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; PilgrimBilibiliAdapter/1.0)', Referer: `https://www.bilibili.com/video/${bvid}` },
-      timeoutMs: 12_000, maxBytes: 4 * 1024 * 1024, maxRedirects: 0, allowedHosts: [parsed.hostname],
+    if (!tracks.length) return { status: 'partial' as const, errorCode: 'NO_SUBTITLE', lines: [], verificationState: 'quarantined' as const };
+    const zhTracks = tracks.filter((t) => /^(ai-zh|zh)/i.test(String(t.lan ?? '')));
+    const ordered = [...(zhTracks.length ? zhTracks : tracks)].sort((a, b) => {
+      const rank = (t: Record<string, unknown>) => /^ai-zh$/i.test(String(t.lan ?? '')) ? 0 : /^zh/i.test(String(t.lan ?? '')) ? 1 : 2;
+      return rank(a) - rank(b);
     });
-    const subJson = await subRes.json().catch(() => null) as Record<string, unknown> | null;
+    const preferred = ordered[0]!;
+    const trackId = String(preferred.id ?? preferred.track_id ?? '').trim();
+    const language = String(preferred.lan ?? '').trim().slice(0, 64);
+    const rawUrl = String(preferred.subtitle_url ?? '').trim();
+    if (!rawUrl) return { status: 'partial' as const, errorCode: 'SUBTITLE_URL_MISSING', lines: [], verificationState: 'quarantined' as const, requestId };
+    if (!trackId) return { status: 'partial' as const, errorCode: 'SUBTITLE_TRACK_ID_MISSING', lines: [], verificationState: 'quarantined' as const, requestId };
+    const url = rawUrl.startsWith('//') ? `https:${rawUrl}` : rawUrl;
+    let parsed: URL;
+    try { parsed = new URL(url); } catch { return { status: 'failed' as const, errorCode: 'SUBTITLE_URL_INVALID', lines: [], verificationState: 'quarantined' as const, requestId }; }
+    if (!subtitleTrackHostAllowed(parsed)) return { status: 'blocked' as const, errorCode: 'SUBTITLE_HOST_NOT_ALLOWED', lines: [], verificationState: 'quarantined' as const, requestId };
+    const subRes = await platformFetch(parsed, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; PilgrimBilibiliAdapter/1.0)', Referer: `https://www.bilibili.com/video/${input.bvid}` },
+      timeoutMs: 12_000, maxBytes: 4 * 1024 * 1024, authenticated: false,
+    });
+    if (!subRes.ok) return { status: 'failed' as const, errorCode: 'SUBTITLE_FETCH_FAILED', lines: [], verificationState: 'quarantined' as const, requestId };
+    const rawText = await subRes.text().catch(() => '');
+    let subJson: Record<string, unknown> | null = null;
+    try { subJson = rawText ? JSON.parse(rawText) as Record<string, unknown> : null; } catch { subJson = null; }
     const body = Array.isArray(subJson?.body) ? subJson!.body as Record<string, unknown>[] : [];
-    const lines = body.map((line) => ({
-      fromMs: Math.max(0, Math.round(Number(line.from ?? 0) * 1000)),
-      toMs: Math.max(0, Math.round(Number(line.to ?? 0) * 1000)),
-      content: String(line.content ?? '').slice(0, 1000),
-    })).filter((l) => l.toMs >= l.fromMs && l.content);
-    if (!lines.length) return { status: 'partial', errorCode: 'SUBTITLE_EMPTY', lines: [], bvid, cid };
-    const contentHash = sha256(JSON.stringify(lines));
-    // 保存结构化证据片段（不是长期记忆；仅授权观看证据）。
-    for (const line of lines.slice(0, 80)) {
-      await query(
-        `INSERT INTO bilibili_evidence(
-           id, tenant_id, agent_id, plugin_instance_id, video_ref, cid, part_ref, source_type,
-           start_ms, end_ms, actual_sample_timestamps, content_hash, limitations
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,'subtitle',$8,$9,'[]'::jsonb,$10,$11::jsonb)`,
-        [newId(), tenantId, await resolveDefaultAgentId(tenantId), instanceId, bvid, cid, `cid:${cid}`,
-          line.fromMs, line.toMs, contentHash, JSON.stringify(['第三方字幕素材，只作来源支持候选'])],
-      );
-    }
-    return { status: 'success', errorCode: null, bvid, cid, language: String(preferred.lan ?? ''), contentHash, lines };
+    if (!body.length) return { status: 'partial' as const, errorCode: 'SUBTITLE_EMPTY', lines: [], verificationState: 'quarantined' as const, requestId };
+    const validated = validateSubtitleLines(body, {
+      bvid: input.bvid, cid: input.cid, partRef: input.partRef, trackId, language,
+      durationMs: responseDurationMs ?? input.durationMs,
+    });
+    const rawHash = sha256(rawText);
+    const sourceVersion = `bili-wbi-v2:${trackId}:${validated.normalizedHash.slice(0, 16)}`;
+    return {
+      status: validated.valid ? 'success' as const : 'partial' as const,
+      errorCode: validated.valid ? null : validated.reason,
+      verificationState: validated.valid ? 'verified' as const : 'quarantined' as const,
+      verificationReason: validated.valid ? null : validated.reason,
+      bvid: input.bvid, cid: input.cid, partRef: input.partRef,
+      durationMs: responseDurationMs ?? input.durationMs,
+      trackId, language, sourceVersion, requestId, rawHash,
+      contentHash: validated.normalizedHash, normalizedHash: validated.normalizedHash,
+      lines: validated.lines,
+      coverageMs: validated.coverageMs, coverageRatio: validated.coverageRatio, gaps: validated.gaps,
+      truncated: validated.truncated,
+      association: assoc,
+      limitations: [
+        '字幕来自平台自动/人工字幕轨，属于机器转写或第三方文本；仅代表字幕可见范围，不等同于完整观看视频画面',
+        ...(validated.truncated ? ['字幕超过服务端上限，已截断并标记 truncated=true'] : []),
+      ],
+    };
   } catch (err) {
-    return { status: 'failed', errorCode: sanitizeErrorCode(err), lines: [] };
+    if (err instanceof AppError && err.code === 'EXPIRED') throw err;
+    return { status: 'failed' as const, errorCode: sanitizeErrorCode(err), lines: [], verificationState: 'quarantined' as const, requestId };
   }
 }
 
+/** 只读预览：GET 测试不写 evidence/字幕轨/成长活动，不产生任何成长证据副作用。 */
+export async function getBilibiliSubtitles(tenantId: string, instanceId: string, rawRef: string, cidInput?: string) {
+  const inst = await getBilibiliInstance(tenantId, instanceId);
+  if (!inst.config.allowSubtitles) return { status: 'blocked', errorCode: 'SUBTITLES_DISABLED', lines: [], preview: true, wroteEvidence: false };
+  const detail = await getBilibiliVideoDetail(tenantId, instanceId, rawRef);
+  if (detail.status !== 'success' || !detail.video) return { status: detail.status, errorCode: detail.errorCode, lines: [], preview: true, wroteEvidence: false };
+  const bvid = detail.video.bvid;
+  const cid = cidInput || detail.video.cid || detail.parts?.[0]?.cid;
+  if (!bvid || !cid) return { status: 'failed', errorCode: 'CID_REQUIRED', lines: [], preview: true, wroteEvidence: false };
+  const knownCids = new Set<string>([String(detail.video.cid ?? ''), ...(detail.parts ?? []).map((p) => String(p.cid ?? ''))].filter(Boolean));
+  if (knownCids.size > 0 && !knownCids.has(String(cid))) {
+    return { status: 'failed', errorCode: 'CID_MISMATCH', lines: [], preview: true, wroteEvidence: false, bvid, cid: String(cid) };
+  }
+  const part = (detail.parts ?? []).find((p) => String(p.cid) === String(cid));
+  const partRef = part?.partRef ?? String(detail.video.partRef ?? 'p1');
+  const durationMs = Math.max(0, Number(part?.durationMs || detail.video.durationMs || 0));
+  const fetched = await fetchBilibiliSubtitleTrackFromPlatform(inst, { bvid, cid: String(cid), partRef, durationMs });
+  return {
+    ...fetched,
+    bvid, cid: String(cid), partRef,
+    preview: true,
+    wroteEvidence: false,
+    persisted: false,
+    mode: 'readonly_preview',
+  };
+}
+
+/** 服务端正式验证并保存字幕轨票据（只允许内部流水线/明确的验证写入入口调用）。 */
+export async function verifyAndStoreBilibiliSubtitleTrack(input: {
+  tenantId: string; instanceId: string; agentId: string; rawRef: string; cid?: string; partRef?: string;
+}) {
+  const inst = await getBilibiliInstance(input.tenantId, input.instanceId);
+  const detail = await getBilibiliVideoDetail(input.tenantId, input.instanceId, input.rawRef);
+  if (detail.status !== 'success' || !detail.video) return { status: detail.status, errorCode: detail.errorCode, lines: [] };
+  const bvid = detail.video.bvid;
+  const cid = input.cid || detail.video.cid || detail.parts?.[0]?.cid;
+  if (!bvid || !cid) return { status: 'failed', errorCode: 'CID_REQUIRED', lines: [] };
+  const knownCids = new Set<string>([String(detail.video.cid ?? ''), ...(detail.parts ?? []).map((p) => String(p.cid ?? ''))].filter(Boolean));
+  if (knownCids.size > 0 && !knownCids.has(String(cid))) return { status: 'failed', errorCode: 'CID_MISMATCH', lines: [] };
+  const part = (detail.parts ?? []).find((p) => String(p.cid) === String(cid));
+  const partRef = input.partRef || part?.partRef || String(detail.video.partRef ?? 'p1');
+  const durationMs = Math.max(0, Number(part?.durationMs || detail.video.durationMs || 0));
+  const fetched = await fetchBilibiliSubtitleTrackFromPlatform(inst, { bvid, cid: String(cid), partRef, durationMs });
+  if (fetched.status !== 'success' || fetched.verificationState !== 'verified') {
+    return { ...fetched, bvid, cid: String(cid), partRef, persisted: false };
+  }
+  const now = clockNow();
+  const expiresAt = new Date(now.getTime() + 24 * 60 * 60_000);
+  const rows = await query<{ id: string }>(
+    `INSERT INTO bilibili_subtitle_tracks(
+       id, tenant_id, plugin_instance_id, agent_id, bvid, cid, part_ref, duration_ms,
+       track_id, language, source_version, request_id, raw_hash, normalized_hash, lines,
+       line_count, coverage_ms, truncated, verification_state, verification_reason, fetched_at, expires_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16,$17,$18,$19,$20,$21,$22)
+     ON CONFLICT (tenant_id, plugin_instance_id, bvid, cid, track_id, normalized_hash) DO UPDATE SET
+       fetched_at=EXCLUDED.fetched_at, expires_at=EXCLUDED.expires_at, coverage_ms=EXCLUDED.coverage_ms
+     RETURNING id`,
+    [
+      newId(), input.tenantId, input.instanceId, input.agentId, bvid, String(cid), partRef, fetched.durationMs ?? durationMs,
+      fetched.trackId, fetched.language ?? null, fetched.sourceVersion ?? null, fetched.requestId ?? null,
+      fetched.rawHash ?? null, fetched.normalizedHash ?? null,
+      JSON.stringify(fetched.lines ?? []), fetched.lines?.length ?? 0, fetched.coverageMs ?? 0, fetched.truncated === true,
+      fetched.verificationState, fetched.verificationReason ?? null, now, expiresAt,
+    ],
+  );
+  return {
+    ...fetched,
+    bvid, cid: String(cid), partRef, durationMs: fetched.durationMs ?? durationMs,
+    verificationId: rows.rows[0]!.id,
+    persisted: true,
+    expiresAt: expiresAt.toISOString(),
+  };
+}
 async function resolveDefaultAgentId(tenantId: string): Promise<string> {
   const r = await query<{ id: string }>(`SELECT id FROM agents WHERE tenant_id=$1 AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 1`, [tenantId]);
   if (!r.rows[0]) throw AppError.validation('请先创建伙伴');
@@ -962,7 +1409,10 @@ async function resolveDefaultAgentId(tenantId: string): Promise<string> {
 /** B2：受限媒体下载（64MiB 上限、白名单域名、取消/超时不伪装完整）。 */
 export async function fetchBilibiliMedia(
   tenantId: string, instanceId: string, rawRef: string,
-  opts: { cid?: string; quality?: number; actor: { userId: string; correlationId?: string | null } },
+  opts: {
+    cid?: string; quality?: number; actor: { userId: string; correlationId?: string | null };
+    agentId?: string; activityId?: string | null; maxBytes?: number; writeEvidence?: boolean;
+  },
 ) {
   const inst = await getBilibiliInstance(tenantId, instanceId);
   if (!inst.enabled) return { status: 'blocked', errorCode: 'PLUGIN_DISABLED' };
@@ -972,6 +1422,10 @@ export async function fetchBilibiliMedia(
   const cid = opts.cid || detail.video.cid || detail.parts?.[0]?.cid;
   const aid = detail.video.aid;
   if (!bvid || !cid || !aid) return { status: 'failed', errorCode: 'VIDEO_ID_INCOMPLETE' };
+  const part = (detail.parts ?? []).find((p) => String(p.cid) === String(cid));
+  const partRef = part?.partRef ?? String(detail.video.partRef ?? 'p1');
+  const agentId = opts.agentId || await resolveDefaultAgentId(tenantId);
+  const effectiveMaxBytes = Math.max(1, Math.min(inst.config.maxMediaBytes, 64 * 1024 * 1024, opts.maxBytes ?? 64 * 1024 * 1024));
   try {
     const qn = Math.max(16, Math.min(64, Math.floor(Number(opts.quality) || 64)));
     const res = await biliFetch(inst, `/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&qn=${qn}&fnval=1&platform=html5`, { authenticated: Boolean(inst.cookie), timeoutMs: 15_000 });
@@ -981,44 +1435,68 @@ export async function fetchBilibiliMedia(
       return { status: 'failed', errorCode: mapped.errorCode };
     }
     const data = (json.data ?? {}) as Record<string, unknown>;
+    if (data.dash && !Array.isArray(data.durl)) {
+      return { status: 'unsupported', errorCode: 'DASH_UNSUPPORTED' };
+    }
     const durl = Array.isArray(data.durl) ? data.durl[0] as Record<string, unknown> | undefined : undefined;
     const url = typeof durl?.url === 'string' ? durl.url : '';
     if (!url) return { status: 'unsupported', errorCode: 'NO_PROGRESSIVE_STREAM' };
     const parsed = new URL(url);
-    if (parsed.protocol !== 'https:' || !MEDIA_HOST_SUFFIXES.some((s) => parsed.hostname.endsWith(s))) {
-      return { status: 'blocked', errorCode: 'MEDIA_HOST_NOT_ALLOWED' };
-    }
+    const testBase = testBilibiliUpstream();
+    const hostAllowed = (testBase && parsed.origin === testBase.origin)
+      || (parsed.protocol === 'https:' && MEDIA_HOST_SUFFIXES.some((s) => parsed.hostname.endsWith(s)));
+    if (!hostAllowed) return { status: 'blocked', errorCode: 'MEDIA_HOST_NOT_ALLOWED' };
     const declared = Number(durl?.size ?? 0);
-    if (declared > inst.config.maxMediaBytes) return { status: 'blocked', errorCode: 'MEDIA_TOO_LARGE' };
-    const mediaRes = await safeFetch(url, {
+    if (declared > effectiveMaxBytes) return { status: 'blocked', errorCode: 'MEDIA_TOO_LARGE' };
+    // 不信任 Content-Length：safeFetch/流式读取 maxBytes 限制实际字节，超限即终止。
+    const mediaRes = await platformFetch(parsed, {
       headers: { 'User-Agent': 'Mozilla/5.0 (compatible; PilgrimBilibiliAdapter/1.0)', Referer: `https://www.bilibili.com/video/${bvid}` },
-      timeoutMs: 45_000, maxBytes: inst.config.maxMediaBytes, maxRedirects: 0, allowedHosts: [parsed.hostname],
+      timeoutMs: 45_000, maxBytes: effectiveMaxBytes, authenticated: false,
     });
+    if (!mediaRes.ok) return { status: 'failed', errorCode: `MEDIA_HTTP_${mediaRes.status}` };
     const buf = Buffer.from(await mediaRes.arrayBuffer());
-    if (!buf.length || buf.length > inst.config.maxMediaBytes) return { status: 'blocked', errorCode: 'MEDIA_SIZE_INVALID' };
-    const mime = (mediaRes.headers.get('content-type') ?? 'video/mp4').split(';')[0]!.trim();
+    if (!buf.length || buf.length > effectiveMaxBytes) return { status: 'blocked', errorCode: 'MEDIA_SIZE_INVALID' };
     const stored = await storeMedia({
-      tenantId, agentId: await resolveDefaultAgentId(tenantId), userId: opts.actor.userId,
+      tenantId, agentId, userId: opts.actor.userId,
       buffer: buf, filename: `${bvid}-${cid}.mp4`, retentionClass: 'session', sourceChannel: 'plugin',
-      metadata: { pluginId: 'bilibili', bvid, cid, partial: false, sourceHost: parsed.hostname },
+      metadata: { pluginId: 'bilibili', bvid, cid, partRef, partial: false, declaredBytes: declared, actualBytes: buf.length, activityId: opts.activityId ?? null },
     });
-    await query(
-      `INSERT INTO bilibili_evidence(
-         id, tenant_id, agent_id, plugin_instance_id, video_ref, cid, part_ref, source_type,
-         start_ms, end_ms, actual_sample_timestamps, media_ref, content_hash, limitations
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,'metadata',0,$8,'[]'::jsonb,$9,$10,$11::jsonb)`,
-      [newId(), tenantId, await resolveDefaultAgentId(tenantId), instanceId, bvid, cid, `cid:${cid}`,
-        Math.max(0, detail.video.durationMs), stored.mediaId, stored.sha256 || sha256(buf), JSON.stringify(['媒体文件完整下载不等于已观看；需按区间采样/播放证据'])],
-    );
+    if (stored.kind !== 'video') return { status: 'failed', errorCode: 'MEDIA_KIND_NOT_VIDEO' };
+    let evidenceId: string | null = null;
+    if (opts.writeEvidence !== false) {
+      const probeDuration = Number(stored.durationMs ?? detail.video.durationMs ?? 0);
+      const nowIso = clockNow().toISOString();
+      const rows = await query<{ id: string }>(
+        `INSERT INTO bilibili_evidence(
+           id, tenant_id, agent_id, plugin_instance_id, activity_id, video_ref, cid, part_ref, source_type,
+           start_ms, end_ms, actual_sample_timestamps, media_ref, content_hash, source_version,
+           verification_state, verification_reason, limitations
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'metadata',0,$9,'[]'::jsonb,$10,$11,$12,'verified',NULL,$13::jsonb)
+         ON CONFLICT DO NOTHING RETURNING id`,
+        [newId(), tenantId, agentId, instanceId, opts.activityId ?? null, bvid, String(cid), partRef,
+          Math.max(0, Math.round(probeDuration)), stored.mediaId, stored.sha256 || sha256(buf),
+          `playurl:progressive:${qn}:${nowIso.slice(0, 10)}`,
+          JSON.stringify(['媒体文件完整下载不等于已观看；需按区间采样/播放证据'])],
+      );
+      if (rows.rows[0]) evidenceId = rows.rows[0].id;
+      else {
+        const existing = await query<{ id: string }>(
+          `SELECT id FROM bilibili_evidence WHERE tenant_id=$1 AND plugin_instance_id=$2 AND video_ref=$3 AND COALESCE(cid,'')=$4 AND COALESCE(part_ref,'')=$5 AND source_type='metadata' AND start_ms=0 AND end_ms=$6 AND content_hash=$7 AND verification_state='verified' LIMIT 1`,
+          [tenantId, instanceId, bvid, String(cid), partRef, Math.max(0, Math.round(probeDuration)), stored.sha256 || sha256(buf)],
+        );
+        evidenceId = existing.rows[0]?.id ?? null;
+      }
+    }
     return {
-      status: 'success', errorCode: null, mediaId: stored.mediaId, bytes: buf.length, mimeType: mime, bvid, cid,
-      limits: { maxBytes: inst.config.maxMediaBytes, partial: false },
+      status: 'success', errorCode: null, mediaId: stored.mediaId, bytes: buf.length, mimeType: stored.mimeType ?? 'video/mp4',
+      bvid, cid: String(cid), partRef, durationMs: stored.durationMs ?? detail.video.durationMs,
+      kind: stored.kind, evidenceId, sha256: stored.sha256 || sha256(buf),
+      limits: { maxBytes: effectiveMaxBytes, pluginMaxBytes: inst.config.maxMediaBytes, partial: false },
     };
   } catch (err) {
     return { status: 'failed', errorCode: sanitizeErrorCode(err) };
   }
 }
-
 // ---------------- B2：观看证据与成长活动恢复点 ----------------
 export async function addBilibiliEvidence(
   tenantId: string, instanceId: string, agentId: string,
@@ -1045,18 +1523,25 @@ export async function addBilibiliEvidence(
     return { status: 'failed', errorCode: 'FRAME_SAMPLE_TIMESTAMPS_INVALID' };
   }
   const id = newId();
+  // 手工/客户端补充证据一律隔离（quarantined），不直接作为有效经历依据；只有服务端验证流程可写 verified。
+  const limitations = Array.from(new Set([
+    ...(input.limitations ?? []),
+    '手工或客户端补充证据未经服务端字幕/媒体验证，已隔离，不进入有效经历',
+  ]));
   await query(
     `INSERT INTO bilibili_evidence(
        id, tenant_id, agent_id, plugin_instance_id, video_ref, cid, part_ref, source_type,
-       start_ms, end_ms, actual_sample_timestamps, media_ref, content_hash, model_route, limitations
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15::jsonb)`,
+       start_ms, end_ms, actual_sample_timestamps, media_ref, content_hash, model_route, limitations,
+       verification_state, verification_reason
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15::jsonb,'quarantined',$16)`,
     [
       id, tenantId, agentId, instanceId, bvid.value, input.cid ?? null, input.partRef ?? null, input.sourceType,
       input.startMs, input.endMs, JSON.stringify(input.actualSampleTimestamps ?? []), input.mediaRef ?? null,
-      input.contentHash, input.modelRoute ?? null, JSON.stringify(input.limitations ?? []),
+      input.contentHash, input.modelRoute ?? null, JSON.stringify(limitations),
+      'manual_evidence_unverified',
     ],
   );
-  return { status: 'success', evidenceId: id, videoRef: bvid.value };
+  return { status: 'success', evidenceId: id, videoRef: bvid.value, verificationState: 'quarantined' };
 }
 
 function normalizeRanges(ranges: unknown): Array<[number, number]> {
@@ -1094,10 +1579,23 @@ export async function saveBilibiliWatchProgress(
   if (!input.cid || durationMs <= 0) return { status: 'failed', errorCode: 'VIDEO_ID_OR_DURATION_INVALID' };
   let activityId = input.activityId ?? null;
   let existingProgress: Record<string, unknown> = {};
+  let existingState = 'active';
+  let existingLifecycle: string | null = null;
+  let existingGeneration = 1;
   if (activityId) {
-    const act = await query(`SELECT progress, input_version FROM growth_activities WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id=$4`, [tenantId, agentId, userId, activityId]);
+    const act = await query<{ progress: Record<string, unknown> | null; input_version: string; state: string; lifecycle_state: string | null; activity_generation: number; cancel_intent: boolean }>(
+      `SELECT progress, input_version, state, lifecycle_state, activity_generation, cancel_intent
+       FROM growth_activities WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id=$4`,
+      [tenantId, agentId, userId, activityId],
+    );
     if (!act.rows[0]) return { status: 'failed', errorCode: 'ACTIVITY_NOT_FOUND' };
+    if (act.rows[0].cancel_intent || ['cancelled','superseded','expired'].includes(act.rows[0].state)) {
+      return { status: 'cancelled', errorCode: 'ACTIVITY_NOT_ACTIVE', activityId };
+    }
     existingProgress = (act.rows[0].progress ?? {}) as Record<string, unknown>;
+    existingState = act.rows[0].state;
+    existingLifecycle = act.rows[0].lifecycle_state;
+    existingGeneration = Number(act.rows[0].activity_generation ?? 1);
   }
   // 重启/跨天恢复：视频版本、媒体引用过期时要求重新取材，不静默恢复播放。
   const prevVersion = typeof existingProgress.sourceVersion === 'string' ? existingProgress.sourceVersion : null;
@@ -1107,7 +1605,7 @@ export async function saveBilibiliWatchProgress(
   const prevMedia = typeof existingProgress.mediaRef === 'string' ? existingProgress.mediaRef : null;
   if (prevMedia) {
     const media = await query(`SELECT id, expires_at FROM media_objects WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`, [prevMedia, tenantId]);
-    if (!media.rows[0] || (media.rows[0].expires_at && new Date(String(media.rows[0].expires_at)).getTime() < Date.now())) {
+    if (!media.rows[0] || (media.rows[0].expires_at && new Date(String(media.rows[0].expires_at)).getTime() < clockNow().getTime())) {
       return { status: 'blocked', errorCode: 'MEDIA_EXPIRED', requiresReselect: true };
     }
   }
@@ -1118,34 +1616,49 @@ export async function saveBilibiliWatchProgress(
   const resumeAtMs = input.playedRanges?.length
     ? Math.min(durationMs, Math.max(...input.playedRanges.map((r) => Math.max(0, Number(r[1]) || 0))))
     : Number(existingProgress.resumeAtMs ?? 0);
-  const state = input.paused ? 'paused' : input.finished ? 'completed' : 'active';
+  const state = input.paused ? 'paused' : input.finished ? 'completed' : (existingState === 'paused' && !input.paused ? 'paused' : 'active');
+  const verifiedEvidence = evidenceRefs.length ? (await query<{ id: string }>(
+    `SELECT id FROM bilibili_evidence WHERE tenant_id=$1 AND verification_state='verified' AND id = ANY($2::uuid[])`,
+    [tenantId, evidenceRefs],
+  )).rows.map((r) => r.id) : [];
   const progress = {
     ...existingProgress,
     videoRef: parsed.value, cid: input.cid, partRef: input.partRef ?? 'p1',
     sourceVersion: input.sourceVersion ?? prevVersion ?? 'v1',
     durationMs, playedRanges: played, subtitleRanges: subtitles, analyzedFrameMs: frames,
     resumeAtMs, state, reason: input.reason ?? null, evidenceRefs,
+    verifiedEvidenceRefs: verifiedEvidence,
     mediaRef: input.mediaRef ?? prevMedia ?? null,
     // 浏览简介/读字幕/抽帧不等于完整观看。
     watchedClaim: isWatched(durationMs, played),
+    trustedWatchedClaim: false,
+    watchedClaimSource: 'client_reported_progress_unverified',
   };
   if (!activityId) {
     const act = await query<{ id: string }>(
       `INSERT INTO growth_activities(
-         id, tenant_id, agent_id, user_id, kind, title, step, progress, evidence_refs, input_version, state
-       ) VALUES ($1,$2,$3,$4,'video_watch',$5,$6,$7::jsonb,$8::jsonb,$9,$10) RETURNING id`,
+         id, tenant_id, agent_id, user_id, kind, title, step, progress, evidence_refs, input_version, state,
+         plugin_instance_id, content_key, lifecycle_state
+       ) VALUES ($1,$2,$3,$4,'video_watch',$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11,$12,$13) RETURNING id`,
       [newId(), tenantId, agentId, userId, input.title?.slice(0, 160) || `观看 B站视频 ${parsed.value}`,
         state === 'completed' ? 'watched' : state === 'paused' ? 'paused' : 'watching', JSON.stringify(progress), JSON.stringify(evidenceRefs),
-        String(existingProgress.sourceVersion ?? input.sourceVersion ?? 'v1'), state],
+        String(existingProgress.sourceVersion ?? input.sourceVersion ?? 'v1'), state, instanceId,
+        `${parsed.value}:${input.cid}:${input.partRef ?? 'p1'}`, state === 'completed' ? 'completed' : state === 'paused' ? 'paused' : 'selected'],
     );
     activityId = act.rows[0]!.id;
   } else {
+    const keepLifecycle = existingLifecycle && ['selected','queued','acquiring','interpreting','reflecting'].includes(existingLifecycle) && !input.finished && !input.paused
+      ? existingLifecycle : (state === 'completed' ? 'completed' : state === 'paused' ? 'paused' : 'selected');
+    const nextStep = existingLifecycle && ['selected','queued','acquiring','interpreting','reflecting'].includes(existingLifecycle) && !input.finished && !input.paused
+      ? existingLifecycle : (state === 'completed' ? 'watched' : state === 'paused' ? 'paused' : 'watching');
     await query(
       `UPDATE growth_activities SET progress=$5::jsonb, evidence_refs=$6::jsonb, state=$7,
-         pause_reason=CASE WHEN $7='paused' THEN $8 ELSE NULL END, step=$9, updated_at=now()
-       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id=$4`,
+         pause_reason=CASE WHEN $7='paused' THEN $8 ELSE NULL END, step=$9, lifecycle_state=$10,
+         completed_at=CASE WHEN $7='completed' THEN now() ELSE completed_at END,
+         activity_generation=GREATEST(activity_generation, $11), updated_at=now()
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id=$4 AND cancel_intent=false`,
       [tenantId, agentId, userId, activityId, JSON.stringify(progress), JSON.stringify(evidenceRefs), state, input.reason ?? null,
-        state === 'completed' ? 'watched' : state === 'paused' ? 'paused' : 'watching'],
+        nextStep, keepLifecycle, existingGeneration],
     );
   }
   return {
@@ -1467,12 +1980,15 @@ export function bilibiliUnsupportedCapability(action: string) {
 }
 
 export interface BilibiliAutonomyResult {
-  status: 'planned' | 'skipped' | 'blocked' | 'failed';
+  status: 'planned' | 'skipped' | 'blocked' | 'failed' | 'completed' | 'paused' | 'cancelled' | 'unsupported';
   errorCode?: string | null;
   activityId?: string | null;
   candidate?: Record<string, unknown> | null;
   reason?: string | null;
   modelCalls?: number;
+  lifecycle?: string;
+  outcome?: Record<string, unknown>;
+  resumedExisting?: boolean;
 }
 
 async function recordAutonomyRun(
@@ -1503,72 +2019,147 @@ export async function consumeBilibiliSubtitleRanges(input: {
   agentId: string;
   userId: string;
   activityId?: string | null;
-  videoRef: string;
-  cid: string;
-  partRef?: string;
-  title?: string;
-  durationMs: number;
-  sourceVersion?: string;
-  subtitles: Array<{ startMs: number; endMs: number; text: string }>;
+  videoRef?: string | null;
+  cid?: string | null;
+  partRef?: string | null;
+  verificationId?: string | null;
+  subtitles?: unknown;
 }) {
-  const parsed = parseBilibiliVideoRef(input.videoRef);
-  if (!parsed || parsed.kind === 'short') return { status: 'failed' as const, errorCode: 'VIDEO_REF_INVALID' };
-  if (!input.subtitles.length) return { status: 'failed' as const, errorCode: 'SUBTITLE_EMPTY' };
+  // 安全边界：正式消费只引用服务端已签发的验证票据 ID，不信任客户端任意字幕文本/区间。
+  if (!input.verificationId || typeof input.verificationId !== 'string' || !/^[0-9a-f-]{36}$/i.test(input.verificationId)) {
+    return { status: 'failed' as const, errorCode: 'CLIENT_SUBTITLES_NOT_TRUSTED', evidenceIds: [] as string[] };
+  }
+  const trackRes = await query<{
+    id: string; bvid: string; cid: string; part_ref: string; duration_ms: number; track_id: string;
+    language: string | null; source_version: string | null; request_id: string | null;
+    raw_hash: string | null; normalized_hash: string; lines: Array<{ fromMs: number; toMs: number; content: string; segmentHash?: string }>;
+    coverage_ms: number; truncated: boolean; verification_state: string; verification_reason: string | null;
+    fetched_at: string | Date; expires_at: string | Date | null;
+  }>(
+    `SELECT id, bvid, cid, part_ref, duration_ms, track_id, language, source_version, request_id,
+            raw_hash, normalized_hash, lines, coverage_ms, truncated, verification_state, verification_reason,
+            fetched_at, expires_at
+     FROM bilibili_subtitle_tracks
+     WHERE id=$1 AND tenant_id=$2 AND plugin_instance_id=$3 AND agent_id=$4`,
+    [input.verificationId, input.tenantId, input.instanceId, input.agentId],
+  );
+  const track = trackRes.rows[0];
+  if (!track) return { status: 'failed' as const, errorCode: 'SUBTITLE_VERIFICATION_NOT_FOUND', evidenceIds: [] as string[] };
+  if (track.verification_state !== 'verified') {
+    return { status: 'failed' as const, errorCode: 'SUBTITLE_UNVERIFIED_QUARANTINED', reason: track.verification_reason, evidenceIds: [] as string[] };
+  }
+  if (track.expires_at && new Date(String(track.expires_at)).getTime() <= clockNow().getTime()) {
+    return { status: 'failed' as const, errorCode: 'SUBTITLE_VERIFICATION_EXPIRED', evidenceIds: [] as string[] };
+  }
+  if (input.videoRef) {
+    const parsedInput = parseBilibiliVideoRef(input.videoRef);
+    if (!parsedInput || parsedInput.kind !== 'bvid' || parsedInput.value !== track.bvid) {
+      return { status: 'failed' as const, errorCode: 'SUBTITLE_VIDEO_MISMATCH', evidenceIds: [] as string[] };
+    }
+  }
+  if (input.cid && String(input.cid) !== String(track.cid)) {
+    return { status: 'failed' as const, errorCode: 'SUBTITLE_CID_MISMATCH', evidenceIds: [] as string[] };
+  }
+  if (input.partRef && String(input.partRef) !== String(track.part_ref)) {
+    return { status: 'failed' as const, errorCode: 'SUBTITLE_PART_MISMATCH', evidenceIds: [] as string[] };
+  }
+  const lines = Array.isArray(track.lines) ? track.lines : [];
+  if (!lines.length) return { status: 'failed' as const, errorCode: 'SUBTITLE_EMPTY', evidenceIds: [] as string[] };
+  if (input.activityId) {
+    const act = await query<{ state: string; cancel_intent: boolean; agent_id: string; user_id: string; content_key: string | null; progress: Record<string, unknown> | null }>(
+      `SELECT state, cancel_intent, agent_id, user_id, content_key, progress FROM growth_activities WHERE id=$1 AND tenant_id=$2`,
+      [input.activityId, input.tenantId],
+    );
+    const a = act.rows[0];
+    if (!a) return { status: 'failed' as const, errorCode: 'ACTIVITY_NOT_FOUND', evidenceIds: [] as string[] };
+    if (a.agent_id !== input.agentId || a.user_id !== input.userId) return { status: 'failed' as const, errorCode: 'POLICY_DENIED', evidenceIds: [] as string[] };
+    if (a.state !== 'active' || a.cancel_intent) return { status: 'cancelled' as const, errorCode: 'ACTIVITY_NOT_ACTIVE', evidenceIds: [] as string[] };
+  }
   const evidenceIds: string[] = [];
   const subtitleRanges: Array<[number, number]> = [];
-  for (const line of input.subtitles) {
-    const startMs = Math.max(0, Math.floor(Number(line.startMs)));
-    const endMs = Math.max(startMs, Math.floor(Number(line.endMs)));
-    const text = String(line.text ?? '').trim();
-    if (!text) continue;
-    const contentHash = createHash('sha256').update(`${parsed.value}:${input.cid}:${startMs}:${endMs}:${text}`).digest('hex');
-    const existing = await query<{ id: string }>(
-      `SELECT id FROM bilibili_evidence
-        WHERE tenant_id=$1 AND video_ref=$2 AND source_type='subtitle' AND content_hash=$3
-        ORDER BY created_at ASC LIMIT 1`,
-      [input.tenantId, parsed.value, contentHash],
+  for (const line of lines) {
+    const startMs = Math.max(0, Math.floor(Number(line.fromMs)));
+    const endMs = Math.max(startMs + 1, Math.floor(Number(line.toMs)));
+    const contentHash = line.segmentHash || sha256(`${track.bvid}:${track.cid}:${track.part_ref}:${track.track_id}:${track.language ?? ''}:${startMs}:${endMs}:${line.content}`);
+    const inserted = await query<{ id: string }>(
+      `INSERT INTO bilibili_evidence(
+         id, tenant_id, agent_id, plugin_instance_id, activity_id, video_ref, cid, part_ref, source_type,
+         start_ms, end_ms, actual_sample_timestamps, content_hash, source_version, request_id,
+         subtitle_track_id, track_id, language, verification_state, verification_reason, limitations
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'subtitle',$9,$10,'[]'::jsonb,$11,$12,$13,$14,$15,$16,'verified',NULL,$17::jsonb)
+       ON CONFLICT DO NOTHING RETURNING id`,
+      [
+        newId(), input.tenantId, input.agentId, input.instanceId, input.activityId ?? null,
+        track.bvid, track.cid, track.part_ref, startMs, endMs, contentHash,
+        track.source_version, track.request_id, track.id, track.track_id, track.language,
+        JSON.stringify([
+          '字幕来自平台字幕轨（自动/机器转写或第三方文本）；字幕覆盖不等于完整观看',
+          ...(track.truncated ? ['字幕轨已按服务端上限截断，仅消费已保存范围'] : []),
+        ]),
+      ],
     );
-    let evidenceId = existing.rows[0]?.id ?? null;
+    let evidenceId = inserted.rows[0]?.id ?? null;
     if (!evidenceId) {
-      const res = await addBilibiliEvidence(input.tenantId, input.instanceId, input.agentId, {
-        videoRef: parsed.value,
-        cid: input.cid,
-        partRef: input.partRef ?? null,
-        sourceType: 'subtitle',
-        startMs,
-        endMs,
-        contentHash,
-        limitations: ['字幕文本来自插件读取结果；仅字幕覆盖不等同于完整观看'],
-      });
-      if (res.status !== 'success' || !res.evidenceId) return { status: 'failed' as const, errorCode: res.errorCode ?? 'EVIDENCE_FAILED' };
-      evidenceId = res.evidenceId;
+      const existing = await query<{ id: string }>(
+        `SELECT id FROM bilibili_evidence
+          WHERE tenant_id=$1 AND plugin_instance_id=$2 AND video_ref=$3 AND COALESCE(cid,'')=$4 AND COALESCE(part_ref,'')=$5
+            AND source_type='subtitle' AND start_ms=$6 AND end_ms=$7 AND content_hash=$8 AND verification_state='verified'
+          LIMIT 1`,
+        [input.tenantId, input.instanceId, track.bvid, track.cid, track.part_ref, startMs, endMs, contentHash],
+      );
+      evidenceId = existing.rows[0]?.id ?? null;
     }
+    if (!evidenceId) return { status: 'failed' as const, errorCode: 'EVIDENCE_FAILED', evidenceIds };
     evidenceIds.push(evidenceId);
     subtitleRanges.push([startMs, endMs]);
   }
-  if (!evidenceIds.length) return { status: 'failed' as const, errorCode: 'SUBTITLE_EMPTY' };
-  const progress = await saveBilibiliWatchProgress(input.tenantId, input.agentId, input.userId, input.instanceId, {
-    activityId: input.activityId ?? null,
-    bvid: parsed.value,
-    cid: input.cid,
-    partRef: input.partRef,
-    sourceVersion: input.sourceVersion,
-    title: input.title,
-    durationMs: input.durationMs,
-    subtitleRanges,
-    evidenceRefs: evidenceIds,
-  });
-  if (progress.status !== 'success') return { ...progress, evidenceIds };
+  const mergedSubtitleRanges: Array<[number, number]> = [];
+  for (const [a, b] of [...subtitleRanges].sort((x, y) => x[0] - y[0])) {
+    const prev = mergedSubtitleRanges[mergedSubtitleRanges.length - 1];
+    if (prev && a <= prev[1]) prev[1] = Math.max(prev[1], b);
+    else mergedSubtitleRanges.push([a, b]);
+  }
+  if (input.activityId) {
+    const trackMeta = {
+      verificationId: track.id, trackId: track.track_id, language: track.language, sourceVersion: track.source_version,
+      normalizedHash: track.normalized_hash, rawHash: track.raw_hash, coverageMs: track.coverage_ms,
+      coverageRatio: track.duration_ms > 0 ? Math.min(1, track.coverage_ms / track.duration_ms) : 0,
+      truncated: track.truncated, verifiedAt: new Date(String(track.fetched_at)).toISOString(), lines: lines.length,
+    };
+    await query(
+      `UPDATE growth_activities
+       SET progress = COALESCE(progress,'{}'::jsonb) || jsonb_build_object(
+             'subtitleRanges', $3::jsonb,
+             'subtitleTrack', $4::jsonb,
+             'subtitleCoverageMs', $5::int,
+             'subtitleCoverageRatio', $6::double precision,
+             'watchedClaim', false,
+             'trustedWatchedClaim', false,
+             'resumeAtMs', COALESCE((progress->>'resumeAtMs')::bigint, 0)
+           ),
+           evidence_refs = (
+             SELECT COALESCE(jsonb_agg(DISTINCT v), '[]'::jsonb)
+             FROM jsonb_array_elements_text(COALESCE(evidence_refs,'[]'::jsonb) || $7::jsonb) AS t(v)
+           ),
+           updated_at=now()
+       WHERE id=$1 AND tenant_id=$2 AND state='active' AND cancel_intent=false`,
+      [input.activityId, input.tenantId, JSON.stringify(mergedSubtitleRanges), JSON.stringify(trackMeta), track.coverage_ms,
+        track.duration_ms > 0 ? Math.min(1, track.coverage_ms / track.duration_ms) : 0, JSON.stringify(evidenceIds)],
+    );
+  }
   return {
-    ...progress,
-    evidenceIds,
+    status: 'success' as const, errorCode: null,
+    activityId: input.activityId ?? null,
+    evidenceIds, videoRef: track.bvid, cid: track.cid, partRef: track.part_ref,
+    verificationId: track.id, trackId: track.track_id, language: track.language,
+    normalizedHash: track.normalized_hash, subtitleRanges: mergedSubtitleRanges, coverageMs: track.coverage_ms,
+    coverageRatio: track.duration_ms > 0 ? Math.min(1, track.coverage_ms / track.duration_ms) : 0,
     limitations: [
-      ...(progress.limitations ?? []),
       '字幕证据与观看进度分开计量；未播放完整视频时 watchedClaim=false',
+      '字幕覆盖不等同于完整观看',
     ],
   };
 }
-
 /** 把选中的自主活动绑定到已有核心兴趣，便于路径依赖/成长日视图追溯，不反向覆盖用户偏好。 */
 function resolveActivityTopicKey(
   candidate: Record<string, unknown>,
@@ -1606,6 +2197,31 @@ export async function runBilibiliAutonomousActivity(input: {
   const autonomyPolicy = await getAutonomyPolicy(tenantId).catch(() => null);
   if (autonomyPolicy && !autonomyPolicy.autonomousActivityEnabled) return reject('blocked', 'AUTONOMY_DISABLED_BY_POLICY');
   if (autonomyPolicy?.sleepMode) return reject('blocked', 'SLEEP_MODE');
+  const ownerResEarly = await query<{ id: string }>(
+    `SELECT id FROM users WHERE tenant_id=$1 AND disabled_at IS NULL ORDER BY (role='owner') DESC, created_at ASC LIMIT 1`, [tenantId],
+  );
+  const ownerIdEarly = ownerResEarly.rows[0]?.id;
+  if (!ownerIdEarly) return reject('blocked', 'NO_OWNER_USER');
+  // L0 确定性预检（不调用模型）：优先恢复未终止活动；主人交互/休眠/预算不足直接让路。
+  const pipeline = await import('./bilibili-activity-pipeline.js');
+  const pre = await pipeline.precheckAutonomousBilibiliActivity({ tenantId, agentId, userId: ownerIdEarly, pluginInstanceId });
+  if (pre.action === 'blocked') {
+    await recordAutonomyRun(tenantId, pluginInstanceId, agentId, { triggerSource, mode, status: 'blocked', reasonCode: pre.errorCode });
+    return { status: 'blocked', errorCode: pre.errorCode, modelCalls: 0 };
+  }
+  if (pre.action === 'resume') {
+    const resumed = await pipeline.advanceBilibiliActivity(pre.activityId);
+    const runStatus = resumed.status === 'completed' ? 'completed' : (resumed.status === 'failed' || resumed.status === 'unsupported') ? 'failed' : (resumed.status === 'blocked' || resumed.status === 'paused') ? 'blocked' : (resumed.status === 'cancelled' ? 'skipped' : 'completed');
+    await recordAutonomyRun(tenantId, pluginInstanceId, agentId, {
+      triggerSource, mode, status: runStatus as 'completed', reasonCode: resumed.errorCode ?? resolvedReason(resumed),
+      growthActivityId: resumed.activityId, modelCalls: resumed.modelCalls,
+    });
+    return {
+      status: resumed.status, activityId: resumed.activityId, errorCode: resumed.errorCode ?? null,
+      reason: resumed.reason ?? null, modelCalls: resumed.modelCalls, lifecycle: resumed.lifecycle,
+      outcome: resumed.outcome, resumedExisting: true,
+    };
+  }
   // 路径依赖/联系边界必须实际影响候选，而不是只作为提示：先读近期真实活动、联系控制与兴趣替代项。
   const recentRows = await query<{
     id: string; kind: string; title: string; state: string; pause_reason: string | null;
@@ -1630,11 +2246,7 @@ export async function runBilibiliAutonomousActivity(input: {
   );
   // 用户显式 reduce_topic 约束已通过 contactControls 传入；这里不再重复推导主题黑名单。
   const reducedTopics: string[] = [];
-  const owner = await query<{ id: string }>(
-    `SELECT id FROM users WHERE tenant_id=$1 AND disabled_at IS NULL ORDER BY (role='owner') DESC, created_at ASC LIMIT 1`, [tenantId],
-  );
-  const ownerId = owner.rows[0]?.id;
-  if (!ownerId) return reject('blocked', 'NO_OWNER_USER');
+  const ownerId = ownerIdEarly;
   const interests = await query<{ display_name: string; topic_key: string }>(
     `SELECT display_name, topic_key FROM interest_profiles
      WHERE tenant_id=$1 AND agent_id=$2 AND state NOT IN ('archived','dormant')
@@ -1644,7 +2256,7 @@ export async function runBilibiliAutonomousActivity(input: {
     [tenantId, agentId, ownerId],
   );
   const nextStep = planAutonomousNextStep({
-    nowMs: Date.now(),
+    nowMs: clockNow().getTime(),
     activities: activitySlices,
     alternatives: interests.rows.map((x) => ({ topicKey: x.topic_key, displayName: x.display_name })),
     contactControls: controlRows.rows,
@@ -1741,7 +2353,7 @@ export async function runBilibiliAutonomousActivity(input: {
     source: String(candidate.source ?? `bilibili.${mode}`),
     sourceVersion: String(candidate.sourceVersion ?? 'v1'),
     selectionReason: reason || 'subject_selected',
-    selectedAt: new Date().toISOString(),
+    selectedAt: clockNow().toISOString(),
     selectionSource: triggerSource,
     pathDependency,
     playedRanges: [], subtitleRanges: [], analyzedFrameMs: [], evidenceRefs: [],
@@ -1749,33 +2361,62 @@ export async function runBilibiliAutonomousActivity(input: {
   };
   // 后台任务取消/主人交互打断后，迟到模型结果不得再写入活动或触发后续动作。
   assertCurrentJobActive();
-  const act = await query<{ id: string }>(
-    `INSERT INTO growth_activities(
-       id, tenant_id, agent_id, user_id, kind, title, step, progress, evidence_refs, input_version, state
-     ) VALUES ($1,$2,$3,$4,'video_watch',$5,'selected',$6::jsonb,'[]'::jsonb,$7,'active') RETURNING id`,
-    [newId(), tenantId, agentId, ownerId, `准备观看：${String(candidate.title ?? videoRef).slice(0, 120)}`, JSON.stringify(progress), String(candidate.sourceVersion ?? 'v1')],
-  );
-  const activityId = act.rows[0]!.id;
+  const created = await pipeline.createOrReuseBilibiliActivity({
+    tenantId, agentId, userId: ownerId, pluginInstanceId,
+    candidate: { ...candidate, cid: cid ?? candidate.cid, partRef: candidate.partRef ?? 'p1' },
+    mode, reason: reason || 'subject_selected', triggerSource,
+    pathDependency, topicKey: progress.topicKey as string | null,
+  });
+  const activityId = created.activityId;
   await recordAutonomyRun(tenantId, pluginInstanceId, agentId, {
     triggerSource, mode, status: 'planned', reasonCode: reason || 'subject_selected',
-    candidate: { videoRef, bvid: candidate.bvid ?? null, title: candidate.title ?? null, source: candidate.source ?? null, selectionReason: reason, pathDependency }, growthActivityId: activityId, modelCalls,
+    candidate: { videoRef, bvid: candidate.bvid ?? null, title: candidate.title ?? null, source: candidate.source ?? null, selectionReason: reason, pathDependency, reusedExisting: created.reused }, growthActivityId: activityId, modelCalls,
   });
   await writeAudit(getPool(), {
     tenantId, actorType: 'system', actorId: 'bilibili.activity', action: 'bilibili.activity.planned',
     targetType: 'growth_activity', targetId: activityId, outcome: 'success',
-    metadata: { pluginInstanceId, mode, videoRef, modelCalls },
+    metadata: { pluginInstanceId, mode, videoRef, modelCalls, reusedExisting: created.reused },
   }).catch(() => undefined);
-  return { status: 'planned', activityId, candidate, reason: reason || 'subject_selected', modelCalls };
+  const advanced = await pipeline.advanceBilibiliActivity(activityId);
+  const totalModelCalls = modelCalls + Number(advanced.modelCalls ?? 0);
+  return {
+    status: advanced.status === 'planned' ? 'planned' : advanced.status,
+    activityId, candidate,
+    reason: advanced.reason ?? (reason || 'subject_selected'),
+    errorCode: advanced.errorCode ?? null,
+    modelCalls: totalModelCalls,
+    lifecycle: advanced.lifecycle,
+    outcome: advanced.outcome,
+    resumedExisting: created.reused || undefined,
+  };
+}
+
+function resolvedReason(result: { reason?: string | null; errorCode?: string | null }): string | null {
+  return result.reason ?? result.errorCode ?? null;
 }
 
 export async function handleBilibiliActivityJob(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
   const tenantId = String(payload.tenantId ?? '');
   const pluginInstanceId = String(payload.pluginInstanceId ?? '');
   if (!tenantId || !pluginInstanceId) throw AppError.validation('bilibili.activity 载荷不完整');
+  if (typeof payload.activityId === 'string' && payload.activityId) {
+    const check = await query(`SELECT id FROM growth_activities WHERE id=$1 AND tenant_id=$2 AND plugin_instance_id=$3`, [payload.activityId, tenantId, pluginInstanceId]);
+    if (!check.rows[0]) throw AppError.validation('恢复任务的活动不属于当前实例');
+    const pipeline = await import('./bilibili-activity-pipeline.js');
+    const resumed = await pipeline.advanceBilibiliActivity(payload.activityId);
+    if (resumed.status === 'failed') {
+      // 最终失败在活动表中已标记 failed；这里抛出不可重试错误让 Worker 写入 dead_letters，保证死信可见。
+      throw new AppError('PROVIDER_UNAVAILABLE', `B站自主活动失败：${resumed.errorCode ?? resumed.reason ?? 'unknown'}`, { retryable: false });
+    }
+    return resumed as unknown as Record<string, unknown>;
+  }
   const result = await runBilibiliAutonomousActivity({
     tenantId, pluginInstanceId, triggerSource: String(payload.triggerSource ?? 'scheduler'),
     mode: (['recommend', 'popular', 'search', 'following'].includes(String(payload.mode)) ? String(payload.mode) : 'popular') as 'recommend' | 'popular' | 'search' | 'following',
     keyword: typeof payload.keyword === 'string' ? payload.keyword : undefined,
   });
+  if (result.status === 'failed') {
+    throw new AppError('PROVIDER_UNAVAILABLE', `B站自主活动失败：${result.errorCode ?? result.reason ?? 'unknown'}`, { retryable: false });
+  }
   return result as unknown as Record<string, unknown>;
 }

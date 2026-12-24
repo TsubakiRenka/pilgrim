@@ -51,9 +51,11 @@ import {
   pollBilibiliNotificationCursors,
   runBilibiliAutonomousActivity,
   saveBilibiliWatchProgress,
+  verifyAndStoreBilibiliSubtitleTrack,
   writeBilibiliComment,
 } from '../domain/bilibili-service.js';
 import { getQqGroupSetting } from '../domain/qq-group-service.js';
+import { listRecentBilibiliActivities, retryBilibiliActivity } from '../domain/bilibili-activity-pipeline.js';
 import {
   listQqOneBotFriends,
   listQqOneBotGroups,
@@ -481,6 +483,39 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as { id: string };
     const q = asRecord(req.query);
     return getBilibiliSubtitles(a.tenantId, id, String(q.ref ?? ''), typeof q.cid === 'string' ? q.cid : undefined);
+  });
+
+  // M15.5.1：服务端 WBI 校验并持久化字幕轨，返回短期验证票据；客户端不能自行提交字幕文本作为已观看证据。
+  app.post('/plugins/instances/:id/bilibili/subtitles/verify', async (req) => {
+    const a = req.auth!;
+    const agentId = agentOf(req);
+    const { id } = req.params as { id: string };
+    const body = asRecord(req.body);
+    return verifyAndStoreBilibiliSubtitleTrack({
+      tenantId: a.tenantId, instanceId: id, agentId,
+      rawRef: String(body.ref ?? body.bvid ?? ''),
+      cid: typeof body.cid === 'string' ? body.cid : undefined,
+      partRef: typeof body.partRef === 'string' ? body.partRef : undefined,
+    });
+  });
+
+  // M15.5.1：近期自主活动生命周期与感知摘要（只读，供 UI 展示与操作）。
+  app.get('/plugins/instances/:id/bilibili/activities/recent', async (req) => {
+    const a = req.auth!;
+    const agentId = agentOf(req);
+    const { id } = req.params as { id: string };
+    const q = asRecord(req.query);
+    const instanceCheck = await query(`SELECT 1 FROM plugin_instances WHERE tenant_id=$1 AND id=$2`, [a.tenantId, id]);
+    if (!instanceCheck.rows[0]) throw new AppError('NOT_FOUND', '插件实例不存在');
+    return { items: await listRecentBilibiliActivities(a.tenantId, agentId, a.userId, typeof q.limit === 'string' ? Number(q.limit) : 20) };
+  });
+
+  app.post('/plugins/instances/:id/bilibili/activities/:activityId/retry', async (req) => {
+    const a = req.auth!;
+    const { id, activityId } = req.params as { id: string; activityId: string };
+    const own = await query(`SELECT 1 FROM growth_activities WHERE tenant_id=$1 AND id=$2 AND plugin_instance_id=$3`, [a.tenantId, activityId, id]);
+    if (!own.rows[0]) throw new AppError('NOT_FOUND', '活动不存在');
+    return retryBilibiliActivity(a.tenantId, activityId, { userId: a.userId, correlationId: req.correlationId ?? null });
   });
 
   app.post('/plugins/instances/:id/bilibili/media/fetch', async (req) => {

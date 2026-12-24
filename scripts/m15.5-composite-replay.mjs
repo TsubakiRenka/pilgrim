@@ -734,9 +734,18 @@ async function scenario3() {
         kind: 'video_watch', title: `准备观看：${title}`, step: 'selected',
         progress: { topicKey, selectionReason: 'interest_driven', selectedAt: new Date().toISOString(), watchedClaim: false },
       });
+      // M15.5.1 新契约：服务端已验证字幕轨票据；受控夹具写入 verified 轨道后按票据消费，不再传客户端字幕。
+      const trackId = randomUUID();
+      const lineText = `${title}：第${dayIndex + 1}天字幕片段，仅字幕覆盖。`;
+      await q(
+        `INSERT INTO bilibili_subtitle_tracks(id,tenant_id,plugin_instance_id,agent_id,bvid,cid,part_ref,duration_ms,track_id,language,normalized_hash,lines,line_count,coverage_ms,verification_state,fetched_at,expires_at)
+         VALUES ($1,$2,$3,$4,$5,$6,'p1',300000,'seven-day-track','ai-zh',$7,$8::jsonb,1,30000,'verified',now(),'2035-01-01T00:00:00Z'::timestamptz)`,
+        [trackId, tenantId, instId, agentId, videoRef, cid, createHash('sha256').update(`${videoRef}:${cid}:${lineText}`).digest('hex'), JSON.stringify([
+          { fromMs: 0, toMs: 30_000, content: lineText },
+        ])],
+      );
       const consumed = await bili.consumeBilibiliSubtitleRanges({
-        tenantId, instanceId: instId, agentId, userId, activityId: act.id, videoRef, cid, title, durationMs: 300_000,
-        subtitles: [{ startMs: 0, endMs: 30_000, text: `${title}：第${dayIndex + 1}天字幕片段，仅字幕覆盖。` }],
+        tenantId, instanceId: instId, agentId, userId, activityId: act.id, videoRef, cid, verificationId: trackId,
       });
       return { act, consumed };
     }

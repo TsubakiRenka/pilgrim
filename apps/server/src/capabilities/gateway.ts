@@ -643,29 +643,34 @@ async function invokeAdapter(
       const usage: TokenUsage = { inputTokens: inTokens, outputTokens: 0, totalTokens: inTokens, estimated: true };
       return { vectors, model: usedModel, dimensions: vectors[0]?.length ?? 0, usage };
     }
+    // invokeAdapter 契约直接返回能力输出对象（与 llm.chat/embedding/fake 适配器一致）；
+    // callOpenAi* 内部返回 { output } 包装，这里解包，避免网关 outputZod 校验把真实视觉/语音输出判为非法。
     if (capabilityKey === 'vision.analyze') {
-      return callOpenAiVision(
+      const r = await callOpenAiVision(
         conn,
         model,
         input as { image: { mimeType: string; dataBase64: string }; prompt: string; detail?: string; maxOutputTokens?: number },
         timeoutMs,
       );
+      return r.output;
     }
     if (capabilityKey === 'audio.transcribe') {
-      return callOpenAiTranscribe(
+      const r = await callOpenAiTranscribe(
         conn,
         model,
         input as { audio: { mimeType: string; dataBase64: string }; language?: string },
         timeoutMs,
       );
+      return r.output;
     }
     if (capabilityKey === 'audio.synthesize') {
-      return callOpenAiSynthesize(
+      const r = await callOpenAiSynthesize(
         conn,
         model,
         input as { text: string; voice?: string; format?: 'mp3' | 'wav' | 'opus' | 'aac'; speed?: number },
         timeoutMs,
       );
+      return r.output;
     }
   }
   throw new AppError('CAPABILITY_NOT_FOUND', `适配器 ${conn.adapter} 不支持能力 ${capabilityKey}`);

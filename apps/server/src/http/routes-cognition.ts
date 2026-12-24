@@ -20,6 +20,7 @@ import {
 import {
   listMemories,
   getMemory,
+  requestMemoryEmbedding,
   createUserMemory,
   transitionMemory,
 } from '../domain/memory-service.js';
@@ -110,6 +111,12 @@ export default async function cognitionRoutes(app: FastifyInstance): Promise<voi
     const a = req.auth!;
     const { id } = req.params as { id: string };
     return getMemory(a.tenantId, agentOf(req), a.userId, id);
+  });
+
+  app.post('/memories/:id/embed', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    return requestMemoryEmbedding(a.tenantId, agentOf(req), a.userId, id, req.correlationId);
   });
 
   app.post('/memories/:id/:action', async (req) => {

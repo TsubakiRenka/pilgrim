@@ -1,0 +1,12 @@
+[PASS] R03 任务 pause/resume/cancel 状态机真实可用：暂停写 paused_at、恢复回 pending 并到期、取消落到 cancelled、写审计与 outbox、终态冲突返回 VERSION_CONFLICT
+{"time":"2026-12-24T07:48:09.485Z","level":"info","msg":"worker 已启动","workerId":"worker-vefaas-l148mv98-v540xedj7m-dcmbdc8274b4ehnmckg0-sandbox-12961-01a2a705"}
+[PASS] R03 Worker 只领取可执行任务：paused 任务不被领取、attempts 保持 0，恢复后才可执行
+[PASS] R03 低优先级任务不会永久饥饿：Worker 领取排序使用等待时长老化，老化后低优先级任务先于新到高优先级任务被处理
+{"time":"2026-12-24T07:48:15.897Z","level":"info","msg":"每日记忆衰减任务完成","jobId":"2a8b4723-d13d-4a79-85a5-b801d334931a","agentId":"01a2a705-8a73-755a-9e0d-b2de74e9f557","userId":"01a2a705-89a5-755a-9e0d-7d02f190c17d","ran":true,"changed":0,"date":"2026-12-24"}
+[PASS] F02/R03 休眠模式后台任务延后 60 秒且回退 attempts（不消耗调用/次数）；关闭休眠后任务恢复并成功执行
+{"time":"2026-12-24T07:48:17.910Z","level":"warn","msg":"job 失败但租约已丢失或已取消，不覆盖当前持有者状态","jobId":"abf2a512-1eec-4f21-83ea-34cfbbe87776"}
+[PASS] R03 运行中取消：API 标记 cancel_requested_at 但不覆盖运行态，Worker 1 秒心跳通过任务 signal 中止处理器并落 cancelled，无迟到成功写回
+[PASS] R03 主人实时交互优先：开始时自动暂停活动并保存 interactionPause、标记运行中后台任务取消请求且不误伤前台任务；完成后自动恢复活动并保留进度
+[PASS] R07 本地模型独立资源治理：并发上限生效且不误删同连接活跃槽位、过期槽位自动回收、单次时长上限下发、每日调用次数上限拒绝
+[PASS] R07 成本账本：本地零费用=已知 0、自定义定价按币种/版本计算、未知/缺缓存单价保持未知；人工对账更新原 attempt 且重复回执幂等、未知费用不记作 0
+[m15.5-runtime] 8/8 通过

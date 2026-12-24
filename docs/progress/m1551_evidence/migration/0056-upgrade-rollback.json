@@ -1,0 +1,1 @@
+{"ok":true,"migration":"0056_m15_5_1_autonomous_perception.sql","downgradeScript":"scripts/rollback-0056.sql","duplicateReconciled":true,"legacyEvidenceQuarantined":true,"legacyMemorySuperseded":true,"legacyDataPreserved":true,"reapplyAfterRollback":true}
