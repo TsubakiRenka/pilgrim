@@ -60,7 +60,7 @@ describe('v0.3 复核门禁修复回归（Critical / 隐私安全 / 迁移 / 脚
     expect(src).toContain('allowedHostSet');
     expect(src).toContain('nextUrl.origin !== validated.url.origin');
     expect(src).toContain('REDIRECT_HOST_NOT_ALLOWED');
-    expect(src).toContain('sanitizeHeaders(init.headers, init.allowAuthorization === true)');
+    expect(src).toContain('sanitizeHeaders(init.headers, init.allowAuthorization === true, allowCookieConfigured)');
     const op = serverSrc('operations/operation-service.ts');
     expect(op).toContain('allowedHosts: op.allowedHosts');
     expect(op).toContain('capability_key');

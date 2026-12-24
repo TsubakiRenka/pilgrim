@@ -144,6 +144,22 @@ describe('M7.1 R-03 安全 HTTP 出站', () => {
       const res = await safeFetch(`http://127.0.0.1:${port}/ok`, { localNetworkPolicy: policyFor('/ok') });
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ ok: true, cookie: null });
+      // 仅第一方平台适配器在同时配置 allowPlatformCookie 与非空 allowedHosts 时才能发送 Cookie。
+      const resWithCookie = await safeFetch(`http://127.0.0.1:${port}/ok`, {
+        localNetworkPolicy: policyFor('/ok'),
+        headers: { Cookie: 'SESSDATA=test' },
+        allowPlatformCookie: true,
+        allowedHosts: ['127.0.0.1'],
+      });
+      expect(resWithCookie.status).toBe(200);
+      expect(await resWithCookie.json()).toEqual({ ok: true, cookie: 'SESSDATA=test' });
+      await expect(
+        safeFetch(`http://127.0.0.1:${port}/ok`, {
+          localNetworkPolicy: policyFor('/ok'),
+          headers: { Cookie: 'SESSDATA=test' },
+          allowPlatformCookie: true,
+        }),
+      ).rejects.toMatchObject({ code: 'POLICY_DENIED' });
       // 任何 3xx（即使同源其他路径）对已授权本地端点一律拒绝。
       await expect(
         safeFetch(`http://127.0.0.1:${port}/redirect`, { localNetworkPolicy: policyFor('/redirect'), maxRedirects: 1 }),

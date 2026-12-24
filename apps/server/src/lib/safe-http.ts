@@ -402,9 +402,9 @@ function requestOnce(
 export async function safeFetch(rawUrl: string, init: SafeFetchInit = {}): Promise<Response> {
   const timeoutMs = init.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   // 先做请求头静态校验，避免网络/DNS 失败掩盖本应 POLICY_DENIED 的非法头。
-  sanitizeHeaders(init.headers, init.allowAuthorization === true);
+  // 平台 Cookie 仅在第一方适配器显式声明 allowPlatformCookie 且提供非空 allowedHosts 时放行。
   const allowCookieConfigured = init.allowPlatformCookie === true && Array.isArray(init.allowedHosts) && init.allowedHosts.length > 0;
-  if (allowCookieConfigured) sanitizeHeaders(init.headers, false, true);
+  sanitizeHeaders(init.headers, init.allowAuthorization === true, allowCookieConfigured);
   const maxBytes = init.maxBytes ?? DEFAULT_MAX_BYTES;
   const maxRedirects = init.maxRedirects ?? 3;
   const controller = new AbortController();
