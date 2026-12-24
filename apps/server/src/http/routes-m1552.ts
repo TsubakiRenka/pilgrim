@@ -128,10 +128,18 @@ export default async function m1552Routes(app: FastifyInstance): Promise<void> {
     const agentId = agentOf(req);
     const { id } = req.params as { id: string };
     const body = asRecord(req.body);
+    const expectedRaw = body.expectedJournalVersion ?? body.expectedVersion;
+    let expectedJournalVersion: number | undefined;
+    if (expectedRaw !== undefined && expectedRaw !== null) {
+      const n = Number(expectedRaw);
+      if (!Number.isInteger(n) || n < 1) throw AppError.validation('expectedJournalVersion 必须为正整数');
+      expectedJournalVersion = n;
+    }
     return requestJournalPublish(a.tenantId, agentId, a.userId, id, {
       reason: typeof body.reason === 'string' ? body.reason : undefined,
       requestedByActor: 'user',
       correlationId: req.correlationId ?? null,
+      expectedJournalVersion,
     });
   });
 
@@ -152,10 +160,18 @@ export default async function m1552Routes(app: FastifyInstance): Promise<void> {
     if (decision !== 'approve' && decision !== 'reject' && decision !== 'revoke') {
       throw AppError.validation('decision 仅支持 approve/reject/revoke');
     }
+    const expectedRaw = body.expectedJournalVersion ?? body.expectedVersion;
+    let expectedJournalVersion: number | undefined;
+    if (expectedRaw !== undefined && expectedRaw !== null) {
+      const n = Number(expectedRaw);
+      if (!Number.isInteger(n) || n < 1) throw AppError.validation('expectedJournalVersion 必须为正整数');
+      expectedJournalVersion = n;
+    }
     return decideJournalPublish(a.tenantId, agentId, a.userId, id, {
       decision,
       reason: typeof body.reason === 'string' ? body.reason : undefined,
       correlationId: req.correlationId ?? null,
+      expectedJournalVersion,
     });
   });
 

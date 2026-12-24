@@ -599,6 +599,7 @@ export async function submitSocialDraftForApproval(
   const snapshot = {
     draftId,
     version: Number(row.version),
+    pluginInstanceId: row.plugin_instance_id ?? null,
     platform: row.platform,
     action: row.action,
     audience: row.audience,
@@ -632,6 +633,21 @@ export async function verifyDraftForDispatch(tenantId: string, userId: string, d
   if (Number(row.version) !== version) return { ok: false, reason: 'draft_version_changed' };
   if (String(row.content_hash) !== contentHash) return { ok: false, reason: 'draft_content_changed' };
   if (row.expires_at && new Date(String(row.expires_at)).getTime() < Date.now()) return { ok: false, reason: 'draft_expired' };
+  // 审批快照绑定：提交审批时的版本/内容摘要/插件实例必须与当前草稿一致；内容变化后原审批失效。
+  const snapshot = (row.approval_snapshot ?? {}) as Record<string, unknown>;
+  if (String(snapshot.draftId ?? '') === draftId) {
+    if (Number(snapshot.version) !== Number(row.version)) return { ok: false, reason: 'approval_version_mismatch' };
+    if (String(snapshot.contentHash ?? '') !== String(row.content_hash ?? '')) return { ok: false, reason: 'approval_content_changed' };
+    const snapPlugin = snapshot.pluginInstanceId ? String(snapshot.pluginInstanceId) : null;
+    const curPlugin = row.plugin_instance_id ? String(row.plugin_instance_id) : null;
+    if (snapPlugin !== curPlugin) return { ok: false, reason: 'approval_scope_changed' };
+  } else if (['pending_confirmation', 'approved', 'queued'].includes(String(row.state))) {
+    return { ok: false, reason: 'approval_snapshot_missing' };
+  }
+  if (row.state === 'draft' && String(row.approval_action_id ?? '') === '') {
+    // 内容已修改会清空审批并回到 draft；不允许拿旧版本/旧摘要派发。
+    return { ok: false, reason: 'approval_cleared' };
+  }
   // S6：平台全局暂停（subject_type=global 且 mode=deny）时拒绝派发；不静默改投。
   const paused = await query<{ mode: string }>(
     `SELECT mode FROM plugin_social_policies
@@ -642,6 +658,50 @@ export async function verifyDraftForDispatch(tenantId: string, userId: string, d
     [tenantId, row.plugin_instance_id, row.action],
   );
   if (paused.rows[0]?.mode === 'deny') return { ok: false, reason: 'global_paused' };
+  // 统一权限门：已批准草稿派发前按当前库中权限/对象策略/自主行动策略重新校验（撤销立即生效）。
+  if (row.plugin_instance_id) {
+    const platform = String(row.platform ?? '');
+    const action = String(row.action ?? '');
+    const audience = (row.audience ?? {}) as Record<string, unknown>;
+    const targetRef = (row.target_ref ?? {}) as Record<string, unknown>;
+    let capabilityKey: string | null = null;
+    let subjectType: 'object' | 'friend' | 'group' = 'object';
+    let subjectRef = '';
+    if (platform === 'qq' && /private\.initiate|dm\.initiate/.test(action)) {
+      capabilityKey = 'qq.private.initiate'; subjectType = 'friend';
+      subjectRef = String(audience.externalUserId ?? targetRef.externalUserId ?? '');
+    } else if (platform === 'qq' && /group\.(reply|proactive)/.test(action)) {
+      capabilityKey = /proactive/.test(action) ? 'qq.group.proactive' : 'qq.group.reply'; subjectType = 'group';
+      subjectRef = String(audience.groupId ?? targetRef.groupId ?? audience.conversationId ?? targetRef.conversationId ?? '');
+    } else if (platform === 'bilibili' && /comment\.(create|reply)/.test(action)) {
+      capabilityKey = /reply/.test(action) ? 'bilibili.comment.reply' : 'bilibili.comment.create';
+      subjectRef = String(targetRef.videoRef ?? targetRef.bvid ?? audience.videoRef ?? '');
+    } else if (platform === 'bilibili' && /(like|favorite|follow|coin|dynamic\.publish|dm\.)/.test(action)) {
+      capabilityKey = action.startsWith('bilibili.') ? action : `bilibili.${action}`;
+      subjectRef = String(targetRef.videoRef ?? targetRef.targetRef ?? audience.externalUserId ?? '');
+    }
+    if (capabilityKey) {
+      const { evaluatePluginPermission } = await import('../plugins/permission-service.js');
+      const gate = await evaluatePluginPermission({
+        tenantId,
+        pluginInstanceId: String(row.plugin_instance_id),
+        agentId: String(row.agent_id ?? ''),
+        capabilityKey,
+        subjectType,
+        subjectRef: subjectRef || undefined,
+        context: {
+          mode: 'autonomous', isOwner: false, approvalConfirmed: true,
+          sensitive: Boolean((row.risk_summary as Record<string, unknown> | null)?.privacySensitive || (row.risk_summary as Record<string, unknown> | null)?.requiresExplicitApproval),
+        },
+      });
+      if (!gate.allowed && gate.reasonCode !== 'APPROVAL_REQUIRED') {
+        return { ok: false, reason: `permission_denied:${gate.reasonCode ?? 'denied'}` };
+      }
+      if (!gate.allowed && gate.reasonCode === 'APPROVAL_REQUIRED') {
+        return { ok: false, reason: 'approval_invalidated' };
+      }
+    }
+  }
   return { ok: true, reason: null };
 }
 

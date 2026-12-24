@@ -27,6 +27,15 @@ export interface AutonomyPolicy {
   explorationPreference: 'cautious' | 'balanced' | 'exploratory';
   /** 休眠模式：暂停后台认知/主动行为，仅保留主人实时对话。 */
   sleepMode: boolean;
+  /** M15.5.2 追加（FIX-063）：自主行动审批策略。read_only=只读；confirm_each_write=对外写入逐次确认；low_risk_auto=明确授权范围内低风险自主执行。 */
+  actionPolicyMode: 'read_only' | 'confirm_each_write' | 'low_risk_auto';
+  /** low_risk_auto 模式下允许免逐次审批的低风险能力（资源消耗/敏感/主人隐私永不在此列）。 */
+  lowRiskCapabilities: string[];
+  /** 安静时段（仅约束自主/定时/事件触发的对外主动行为；主人实时对话优先，不受影响）。 */
+  quietHoursEnabled: boolean;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  quietHoursTimeZone: string;
   /** M15.5.1 后台活动默认有限资源上限（不是用户付费金额）。 */
   backgroundMaxModelCallsPerActivity: number;
   backgroundMaxTokensPerActivity: number;
@@ -51,6 +60,12 @@ export const DEFAULT_AUTONOMY_POLICY: AutonomyPolicy = {
   allowProactiveShare: true,
   explorationPreference: 'balanced',
   sleepMode: false,
+  actionPolicyMode: 'low_risk_auto',
+  lowRiskCapabilities: ['bilibili.like', 'bilibili.favorite', 'bilibili.follow', 'qq.group.reply', 'qq.group.proactive'],
+  quietHoursEnabled: false,
+  quietHoursStart: '23:00',
+  quietHoursEnd: '07:00',
+  quietHoursTimeZone: 'Asia/Shanghai',
   backgroundMaxModelCallsPerActivity: 8,
   backgroundMaxTokensPerActivity: 12_000,
   backgroundMaxDurationMs: 180_000,
@@ -76,6 +91,36 @@ function intRange(v: unknown, fallback: number, min: number, max: number): numbe
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, Math.floor(n)));
 }
+function normalizeClock(v: unknown, fallback: string): string {
+  const s = String(v ?? '').trim();
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(s) ? s : fallback;
+}
+function normalizeTimeZone(v: unknown): string {
+  const s = String(v ?? '').trim();
+  if (!s) return DEFAULT_AUTONOMY_POLICY.quietHoursTimeZone;
+  try {
+    new Intl.DateTimeFormat('en-GB', { timeZone: s }).format(new Date());
+    return s.slice(0, 80);
+  } catch {
+    return DEFAULT_AUTONOMY_POLICY.quietHoursTimeZone;
+  }
+}
+
+/** 判断指定时刻是否处于安静时段（跨午夜支持；start==end 视为未配置范围）。 */
+export function isQuietHoursNow(policy: Pick<AutonomyPolicy, 'quietHoursEnabled' | 'quietHoursStart' | 'quietHoursEnd' | 'quietHoursTimeZone'>, at: Date = new Date()): boolean {
+  if (!policy.quietHoursEnabled) return false;
+  const start = policy.quietHoursStart;
+  const end = policy.quietHoursEnd;
+  if (start === end) return false;
+  let hhmm = '';
+  try {
+    hhmm = new Intl.DateTimeFormat('en-GB', { timeZone: policy.quietHoursTimeZone || 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(at);
+  } catch {
+    hhmm = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(at);
+  }
+  if (start < end) return hhmm >= start && hhmm < end;
+  return hhmm >= start || hhmm < end;
+}
 
 export function normalizeCognitivePolicy(raw: unknown): CognitivePolicy {
   const o = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
@@ -98,6 +143,14 @@ export function normalizeAutonomyPolicy(raw: unknown): AutonomyPolicy {
     allowProactiveShare: o.allowProactiveShare !== false,
     explorationPreference: pref === 'cautious' || pref === 'exploratory' ? pref : 'balanced',
     sleepMode: o.sleepMode === true,
+    actionPolicyMode: o.actionPolicyMode === 'read_only' || o.actionPolicyMode === 'confirm_each_write' ? o.actionPolicyMode : 'low_risk_auto',
+    lowRiskCapabilities: Array.isArray(o.lowRiskCapabilities)
+      ? [...new Set(o.lowRiskCapabilities.map((s) => String(s).trim()).filter((s) => /^[a-z][a-z0-9_.-]{2,120}$/.test(s)))].slice(0, 40)
+      : [...DEFAULT_AUTONOMY_POLICY.lowRiskCapabilities],
+    quietHoursEnabled: o.quietHoursEnabled === true,
+    quietHoursStart: normalizeClock(o.quietHoursStart, DEFAULT_AUTONOMY_POLICY.quietHoursStart),
+    quietHoursEnd: normalizeClock(o.quietHoursEnd, DEFAULT_AUTONOMY_POLICY.quietHoursEnd),
+    quietHoursTimeZone: normalizeTimeZone(o.quietHoursTimeZone),
     backgroundMaxModelCallsPerActivity: intRange(o.backgroundMaxModelCallsPerActivity, DEFAULT_AUTONOMY_POLICY.backgroundMaxModelCallsPerActivity, 1, 16),
     backgroundMaxTokensPerActivity: intRange(o.backgroundMaxTokensPerActivity, DEFAULT_AUTONOMY_POLICY.backgroundMaxTokensPerActivity, 512, 64_000),
     backgroundMaxDurationMs: intRange(o.backgroundMaxDurationMs, DEFAULT_AUTONOMY_POLICY.backgroundMaxDurationMs, 10_000, 600_000),

@@ -62,6 +62,14 @@ export default async function m155CloseoutRoutes(app: FastifyInstance): Promise<
       patch.explorationPreference = body.explorationPreference;
     }
     if (typeof body.sleepMode === 'boolean') patch.sleepMode = body.sleepMode;
+    if (body.actionPolicyMode === 'read_only' || body.actionPolicyMode === 'confirm_each_write' || body.actionPolicyMode === 'low_risk_auto') {
+      patch.actionPolicyMode = body.actionPolicyMode;
+    }
+    if (Array.isArray(body.lowRiskCapabilities)) patch.lowRiskCapabilities = body.lowRiskCapabilities.map(String);
+    if (typeof body.quietHoursEnabled === 'boolean') patch.quietHoursEnabled = body.quietHoursEnabled;
+    if (typeof body.quietHoursStart === 'string') patch.quietHoursStart = body.quietHoursStart;
+    if (typeof body.quietHoursEnd === 'string') patch.quietHoursEnd = body.quietHoursEnd;
+    if (typeof body.quietHoursTimeZone === 'string') patch.quietHoursTimeZone = body.quietHoursTimeZone;
     for (const key of [
       'backgroundMaxModelCallsPerActivity', 'backgroundMaxTokensPerActivity', 'backgroundMaxDurationMs',
       'backgroundMaxDownloadBytes', 'backgroundMaxActivitiesPerDay', 'backgroundMaxFramesPerVideo',

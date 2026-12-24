@@ -9,6 +9,7 @@ import { enqueueJob } from '../jobs/queue.js';
 import { completeChat } from '../capabilities/gateway.js';
 import { getConnectionRow } from '../connections/connection-service.js';
 import { buildQqConnectionGuide } from './qq-onebot-directory.js';
+import { evaluatePluginPermission } from '../plugins/permission-service.js';
 import {
   advanceSocialPipeline,
   dedupeKeyForSocialEvent,
@@ -27,6 +28,13 @@ export interface GroupSetting {
   allowNaturalContinuation: boolean;
   allowProactiveTopic: boolean;
   allowVoice: boolean;
+  allowText: boolean;
+  allowImage: boolean;
+  allowAudio: boolean;
+  proactiveMaxPerHour: number;
+  proactiveMaxPerDay: number;
+  proactiveCooldownSeconds: number;
+  dailyTokenBudget: number | null;
   version: number;
   updatedAt: string;
 }
@@ -34,6 +42,9 @@ export interface GroupSetting {
 interface GroupSettingRow {
   id: string; group_id: string; display_name: string | null; enabled: boolean; mode: QqGroupMode;
   allow_natural_continuation: boolean; allow_proactive_topic: boolean; allow_voice: boolean;
+  allow_text?: boolean; allow_image?: boolean; allow_audio?: boolean;
+  proactive_max_per_hour?: number; proactive_max_per_day?: number; proactive_cooldown_seconds?: number;
+  daily_token_budget?: number | null;
   version: number; updated_at: string | Date;
 }
 
@@ -47,6 +58,13 @@ function mapSetting(r: GroupSettingRow): GroupSetting {
     allowNaturalContinuation: r.allow_natural_continuation === true,
     allowProactiveTopic: r.allow_proactive_topic === true,
     allowVoice: r.allow_voice === true,
+    allowText: r.allow_text !== false,
+    allowImage: r.allow_image === true,
+    allowAudio: r.allow_audio === true,
+    proactiveMaxPerHour: Number(r.proactive_max_per_hour ?? 2),
+    proactiveMaxPerDay: Number(r.proactive_max_per_day ?? 10),
+    proactiveCooldownSeconds: Number(r.proactive_cooldown_seconds ?? 0),
+    dailyTokenBudget: r.daily_token_budget === null || r.daily_token_budget === undefined ? null : Number(r.daily_token_budget),
     version: Number(r.version),
     updatedAt: new Date(r.updated_at).toISOString(),
   };
@@ -55,7 +73,8 @@ function mapSetting(r: GroupSettingRow): GroupSetting {
 export async function listQqGroupSettings(tenantId: string, pluginInstanceId: string): Promise<GroupSetting[]> {
   const res = await query<GroupSettingRow>(
     `SELECT id, group_id, display_name, enabled, mode, allow_natural_continuation, allow_proactive_topic,
-            allow_voice, version, updated_at
+            allow_voice, allow_text, allow_image, allow_audio, proactive_max_per_hour, proactive_max_per_day,
+            proactive_cooldown_seconds, daily_token_budget, version, updated_at
      FROM social_group_settings WHERE tenant_id=$1 AND plugin_instance_id=$2 ORDER BY updated_at DESC`,
     [tenantId, pluginInstanceId],
   );
@@ -65,7 +84,8 @@ export async function listQqGroupSettings(tenantId: string, pluginInstanceId: st
 export async function getQqGroupSetting(tenantId: string, pluginInstanceId: string, groupId: string): Promise<GroupSetting | null> {
   const res = await query<GroupSettingRow>(
     `SELECT id, group_id, display_name, enabled, mode, allow_natural_continuation, allow_proactive_topic,
-            allow_voice, version, updated_at
+            allow_voice, allow_text, allow_image, allow_audio, proactive_max_per_hour, proactive_max_per_day,
+            proactive_cooldown_seconds, daily_token_budget, version, updated_at
      FROM social_group_settings WHERE tenant_id=$1 AND plugin_instance_id=$2 AND group_id=$3`,
     [tenantId, pluginInstanceId, groupId],
   );
@@ -83,6 +103,13 @@ export async function upsertQqGroupSetting(
     allowNaturalContinuation?: boolean;
     allowProactiveTopic?: boolean;
     allowVoice?: boolean;
+    allowText?: boolean;
+    allowImage?: boolean;
+    allowAudio?: boolean;
+    proactiveMaxPerHour?: number;
+    proactiveMaxPerDay?: number;
+    proactiveCooldownSeconds?: number;
+    dailyTokenBudget?: number | null;
     expectedVersion?: number;
   },
   actor: { userId: string; correlationId?: string | null },
@@ -100,35 +127,57 @@ export async function upsertQqGroupSetting(
   if (row && input.expectedVersion !== undefined && Number(row.version) !== input.expectedVersion) {
     throw AppError.conflict('VERSION_CONFLICT', '群设置已被更新，请刷新后重试');
   }
-  const mode = input.mode ?? (row ? (await getQqGroupSetting(tenantId, pluginInstanceId, cleanGroup))!.mode : 'natural');
+  const existingSetting = row ? await getQqGroupSetting(tenantId, pluginInstanceId, cleanGroup) : null;
+  const mode = input.mode ?? existingSetting?.mode ?? 'natural';
   const enabled = input.enabled ?? true;
+  const intInRange = (v: number | undefined, fallback: number, min: number, max: number, label: string): number => {
+    const n = v ?? fallback;
+    if (!Number.isInteger(n) || n < min || n > max) throw AppError.validation(`${label}需为 ${min}..${max} 的整数`);
+    return n;
+  };
+  const allowText = input.allowText ?? existingSetting?.allowText ?? true;
+  const allowImage = input.allowImage ?? existingSetting?.allowImage ?? false;
+  const allowAudio = input.allowAudio ?? existingSetting?.allowAudio ?? false;
+  const proactiveMaxPerHour = intInRange(input.proactiveMaxPerHour, existingSetting?.proactiveMaxPerHour ?? 2, 0, 120, '每小时主动发言上限');
+  const proactiveMaxPerDay = intInRange(input.proactiveMaxPerDay, existingSetting?.proactiveMaxPerDay ?? 10, 0, 1000, '每日主动发言上限');
+  const proactiveCooldownSeconds = intInRange(input.proactiveCooldownSeconds, existingSetting?.proactiveCooldownSeconds ?? 0, 0, 86400, '主动发言冷却秒数');
+  const dailyTokenBudget = input.dailyTokenBudget === undefined
+    ? (existingSetting?.dailyTokenBudget ?? null)
+    : (input.dailyTokenBudget === null ? null : intInRange(input.dailyTokenBudget, 0, 0, 100000000, '群每日 Token 预算'));
   const res = await query<GroupSettingRow>(
     `INSERT INTO social_group_settings(
        id, tenant_id, plugin_instance_id, group_id, display_name, enabled, mode,
-       allow_natural_continuation, allow_proactive_topic, allow_voice, allowed_by_user_id
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+       allow_natural_continuation, allow_proactive_topic, allow_voice, allowed_by_user_id,
+       allow_text, allow_image, allow_audio, proactive_max_per_hour, proactive_max_per_day,
+       proactive_cooldown_seconds, daily_token_budget
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$16,$17,$18,$19,$20,$21,$22)
      ON CONFLICT (tenant_id, plugin_instance_id, group_id)
      DO UPDATE SET display_name=COALESCE(EXCLUDED.display_name, social_group_settings.display_name),
        enabled=EXCLUDED.enabled, mode=EXCLUDED.mode,
        allow_natural_continuation=$12, allow_proactive_topic=$13, allow_voice=$14,
+       allow_text=$16, allow_image=$17, allow_audio=$18,
+       proactive_max_per_hour=$19, proactive_max_per_day=$20, proactive_cooldown_seconds=$21,
+       daily_token_budget=$22,
        allowed_by_user_id=EXCLUDED.allowed_by_user_id,
        version=social_group_settings.version+1, updated_at=now()
      WHERE $15::int IS NULL OR social_group_settings.version=$15
      RETURNING id, group_id, display_name, enabled, mode, allow_natural_continuation, allow_proactive_topic,
-               allow_voice, version, updated_at`,
+               allow_voice, allow_text, allow_image, allow_audio, proactive_max_per_hour, proactive_max_per_day,
+               proactive_cooldown_seconds, daily_token_budget, version, updated_at`,
     [
       newId(), tenantId, pluginInstanceId, cleanGroup,
-      input.displayName ?? null,
+      input.displayName ?? existingSetting?.displayName ?? null,
       enabled,
       mode,
       input.allowNaturalContinuation ?? (mode === 'natural' || mode === 'active'),
-      input.allowProactiveTopic ?? false,
-      input.allowVoice ?? false,
+      input.allowProactiveTopic ?? existingSetting?.allowProactiveTopic ?? false,
+      input.allowVoice ?? existingSetting?.allowVoice ?? false,
       actor.userId,
       input.allowNaturalContinuation ?? (mode === 'natural' || mode === 'active'),
-      input.allowProactiveTopic ?? false,
-      input.allowVoice ?? false,
+      input.allowProactiveTopic ?? existingSetting?.allowProactiveTopic ?? false,
+      input.allowVoice ?? existingSetting?.allowVoice ?? false,
       input.expectedVersion ?? null,
+      allowText, allowImage, allowAudio, proactiveMaxPerHour, proactiveMaxPerDay, proactiveCooldownSeconds, dailyTokenBudget,
     ],
   );
   if (!res.rows[0]) throw AppError.conflict('VERSION_CONFLICT', '群设置版本冲突');
@@ -136,7 +185,7 @@ export async function upsertQqGroupSetting(
     tenantId, actorType: 'user', actorId: actor.userId, action: 'qq.group_setting.upsert',
     targetType: 'social_group_setting', targetId: res.rows[0].id, outcome: 'success',
     correlationId: actor.correlationId ?? null,
-    metadata: { pluginInstanceId, groupId: cleanGroup, mode, enabled },
+    metadata: { pluginInstanceId, groupId: cleanGroup, mode, enabled, allowText, allowImage, allowAudio, proactiveMaxPerHour, proactiveMaxPerDay, proactiveCooldownSeconds, dailyTokenBudget },
   });
   return mapSetting(res.rows[0]);
 }
@@ -376,20 +425,47 @@ async function groupRateAllowed(
   pluginInstanceId: string,
   conversationRef: string,
   direct: boolean,
+  setting?: GroupSetting | null,
 ): Promise<{ ok: boolean; reason: string | null }> {
-  const res = await client.query<{ last_min: number; last_hour: number }>(
+  const res = await client.query<{ last_min: number; last_hour: number; last_day: number; newest: string | Date | null }>(
     `SELECT
        count(*) FILTER (WHERE updated_at > now() - interval '1 minute')::int AS last_min,
-       count(*) FILTER (WHERE updated_at > now() - interval '1 hour')::int AS last_hour
+       count(*) FILTER (WHERE updated_at > now() - interval '1 hour')::int AS last_hour,
+       count(*) FILTER (WHERE updated_at > now() - interval '24 hours')::int AS last_day,
+       max(updated_at) AS newest
      FROM social_delivery_receipts
      WHERE tenant_id=$1 AND plugin_instance_id=$2 AND external_conversation_id=$3 AND status='sent'`,
     [tenantId, pluginInstanceId, conversationRef],
   );
   const lastMin = Number(res.rows[0]?.last_min ?? 0);
   const lastHour = Number(res.rows[0]?.last_hour ?? 0);
-  if (lastHour >= 12) return { ok: false, reason: 'group_hourly_limit' };
-  if (!direct && lastMin >= 1) return { ok: false, reason: 'group_minute_limit' };
-  if (direct && lastMin >= 3) return { ok: false, reason: 'direct_minute_cap' };
+  const lastDay = Number(res.rows[0]?.last_day ?? 0);
+  const newest = res.rows[0]?.newest ? new Date(String(res.rows[0]!.newest)).getTime() : null;
+  // 群每日 Token 预算（按插件实例自然日累计；无预算则不限制）。
+  if (setting && setting.dailyTokenBudget !== null) {
+    const used = await client.query<{ used: number }>(
+      `SELECT COALESCE(SUM(total_tokens), 0)::bigint AS used FROM usage_records
+       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND created_at >= date_trunc('day', now())`,
+      [tenantId, pluginInstanceId],
+    );
+    if (Number(used.rows[0]?.used ?? 0) >= setting.dailyTokenBudget) {
+      return { ok: false, reason: 'group_token_budget_exceeded' };
+    }
+  }
+  if (direct) {
+    if (lastHour >= Math.max(12, setting?.proactiveMaxPerHour ?? 12)) return { ok: false, reason: 'group_hourly_limit' };
+    if (lastMin >= 3) return { ok: false, reason: 'direct_minute_cap' };
+    return { ok: true, reason: null };
+  }
+  // 非点名/自主参与：受逐群主动频率、冷却与既有每分钟硬上限约束。
+  const maxPerHour = setting?.proactiveMaxPerHour ?? 12;
+  const maxPerDay = setting?.proactiveMaxPerDay ?? 10;
+  const cooldownMs = (setting?.proactiveCooldownSeconds ?? 0) * 1000;
+  if (maxPerHour <= 0 || maxPerDay <= 0) return { ok: false, reason: 'group_proactive_disabled_by_frequency' };
+  if (cooldownMs > 0 && newest !== null && Date.now() - newest < cooldownMs) return { ok: false, reason: 'group_cooldown_limit' };
+  if (lastMin >= 1) return { ok: false, reason: 'group_minute_limit' };
+  if (lastHour >= maxPerHour) return { ok: false, reason: 'group_proactive_hour_limit' };
+  if (lastDay >= maxPerDay) return { ok: false, reason: 'group_proactive_day_limit' };
   return { ok: true, reason: null };
 }
 
@@ -442,12 +518,62 @@ export async function ingestQqGroupEnvelope(
 
   const setting = await getQqGroupSetting(tenantId, pluginInstanceId, groupId);
   // QQ01：未授权群在持久化/下载/模型调用前拦截，无任何数据库副作用（不更新外部参与者/缓存/事件）。
-  if (!setting || !setting.enabled || setting.mode === 'close') return reject('group_not_authorized');
+  if (!setting || !setting.enabled) return reject('group_not_authorized');
+  if (setting.mode === 'close') return reject('group_closed');
   if (await isBlocked(tenantId, pluginInstanceId, actorRef)) return reject('user_blocked');
 
-  const segments = sanitizeSegments(rawMeta.segments, envelope.text);
-  const text = segmentText(segments);
-  const replySeg = segments.find((s): s is Extract<SocialSegment, { kind: 'reply' }> => s.kind === 'reply') ?? null;
+  // 统一权限门（读取权限必须在内容落库/处理前生效）。关闭群不进入模型。
+  const receiveGate = await evaluatePluginPermission({
+    tenantId, pluginInstanceId, agentId, capabilityKey: 'qq.group.receive',
+    subjectType: 'group', subjectRef: `group:${groupId}`,
+    context: { mode: 'interactive', isOwner: Boolean(opts.boundUserId), agentId },
+  });
+  if (!receiveGate.allowed) {
+    const mapped = receiveGate.reasonCode === 'GLOBAL_POLICY_DENIED' ? 'global_policy_denied'
+      : receiveGate.reasonCode === 'GROUP_NOT_AUTHORIZED' ? 'group_not_authorized'
+      : receiveGate.reasonCode === 'GROUP_CLOSED' ? 'group_closed'
+      : (receiveGate.reasonCode ?? 'group_not_authorized').toLowerCase();
+    return reject(mapped);
+  }
+
+  // 逐群媒体感知权限过滤（FIX-059）：未授权的媒体/文字段在落库与模型调用前剥离，不保留到群上下文。
+  const rawSegments = sanitizeSegments(rawMeta.segments, envelope.text);
+  let filteredOut = 0;
+  const segments = rawSegments.filter((seg) => {
+    if (seg.kind === 'text' && !setting.allowText) { filteredOut += 1; return false; }
+    if (seg.kind === 'image' && !setting.allowImage) { filteredOut += 1; return false; }
+    if (seg.kind === 'audio' && !setting.allowAudio) { filteredOut += 1; return false; }
+    if (seg.kind === 'file') { filteredOut += 1; return false; }
+    if (seg.kind === 'image' || seg.kind === 'audio') {
+      // 媒体段还需通过统一能力门（实现状态/验证状态/对象策略）；未通过则剥离。
+      return true;
+    }
+    return true;
+  });
+  // 逐段能力门（对象策略/全局禁止可在群开关之外进一步拒绝某类感知）。
+  const kindGate: Record<string, string | null> = {};
+  for (const kind of ['text', 'image', 'audio'] as const) {
+    if (!segments.some((x) => x.kind === kind)) { kindGate[kind] = 'none'; continue; }
+    const cap = `qq.group.perceive.${kind}`;
+    const g = await evaluatePluginPermission({
+      tenantId, pluginInstanceId, agentId, capabilityKey: cap,
+      subjectType: 'group', subjectRef: `group:${groupId}`,
+      context: { mode: 'interactive', isOwner: Boolean(opts.boundUserId), agentId, groupId },
+    });
+    kindGate[kind] = g.allowed ? 'allowed' : (g.reasonCode ?? 'denied');
+  }
+  const segments2 = segments.filter((seg) => {
+    if ((seg.kind === 'text' || seg.kind === 'image' || seg.kind === 'audio') && kindGate[seg.kind] !== 'allowed' && kindGate[seg.kind] !== 'none') {
+      filteredOut += 1;
+      return false;
+    }
+    return true;
+  });
+  const segmentsFinal = segments2;
+  const text = segmentText(segmentsFinal);
+  const hasContentSegment = segmentsFinal.some((s) => s.kind === 'text' || s.kind === 'image' || s.kind === 'audio');
+  const contentNotAllowed = !hasContentSegment && !text.trim();
+  const replySeg = segmentsFinal.find((s): s is Extract<SocialSegment, { kind: 'reply' }> => s.kind === 'reply') ?? null;
   const externalEventId = String(envelope.externalEventId || `onebot:${envelope.externalMessageId}`);
   const dedupeKey = dedupeKeyForSocialEvent({
     platform: 'qq', accountRef, conversationRef, actorRef, externalEventId,
@@ -493,7 +619,7 @@ export async function ingestQqGroupEnvelope(
     const effective = effectiveGroupState(stateRow.rows[0], Date.now());
     const interestSignal = Boolean(matchedTerm);
     const classification = classifyGroupAddress({
-      segments,
+      segments: segmentsFinal,
       selfId,
       replyTarget,
       state: effective.state,
@@ -514,7 +640,10 @@ export async function ingestQqGroupEnvelope(
     let candidateAction: 'reply' | 'observe' | 'ignore' = 'observe';
     let dispatchKind: 'direct' | 'batch' | null = null;
     const mode = setting.mode;
-    if (mode === 'listen') {
+    if (contentNotAllowed) {
+      candidateAction = 'observe';
+      candidateReason = 'content_not_allowed';
+    } else if (mode === 'listen') {
       candidateAction = 'observe';
       candidateReason = 'listen_only';
     } else if (mode === 'mention') {
@@ -554,7 +683,7 @@ export async function ingestQqGroupEnvelope(
     }
     // 冷却可被真实点名打断，但不可绕过群授权、去重与硬预算/频率。
     if (candidateAction === 'reply' && dispatchKind) {
-      const rate = await groupRateAllowed(client, tenantId, pluginInstanceId, conversationRef, classification.directSignal);
+      const rate = await groupRateAllowed(client, tenantId, pluginInstanceId, conversationRef, classification.directSignal, setting);
       if (!rate.ok) {
         candidateAction = 'observe';
         candidateReason = rate.reason ?? 'rate_limited';
@@ -580,6 +709,8 @@ export async function ingestQqGroupEnvelope(
       connectionId,
       mode,
       classificationReasons: classification.reasons,
+      filteredSegments: filteredOut,
+      contentAllowed: !contentNotAllowed,
       evaluatedAt: new Date().toISOString(),
     };
     const eventId = newId();
@@ -595,7 +726,7 @@ export async function ingestQqGroupEnvelope(
         eventId, tenantId, agentId, pluginInstanceId, accountRef, dedupeKey,
         externalEventId, envelope.externalMessageId, conversationRef, actorRef,
         JSON.stringify({ kind: 'group', groupId, accountRef, selfId }),
-        occurredAt, JSON.stringify(segments), null, state, JSON.stringify(decision),
+        occurredAt, JSON.stringify(segmentsFinal), null, state, JSON.stringify(decision),
       ],
     );
     if (!inserted.rows[0]) {
@@ -624,7 +755,7 @@ export async function ingestQqGroupEnvelope(
        ON CONFLICT (tenant_id, plugin_instance_id, account_ref, group_id, external_message_id) DO NOTHING`,
       [
         newId(), tenantId, pluginInstanceId, accountRef, groupId, envelope.externalMessageId,
-        actorRef, displayName, JSON.stringify(segments), text.slice(0, 8000),
+        actorRef, displayName, JSON.stringify(segmentsFinal), text.slice(0, 8000),
         classification.addressKind, topicRef, classification.replyTargetRef, occurredAt,
       ],
     );
@@ -819,6 +950,15 @@ export async function handleSocialBatchJob(payload: Record<string, unknown>): Pr
     `SELECT enabled, config FROM plugin_instances WHERE tenant_id=$1 AND id=$2`, [tenantId, pluginInstanceId],
   );
   if (!instRes.rows[0]?.enabled) return { status: 'silent', reason: 'plugin_disabled', modelCalls: 0 };
+  // 统一权限门：在模型调用/外部写入前检查（自主任务入口，受只读/逐次确认/安静时段/频率/预算约束）。
+  const batchGate = await evaluatePluginPermission({
+    tenantId, pluginInstanceId, agentId, capabilityKey: 'qq.group.proactive',
+    subjectType: 'group', subjectRef: `group:${groupId}`,
+    context: { mode: (Number(payload.attempts ?? 1) > 1 ? 'retry' : 'scheduled'), isOwner: false, agentId, groupId },
+  });
+  if (!batchGate.allowed) {
+    return { status: 'silent', reason: batchGate.reasonCode ?? 'permission_denied', requiresApproval: batchGate.requiresApproval, modelCalls: 0 };
+  }
 
   const lockKey = `qq-group:${tenantId}:${pluginInstanceId}:${accountRef}:${groupId}`;
   const claimed = await withTransaction(async (client) => {
@@ -887,7 +1027,7 @@ export async function handleSocialBatchJob(payload: Record<string, unknown>): Pr
   try {
     const result = await completeChat(
       tenantId,
-      { userId: ownerId, agentId, taskType: 'conversation', source: 'channel', priorityClass: 'background', cognitiveTier: 'L2', taskPurpose: 'conversation', reasonCode: 'qq_group_background_decision' },
+      { userId: ownerId, agentId, pluginInstanceId, taskType: 'conversation', source: 'channel', priorityClass: 'background', cognitiveTier: 'L2', taskPurpose: 'conversation', reasonCode: 'qq_group_background_decision' },
       {
         taskType: 'conversation',
         messages: groupDecisionMessages(groupId, lines, {
@@ -968,6 +1108,20 @@ export async function handleSocialReplyJob(payload: Record<string, unknown>): Pr
 
   // 发送前复审：普通插话 3 分钟过期；明确点名保留待回应状态（10 分钟），不直接套用普通过期规则。
   const isDirectEvent = String(decision.addressKind ?? payload.addressKind ?? '') === 'directed';
+  // 统一权限门（重试入口同样重新校验；权限撤销/安静时段/只读模式立即生效）。
+  const replyGate = await evaluatePluginPermission({
+    tenantId, pluginInstanceId, agentId,
+    capabilityKey: isDirectEvent ? 'qq.group.reply' : 'qq.group.proactive',
+    subjectType: 'group', subjectRef: `group:${groupId}`,
+    context: {
+      mode: Number(payload.attempts ?? 1) > 1 ? 'retry' : 'event',
+      isOwner: false, agentId, groupId, replyToInbound: isDirectEvent,
+    },
+  });
+  if (!replyGate.allowed) {
+    await markEventCancelled(tenantId, eventId, outboxKey, replyGate.reasonCode ?? 'permission_denied', agentId, pluginInstanceId);
+    return { dropped: true, reason: replyGate.reasonCode ?? 'permission_denied', requiresApproval: replyGate.requiresApproval };
+  }
   const ttlMs = isDirectEvent ? 10 * 60_000 : 3 * 60_000;
   const ageMs = Date.now() - new Date(String(event.occurred_at)).getTime();
   if (ageMs > ttlMs) {
@@ -1061,7 +1215,7 @@ export async function handleSocialReplyJob(payload: Record<string, unknown>): Pr
     } else {
       const result = await completeChat(
         tenantId,
-        { userId: ownerId, agentId, taskType: 'conversation', source: 'channel', priorityClass: 'background', cognitiveTier: 'L2', taskPurpose: 'conversation', reasonCode: 'qq_group_background_decision' },
+        { userId: ownerId, agentId, pluginInstanceId, taskType: 'conversation', source: 'channel', priorityClass: 'background', cognitiveTier: 'L2', taskPurpose: 'conversation', reasonCode: 'qq_group_background_decision' },
         {
           taskType: 'conversation',
           messages: groupDecisionMessages(groupId, lines, {
@@ -1104,8 +1258,22 @@ export async function handleSocialReplyJob(payload: Record<string, unknown>): Pr
     await failReceipt(tenantId, receipt.receiptId, eventId, outboxKey, pre2.reason ?? 'preflight_denied', agentId, pluginInstanceId);
     return { dropped: true, reason: pre2.reason };
   }
+  // 实际外部写入前再次实时校验权限（防止等待模型期间被撤销权限/全局禁止）。
+  const sendGate = await evaluatePluginPermission({
+    tenantId, pluginInstanceId, agentId,
+    capabilityKey: isDirectEvent ? 'qq.group.reply' : 'qq.group.proactive',
+    subjectType: 'group', subjectRef: `group:${groupId}`,
+    context: {
+      mode: Number(payload.attempts ?? 1) > 1 ? 'retry' : 'event',
+      isOwner: false, agentId, groupId, replyToInbound: isDirectEvent,
+    },
+  });
+  if (!sendGate.allowed) {
+    await failReceipt(tenantId, receipt.receiptId, eventId, outboxKey, sendGate.reasonCode ?? 'permission_denied', agentId, pluginInstanceId);
+    return { dropped: true, reason: sendGate.reasonCode ?? 'permission_denied', requiresApproval: sendGate.requiresApproval };
+  }
   const rateCheck = await withTransaction(async (client) => groupRateAllowed(
-    client, tenantId, pluginInstanceId, conversationRef, payload.addressKind === 'directed',
+    client, tenantId, pluginInstanceId, conversationRef, isDirectEvent, replySetting,
   ));
   if (!rateCheck.ok) {
     await failReceipt(tenantId, receipt.receiptId, eventId, outboxKey, rateCheck.reason ?? 'rate_limited', agentId, pluginInstanceId);

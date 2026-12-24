@@ -122,6 +122,41 @@ async function loadOwnedJournal(client: pg.PoolClient | null, tenantId: string, 
   return row;
 }
 
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((v) => stableJson(v)).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value as Record<string, unknown>).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson((value as Record<string, unknown>)[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/** 日记公开审批绑定的内容摘要：正文 + 事实/感受/推测/证据引用（不含可变元数据）。 */
+export function journalContentHash(row: Record<string, unknown>): string {
+  const payload = {
+    content: String(row.content ?? ''),
+    facts: row.facts ?? [],
+    feelings: row.feelings ?? [],
+    speculation: row.speculation ?? [],
+    evidenceRefs: row.evidence_refs ?? [],
+  };
+  return createHash('sha256').update(stableJson(payload)).digest('hex');
+}
+
+/** 同一 local_date 最新日记（含所有历史版本中版本号最高者），用于审批并发校验。 */
+async function loadLatestJournalForDate(
+  client: pg.PoolClient,
+  tenantId: string, agentId: string, userId: string, localDate: string | Date,
+): Promise<Record<string, unknown> | null> {
+  const res = await client.query(
+    `SELECT * FROM growth_day_journals
+     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND local_date=$4::date AND state <> 'deleted'
+     ORDER BY version DESC, updated_at DESC, created_at DESC, id DESC LIMIT 1 FOR UPDATE`,
+    [tenantId, agentId, userId, localDate],
+  );
+  return (res.rows[0] as Record<string, unknown> | undefined) ?? null;
+}
+
 export async function updateDiaryVisibility(
   tenantId: string,
   agentId: string,
@@ -167,42 +202,59 @@ export async function requestJournalPublish(
   agentId: string,
   userId: string,
   journalId: string,
-  input: { reason?: string; requestedByActor?: 'user' | 'agent'; correlationId?: string | null },
+  input: { reason?: string; requestedByActor?: 'user' | 'agent'; correlationId?: string | null; expectedJournalVersion?: number },
 ) {
   return withTransaction(async (client) => {
     const row = await loadOwnedJournal(client, tenantId, agentId, userId, journalId);
-    if (String(row.state) !== 'generated') throw AppError.conflict('JOURNAL_NOT_AVAILABLE', '仅已生成日记可申请公开');
-    if (!String(row.content ?? '').trim()) throw AppError.validation('空日记不能申请公开发布');
+    const latest = await loadLatestJournalForDate(client, tenantId, agentId, userId, row.local_date as string | Date);
+    if (!latest) throw AppError.conflict('JOURNAL_NOT_AVAILABLE', '日记不存在或已删除');
+    const latestVersion = Number(latest.version);
+    if (latest.id !== row.id || latestVersion !== Number(row.version) ||
+        (input.expectedJournalVersion !== undefined && input.expectedJournalVersion !== latestVersion)) {
+      throw AppError.conflict('JOURNAL_VERSION_CHANGED', '日记已有更新版本，请基于最新版本重新申请发布', {
+        expectedJournalVersion: input.expectedJournalVersion ?? null,
+        actualJournalVersion: latestVersion,
+        latestJournalId: String(latest.id),
+        approvalJournalId: journalId,
+        approvalJournalVersion: Number(row.version),
+      });
+    }
+    if (String(latest.state) !== 'generated') throw AppError.conflict('JOURNAL_NOT_AVAILABLE', '仅已生成日记可申请公开');
+    if (!String(latest.content ?? '').trim()) throw AppError.validation('空日记不能申请公开发布');
+    const contentHash = journalContentHash(latest);
+    const targetId = String(latest.id);
+    const targetVersion = Number(latest.version);
     const existing = await client.query(
-      `SELECT id, status, journal_version FROM growth_day_journal_publish_approvals
+      `SELECT id, status, journal_version, content_hash FROM growth_day_journal_publish_approvals
        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND journal_id=$4 AND journal_version=$5
          AND status IN ('pending','approved') ORDER BY created_at DESC LIMIT 1`,
-      [tenantId, agentId, userId, journalId, Number(row.version)],
+      [tenantId, agentId, userId, targetId, targetVersion],
     );
-    if (existing.rows[0]) {
+    if (existing.rows[0] && String(existing.rows[0].content_hash ?? contentHash) === contentHash) {
       return {
-        id: String(existing.rows[0].id), journalId, journalVersion: Number(row.version),
-        status: String(existing.rows[0].status), duplicate: true,
+        id: String(existing.rows[0].id), journalId: targetId, journalVersion: targetVersion,
+        contentHash, status: String(existing.rows[0].status), duplicate: true,
       };
     }
     const id = newId();
     await client.query(`UPDATE growth_day_journal_publish_approvals SET status='revoked', decided_at=now(), updated_at=now()
-      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND journal_id=$4 AND status='pending'`, [tenantId, agentId, userId, journalId]);
+      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND journal_id=$4 AND status='pending'`, [tenantId, agentId, userId, targetId]);
     const ins = await client.query(
       `INSERT INTO growth_day_journal_publish_approvals(
-         id, tenant_id, agent_id, user_id, journal_id, journal_version, status, requested_by_actor, reason, expires_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,now() + interval '7 days')
-       RETURNING id, status, journal_version, created_at, expires_at`,
-      [id, tenantId, agentId, userId, journalId, Number(row.version), input.requestedByActor ?? 'agent', input.reason ?? null],
+         id, tenant_id, agent_id, user_id, journal_id, journal_version, content_hash, status, requested_by_actor, reason, expires_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9,now() + interval '7 days')
+       RETURNING id, status, journal_version, content_hash, created_at, expires_at`,
+      [id, tenantId, agentId, userId, targetId, targetVersion, contentHash, input.requestedByActor ?? 'agent', input.reason ?? null],
     );
     await writeAudit(client, {
       tenantId, actorType: 'agent_runtime', actorId: 'journal.publish', action: 'growth.journal.publish.request',
-      targetType: 'growth_day_journal', targetId: journalId, outcome: 'success', correlationId: input.correlationId ?? null,
-      metadata: { approvalId: id, journalVersion: Number(row.version) },
+      targetType: 'growth_day_journal', targetId, outcome: 'success', correlationId: input.correlationId ?? null,
+      metadata: { approvalId: id, journalVersion: targetVersion, contentHash },
     });
     return {
-      id: String(ins.rows[0]!.id), journalId, journalVersion: Number(ins.rows[0]!.journal_version),
-      status: String(ins.rows[0]!.status), expiresAt: new Date(String(ins.rows[0]!.expires_at)).toISOString(),
+      id: String(ins.rows[0]!.id), journalId: targetId, journalVersion: Number(ins.rows[0]!.journal_version),
+      contentHash: String(ins.rows[0]!.content_hash), status: String(ins.rows[0]!.status),
+      expiresAt: new Date(String(ins.rows[0]!.expires_at)).toISOString(),
     };
   });
 }
@@ -214,7 +266,7 @@ export async function listJournalPublishRequests(tenantId: string, agentId: stri
     params.push(status); extra = ` AND status=$${params.length}`;
   }
   const { rows } = await query(
-    `SELECT id, journal_id, journal_version, status, requested_by_actor, reason, approver_user_id,
+    `SELECT id, journal_id, journal_version, content_hash, status, requested_by_actor, reason, approver_user_id,
             decided_at, expires_at, created_at, updated_at
      FROM growth_day_journal_publish_approvals
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 ${extra}
@@ -223,6 +275,7 @@ export async function listJournalPublishRequests(tenantId: string, agentId: stri
   );
   return { items: rows.map((r) => ({
     id: String(r.id), journalId: String(r.journal_id), journalVersion: Number(r.journal_version),
+    contentHash: r.content_hash ? String(r.content_hash) : null,
     status: String(r.status), requestedByActor: String(r.requested_by_actor),
     reason: r.reason ? String(r.reason) : null,
     approverUserId: r.approver_user_id ? String(r.approver_user_id) : null,
@@ -237,7 +290,7 @@ export async function decideJournalPublish(
   agentId: string,
   userId: string,
   approvalId: string,
-  input: { decision: 'approve' | 'reject' | 'revoke'; reason?: string; correlationId?: string | null },
+  input: { decision: 'approve' | 'reject' | 'revoke'; reason?: string; correlationId?: string | null; expectedJournalVersion?: number },
 ) {
   if (!['approve', 'reject', 'revoke'].includes(input.decision)) throw AppError.validation('decision 非法');
   return withTransaction(async (client) => {
@@ -248,27 +301,59 @@ export async function decideJournalPublish(
     );
     const row = cur.rows[0] as Record<string, unknown> | undefined;
     if (!row) throw new AppError('NOT_FOUND', '发布审批不存在');
-    const journal = await loadOwnedJournal(client, tenantId, agentId, userId, String(row.journal_id));
+    const approvalJournalId = String(row.journal_id);
+    const approvalJournalVersion = Number(row.journal_version);
+    const journal = await loadOwnedJournal(client, tenantId, agentId, userId, approvalJournalId);
     if (input.decision === 'approve') {
       if (String(row.status) !== 'pending') throw AppError.conflict('APPROVAL_NOT_PENDING', '仅待审批请求可批准');
-      if (Number(row.journal_version) !== Number(journal.version)) throw AppError.conflict('JOURNAL_VERSION_CHANGED', '日记版本已变化，请重新申请发布');
-      if (String(journal.state) !== 'generated' || !String(journal.content ?? '').trim()) throw AppError.conflict('JOURNAL_NOT_AVAILABLE', '日记不可公开');
-      if (row.expires_at && new Date(String(row.expires_at)).getTime() <= Date.now()) throw AppError.conflict('APPROVAL_EXPIRED', '审批请求已过期');
-      await client.query(
+      // 原子校验同一 local_date 最新版本（锁最新行）+ 预期版本 + 审批绑定版本/日记 ID + 内容摘要。
+      const latest = await loadLatestJournalForDate(client, tenantId, agentId, userId, journal.local_date as string | Date);
+      if (!latest) throw AppError.conflict('JOURNAL_NOT_AVAILABLE', '日记不存在或已删除');
+      const actualVersion = Number(latest.version);
+      const conflictBase = {
+        expectedJournalVersion: input.expectedJournalVersion ?? null,
+        actualJournalVersion: actualVersion,
+        latestJournalId: String(latest.id),
+        approvalJournalId,
+        approvalJournalVersion,
+        approvalContentHash: row.content_hash ? String(row.content_hash) : journalContentHash(journal),
+        actualContentHash: journalContentHash(latest),
+      };
+      if ((input.expectedJournalVersion !== undefined && input.expectedJournalVersion !== actualVersion) ||
+          String(latest.id) !== approvalJournalId || approvalJournalVersion !== actualVersion) {
+        throw AppError.conflict('JOURNAL_VERSION_CHANGED', '日记版本已变化，原审批已失效，请基于最新版本重新申请', conflictBase);
+      }
+      const approvalHash = row.content_hash ? String(row.content_hash) : journalContentHash(journal);
+      const latestHash = journalContentHash(latest);
+      if (approvalHash !== latestHash) {
+        throw AppError.conflict('JOURNAL_CONTENT_CHANGED', '日记内容已变化，原审批不再匹配，请重新申请', conflictBase);
+      }
+      if (String(latest.state) !== 'generated' || !String(latest.content ?? '').trim()) {
+        throw AppError.conflict('JOURNAL_NOT_AVAILABLE', '日记不可公开');
+      }
+      if (row.expires_at && new Date(String(row.expires_at)).getTime() <= Date.now()) {
+        throw AppError.conflict('APPROVAL_EXPIRED', '审批请求已过期');
+      }
+      const updApproval = await client.query(
         `UPDATE growth_day_journal_publish_approvals SET status='approved', approver_user_id=$2, decided_at=now(),
-           reason=COALESCE($3, reason), updated_at=now() WHERE id=$1`,
-        [approvalId, userId, input.reason ?? null],
+           reason=COALESCE($3, reason), updated_at=now()
+         WHERE id=$1 AND status='pending' AND journal_version=$4 AND journal_id=$5 RETURNING id`,
+        [approvalId, userId, input.reason ?? null, approvalJournalVersion, approvalJournalId],
       );
-      await client.query(
+      if (!updApproval.rows[0]) throw AppError.conflict('APPROVAL_NOT_PENDING', '审批状态已变化，请刷新后重试');
+      const updJournal = await client.query(
         `UPDATE growth_day_journals SET visibility='public', published_at=now(), publish_approval_id=$2, updated_at=now()
-         WHERE id=$1 AND tenant_id=$3`,
-        [String(row.journal_id), approvalId, tenantId],
+         WHERE id=$1 AND tenant_id=$3 AND version=$4 RETURNING id`,
+        [approvalJournalId, approvalId, tenantId, approvalJournalVersion],
       );
+      if (!updJournal.rows[0]) {
+        throw AppError.conflict('JOURNAL_VERSION_CHANGED', '日记版本在审批提交时发生变化，请重新申请', conflictBase);
+      }
     } else if (input.decision === 'reject') {
       if (String(row.status) !== 'pending') throw AppError.conflict('APPROVAL_NOT_PENDING', '仅待审批请求可拒绝');
       await client.query(
         `UPDATE growth_day_journal_publish_approvals SET status='rejected', approver_user_id=$2, decided_at=now(),
-           reason=COALESCE($3, reason), updated_at=now() WHERE id=$1`,
+           reason=COALESCE($3, reason), updated_at=now() WHERE id=$1 AND status='pending'`,
         [approvalId, userId, input.reason ?? null],
       );
     } else {
@@ -280,17 +365,24 @@ export async function decideJournalPublish(
       );
       await client.query(
         `UPDATE growth_day_journals SET visibility='private', published_at=NULL, publish_approval_id=NULL, updated_at=now()
-         WHERE id=$1 AND tenant_id=$2`,
-        [String(row.journal_id), tenantId],
+         WHERE id=$1 AND tenant_id=$2 AND version=$3`,
+        [approvalJournalId, tenantId, approvalJournalVersion],
       );
     }
     await writeAudit(client, {
       tenantId, actorType: 'user', actorId: userId, action: `growth.journal.publish.${input.decision}`,
-      targetType: 'growth_day_journal', targetId: String(row.journal_id), outcome: 'success',
+      targetType: 'growth_day_journal', targetId: approvalJournalId, outcome: 'success',
       correlationId: input.correlationId ?? null,
-      metadata: { approvalId, journalVersion: Number(row.journal_version), reason: input.reason ?? null },
+      metadata: {
+        approvalId, journalVersion: approvalJournalVersion, expectedJournalVersion: input.expectedJournalVersion ?? null,
+        reason: input.reason ?? null,
+      },
     });
-    return { id: approvalId, journalId: String(row.journal_id), status: input.decision === 'approve' ? 'approved' : input.decision === 'reject' ? 'rejected' : 'revoked' };
+    return {
+      id: approvalId, journalId: approvalJournalId,
+      status: input.decision === 'approve' ? 'approved' : input.decision === 'reject' ? 'rejected' : 'revoked',
+      journalVersion: approvalJournalVersion,
+    };
   });
 }
 

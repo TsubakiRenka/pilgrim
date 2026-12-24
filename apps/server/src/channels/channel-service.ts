@@ -40,7 +40,9 @@ import {
 } from '../domain/owner-interaction-coordinator.js';
 import { assertCurrentJobActive, currentJobContext } from '../jobs/job-execution-context.js';
 import { deliverViaPluginInstance } from '../plugins/manager.js';
-import { ingestQqGroupEnvelope, preflightQqGroupSend } from '../domain/qq-group-service.js';
+import { preflightQqGroupSend, ingestQqGroupEnvelope } from '../domain/qq-group-service.js';
+import { ingestQqThirdPartyPrivateEvent } from '../domain/qq-friend-service.js';
+import { evaluatePluginPermission } from '../plugins/permission-service.js';
 
 interface PluginInstanceLite {
   id: string;
@@ -57,6 +59,18 @@ async function getInstanceLite(tenantId: string, pluginInstanceId: string): Prom
   );
   if (!rows[0]) throw new AppError('PLUGIN_NOT_FOUND', '渠道插件实例不存在');
   return rows[0];
+}
+
+async function resolveQqPrivatePeer(tenantId: string, pluginInstanceId: string, userId: string, externalConversationId: string): Promise<string> {
+  if (externalConversationId.startsWith('private:')) return externalConversationId.slice('private:'.length);
+  // 历史/夹具会话可能使用非 private:<id> 形式；以该用户当前绑定的 QQ 身份为准，避免把会话键误当 QQ 号。
+  const bound = await query<{ external_user_id: string }>(
+    `SELECT external_user_id FROM channel_identity_bindings
+     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND user_id=$3
+     ORDER BY created_at DESC LIMIT 1`,
+    [tenantId, pluginInstanceId, userId],
+  );
+  return bound.rows[0]?.external_user_id ?? externalConversationId;
 }
 
 async function resolveChannelBinding(
@@ -101,6 +115,7 @@ export interface IngestResult {
   enqueued?: boolean;
   thirdParty?: boolean;
   addressKind?: string;
+  reasonCode?: string;
 }
 
 /** 宿主 RPC ingest 入口：只接受受信任 input_channel 信封，写入 canonical 会话并排队回复。 */
@@ -161,7 +176,65 @@ export async function ingestChannelEnvelope(
       enqueued: groupRes.enqueued,
       thirdParty: groupRes.thirdParty,
       addressKind: groupRes.addressKind,
+      reasonCode: groupRes.reason ?? undefined,
     } satisfies IngestResult;
+  }
+
+  // QQ 私聊（FIX-058 / FIX-065）：主人与第三方严格区分。第三方仅进入隔离社交事件区，
+  // 不写 canonical messages/observations/memory；主人私聊保留既有 canonical 路径但先过统一权限门。
+  if (channel === 'qq' && !isGroup) {
+    const peerRes = await query<{ user_id: string; role: string }>(
+      `SELECT b.user_id, u.role FROM channel_identity_bindings b
+       JOIN users u ON u.id=b.user_id AND u.tenant_id=b.tenant_id
+       WHERE b.tenant_id=$1 AND b.plugin_instance_id=$2 AND b.external_user_id=$3 LIMIT 1`,
+      [tenantId, pluginInstanceId, env.externalUserId],
+    );
+    const peer = peerRes.rows[0];
+    if (!peer || peer.role !== 'owner') {
+      try {
+        const isolated = await ingestQqThirdPartyPrivateEvent(tenantId, pluginInstanceId, binding.agentId, {
+          externalEventId: env.externalEventId,
+          externalMessageId: env.externalMessageId,
+          externalConversationId: env.externalConversationId,
+          externalUserId: env.externalUserId,
+          text: env.text,
+          accountRef,
+          rawMeta: env.rawMeta ?? {},
+          receivedAt: env.receivedAt,
+        });
+        return {
+          accepted: isolated.accepted,
+          duplicate: isolated.duplicate,
+          messageId: isolated.eventId,
+          conversationId: '',
+          enqueued: isolated.enqueued,
+          thirdParty: true,
+          reasonCode: isolated.reasonCode,
+        } satisfies IngestResult;
+      } catch (err) {
+        // 未绑定用户仍沿用既有 CHANNEL_USER_UNBOUND（details 带真实原因码）；已绑定非主人直接返回 POLICY_DENIED。
+        if (!peer && err instanceof AppError && err.code === 'POLICY_DENIED') {
+          throw new AppError('CHANNEL_USER_UNBOUND', '外部渠道用户尚未绑定本地用户，消息已拒绝', { details: err.details });
+        }
+        throw err;
+      }
+    }
+    const ownerReceiveGate = await evaluatePluginPermission({
+      tenantId, pluginInstanceId, agentId: binding.agentId, capabilityKey: 'qq.private.receive',
+      subjectType: 'friend', subjectRef: env.externalUserId,
+      context: { mode: 'interactive', isOwner: true, userId: peer.user_id, agentId: binding.agentId },
+    });
+    if (!ownerReceiveGate.allowed) {
+      await writeAudit(getPool(), {
+        tenantId, actorType: 'system', actorId: 'channel:qq', action: 'qq.private.owner_ingest.denied',
+        targetType: 'channel_identity', targetId: env.externalUserId.slice(0, 120), outcome: 'denied',
+        reasonCode: ownerReceiveGate.reasonCode ?? 'PERMISSION_DENIED',
+        metadata: { pluginInstanceId, capabilityKey: 'qq.private.receive' },
+      }).catch(() => undefined);
+      throw new AppError(ownerReceiveGate.requiresApproval ? 'APPROVAL_REQUIRED' : 'POLICY_DENIED', ownerReceiveGate.reason ?? 'QQ 私聊接收未获授权', {
+        details: { reasonCode: ownerReceiveGate.reasonCode, capabilityKey: 'qq.private.receive' },
+      });
+    }
   }
 
   const mediaCheck = await Promise.all(
@@ -502,6 +575,23 @@ export async function evaluateChannelDeliveryPolicy(
   if (isQqChannel && input.externalConversationId.startsWith('group:')) {
     const pre = await preflightQqGroupSend(tenantId, input.pluginInstanceId, input.externalConversationId);
     if (!pre.allowed) reasons.push(`群发送预检未通过：${pre.reason ?? 'denied'}`);
+    const groupGate = await evaluatePluginPermission({
+      tenantId, pluginInstanceId: input.pluginInstanceId, agentId: input.agentId,
+      capabilityKey: 'qq.group.reply', subjectType: 'group', subjectRef: input.externalConversationId,
+      context: { mode: 'interactive', isOwner: false, agentId: input.agentId, replyToInbound: true },
+    });
+    if (!groupGate.allowed) reasons.push(`群权限未通过：${groupGate.reasonCode ?? 'denied'}`);
+  }
+  if (isQqChannel && !input.externalConversationId.startsWith('group:')) {
+    const peer = await resolveQqPrivatePeer(tenantId, input.pluginInstanceId, input.userId, input.externalConversationId);
+    const roleRow = await query<{ role: string }>(`SELECT role FROM users WHERE tenant_id=$1 AND id=$2`, [tenantId, input.userId]);
+    const isOwnerUser = roleRow.rows[0]?.role === 'owner';
+    const gate = await evaluatePluginPermission({
+      tenantId, pluginInstanceId: input.pluginInstanceId, agentId: input.agentId,
+      capabilityKey: 'qq.private.reply', subjectType: 'friend', subjectRef: peer,
+      context: { mode: 'interactive', isOwner: isOwnerUser, userId: input.userId, agentId: input.agentId, replyToInbound: true },
+    });
+    if (!gate.allowed) reasons.push(`私聊权限未通过：${gate.reasonCode ?? 'denied'}`);
   }
   const identity = await query(
     `SELECT id FROM channel_identity_bindings
@@ -541,6 +631,25 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
   const correlationId = isUuid(payload.correlationId) ? String(payload.correlationId) : null;
   if (!tenantId || !messageId || !conversationId || !agentId || !userId || !pluginInstanceId) {
     throw AppError.validation('channel.reply 任务载荷不完整');
+  }
+  // 主人 QQ 私聊回复在模型调用与外部投递前统一校验权限（全局禁止/逐好友局部拒绝/停用即时生效）。
+  if (channel === 'qq' && conversationType !== 'group') {
+    const peer = await resolveQqPrivatePeer(tenantId, pluginInstanceId, userId, externalConversationId);
+    const roleRes = await query<{ role: string }>(`SELECT role FROM users WHERE tenant_id=$1 AND id=$2`, [tenantId, userId]);
+    const isOwnerUser = roleRes.rows[0]?.role === 'owner';
+    const gate = await evaluatePluginPermission({
+      tenantId, pluginInstanceId, agentId, capabilityKey: 'qq.private.reply',
+      subjectType: 'friend', subjectRef: peer,
+      context: { mode: 'interactive', isOwner: isOwnerUser, userId, agentId, replyToInbound: true },
+    });
+    if (!gate.allowed) {
+      await writeAudit(getPool(), {
+        tenantId, actorType: 'system', actorId: 'channel:reply', action: 'qq.private.reply.denied',
+        targetType: 'message', targetId: messageId, outcome: 'denied', reasonCode: gate.reasonCode ?? 'PERMISSION_DENIED',
+        metadata: { pluginInstanceId, capabilityKey: 'qq.private.reply' },
+      }).catch(() => undefined);
+      return { assistantMessageId: null, delivered: false, dropped: true, decision: gate.requiresApproval ? 'approval_required' : 'denied', reasonCode: gate.reasonCode };
+    }
   }
 
   const lockClient = await getPool().connect();

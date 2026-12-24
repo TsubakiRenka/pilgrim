@@ -74,6 +74,12 @@ export async function voiceSpeak(input: {
   );
   if (plugin) {
     try {
+      // 统一权限门：语音合成插件动作执行前检查实例/能力状态（第一方兼容只读默认允许，全局禁止/停用即时生效）。
+      const { assertPluginPermission } = await import('../plugins/permission-service.js');
+      await assertPluginPermission({
+        tenantId: input.tenantId, pluginInstanceId: plugin.instanceId, capabilityKey: 'communication.voice',
+        subjectType: 'object', context: { mode: 'interactive', isOwner: true, userId: input.userId, agentId: input.agentId },
+      });
       const res = await executeWithInstance(input.tenantId, plugin.instanceId, {
         invocationId: newId(),
         actionKind: 'communication.voice',

@@ -19,6 +19,7 @@ import { getAutonomyPolicy } from '../settings/cognitive-policy-service.js';
 import { assertCurrentJobActive, withJobSignal } from '../jobs/job-execution-context.js';
 import { now as clockNow } from '../lib/clock.js';
 import { probeVideoFile } from '../media/video-probe.js';
+import { evaluatePluginPermission } from '../plugins/permission-service.js';
 
 const API_HOST = 'api.bilibili.com';
 const ALLOWED_API_HOSTS = [API_HOST];
@@ -33,7 +34,19 @@ export interface BilibiliSettings {
   allowAudio: boolean;
   allowDanmaku: boolean;
   allowComment: boolean;
+  /** @deprecated M15.5.2：兼容旧配置；新能力使用 allowDmReceive / allowDmReply / allowDmInitiate。 */
   allowDm: boolean;
+  allowDmReceive: boolean;
+  allowDmReply: boolean;
+  allowDmInitiate: boolean;
+  allowCoin: boolean;
+  allowBrowse: boolean;
+  allowSearch: boolean;
+  allowRecommend: boolean;
+  allowPopular: boolean;
+  allowFollowing: boolean;
+  allowFeedRead: boolean;
+  allowCommentRead: boolean;
   allowLike: boolean;
   allowFavorite: boolean;
   allowFollow: boolean;
@@ -53,6 +66,17 @@ const DEFAULT_SETTINGS: BilibiliSettings = {
   allowDanmaku: false,
   allowComment: false,
   allowDm: false,
+  allowDmReceive: false,
+  allowDmReply: false,
+  allowDmInitiate: false,
+  allowCoin: false,
+  allowBrowse: true,
+  allowSearch: true,
+  allowRecommend: true,
+  allowPopular: true,
+  allowFollowing: true,
+  allowFeedRead: true,
+  allowCommentRead: true,
   allowLike: false,
   allowFavorite: false,
   allowFollow: false,
@@ -74,6 +98,17 @@ function normalizeSettings(config: Record<string, unknown>): BilibiliSettings {
     allowDanmaku: config.allowDanmaku === true,
     allowComment: config.allowComment === true,
     allowDm: config.allowDm === true,
+    allowDmReceive: config.allowDmReceive === true,
+    allowDmReply: config.allowDmReply === true,
+    allowDmInitiate: config.allowDmInitiate === true,
+    allowCoin: config.allowCoin === true,
+    allowBrowse: config.allowBrowse !== false,
+    allowSearch: config.allowSearch !== false,
+    allowRecommend: config.allowRecommend !== false,
+    allowPopular: config.allowPopular !== false,
+    allowFollowing: config.allowFollowing !== false,
+    allowFeedRead: config.allowFeedRead !== false,
+    allowCommentRead: config.allowCommentRead !== false,
     allowLike: config.allowLike === true,
     allowFavorite: config.allowFavorite === true,
     allowFollow: config.allowFollow === true,
@@ -845,8 +880,41 @@ export async function getBilibiliAccountStatus(tenantId: string, instanceId: str
       audio: 'unsupported_asr_not_enabled_m15_5_1',
       discovery: 'popular_default_following_authenticated_search_rate_limited_recommend_degraded',
       externalWrite: 'default_off_requires_explicit_switch_and_approval',
+      dmRead: 'unsupported_not_implemented_unverified',
+      dmReply: 'unsupported_not_verified',
+      dmInitiate: 'unsupported_not_verified',
+      coin: 'unsupported_disabled_requires_independent_authorization',
+      dynamicRead: 'implemented_unverified',
+      commentRead: 'implemented_unverified',
+      likeFavoriteFollow: 'implemented_requires_switch_login_and_permission_unverified',
+      browseSearchRecommendPopular: 'implemented_unverified',
+      followingRead: inst.loginState === 'valid' ? 'implemented_requires_login_unverified' : 'blocked_login_required',
+      realPlatformVerified: false,
     },
   };
+}
+
+async function biliGate(
+  tenantId: string, instanceId: string, capabilityKey: string,
+  opts: { mode?: 'interactive' | 'autonomous' | 'scheduled' | 'event' | 'retry'; agentId?: string; approvalConfirmed?: boolean; subjectRef?: string; sensitive?: boolean } = {},
+): Promise<{ allowed: boolean; errorCode: string | null; reason: string | null; requiresApproval?: boolean }> {
+  const inst = await getBilibiliInstance(tenantId, instanceId);
+  const decision = await evaluatePluginPermission({
+    tenantId, pluginInstanceId: instanceId, agentId: opts.agentId ?? '', capabilityKey,
+    subjectType: 'object', subjectRef: opts.subjectRef,
+    context: {
+      mode: opts.mode ?? 'interactive', isOwner: false, approvalConfirmed: opts.approvalConfirmed === true,
+      sensitive: opts.sensitive === true,
+    },
+  });
+  if (decision.allowed) return { allowed: true, errorCode: null, reason: null };
+  const rc = decision.reasonCode ?? 'PERMISSION_DENIED';
+  const errorCode = rc === 'CAPABILITY_DISABLED' ? 'WRITE_SWITCH_DISABLED'
+    : rc === 'LOGIN_REQUIRED' ? 'LOGIN_REQUIRED'
+    : rc === 'APPROVAL_REQUIRED' ? 'APPROVAL_REQUIRED'
+    : rc === 'CAPABILITY_UNSUPPORTED' ? `UNSUPPORTED_${capabilityKey.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`
+    : rc;
+  return { allowed: false, errorCode, reason: decision.reason, requiresApproval: decision.requiresApproval };
 }
 
 export async function getBilibiliRuntimeInfo(tenantId: string, instanceId: string) {
@@ -1006,6 +1074,9 @@ export async function discoverBilibiliVideos(
   if (!inst.enabled) return { status: 'blocked', errorCode: 'PLUGIN_DISABLED', items: [], modelCalls: 0 };
   if (inst.config.activityMode === 'paused') return { status: 'blocked', errorCode: 'ACTIVITY_PAUSED', items: [], modelCalls: 0 };
   const mode = (['recommend', 'popular', 'search', 'following'] as const).includes(input.mode) ? input.mode : 'popular';
+  // 读取权限在读取/下载/模型调用之前生效（统一权限门）。
+  const discoverGate = await biliGate(tenantId, instanceId, `bilibili.video.${mode}`);
+  if (!discoverGate.allowed) return { status: 'blocked', errorCode: discoverGate.errorCode ?? 'POLICY_DENIED', items: [], modelCalls: 0 };
   const cooldown = await readBilibiliCooldown(tenantId, instanceId, 'catalog');
   if (cooldown) {
     return {
@@ -1088,6 +1159,8 @@ export async function discoverBilibiliVideos(
 }
 export async function getBilibiliVideoDetail(tenantId: string, instanceId: string, rawRef: string) {
   const inst = await getBilibiliInstance(tenantId, instanceId);
+  const detailGate = await biliGate(tenantId, instanceId, 'bilibili.video.browse');
+  if (!detailGate.allowed) return { status: 'blocked', errorCode: detailGate.errorCode ?? 'POLICY_DENIED' };
   const parsed = parseBilibiliVideoRef(rawRef);
   if (!parsed) return { status: 'failed', errorCode: 'VIDEO_REF_INVALID' };
   if (parsed.kind === 'short') return { status: 'unsupported', errorCode: 'SHORT_LINK_RESOLUTION_NOT_ENABLED' };
@@ -1331,6 +1404,8 @@ async function fetchBilibiliSubtitleTrackFromPlatform(inst: BilibiliInstance, in
 export async function getBilibiliSubtitles(tenantId: string, instanceId: string, rawRef: string, cidInput?: string) {
   const inst = await getBilibiliInstance(tenantId, instanceId);
   if (!inst.config.allowSubtitles) return { status: 'blocked', errorCode: 'SUBTITLES_DISABLED', lines: [], preview: true, wroteEvidence: false };
+  const subtitleGate = await biliGate(tenantId, instanceId, 'bilibili.perceive.subtitle');
+  if (!subtitleGate.allowed) return { status: 'blocked', errorCode: subtitleGate.errorCode ?? 'POLICY_DENIED', lines: [], preview: true, wroteEvidence: false };
   const detail = await getBilibiliVideoDetail(tenantId, instanceId, rawRef);
   if (detail.status !== 'success' || !detail.video) return { status: detail.status, errorCode: detail.errorCode, lines: [], preview: true, wroteEvidence: false };
   const bvid = detail.video.bvid;
@@ -1359,6 +1434,9 @@ export async function verifyAndStoreBilibiliSubtitleTrack(input: {
   tenantId: string; instanceId: string; agentId: string; rawRef: string; cid?: string; partRef?: string;
 }) {
   const inst = await getBilibiliInstance(input.tenantId, input.instanceId);
+  if (!inst.config.allowSubtitles) return { status: 'blocked', errorCode: 'SUBTITLES_DISABLED', lines: [] };
+  const subGate = await biliGate(input.tenantId, input.instanceId, 'bilibili.perceive.subtitle', { agentId: input.agentId });
+  if (!subGate.allowed) return { status: 'blocked', errorCode: subGate.errorCode ?? 'POLICY_DENIED', reasonCode: subGate.errorCode, lines: [] };
   const detail = await getBilibiliVideoDetail(input.tenantId, input.instanceId, input.rawRef);
   if (detail.status !== 'success' || !detail.video) return { status: detail.status, errorCode: detail.errorCode, lines: [] };
   const bvid = detail.video.bvid;
@@ -1686,6 +1764,8 @@ export async function listBilibiliEvidence(tenantId: string, instanceId: string,
 // ---------------- B3：评论读取/受控写入/通知游标 ----------------
 export async function listBilibiliComments(tenantId: string, instanceId: string, rawRef: string, rootId?: string) {
   const inst = await getBilibiliInstance(tenantId, instanceId);
+  const commentGate = await biliGate(tenantId, instanceId, 'bilibili.comment.read', { subjectRef: rawRef });
+  if (!commentGate.allowed) return { status: 'blocked', errorCode: commentGate.errorCode ?? 'POLICY_DENIED', items: [], modelCalls: 0 };
   const detail = await getBilibiliVideoDetail(tenantId, instanceId, rawRef);
   if (detail.status !== 'success' || !detail.video?.aid) return { status: 'failed', errorCode: detail.errorCode ?? 'VIDEO_NOT_FOUND', items: [] };
   const aid = detail.video.aid;
@@ -1728,6 +1808,8 @@ export async function listBilibiliComments(tenantId: string, instanceId: string,
 export async function pollBilibiliNotifications(tenantId: string, instanceId: string) {
   const inst = await getBilibiliInstance(tenantId, instanceId);
   if (inst.loginState !== 'valid' || !inst.cookie) return { status: 'blocked', errorCode: 'LOGIN_REQUIRED', items: [], modelCalls: 0 };
+  const feedGate = await biliGate(tenantId, instanceId, 'bilibili.dynamic.read');
+  if (!feedGate.allowed) return { status: 'blocked', errorCode: feedGate.errorCode ?? 'POLICY_DENIED', items: [], modelCalls: 0 };
   const sync = await query<{ cursor: string | null }>(
     `SELECT cursor FROM bilibili_sync_state WHERE tenant_id=$1 AND plugin_instance_id=$2 AND kind='notifications'`,
     [tenantId, instanceId],
@@ -1803,6 +1885,9 @@ export async function writeBilibiliComment(
   if (existing.rows[0]) {
     return { status: String(existing.rows[0].status), errorCode: existing.rows[0].error_code ?? null, idempotentReplay: true, externalId: existing.rows[0].external_id ?? null };
   }
+  const commentCapability = String(d.action) === 'comment.reply' ? 'bilibili.comment.reply' : 'bilibili.comment.create';
+  const writeGate = await biliGate(tenantId, instanceId, commentCapability, { approvalConfirmed: true, subjectRef: parsed.value, sensitive: true });
+  if (!writeGate.allowed) return { status: 'blocked', errorCode: writeGate.errorCode ?? 'POLICY_DENIED', reasonCode: writeGate.errorCode };
   const detail = await biliFetch(inst, parsed.kind === 'bvid' ? `/x/web-interface/view?bvid=${encodeURIComponent(parsed.value)}` : `/x/web-interface/view?aid=${encodeURIComponent(parsed.value)}`, { authenticated: Boolean(inst.cookie) });
   const viewJson = detail.json ?? {};
   if (Number(viewJson.code ?? -1) !== 0) {
@@ -1815,6 +1900,9 @@ export async function writeBilibiliComment(
   const cookieMap = cookieHeaderMap(inst.cookie);
   const csrf = cookieMap.get('bili_jct') ?? '';
   if (!csrf) return { status: 'blocked', errorCode: 'CSRF_TOKEN_MISSING' };
+  // 实际外部写入前再次实时校验（等待期间权限撤销/全局禁止/账号停用立即生效）。
+  const writeGate2 = await biliGate(tenantId, instanceId, commentCapability, { approvalConfirmed: true, subjectRef: parsed.value, sensitive: true });
+  if (!writeGate2.allowed) return { status: 'blocked', errorCode: writeGate2.errorCode ?? 'POLICY_DENIED', reasonCode: writeGate2.errorCode };
   const opId = newId();
   await query(
     `INSERT INTO bilibili_write_operations(
@@ -1906,6 +1994,8 @@ export async function executeBilibiliSocialAction(
   if (existing.rows[0]) {
     return { status: String(existing.rows[0].status), errorCode: existing.rows[0].error_code ?? null, idempotentReplay: true, externalId: existing.rows[0].external_id ?? null };
   }
+  const actionGate = await biliGate(tenantId, instanceId, `bilibili.${action}`, { subjectRef: parsed.value });
+  if (!actionGate.allowed) return { status: 'blocked', errorCode: actionGate.errorCode ?? 'POLICY_DENIED', reasonCode: actionGate.errorCode };
   let aid = parsed.kind === 'aid' ? parsed.value : '';
   let ownerUid = '';
   if (parsed.kind === 'bvid' || action === 'follow') {
@@ -1924,6 +2014,8 @@ export async function executeBilibiliSocialAction(
   if (action === 'favorite' && !input.folderId) return { status: 'blocked', errorCode: 'FAVORITE_FOLDER_REQUIRED' };
   const csrf = cookieHeaderMap(inst.cookie).get('bili_jct') ?? '';
   if (!csrf) return { status: 'blocked', errorCode: 'CSRF_TOKEN_MISSING' };
+  const actionGate2 = await biliGate(tenantId, instanceId, `bilibili.${action}`, { subjectRef: parsed.value });
+  if (!actionGate2.allowed) return { status: 'blocked', errorCode: actionGate2.errorCode ?? 'POLICY_DENIED', reasonCode: actionGate2.errorCode };
   const opId = newId();
   await query(
     `INSERT INTO bilibili_write_operations(
@@ -1963,6 +2055,48 @@ export async function executeBilibiliSocialAction(
   return { status, errorCode, opId, realPlatformVerified: false, note: '需获准账号真实回执与只读复查后才能标记真实通过；未知不自动重发' };
 }
 
+/**
+ * FIX-062：B站私信能力接口。平台接口当前未实现/未验证，始终返回真实 unsupported 状态；
+ * 即使前端开关开启也不会伪装成可读/可发，并且先经过统一权限门核对对象范围/陌生人策略。
+ */
+export async function readBilibiliDirectMessages(tenantId: string, instanceId: string, opts: { peerUid?: string } = {}) {
+  const gate = await biliGate(tenantId, instanceId, 'bilibili.dm.receive', { subjectRef: opts.peerUid });
+  if (!gate.allowed) return { status: 'unsupported', errorCode: 'UNSUPPORTED_BILIBILI_DM_RECEIVE', reasonCode: gate.errorCode ?? 'CAPABILITY_UNSUPPORTED', capabilityKey: 'bilibili.dm.receive', items: [], realPlatformVerified: false, message: 'B站私信读取接口尚未实现/未验证' };
+  return { status: 'unsupported', errorCode: 'UNSUPPORTED_BILIBILI_DM_RECEIVE', reasonCode: 'CAPABILITY_UNSUPPORTED', capabilityKey: 'bilibili.dm.receive', items: [], realPlatformVerified: false, message: 'B站私信读取接口尚未实现/未验证' };
+}
+
+export async function sendBilibiliDirectMessage(
+  tenantId: string, agentId: string, userId: string, instanceId: string,
+  input: { mode: 'reply' | 'initiate'; peerUid: string; content: string; draftId?: string; idempotencyKey: string },
+) {
+  const capabilityKey = input.mode === 'initiate' ? 'bilibili.dm.initiate' : 'bilibili.dm.reply';
+  // 陌生人默认策略：主动私聊陌生人永远拒绝（即使未来接口实现也不得绕过）。
+  if (input.mode === 'initiate') {
+    const sess = await query<{ uid: string | null }>(`SELECT uid FROM bilibili_account_sessions WHERE tenant_id=$1 AND plugin_instance_id=$2 AND account_key=(SELECT COALESCE(config->>'accountKey','main') FROM plugin_instances WHERE tenant_id=$1 AND id=$2)`, [tenantId, instanceId]);
+    const knownFollow = await query<{ id: string }>(`SELECT id FROM external_participants WHERE tenant_id=$1 AND plugin_instance_id=$2 AND platform='bilibili' AND external_user_id=$3 AND verified_local_user_id IS NOT NULL LIMIT 1`, [tenantId, instanceId, input.peerUid]);
+    if (!sess.rows[0]?.uid || !knownFollow.rows[0]) {
+      await writeAudit(getPool(), {
+        tenantId, actorType: 'user', actorId: userId, action: 'bilibili.dm.initiate.denied',
+        targetType: 'bilibili_dm', targetId: input.peerUid.slice(0, 120), outcome: 'denied', reasonCode: 'STRANGER_INITIATE_BLOCKED',
+        metadata: { pluginInstanceId: instanceId, realPlatformVerified: false },
+      }).catch(() => undefined);
+      return { status: 'blocked', errorCode: 'STRANGER_INITIATE_BLOCKED', reasonCode: 'STRANGER_INITIATE_BLOCKED', capabilityKey, delivered: false, realPlatformVerified: false };
+    }
+  }
+  const gate = await biliGate(tenantId, instanceId, capabilityKey, { agentId, subjectRef: input.peerUid, approvalConfirmed: Boolean(input.draftId) });
+  const unsupported = bilibiliUnsupportedCapability(input.mode === 'initiate' ? 'dm.initiate' : 'dm.reply');
+  return {
+    status: 'unsupported' as const,
+    errorCode: input.mode === 'initiate' ? 'UNSUPPORTED_BILIBILI_DM_INITIATE' : 'UNSUPPORTED_BILIBILI_DM_REPLY',
+    reasonCode: gate.errorCode ?? 'CAPABILITY_UNSUPPORTED',
+    capabilityKey,
+    delivered: false,
+    realPlatformVerified: false,
+    message: 'B站私信真实发送接口未实现/未验证；未执行任何外部发送，不伪造成功',
+    reason: unsupported.reason,
+  };
+}
+
 export async function pollBilibiliNotificationCursors(tenantId: string, instanceId: string) {
   const rows = await query(`SELECT kind, cursor, last_success_at, last_error FROM bilibili_sync_state WHERE tenant_id=$1 AND plugin_instance_id=$2`, [tenantId, instanceId]);
   return rows.rows;
@@ -1971,8 +2105,10 @@ export async function pollBilibiliNotificationCursors(tenantId: string, instance
 /** 未授权/未实现能力明确返回 unsupported，不模拟成功。 */
 export function bilibiliUnsupportedCapability(action: string) {
   const reasons: Record<string, string> = {
+    'dm.read': 'B站私信读取接口尚未实现/未验收；不返回虚假内容。',
     'dm.reply': 'B站私信真实发送接口未完成账号验收；仅保留草稿/隔离规则。',
     'dm.initiate': '禁止主动联系陌生人且真实私信接口未验收。',
+    'coin': '投币属于资源消耗操作，默认关闭且需独立授权；当前平台接口未实现/未验收，不伪造成功。',
     'history.sync': '官方观看历史同步未完成平台接口与回读验收。',
     'dynamic.publish': '动态/媒体发布需逐稿审批与真实平台验收，当前不发。',
   };
@@ -2197,6 +2333,16 @@ export async function runBilibiliAutonomousActivity(input: {
   const autonomyPolicy = await getAutonomyPolicy(tenantId).catch(() => null);
   if (autonomyPolicy && !autonomyPolicy.autonomousActivityEnabled) return reject('blocked', 'AUTONOMY_DISABLED_BY_POLICY');
   if (autonomyPolicy?.sleepMode) return reject('blocked', 'SLEEP_MODE');
+  // 统一权限门（自主入口）：受只读/逐次确认/安静时段/全局禁止/群对象策略约束；在预检/下载/模型调用前生效。
+  const activityCapability = `bilibili.video.${mode === 'search' && !input.keyword ? 'popular' : mode}`;
+  const activityGate = await evaluatePluginPermission({
+    tenantId, pluginInstanceId, capabilityKey: activityCapability,
+    subjectType: 'object', subjectRef: 'autonomous_activity',
+    context: { mode: 'autonomous', isOwner: false, agentId: agentId ?? '' },
+  });
+  if (!activityGate.allowed) {
+    return reject('blocked', activityGate.reasonCode === 'QUIET_HOURS_ACTIVE' ? 'QUIET_HOURS_ACTIVE' : (activityGate.reasonCode ?? 'PERMISSION_DENIED'));
+  }
   const ownerResEarly = await query<{ id: string }>(
     `SELECT id FROM users WHERE tenant_id=$1 AND disabled_at IS NULL ORDER BY (role='owner') DESC, created_at ASC LIMIT 1`, [tenantId],
   );

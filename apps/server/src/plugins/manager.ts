@@ -1693,6 +1693,46 @@ export async function executeSubjectPluginAction(
   instanceId: string,
   params: { invocationId: string; actionKind: string; payload: Record<string, unknown>; deadlineMs?: number; context?: Record<string, unknown> },
 ) {
+  // FIX-057：主对话工具/自主任务/事件/重试触发的插件动作统一经过权限门（在配额预留与真正执行之前）。
+  const ctx = params.context ?? {};
+  const rawMode = String(ctx.permissionMode ?? ctx.mode ?? 'interactive');
+  const permissionMode = ['interactive', 'autonomous', 'scheduled', 'event', 'retry'].includes(rawMode)
+    ? rawMode as 'interactive' | 'autonomous' | 'scheduled' | 'event' | 'retry' : 'interactive';
+  const { evaluatePluginPermission } = await import('./permission-service.js');
+  const gate = await evaluatePluginPermission({
+    tenantId, pluginInstanceId: instanceId, agentId: typeof ctx.agentId === 'string' ? ctx.agentId : undefined,
+    capabilityKey: params.actionKind,
+    subjectType: (['friend', 'contact', 'group', 'object', 'account', 'owner'].includes(String(ctx.subjectType)) ? String(ctx.subjectType) as 'friend' | 'contact' | 'group' | 'object' | 'account' | 'owner' : 'object'),
+    subjectRef: typeof ctx.subjectRef === 'string' ? ctx.subjectRef : undefined,
+    context: {
+      mode: permissionMode,
+      isOwner: ctx.isOwner === true,
+      userId: typeof ctx.userId === 'string' ? ctx.userId : undefined,
+      agentId: typeof ctx.agentId === 'string' ? ctx.agentId : undefined,
+      groupId: typeof ctx.groupId === 'string' ? ctx.groupId : undefined,
+      approvalConfirmed: ctx.approvalConfirmed === true,
+      sensitive: ctx.sensitive === true,
+      replyToInbound: ctx.replyToInbound === true,
+    },
+  });
+  if (!gate.allowed) {
+    await recordPluginCall(tenantId, instanceId, params.actionKind, 'host', 'denied', gate.reasonCode ?? 'PERMISSION_DENIED', 0).catch(() => undefined);
+    await writeAudit(getPool(), {
+      tenantId, actorType: 'system', actorId: 'plugin.permission', action: 'plugin.action.denied',
+      targetType: 'plugin_instance', targetId: instanceId, outcome: 'denied',
+      reasonCode: gate.reasonCode ?? 'PERMISSION_DENIED',
+      metadata: { capabilityKey: params.actionKind, mode: permissionMode, requiresApproval: gate.requiresApproval },
+    }).catch(() => undefined);
+    const details = {
+      reasonCode: gate.reasonCode, reason: gate.reason, capabilityKey: params.actionKind, pluginInstanceId: instanceId,
+      implementationStatus: gate.capability?.implementationStatus ?? null, verificationStatus: gate.capability?.verificationStatus ?? null,
+    };
+    if (gate.requiresApproval || gate.reasonCode === 'APPROVAL_REQUIRED') throw new AppError('APPROVAL_REQUIRED', gate.reason ?? '该插件动作需要审批', { details });
+    if (gate.reasonCode === 'GROUP_TOKEN_BUDGET_EXCEEDED') throw new AppError('RESOURCE_BUDGET_EXCEEDED', gate.reason ?? '资源预算已用尽', { details });
+    if (gate.reasonCode === 'PLUGIN_DISABLED' || gate.reasonCode === 'PLUGIN_NOT_APPROVED' || gate.reasonCode === 'ACCOUNT_UNAVAILABLE') throw new AppError('PLUGIN_NOT_ALLOWED', gate.reason ?? '插件不可用', { details });
+    if (gate.reasonCode === 'PLUGIN_NOT_INSTANCE') throw new AppError('PLUGIN_NOT_FOUND', '插件实例不存在', { details });
+    throw new AppError('POLICY_DENIED', gate.reason ?? '插件动作权限未通过', { details });
+  }
   const reservation = await reservePluginQuota(tenantId, instanceId, 'plugin');
   const startedAt = Date.now();
   try {

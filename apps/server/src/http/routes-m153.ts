@@ -371,6 +371,13 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
       allowNaturalContinuation: typeof body.allowNaturalContinuation === 'boolean' ? body.allowNaturalContinuation : undefined,
       allowProactiveTopic: typeof body.allowProactiveTopic === 'boolean' ? body.allowProactiveTopic : undefined,
       allowVoice: typeof body.allowVoice === 'boolean' ? body.allowVoice : undefined,
+      allowText: typeof body.allowText === 'boolean' ? body.allowText : undefined,
+      allowImage: typeof body.allowImage === 'boolean' ? body.allowImage : undefined,
+      allowAudio: typeof body.allowAudio === 'boolean' ? body.allowAudio : undefined,
+      proactiveMaxPerHour: typeof body.proactiveMaxPerHour === 'number' ? body.proactiveMaxPerHour : undefined,
+      proactiveMaxPerDay: typeof body.proactiveMaxPerDay === 'number' ? body.proactiveMaxPerDay : undefined,
+      proactiveCooldownSeconds: typeof body.proactiveCooldownSeconds === 'number' ? body.proactiveCooldownSeconds : undefined,
+      dailyTokenBudget: body.dailyTokenBudget === null ? null : (typeof body.dailyTokenBudget === 'number' ? body.dailyTokenBudget : undefined),
       expectedVersion: typeof body.expectedVersion === 'number' ? body.expectedVersion : undefined,
     }, { userId: a.userId, correlationId: req.correlationId ?? null });
   });

@@ -270,6 +270,54 @@ const pluginEntrySchema = z.discriminatedUnion('type', [
     .strict(),
 ]);
 
+/**
+ * M15.5.2 追加（FIX-064）：通用插件能力声明契约。
+ * 仅描述能力、实现/验证状态、对象级/自主能力与配置元数据；第三方无法通过声明跳过核心权限检查。
+ * 服务端对未声明或声明为 unsupported 的能力一律按未实现处理，且写/资源类能力不允许声明 approvalRequirement='none'。
+ */
+export const pluginCapabilityAccessTypes = ['read', 'write', 'resource'] as const;
+export const pluginCapabilityImplementationStatuses = ['implemented', 'partial', 'draft_only', 'unsupported'] as const;
+export const pluginCapabilityVerificationStatuses = ['verified_real', 'verified_controlled', 'unverified', 'blocked', 'unsupported'] as const;
+/** 能力声明键使用点分命名空间（如 qq.private.receive / bilibili.video.browse）。 */
+export const pluginCapabilityKeySchema = z
+  .string()
+  .regex(/^[a-z][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*){1,6}$/, '能力标识不合法（需为点分小写命名空间）')
+  .max(160);
+export const pluginCapabilityDeclarationSchema = z
+  .object({
+    key: pluginCapabilityKeySchema,
+    title: z.string().trim().min(1).max(120),
+    description: z.string().trim().max(600).optional(),
+    accessType: z.enum(pluginCapabilityAccessTypes),
+    implementationStatus: z.enum(pluginCapabilityImplementationStatuses),
+    verificationStatus: z.enum(pluginCapabilityVerificationStatuses),
+    supportsObjectPermission: z.boolean().default(false),
+    supportsAutonomous: z.boolean().default(false),
+    approvalRequirement: z.enum(['none', 'policy', 'confirm_each_time']).default('policy'),
+    defaultPermission: z.enum(['allow', 'confirm', 'deny']).default('deny'),
+    configFields: z
+      .array(
+        z
+          .object({
+            key: z.string().trim().min(1).max(80),
+            label: z.string().trim().min(1).max(120),
+            type: z.enum(['boolean', 'string', 'number', 'select']),
+            required: z.boolean().optional(),
+            validation: z.record(z.string(), z.unknown()).optional(),
+            sensitive: z.boolean().default(false),
+            description: z.string().trim().max(300).optional(),
+            options: z.array(z.string().max(120)).max(30).optional(),
+          })
+          .strict(),
+      )
+      .max(40)
+      .optional(),
+    uiTemplate: z.string().trim().max(80).optional(),
+    uiComponent: z.string().trim().max(120).optional(),
+  })
+  .strict();
+export type PluginCapabilityDeclaration = z.infer<typeof pluginCapabilityDeclarationSchema>;
+
 /** R-04：插件 manifest v0（严格模式；仅能力权限，禁止 network / networkHosts / runtime 等旧字段）。 */
 export const pluginManifestSchema = z
   .object({
@@ -306,6 +354,8 @@ export const pluginManifestSchema = z
       .strict(),
     configSchema: z.record(z.string(), z.unknown()).default({}),
     uiSchema: z.record(z.string(), z.unknown()).optional(),
+    /** FIX-064：能力声明目录（可选；未声明时由服务端内置目录/兼容回退处理）。 */
+    capabilityDeclarations: z.array(pluginCapabilityDeclarationSchema).max(80).optional(),
     limits: z
       .object({
         maxInputBytes: z.number().int().min(1).max(50 * 1024 * 1024).optional(),
@@ -354,6 +404,33 @@ export const pluginManifestSchema = z
         message: `configSchema 不允许敏感字段：${sensitive}`,
       });
     }
+    const declarations = manifest.capabilityDeclarations ?? [];
+    const seen = new Set<string>();
+    declarations.forEach((decl, idx) => {
+      if (seen.has(decl.key)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['capabilityDeclarations', idx, 'key'],
+          message: `能力声明重复：${decl.key}`,
+        });
+      }
+      seen.add(decl.key);
+      // 第三方不得自行声明免除核心权限/审批检查：写与资源消耗能力禁止声明 approvalRequirement='none'。
+      if (decl.accessType !== 'read' && decl.approvalRequirement === 'none') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['capabilityDeclarations', idx, 'approvalRequirement'],
+          message: '写/资源消耗能力不得声明 approvalRequirement=none，必须经过核心审批策略',
+        });
+      }
+      if (decl.accessType === 'resource' && decl.defaultPermission === 'allow') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['capabilityDeclarations', idx, 'defaultPermission'],
+          message: '资源消耗能力默认必须为 deny/confirm，且需独立授权',
+        });
+      }
+    });
   });
 export type PluginManifest = z.infer<typeof pluginManifestSchema>;
 

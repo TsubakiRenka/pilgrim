@@ -16,6 +16,7 @@ import { appendEvent } from '../events/outbox.js';
 import { writeAudit } from '../lib/audit.js';
 import { completeChat, callCapability, preflightCapability } from '../capabilities/gateway.js';
 import { getAutonomyPolicy, type AutonomyPolicy } from '../settings/cognitive-policy-service.js';
+import { evaluatePluginPermission } from '../plugins/permission-service.js';
 import {
   consumeBilibiliSubtitleRanges,
   fetchBilibiliMedia,
@@ -994,8 +995,20 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
     // 轻量非实时视觉 v0：仅在 allowVision=true 且视觉路由可用时下载视频并抽 4–8 帧；否则明确降级。
     if (!acquisition.visionAttempted) {
       await assertAlive(row, generation);
+      let visionPermissionError: string | null = null;
+      if (runtime.config.allowVision) {
+        const vg = await evaluatePluginPermission({
+          tenantId, pluginInstanceId, agentId, capabilityKey: 'bilibili.perceive.image',
+          subjectType: 'object', subjectRef: row.id,
+          context: { mode: 'autonomous', isOwner: false, agentId },
+        });
+        if (!vg.allowed) visionPermissionError = vg.reasonCode ?? 'PERMISSION_DENIED';
+      }
       if (!runtime.config.allowVision) {
         acquisition = { ...acquisition, visionAttempted: true, vision: { status: 'disabled', errorCode: 'VISION_DISABLED' } };
+        perceptionPlan = { ...perceptionPlan, vision: false };
+      } else if (visionPermissionError) {
+        acquisition = { ...acquisition, visionAttempted: true, vision: { status: 'disabled', errorCode: visionPermissionError } };
         perceptionPlan = { ...perceptionPlan, vision: false };
       } else {
         let visionReady = false;

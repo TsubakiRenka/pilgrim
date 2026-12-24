@@ -9,6 +9,7 @@ import { applyActionFeedback } from '../domain/feedback-service.js';
 import { applyMessageFeedback } from '../domain/message-feedback-service.js';
 import { handleChannelReplyJob, handleChannelDeliverJob } from '../channels/channel-service.js';
 import { handleSocialBatchJob, handleSocialReplyJob } from '../domain/qq-group-service.js';
+import { handleSocialPrivateReplyJob } from '../domain/qq-friend-service.js';
 import { handleBilibiliActivityJob } from '../domain/bilibili-service.js';
 import { evaluateObservationAttention } from '../perception/attention-service.js';
 import { runScheduledReadonlyExploration } from '../autonomy/exploration-service.js';
@@ -588,7 +589,7 @@ registerJobHandler('channel.deliver', async (job) => {
 });
 
 registerJobHandler('social.reply', async (job) => {
-  const payload = { ...(job.payload as Record<string, unknown>), tenantId: job.tenant_id };
+  const payload = { ...(job.payload as Record<string, unknown>), tenantId: job.tenant_id, attempts: job.attempts };
   try {
     await handleSocialReplyJob(payload);
   } catch (err) {
@@ -598,9 +599,19 @@ registerJobHandler('social.reply', async (job) => {
 });
 
 registerJobHandler('social.batch', async (job) => {
-  const payload = { ...(job.payload as Record<string, unknown>), tenantId: job.tenant_id };
+  const payload = { ...(job.payload as Record<string, unknown>), tenantId: job.tenant_id, attempts: job.attempts };
   try {
     await handleSocialBatchJob(payload);
+  } catch (err) {
+    if (err instanceof AppError && !err.retryable) throw new NonRetryableError(err.message);
+    throw err;
+  }
+});
+
+registerJobHandler('social.private.reply', async (job) => {
+  const payload = { ...(job.payload as Record<string, unknown>), tenantId: job.tenant_id };
+  try {
+    await handleSocialPrivateReplyJob(payload, { attempts: job.attempts });
   } catch (err) {
     if (err instanceof AppError && !err.retryable) throw new NonRetryableError(err.message);
     throw err;
