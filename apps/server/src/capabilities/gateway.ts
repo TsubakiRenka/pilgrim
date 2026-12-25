@@ -32,6 +32,9 @@ import { callOperationCapability } from '../operations/operation-service.js';
 import { acquireLocalModelSlot, releaseLocalModelSlot, isLocalOnlyConnection, resolveLocalModelLimits, type AcquiredLocalSlot } from './local-model-limits.js';
 import { withJobSignal } from '../jobs/job-execution-context.js';
 
+/** F057：llm.chat 输出 Token 不可突破的硬上限，与 registry 请求 schema max(32_000) 一致。 */
+const HARD_MAX_OUTPUT_TOKENS = 32_000;
+
 export interface CapabilityCallContext {
   agentId?: string | null;
   userId?: string | null;
@@ -940,6 +943,9 @@ export async function callCapability<T = unknown>(
         const valid = typeof declared === 'number' && Number.isFinite(declared) && declared > 0;
         // R04：预算估算与真实请求必须共享同一个显式输出上限。
         effectiveInput.maxOutputTokens = valid ? Math.floor(declared) : 1024;
+        // F057：默认输出长度(1024)与不可突破硬上限(HARD_MAX_OUTPUT_TOKENS)分离；
+        // 任何来源(调用方/路由约束)的声明值都不得突破硬上限，在显式上限基础上再封顶。
+        effectiveInput.maxOutputTokens = Math.min(effectiveInput.maxOutputTokens as number, HARD_MAX_OUTPUT_TOKENS);
       }
       const candidateModel =
         candidate.model ??

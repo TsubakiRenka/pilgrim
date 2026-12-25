@@ -2014,7 +2014,10 @@ export async function executeBilibiliSocialAction(
   if (action === 'favorite' && !input.folderId) return { status: 'blocked', errorCode: 'FAVORITE_FOLDER_REQUIRED' };
   const csrf = cookieHeaderMap(inst.cookie).get('bili_jct') ?? '';
   if (!csrf) return { status: 'blocked', errorCode: 'CSRF_TOKEN_MISSING' };
-  const actionGate2 = await biliGate(tenantId, instanceId, `bilibili.${action}`, { subjectRef: parsed.value });
+  // F043：执行前按"真实目标对象"复检权限——关注校验 UP 主 UID，收藏校验目标收藏夹，点赞校验视频。
+  // 第一次校验(actionGate)用视频号粗检；此处用解析后的真实对象，避免以视频号代替被关注 UID/目标收藏夹授权。
+  const realTargetRef = action === 'follow' ? ownerUid : action === 'favorite' ? String(input.folderId) : parsed.value;
+  const actionGate2 = await biliGate(tenantId, instanceId, `bilibili.${action}`, { subjectRef: realTargetRef });
   if (!actionGate2.allowed) return { status: 'blocked', errorCode: actionGate2.errorCode ?? 'POLICY_DENIED', reasonCode: actionGate2.errorCode };
   const opId = newId();
   await query(

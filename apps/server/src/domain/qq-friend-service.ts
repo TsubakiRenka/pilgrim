@@ -509,6 +509,23 @@ export async function handleSocialPrivateReplyJob(
     await query(`UPDATE social_inbound_events SET state='observed', decision=decision || $3::jsonb WHERE tenant_id=$1 AND id=$2`, [tenantId, eventId, JSON.stringify({ action: 'silent', reasonCode: 'EMPTY_REPLY' })]);
     return { sent: false, status: 'silent' };
   }
+  // F040 / AT-03：生成回复后、实际对外发送前，重新校验最新权限（撤权竞态防护）。
+  // completeChat 耗时可能较长，期间主人可能撤权；撤权后尚未发出的消息不得发送。
+  const fresh = await evaluateQqFriendPermission({
+    tenantId, pluginInstanceId, externalUserId,
+    capabilityKey: 'qq.private.reply',
+    context: { mode, isOwner: false, agentId, replyToInbound: true },
+  });
+  if (!fresh.allowed) {
+    await query(`UPDATE social_delivery_receipts SET status='failed', error_code='REVOKED_BEFORE_SEND', updated_at=now() WHERE id=$1 AND tenant_id=$2`, [receipt.receiptId, tenantId]);
+    await query(`UPDATE social_inbound_events SET state='observed', decision=decision || $3::jsonb WHERE tenant_id=$1 AND id=$2`, [tenantId, eventId, JSON.stringify({ action: 'silent', reasonCode: fresh.reasonCode ?? 'REVOKED_BEFORE_SEND', revokedBeforeSend: true })]);
+    await writeAudit(getPool(), {
+      tenantId, actorType: 'system', actorId: 'qq.private.reply', action: 'qq.private.reply.revoked_before_send',
+      targetType: 'social_inbound_event', targetId: eventId, outcome: 'denied',
+      reasonCode: fresh.reasonCode ?? 'REVOKED_BEFORE_SEND', metadata: { pluginInstanceId, mode, revokedBeforeSend: true },
+    }).catch(() => undefined);
+    return { sent: false, status: 'denied', reasonCode: fresh.reasonCode ?? 'REVOKED_BEFORE_SEND', revokedBeforeSend: true };
+  }
   let raw: Record<string, unknown>;
   try {
     raw = await deliverViaPluginInstance(tenantId, pluginInstanceId, {

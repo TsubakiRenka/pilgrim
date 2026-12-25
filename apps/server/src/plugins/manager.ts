@@ -46,7 +46,6 @@ interface RuntimeEntry {
   pluginDir: string;
   installationId: string;
   tenantId: string;
-  allowedMediaIds: Set<string>;
   restarts: number;
   config: Record<string, unknown>;
 }
@@ -873,7 +872,6 @@ export async function startInstance(tenantId: string, instanceId: string, opts: 
     throw AppError.validation('插件配置不允许包含密钥/令牌等敏感字段');
   }
   const token = newId();
-  const allowedMediaIds = new Set<string>();
   const entryArgs = manifest.entry.type === 'process' ? (manifest.entry.args ?? ['dist/index.js']) : [];
   let command: string;
   let args: string[];
@@ -956,7 +954,6 @@ export async function startInstance(tenantId: string, instanceId: string, opts: 
       pluginDir,
       installationId: String(installation.id),
       tenantId,
-      allowedMediaIds,
       restarts: 0,
       config: JSON.parse(JSON.stringify(config ?? {})) as Record<string, unknown>,
     });
@@ -1491,7 +1488,9 @@ async function handleHostRequest(
     if (!mediaId) throw AppError.validation('缺少 mediaId');
     const actor = actorFromHostContext(hostContext);
     if (trustLevel === 'third_party') {
-      if (!entry.allowedMediaIds.has(mediaId)) throw new AppError('POLICY_DENIED', '第三方插件只能读取本次调用传入的媒体');
+      // F046：仅允许读取"本次调用"(host_call_id→context.mediaIds)登记传入的媒体，实例内并发调用彼此隔离。
+      const callMediaIds = Array.isArray(hostContext.mediaIds) ? hostContext.mediaIds.map((v) => String(v)) : [];
+      if (!callMediaIds.includes(mediaId)) throw new AppError('POLICY_DENIED', '第三方插件只能读取本次调用传入的媒体');
     } else {
       if (!actor) throw new AppError('POLICY_DENIED', '第一方插件读取媒体缺少可信用户上下文');
       const owned = await query(
@@ -1578,14 +1577,14 @@ export async function processWithInstance(
     tenantId,
   ]);
   if (!media.rows[0]) throw new AppError('MEDIA_NOT_FOUND', '媒体不存在或已删除');
-  entry.allowedMediaIds.add(params.mediaRef.mediaId);
-  try {
+  // F046：媒体读取授权绑定单次可信调用上下文（host_call_id→context.mediaIds），不再使用实例级共享 Set，避免并发授权混合。
+  {
     const timeoutMs = Math.min(entry.manifest.permissions.maxExecutionMs ?? 60_000, 90_000);
     const raw = (await entry.proc.request(
       'process',
       { ...params, deadlineMs: timeoutMs },
       timeoutMs + 1000,
-      { userId: params.actor.userId, agentId: params.actor.agentId },
+      { userId: params.actor.userId, agentId: params.actor.agentId, mediaIds: [params.mediaRef.mediaId] },
     )) as Record<string, unknown>;
     if (raw?.error && typeof raw.error === 'object') {
       const e = raw.error as Record<string, unknown>;
@@ -1610,8 +1609,6 @@ export async function processWithInstance(
       sourceRef: params.mediaRef.mediaId,
       model: typeof raw.model === 'string' ? raw.model : null,
     };
-  } finally {
-    entry.allowedMediaIds.delete(params.mediaRef.mediaId);
   }
 }
 
@@ -1695,6 +1692,8 @@ export async function executeSubjectPluginAction(
 ) {
   // FIX-057：主对话工具/自主任务/事件/重试触发的插件动作统一经过权限门（在配额预留与真正执行之前）。
   const ctx = params.context ?? {};
+  // F044：自主执行模式须由可信调用链显式传递；记录是否缺省(modeDefaulted)以便审计发现自主链路漏传。
+  const modeDefaulted = ctx.permissionMode === undefined && ctx.mode === undefined;
   const rawMode = String(ctx.permissionMode ?? ctx.mode ?? 'interactive');
   const permissionMode = ['interactive', 'autonomous', 'scheduled', 'event', 'retry'].includes(rawMode)
     ? rawMode as 'interactive' | 'autonomous' | 'scheduled' | 'event' | 'retry' : 'interactive';
@@ -1721,7 +1720,7 @@ export async function executeSubjectPluginAction(
       tenantId, actorType: 'system', actorId: 'plugin.permission', action: 'plugin.action.denied',
       targetType: 'plugin_instance', targetId: instanceId, outcome: 'denied',
       reasonCode: gate.reasonCode ?? 'PERMISSION_DENIED',
-      metadata: { capabilityKey: params.actionKind, mode: permissionMode, requiresApproval: gate.requiresApproval },
+      metadata: { capabilityKey: params.actionKind, mode: permissionMode, modeDefaulted, requiresApproval: gate.requiresApproval },
     }).catch(() => undefined);
     const details = {
       reasonCode: gate.reasonCode, reason: gate.reason, capabilityKey: params.actionKind, pluginInstanceId: instanceId,

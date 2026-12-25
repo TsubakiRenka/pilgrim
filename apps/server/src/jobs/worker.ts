@@ -225,7 +225,18 @@ async function processOneJob(workerId: string): Promise<boolean> {
        WHERE (
          (status='pending' AND available_at <= now() AND cancel_requested_at IS NULL
            AND (expires_at IS NULL OR expires_at > now()))
-         OR (status='running' AND locked_until IS NOT NULL AND locked_until < now())
+         OR (status='running' AND locked_until IS NOT NULL AND locked_until < now()
+           AND cancel_requested_at IS NULL AND (expires_at IS NULL OR expires_at > now()))
+       )
+       -- F055：分区内串行契约——带 partition_key 的任务，同分区同时仅允许一个 running；
+       -- 不同分区并行、无 partition_key 任务全并发，不将所有任务全局串行化。
+       AND (
+         partition_key IS NULL
+         OR NOT EXISTS (
+           SELECT 1 FROM jobs j2
+           WHERE j2.tenant_id = jobs.tenant_id AND j2.partition_key = jobs.partition_key
+             AND j2.status = 'running' AND j2.id <> jobs.id
+         )
        )
        -- 低优先级任务随等待时间获得老化提升（每等 10 秒提升 1 优先级，最多 1000），防止持续高优先级流量造成永久饥饿。
        ORDER BY GREATEST(0, priority - LEAST(1000, FLOOR(EXTRACT(EPOCH FROM (now() - available_at)) / 10))) ASC, available_at ASC
@@ -273,7 +284,9 @@ async function processOneJob(workerId: string): Promise<boolean> {
 
   // 休眠模式：后台认知/主动任务延后，不消耗模型调用；主人实时对话（channel.reply/deliver）不受影响。
   if (!isForegroundJobType(job.job_type) && job.job_type !== 'sleep.probe') {
-    const sleeping = await isSleepMode(job.tenant_id).catch(() => false);
+    // F053：休眠策略读取失败安全降级为"暂停后台任务"（fail-closed），不得在状态未知时继续消耗模型/外部操作。
+    // 仅影响后台任务；主人实时对话为 foreground job（isForegroundJobType），不进入此分支，不受影响。
+    const sleeping = await isSleepMode(job.tenant_id).catch(() => true);
     if (sleeping) {
       await pool.query(
         `UPDATE jobs SET status='pending', locked_by=NULL, locked_until=NULL,
@@ -326,13 +339,20 @@ async function processOneJob(workerId: string): Promise<boolean> {
       ).catch(() => undefined);
       return true;
     }
+    // F054：成功写回必须带取消围栏——执行期间主人请求取消(cancel_requested_at 已置位)时不得覆盖为成功（AT-19）。
     const done = await pool.query(
       `UPDATE jobs SET status='succeeded', locked_by=NULL, locked_until=NULL, updated_at=now()
-       WHERE id=$1 AND locked_by=$2 AND status='running'`,
+       WHERE id=$1 AND locked_by=$2 AND status='running' AND cancel_requested_at IS NULL`,
       [job.id, workerId],
     );
     if ((done.rowCount ?? 0) === 0) {
-      logger.warn('job 成功写回被 fencing 拒绝（由其他 worker 接管）', { jobId: job.id });
+      // 被 fencing 拒绝：可能已被取消/接管。若已取消，转为 cancelled 而非成功。
+      logger.warn('job 成功写回被 fencing 拒绝（已取消或由其他 worker 接管）', { jobId: job.id });
+      await pool.query(
+        `UPDATE jobs SET status='cancelled', locked_by=NULL, locked_until=NULL, updated_at=now()
+         WHERE id=$1 AND locked_by=$2 AND status='running' AND cancel_requested_at IS NOT NULL`,
+        [job.id, workerId],
+      ).catch(() => undefined);
     }
   } catch (err) {
     if (!leaseValid) {

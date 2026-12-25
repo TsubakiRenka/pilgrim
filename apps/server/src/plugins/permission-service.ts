@@ -391,20 +391,25 @@ function parseActionRateConfig(raw: Record<string, unknown> | null | undefined):
   };
 }
 
-function pickActionRateConfig(rows: PolicyRow[], subjectRef?: string | null): ActionRateConfig | null {
+// 全局、能力、对象级频率限制"同时生效"（F039）：返回所有需生效的层级配置，对象级不得覆盖全局。
+function pickActionRateConfigs(rows: PolicyRow[], subjectRef?: string | null): ActionRateConfig[] {
   const norm = (v: string) => v.replace(/^(group|friend|contact):/, '');
   const ref = subjectRef ? norm(subjectRef) : '';
   const withRate = rows
     .map((r) => ({ row: r, rate: parseActionRateConfig(r.config) }))
     .filter((x): x is { row: PolicyRow; rate: ActionRateConfig } => Boolean(x.rate));
-  if (!withRate.length) return null;
+  if (!withRate.length) return [];
+  const layers: ActionRateConfig[] = [];
+  // 全局层：始终生效。
+  const global = withRate.find((x) => x.row.subject_type === 'global' && (x.row.subject_ref === '' || x.row.subject_ref === '*'));
+  if (global) layers.push(global.rate);
+  // 对象层：与全局同时生效（叠加，而非覆盖全局）。
   if (ref) {
     const obj = withRate.find((x) => ['object', 'contact', 'friend', 'group', 'account'].includes(x.row.subject_type)
       && (norm(x.row.subject_ref) === ref || x.row.subject_ref === ''));
-    if (obj) return obj.rate;
+    if (obj) layers.push(obj.rate);
   }
-  const global = withRate.find((x) => x.row.subject_type === 'global' && (x.row.subject_ref === '' || x.row.subject_ref === '*'));
-  return global?.rate ?? null;
+  return layers;
 }
 
 async function actionOutcomeStats(
@@ -599,18 +604,27 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
   const mode = ctx.mode ?? 'interactive';
   const policyRows = await loadPolicyRows(req.tenantId, inst.id, def.key);
 
-  // 全局硬禁止永远优先（包括通配 '*' 与主人/第一方）。
+  // 全局硬禁止永远优先（含通配 '*' 与精确能力；deny 优先于任何局部/全局 allow，不受 selectPolicy 精确优先影响）。
+  // loadPolicyRows 已按 action IN (key,'*') 过滤，故此处所有行均匹配当前能力。
+  const globalDenyRow = policyRows.find((r) => r.subject_type === 'global' && (r.subject_ref === '' || r.subject_ref === '*') && policyModeToPermission(r.mode) === 'deny');
+  if (globalDenyRow) {
+    return { ...deny('GLOBAL_POLICY_DENIED', '该能力已被全局策略禁止（含通配拒绝），局部允许不可突破', def), instanceStatus };
+  }
+  // 已无全局 deny；selectPolicy 精确优先仅用于解析 allow/confirm 默认行为。
   const globalRow = selectPolicy(policyRows, (r) => r.subject_type === 'global' && (r.subject_ref === '' || r.subject_ref === '*'));
   const globalPerm = globalRow ? policyModeToPermission(globalRow.mode) : null;
-  if (globalPerm === 'deny') {
-    return { ...deny('GLOBAL_POLICY_DENIED', '该能力已被全局策略禁止，局部允许不可突破', def), instanceStatus };
-  }
   add('global_policy', true, globalRow ? `mode=${globalRow.mode}` : 'no_override');
 
   // 自主行动总策略/安静时段（非交互上下文生效；主人实时对话优先，不受影响）。
   let autonomy: AutonomyPolicy | null = null;
+  let autonomyLoadFailed = false;
   if (mode !== 'interactive') {
-    autonomy = await getAutonomyPolicy(req.tenantId).catch(() => null);
+    autonomy = await getAutonomyPolicy(req.tenantId).catch(() => { autonomyLoadFailed = true; return null; });
+    // 自主策略读取失败：对后台外部写入/资源消耗安全降级拒绝（fail-closed），不得未经确认继续；只读感知可放行。
+    // 主人实时对话走 interactive 分支，不进入此块，不受影响。
+    if (autonomyLoadFailed && (def.accessType === 'write' || def.accessType === 'resource')) {
+      return { ...deny('AUTONOMY_UNAVAILABLE', '自主行动策略读取失败，已安全暂停后台外部写入/资源操作（主人实时对话不受影响）', def), instanceStatus };
+    }
     if (autonomy) {
       if (autonomy.sleepMode) {
         return { ...deny('SLEEP_MODE', '休眠模式暂停后台自主/主动行为，仅保留主人实时对话', def), instanceStatus };
@@ -739,8 +753,18 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
   }
 
   // 对象级策略（plugin_social_policies）：对 QQ 群/好友同样生效，可进一步拒绝或要求确认，不能突破配置拒绝/全局禁止。
-  const normRef = (v: string) => v.replace(/^(group|friend|contact):/, '');
+  // 对象匹配必须同时满足"对象类型 + 对象引用"，避免同数字 ID 的群/好友/账号跨类型共享授权（F037）。
+  const normRef = (v: string) => v.replace(/^(group|friend|contact|account):/, '');
+  const reqObjectType = (req.subjectType && ['object', 'account', 'contact', 'group', 'friend'].includes(String(req.subjectType)))
+    ? String(req.subjectType)
+    : (String(req.subjectRef ?? '').match(/^(group|friend|contact|account):/)?.[1] ?? null);
+  const objectTypeMatches = (policyType: string): boolean => {
+    if (!reqObjectType) return true; // 调用方未提供类型时退化为仅按 ref（保持兼容）；建议调用方显式传 subjectType。
+    if (policyType === 'object') return true; // 通用 object 策略可作用于任意对象，但 ref 仍必须匹配。
+    return policyType === reqObjectType;
+  };
   const objectRow = selectPolicy(policyRows, (r) => ['object', 'account', 'contact', 'group', 'friend'].includes(r.subject_type)
+    && objectTypeMatches(r.subject_type)
     && (!req.subjectRef || normRef(r.subject_ref) === normRef(String(req.subjectRef)) || r.subject_ref === ''));
   if (objectRow) {
     const op = policyModeToPermission(objectRow.mode);
@@ -762,22 +786,24 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
     return { ...deny(inst.trustLevel === 'third_party' ? 'THIRD_PARTY_NOT_GRANTED' : 'PERMISSION_DENIED', '能力未获得授权（默认拒绝）', def), instanceStatus };
   }
 
-  // 行动频率：按插件实例 + 能力（global 策略 config）与对象（对象级策略 config）限制非交互写入/资源消耗。
+  // 行动频率：全局、能力、对象级频率限制"同时生效"（F039），任一维度超限即拒绝，对象级不得覆盖全局。
   if (mode !== 'interactive' && (def.accessType === 'write' || def.accessType === 'resource')) {
-    const rate = pickActionRateConfig(policyRows, req.subjectRef ?? ctx.groupId ?? null);
-    if (rate) {
+    const rates = pickActionRateConfigs(policyRows, req.subjectRef ?? ctx.groupId ?? null);
+    if (rates.length) {
       const stats = await actionOutcomeStats(req.tenantId, family, inst.id, def.key, req.subjectRef ?? ctx.groupId ?? null);
       const nowMs = (ctx.now ?? new Date()).getTime();
-      if (rate.cooldownSeconds > 0 && stats.newestAt !== null && nowMs - stats.newestAt < rate.cooldownSeconds * 1000) {
-        return { ...deny('ACTION_COOLDOWN_ACTIVE', `该能力在冷却期内（${rate.cooldownSeconds}s）`, def), instanceStatus };
+      for (const rate of rates) {
+        if (rate.cooldownSeconds > 0 && stats.newestAt !== null && nowMs - stats.newestAt < rate.cooldownSeconds * 1000) {
+          return { ...deny('ACTION_COOLDOWN_ACTIVE', `该能力在冷却期内（${rate.cooldownSeconds}s）`, def), instanceStatus };
+        }
+        if (rate.maxPerHour !== null && stats.hour >= rate.maxPerHour) {
+          return { ...deny('ACTION_RATE_LIMITED', `该能力已达到每小时上限（${rate.maxPerHour}）`, def), instanceStatus };
+        }
+        if (rate.maxPerDay !== null && stats.day >= rate.maxPerDay) {
+          return { ...deny('ACTION_RATE_LIMITED', `该能力已达到每日上限（${rate.maxPerDay}）`, def), instanceStatus };
+        }
       }
-      if (rate.maxPerHour !== null && stats.hour >= rate.maxPerHour) {
-        return { ...deny('ACTION_RATE_LIMITED', `该能力已达到每小时上限（${rate.maxPerHour}）`, def), instanceStatus };
-      }
-      if (rate.maxPerDay !== null && stats.day >= rate.maxPerDay) {
-        return { ...deny('ACTION_RATE_LIMITED', `该能力已达到每日上限（${rate.maxPerDay}）`, def), instanceStatus };
-      }
-      add('action_rate_limit', true, `hour=${stats.hour}/${rate.maxPerHour ?? '-'},day=${stats.day}/${rate.maxPerDay ?? '-'}`);
+      add('action_rate_limit', true, `layers=${rates.length},hour=${stats.hour},day=${stats.day}`);
     }
   }
 
@@ -831,7 +857,7 @@ export async function assertPluginPermission(req: PermissionRequest): Promise<Pe
   if (decision.requiresApproval || decision.reasonCode === 'APPROVAL_REQUIRED') {
     throw new AppError('APPROVAL_REQUIRED', decision.reason ?? '该操作需要审批', { details: common });
   }
-  if (decision.reasonCode === 'GLOBAL_POLICY_DENIED' || decision.reasonCode === 'USER_BLOCKED' || decision.reasonCode === 'FRIEND_NOT_AUTHORIZED' || decision.reasonCode === 'FRIEND_OVERRIDE_DENIED' || decision.reasonCode === 'GROUP_NOT_AUTHORIZED' || decision.reasonCode === 'GROUP_CLOSED' || decision.reasonCode === 'GROUP_LISTEN_ONLY' || decision.reasonCode === 'GROUP_MENTION_ONLY' || decision.reasonCode === 'ACTION_POLICY_READ_ONLY' || decision.reasonCode === 'QUIET_HOURS_ACTIVE' || decision.reasonCode === 'SLEEP_MODE' || decision.reasonCode === 'OWNER_CAPABILITY_NOT_GRANTED' || decision.reasonCode === 'THIRD_PARTY_NOT_GRANTED' || decision.reasonCode === 'OBJECT_POLICY_DENIED' || decision.reasonCode === 'OBJECT_POLICY_CANNOT_BYPASS' || decision.reasonCode === 'CAPABILITY_UNSUPPORTED' || decision.reasonCode === 'CAPABILITY_DRAFT_ONLY' || decision.reasonCode === 'CAPABILITY_DISABLED' || decision.reasonCode === 'CAPABILITY_NOT_DECLARED' || decision.reasonCode === 'PERMISSION_DENIED') {
+  if (decision.reasonCode === 'GLOBAL_POLICY_DENIED' || decision.reasonCode === 'USER_BLOCKED' || decision.reasonCode === 'FRIEND_NOT_AUTHORIZED' || decision.reasonCode === 'FRIEND_OVERRIDE_DENIED' || decision.reasonCode === 'GROUP_NOT_AUTHORIZED' || decision.reasonCode === 'GROUP_CLOSED' || decision.reasonCode === 'GROUP_LISTEN_ONLY' || decision.reasonCode === 'GROUP_MENTION_ONLY' || decision.reasonCode === 'ACTION_POLICY_READ_ONLY' || decision.reasonCode === 'QUIET_HOURS_ACTIVE' || decision.reasonCode === 'SLEEP_MODE' || decision.reasonCode === 'OWNER_CAPABILITY_NOT_GRANTED' || decision.reasonCode === 'THIRD_PARTY_NOT_GRANTED' || decision.reasonCode === 'OBJECT_POLICY_DENIED' || decision.reasonCode === 'OBJECT_POLICY_CANNOT_BYPASS' || decision.reasonCode === 'CAPABILITY_UNSUPPORTED' || decision.reasonCode === 'CAPABILITY_DRAFT_ONLY' || decision.reasonCode === 'CAPABILITY_DISABLED' || decision.reasonCode === 'CAPABILITY_NOT_DECLARED' || decision.reasonCode === 'AUTONOMY_UNAVAILABLE' || decision.reasonCode === 'PERMISSION_DENIED') {
     throw new AppError('POLICY_DENIED', decision.reason ?? '权限检查未通过', { details: common });
   }
   if (decision.reasonCode === 'GROUP_TOKEN_BUDGET_EXCEEDED') {

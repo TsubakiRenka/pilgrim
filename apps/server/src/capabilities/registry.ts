@@ -346,10 +346,30 @@ export function listCapabilityDescriptors(): CapabilityDescriptorInternal[] {
   return capabilityKeys.map((k) => getCapabilityDescriptor(k)!);
 }
 
+// CJK 统一表意/扩展/标点/全角/日文假名：预算预留场景按 1 字≈1 token 保守估算（偏高不低，避免中文被低估导致超支）。
+function isCjkCodePoint(code: number): boolean {
+  return (
+    (code >= 0x4e00 && code <= 0x9fff) || // CJK 统一表意文字
+    (code >= 0x3400 && code <= 0x4dbf) || // 扩展 A
+    (code >= 0x3000 && code <= 0x303f) || // CJK 标点
+    (code >= 0xff00 && code <= 0xffef) || // 全角 ASCII/半角片假名
+    (code >= 0x3040 && code <= 0x30ff)    // 日文平/片假名
+  );
+}
+
 export function estimateTokensFromText(text: string): number {
   if (!text) return 0;
-  // 粗略估算：按字符数/4，至少 1；仅用于无 usage 的本地/假适配器/嵌入调用。
-  return Math.max(1, Math.ceil(text.length / 4));
+  // F058：按字符类型加权估算，仅用于无 usage 的本地/假适配器/嵌入调用（usage.estimated=true）。
+  // 英文/数字/符号/代码按约 4 字符≈1 token；CJK 按约 1 字≈1 token（保守偏高，避免原 length/4 对中文低估）。
+  // 说明：这是启发式预留估算，非真实 tokenizer 实测；真实结算以供应商返回 usage 为准。
+  let cjk = 0;
+  let ascii = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (isCjkCodePoint(code)) cjk += 1;
+    else ascii += 1;
+  }
+  return Math.max(1, cjk + Math.ceil(ascii / 4));
 }
 
 export function estimateTokensFromUnknown(value: unknown): number {
