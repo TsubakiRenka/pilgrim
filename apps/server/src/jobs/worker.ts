@@ -545,24 +545,28 @@ export async function processOneJob(workerId: string): Promise<boolean> {
         );
         transitioned = upd.rowCount ?? 0;
       } else {
-        const dead = await pool.query(
-          `UPDATE jobs SET status='dead', locked_by=NULL, locked_until=NULL, lease_token=NULL,
-                  last_error_code=$2, last_error_detail=$3, terminated_reason='max_attempts_or_non_retryable', updated_at=now()
-           WHERE id=$1 AND locked_by=$4 AND status='running' AND cancel_requested_at IS NULL AND lease_token=$5::uuid AND locked_until > now()`,
-          [job.id, code, detail, workerId, leaseToken],
-        );
-        transitioned = dead.rowCount ?? 0;
-        if (transitioned > 0) {
-          await writeDeadLetter(pool, {
-            tenantId: job.tenant_id,
-            jobId: job.id,
-            eventId: null,
-            consumerName: job.job_type,
-            code,
-            detail,
-            attempts,
-          });
-        }
+        // 原子事务：死信状态写回与 dead_letters 落库同事务提交，消除状态已 dead 但死信表尚未可见的竞态窗口。
+        transitioned = await withTransaction(async (client) => {
+          const dead = await client.query(
+            `UPDATE jobs SET status='dead', locked_by=NULL, locked_until=NULL, lease_token=NULL,
+                    last_error_code=$2, last_error_detail=$3, terminated_reason='max_attempts_or_non_retryable', updated_at=now()
+             WHERE id=$1 AND locked_by=$4 AND status='running' AND cancel_requested_at IS NULL AND lease_token=$5::uuid AND locked_until > now()`,
+            [job.id, code, detail, workerId, leaseToken],
+          );
+          const count = dead.rowCount ?? 0;
+          if (count > 0) {
+            await writeDeadLetter(client, {
+              tenantId: job.tenant_id,
+              jobId: job.id,
+              eventId: null,
+              consumerName: job.job_type,
+              code,
+              detail,
+              attempts,
+            });
+          }
+          return count;
+        });
       }
       if (transitioned === 0) {
         await pool.query(
@@ -704,17 +708,19 @@ export async function startWorker(): Promise<WorkerHandle> {
 
   const loop = async () => {
     if (stopped) return;
+    let processed = 0;
     try {
       await dispatchOutbox(workerId);
-      // 每轮最多处理 10 个 job，避免长时间独占。
+      // 每轮最多处理 10 个 job，避免长时间独占；若满载说明仍有积压，短间隔续跑以快速追平。
       for (let i = 0; i < 10; i++) {
         const got = await processOneJob(workerId);
         if (!got) break;
+        processed += 1;
       }
     } catch (err) {
       logger.error('worker 循环异常', { error: errorDetail(err) });
     } finally {
-      if (!stopped) loopTimer = setTimeout(loop, 1000);
+      if (!stopped) loopTimer = setTimeout(loop, processed >= 10 ? 50 : 1000);
     }
   };
 

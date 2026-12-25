@@ -144,7 +144,7 @@ async function main() {
     const mkConn = async (key, model, baseUrl, dataPolicy) => {
       const r = await api('POST', '/connections', {
         connectionKey: key, displayName: key, kind: 'model_api', adapter: 'openai_compatible', baseUrl,
-        authType: 'none', declaredCapabilities: ['llm.chat'], config: { chatModel: model }, dataPolicy, enabled: true,
+        authType: 'none', declaredCapabilities: ['llm.chat'], config: { chatModel: model, localLimits: { maxConcurrent: 8 } }, dataPolicy, enabled: true,
       });
       assert(r.ok, `创建连接失败 ${key}: ${JSON.stringify(r.data)}`);
       return r.data;

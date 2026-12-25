@@ -6,6 +6,16 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+# 失败时自动打印被重定向脚本的尾部日志，避免 CI 仅报 exit code 1 却看不到具体失败行。
+run_logged() {
+  local outfile="$1"; shift
+  if ! "$@" > "$outfile" 2>&1; then
+    echo "--- 失败脚本日志尾部 ($outfile) ---" >&2
+    tail -n 120 "$outfile" >&2 || true
+    return 1
+  fi
+}
+
 echo "==> npm run build"
 npm run build
 
@@ -123,47 +133,47 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
   echo "==> npm run test:integration（目标库：已设置 DATABASE_URL，请确保是隔离测试库）"
   npm run test:integration
   echo "==> M15.3 S2/S5/S6/H2/H3/H5 服务级真实 PG 流程验证（不替代 HTTP/浏览器/真实平台）"
-  node scripts/m15.3-integration.mjs > /tmp/m15.3-integration.json
+  run_logged /tmp/m15.3-integration.json node scripts/m15.3-integration.mjs
   echo "==> M15.4 QQ/B站专项服务级真实 PG 流程验证（群授权/指向/隔离/证据/开关；非真实 QQ/B站平台 E2E）"
-  node scripts/m15.4-plugin-special-verify.mjs > /tmp/m15.4-plugin-special-verify.json
+  run_logged /tmp/m15.4-plugin-special-verify.json node scripts/m15.4-plugin-special-verify.mjs
   echo "==> M15.4.1 幂等默认实例与 QQ OneBot 已认证只读目录服务验证（真实 PG + 受控本地 OneBot 网关）"
-  M1541_REPORT_PATH=/tmp/m15.4.1-plugin-service-verify.json node scripts/m15.4.1-plugin-service-verify.mjs > /tmp/m15.4.1-plugin-service-verify.out
+  run_logged /tmp/m15.4.1-plugin-service-verify.out env M1541_REPORT_PATH=/tmp/m15.4.1-plugin-service-verify.json node scripts/m15.4.1-plugin-service-verify.mjs
   echo "==> M15.4.1 人设卡版本归档/删除/服务端引用检查/并发校验（真实 PG）"
-  M1541_PERSONA_REPORT_PATH=/tmp/m15.4.1-persona-version-verify.json node scripts/m15.4.1-persona-version-verify.mjs > /tmp/m15.4.1-persona-version-verify.out
+  run_logged /tmp/m15.4.1-persona-version-verify.out env M1541_PERSONA_REPORT_PATH=/tmp/m15.4.1-persona-version-verify.json node scripts/m15.4.1-persona-version-verify.mjs
   echo "==> M15.4.2 R1 统一消息输出验证（隔离真实 PG + API/Worker + 受控本地 mock provider + 夹具渠道；非真实外部平台）"
-  M1542_R1_REPORT_PATH=/tmp/m15.4.2-message-output-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.2-message-output-verify.mjs > /tmp/m15.4.2-message-output-verify.out
+  run_logged /tmp/m15.4.2-message-output-verify.out env M1542_R1_REPORT_PATH=/tmp/m15.4.2-message-output-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.2-message-output-verify.mjs
   echo "==> M15.4.2 R3 核心认知运行时审计（隔离真实 PG + API/Worker + 受控本地 mock provider；目标/兴趣/记忆/回退/失败/反思调用链）"
-  M1542_R3_REPORT_PATH=/tmp/m15.4.2-cognitive-runtime.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.2-cognitive-audit.mjs > /tmp/m15.4.2-cognitive-runtime.out
+  run_logged /tmp/m15.4.2-cognitive-runtime.out env M1542_R3_REPORT_PATH=/tmp/m15.4.2-cognitive-runtime.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.2-cognitive-audit.mjs
   echo "==> M15.4.2 R4 运行稳定性验证（隔离真实 PG：崩溃恢复/退避/死信/幂等/并发/outbox 追平/撤权门禁）"
-  M1542_R4_REPORT_PATH=/tmp/m15.4.2-runtime-stability-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.2-runtime-stability-verify.mjs > /tmp/m15.4.2-runtime-stability-verify.out
+  run_logged /tmp/m15.4.2-runtime-stability-verify.out env M1542_R4_REPORT_PATH=/tmp/m15.4.2-runtime-stability-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.2-runtime-stability-verify.mjs
   echo "==> M15.4.2 R4 成本/运行基线（同输入同回环 mock 配置；工程基线，非真实模型计费/非 24h/7d/30d 观察）"
-  M1542_BASELINE_REPORT_PATH=/tmp/m15.4.2-runtime-baseline-after.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.2-runtime-baseline.mjs > /tmp/m15.4.2-runtime-baseline-after.out
+  run_logged /tmp/m15.4.2-runtime-baseline-after.out env M1542_BASELINE_REPORT_PATH=/tmp/m15.4.2-runtime-baseline-after.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.2-runtime-baseline.mjs
   echo "==> M15.4.2 closeout F1 安全边界验证 SEC01–SEC07（隔离真实 PG + API/Worker + 本机环回受控端点；不探测敏感地址）"
-  M1542_SECURITY_REPORT_PATH=/tmp/m15.4.2-closeout-security.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.2-closeout-security-verify.mjs > /tmp/m15.4.2-closeout-security.out
+  run_logged /tmp/m15.4.2-closeout-security.out env M1542_SECURITY_REPORT_PATH=/tmp/m15.4.2-closeout-security.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.2-closeout-security-verify.mjs
   if [[ "${RUN_REAL_BILIBILI:-0}" == "1" ]]; then
     echo "==> M15.4.1 B站真实 passport 接口二维码生命周期验证（不含真实账号扫码）"
-    M1541_BILI_REPORT_PATH=/tmp/m15.4.1-bilibili-real-qr.json node scripts/m15.4.1-bilibili-real-qr.mjs > /tmp/m15.4.1-bilibili-real-qr.out
+    run_logged /tmp/m15.4.1-bilibili-real-qr.out env M1541_BILI_REPORT_PATH=/tmp/m15.4.1-bilibili-real-qr.json node scripts/m15.4.1-bilibili-real-qr.mjs
   else
     echo "==> 未设置 RUN_REAL_BILIBILI=1，跳过真实 B站 passport 接口验证（真实账号扫码仍为未验证）"
   fi
   echo "==> M15.5 认知协调与自主成长服务级验证（隔离真实 PG + API/Worker + 受控本地模型；非真实云模型/平台）"
-  M155_VERIFY_REPORT_PATH=/tmp/m15.5-cognitive-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5-cognitive-verify.mjs > /tmp/m15.5-cognitive-verify.out
+  run_logged /tmp/m15.5-cognitive-verify.out env M155_VERIFY_REPORT_PATH=/tmp/m15.5-cognitive-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5-cognitive-verify.mjs
   echo "==> M15.5 收尾运行时验证（隔离真实 PG + API/Worker：认知预算/任务控制/休眠/成长/成本不确定状态/本地资源限制）"
-  M155_RUNTIME_REPORT_PATH=/tmp/m15.5-closeout-runtime-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5-closeout-runtime-verify.mjs > /tmp/m15.5-closeout-runtime-verify.out
+  run_logged /tmp/m15.5-closeout-runtime-verify.out env M155_RUNTIME_REPORT_PATH=/tmp/m15.5-closeout-runtime-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5-closeout-runtime-verify.mjs
   echo "==> M15.5 三项综合回放（每场景独立真实 PG + API/Worker + 受控本地模型/渠道夹具：Web 与 QQ 跨入口 / 跨日共同经历 / 固定时钟七日自主生活模拟）"
-  COMPOSITE_REPORT=/tmp/M15.5_COMPOSITE_REPLAY.json COMPOSITE_LOG_DIR=/tmp/m155-composite-logs node scripts/m15.5-composite-replay.mjs > /tmp/m15.5-composite-replay.out
+  run_logged /tmp/m15.5-composite-replay.out env COMPOSITE_REPORT=/tmp/M15.5_COMPOSITE_REPLAY.json COMPOSITE_LOG_DIR=/tmp/m155-composite-logs node scripts/m15.5-composite-replay.mjs
   echo "==> M15.5.1 自主行动闭环与外部感知验收（隔离真实 PG + API/Worker + 受控模型 + 受控B站上游/媒体夹具；非真实B站/云模型）"
-  M1551_REPORT=/tmp/M15.5.1_VERIFY_REPORT.json M1551_LOG_DIR=/tmp/m1551-verify-logs DATABASE_URL="$DATABASE_URL" node scripts/m15.5.1-verify.mjs > /tmp/m15.5.1-verify.out
+  run_logged /tmp/m15.5.1-verify.out env M1551_REPORT=/tmp/M15.5.1_VERIFY_REPORT.json M1551_LOG_DIR=/tmp/m1551-verify-logs DATABASE_URL="$DATABASE_URL" node scripts/m15.5.1-verify.mjs
   echo "==> M15.5.2 插件权限与社交治理 FIX-057～065（隔离真实 PG + API/Worker + 受控模型/OneBot 契约；非真实平台）"
-  M1552_VERIFY_REPORT_PATH=/tmp/m15.5.2-plugin-permissions-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5.2-plugin-permissions-verify.mjs > /tmp/m15.5.2-plugin-permissions.out
+  run_logged /tmp/m15.5.2-plugin-permissions.out env M1552_VERIFY_REPORT_PATH=/tmp/m15.5.2-plugin-permissions-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5.2-plugin-permissions-verify.mjs
   echo "==> M15.5.2 第三阶段遗留修复与真实失败路径（隔离真实 PG + API/Worker：策略版本/好友继承/日记原子版本/主动私聊派发失败/旧默认不扩权）"
-  M1552_STAGE3_REPORT=/tmp/m15.5.2-stage3-integration-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5.2-stage3-integration-verify.mjs > /tmp/m15.5.2-stage3-integration.out
+  run_logged /tmp/m15.5.2-stage3-integration.out env M1552_STAGE3_REPORT=/tmp/m15.5.2-stage3-integration-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5.2-stage3-integration-verify.mjs
   echo "==> M15.5.2 第三阶段正式工程页面截图与冒烟（隔离真实 PG + API/Worker + Chromium + 构建后的正式 Web；受控夹具）"
-  M1552_STAGE3_UI_REPORT=/tmp/m15.5.2-stage3-ui.json M1552_STAGE3_SCREENSHOT_DIR=/tmp/m15.5.2-stage3-shots node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5.2-stage3-ui-screenshots.mjs > /tmp/m15.5.2-stage3-ui.out
+  run_logged /tmp/m15.5.2-stage3-ui.out env M1552_STAGE3_UI_REPORT=/tmp/m15.5.2-stage3-ui.json M1552_STAGE3_SCREENSHOT_DIR=/tmp/m15.5.2-stage3-shots node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5.2-stage3-ui-screenshots.mjs
   echo "==> M15.5 本地受控代理路由/失败关闭/凭据隔离/重定向策略验证（隔离真实 PG + 本机环回受控端点；非真实外部网络）"
-  M155_PROXY_REPORT_PATH=/tmp/m15.5-proxy-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5-proxy-verify.mjs > /tmp/m15.5-proxy-verify.out
+  run_logged /tmp/m15.5-proxy-verify.out env M155_PROXY_REPORT_PATH=/tmp/m15.5-proxy-verify.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5-proxy-verify.mjs
   echo "==> M15.3 R05 插件额度真实 PG 20 并发争用（每日/后台每小时额度各 1 名额）"
-  node scripts/m15.3-budget-concurrency.mjs > /tmp/m15.3-budget-concurrency.json
+  run_logged /tmp/m15.3-budget-concurrency.json node scripts/m15.3-budget-concurrency.mjs
   echo "==> M15.3 R12 费用与效果对照（真实 PG 账本 + 确定性模拟供应商，非真实模型质量）"
   node scripts/m15.3-cost-quality.mjs --out docs/progress/m15.3-cost-quality.json
   if command -v pg_dump >/dev/null 2>&1 && command -v pg_restore >/dev/null 2>&1 && [[ -n "${ADMIN_DATABASE_URL:-}" ]]; then
@@ -177,23 +187,23 @@ else
 fi
 if [[ "${RUN_BROWSER_E2E:-0}" == "1" ]]; then
   echo "==> npm run test:e2e（隔离真实 PostgreSQL + API/Worker + Chromium：PWA/导航/聊天/375px/axe；每个浏览器套件独立临时库，避免前序媒体会话/队列残留）"
-  E2E_REPORT_PATH=/tmp/e2e-browser-report.json node scripts/m15.4.2-isolated-run.mjs --script scripts/e2e-browser.mjs > /tmp/e2e-browser.out
+  run_logged /tmp/e2e-browser.out env E2E_REPORT_PATH=/tmp/e2e-browser-report.json node scripts/m15.4.2-isolated-run.mjs --script scripts/e2e-browser.mjs
   echo "==> M15.3.1 UI 浏览器验证（隔离真实 PG + 真实点击 + 桌面/移动截图 + 五视口无横向溢出；非真实模型/容器）"
-  UI_VERIFY_REPORT_PATH=/tmp/m15.3.1-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.3.1-ui-verify.mjs > /tmp/m15.3.1-ui-verify.out
+  run_logged /tmp/m15.3.1-ui-verify.out env UI_VERIFY_REPORT_PATH=/tmp/m15.3.1-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.3.1-ui-verify.mjs
   echo "==> M15.3.2 UI 模拟 API smoke（构建产物 + 模拟 API；非真实后端/平台）"
   SCREENSHOT_DIR=/tmp/m15.3.2-ui-smoke CHROMIUM_PATH="${PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH:-}" node tests-ui/m15.3.2-ui-smoke.mjs
   echo "==> M15.3.2 真实栈浏览器验证（隔离真实 PostgreSQL + API/Worker + Chromium 点击；不含真实模型/TTS/平台账号/第三方容器）"
-  M1532_VERIFY_REPORT_PATH=/tmp/m15.3.2-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.3.2-ui-verify.mjs > /tmp/m15.3.2-ui-verify.out
+  run_logged /tmp/m15.3.2-ui-verify.out env M1532_VERIFY_REPORT_PATH=/tmp/m15.3.2-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.3.2-ui-verify.mjs
   echo "==> M15.3.3 UI 规范 v1.2 真实栈浏览器验证（隔离真实 PostgreSQL + API/Worker + Chromium 点击；不含真实模型/TTS/平台账号/第三方容器）"
-  M1533_VERIFY_REPORT_PATH=/tmp/m15.3.3-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.3.3-ui-verify.mjs > /tmp/m15.3.3-ui-verify.out
+  run_logged /tmp/m15.3.3-ui-verify.out env M1533_VERIFY_REPORT_PATH=/tmp/m15.3.3-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.3.3-ui-verify.mjs
   echo "==> M15.4 / M15.4.2 R2 QQ/B站插件专项 UI 真实栈浏览器验证（隔离真实 PostgreSQL + API/Worker + Chromium 点击；不含真实平台账号/模型/TTS/容器）"
-  M154_UI_REPORT_PATH=/tmp/m15.4.2-plugin-special-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4-plugin-special-ui-verify.mjs > /tmp/m15.4.2-plugin-special-ui-verify.out
+  run_logged /tmp/m15.4.2-plugin-special-ui-verify.out env M154_UI_REPORT_PATH=/tmp/m15.4.2-plugin-special-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4-plugin-special-ui-verify.mjs
   echo "==> M15.4.1 / M15.4.2 R2 QQ 首次连接向导/OneBot 好友群列表/开发者模式隔离/B站本地二维码 UI 验证（隔离真实 PG+API/Worker+Chromium+受控 OneBot 网关+真实 B站二维码接口）"
-  M1541_UI_REPORT_PATH=/tmp/m15.4.2-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.1-ui-verify.mjs > /tmp/m15.4.2-ui-verify.out
+  run_logged /tmp/m15.4.2-ui-verify.out env M1541_UI_REPORT_PATH=/tmp/m15.4.2-ui-verify.json GIT_HEAD="$(git rev-parse HEAD 2>/dev/null || true)" node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.1-ui-verify.mjs
   echo "==> M15.5 收尾 UI 实测（隔离真实 PG + API/Worker + Chromium：模型用途/代理/本地定价与资源限制、认知策略/自主偏好、任务暂停恢复取消、成长活动暂停恢复、开发者模式隔离、生成中键盘打断并发送、移动端/暗色）"
-  M155_UI_REPORT_PATH=/tmp/m15.5-ui-verify.json M155_UI_SCREENSHOT_DIR=/tmp/m155_closeout_ui_shots node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5-closeout-ui-verify.mjs > /tmp/m15.5-ui-verify.out
+  run_logged /tmp/m15.5-ui-verify.out env M155_UI_REPORT_PATH=/tmp/m15.5-ui-verify.json M155_UI_SCREENSHOT_DIR=/tmp/m155_closeout_ui_shots node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.5-closeout-ui-verify.mjs
   echo "==> M15.4.2 closeout F2 B站扫码竞态复验 QR01–QR05（真实 PG+API/Chromium 点击+受控延迟；真实账号扫码见 RUN_REAL_BILIBILI/单独人工验证）"
-  M1542_QR_REPORT_PATH=/tmp/m15.4.2-closeout-bilibili-qr-race.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.2-closeout-bilibili-qr-race.mjs > /tmp/m15.4.2-closeout-bilibili-qr-race.out
+  run_logged /tmp/m15.4.2-closeout-bilibili-qr-race.out env M1542_QR_REPORT_PATH=/tmp/m15.4.2-closeout-bilibili-qr-race.json node scripts/m15.4.2-isolated-run.mjs --script scripts/m15.4.2-closeout-bilibili-qr-race.mjs
 else
   echo "==> 未设置 RUN_BROWSER_E2E=1，跳过浏览器 E2E 与 M15.3.1 UI 验证（未验证；CI 集成任务会执行）"
 fi
