@@ -153,7 +153,13 @@
 .pui .cols-main { display: grid; grid-template-columns: minmax(0, 2fr) minmax(240px, 1fr); gap: 16px; align-items: start; }
 .pui .cols-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-items: start; }
 .pui .cols-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start; }
-.pui .card-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 12px; align-items: start; }
+.pui .card-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 12px; align-items: stretch; }
+.pui .plugin-card { display: flex; flex-direction: column; height: 100%; }
+.pui .plugin-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: nowrap; }
+.pui .plugin-card-status { flex-shrink: 0; white-space: nowrap; }
+.pui .plugin-card-summary { flex: 1 1 auto; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.pui .plugin-card-footer { margin-top: auto; padding-top: 8px; }
+.pui .diary-prose { font-size: 0.95rem; line-height: 1.85; white-space: pre-wrap; word-break: break-word; padding: 8px 2px; }
 .pui .cluster { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .pui .inline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .pui .between { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }

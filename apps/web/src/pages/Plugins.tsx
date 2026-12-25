@@ -50,7 +50,18 @@ const PLUGIN_PRESENTATIONS: Record<string, { summary: string; advanced: string }
 function pluginPresentation(p: { pluginId: string; description?: string | null }): { summary: string; advanced: string | null } {
   const guide = PLUGIN_PRESENTATIONS[p.pluginId];
   const manifestText = (p.description ?? '').trim();
-  if (!guide) return { summary: manifestText || '暂无描述', advanced: null };
+  if (!guide) {
+    // F001：未知/第三方插件也对普通用户做友好摘要收敛，避免把冗长或技术清单原文直接铺在卡片里。
+    const looksTechnical = /(?:OneBot|WebSocket|JSON|RPC|manifest|adapter|stdout|stdin|schema|endpoint)/i.test(manifestText);
+    const friendly = !manifestText
+      ? '安装并批准权限后即可为伙伴扩展此能力。'
+      : looksTechnical
+        ? '扩展插件：打开详情查看能力说明、权限范围与连接配置。'
+        : manifestText.length > 96
+          ? `${manifestText.slice(0, 95)}…`
+          : manifestText;
+    return { summary: friendly, advanced: manifestText && manifestText !== friendly ? manifestText : null };
+  }
   return {
     summary: guide.summary,
     advanced: manifestText ? `${guide.advanced}\n\nmanifest 技术说明：${manifestText}` : guide.advanced,
@@ -1313,9 +1324,9 @@ export default function Plugins() {
                 );
               };
               return (
-                <div key={p.pluginId} className="item-card stack-sm">
-                  <div className="panel-head">
-                    <div className="row-main">
+                <div key={p.pluginId} data-testid="plugin-store-card" className="item-card plugin-card stack-sm">
+                  <div className="plugin-card-head">
+                    <div className="row-main min-w-0">
                       <div className="badge-row">
                         <h3 className="subtitle">{p.name}</h3>
                         <Badge tone={CATEGORY_TONE[cat] ?? 'gray'}>{CATEGORY_LABEL[cat] ?? '其他'}</Badge>
@@ -1323,10 +1334,12 @@ export default function Plugins() {
                       </div>
                       {developerMode && <div className="muted-xs mt-1 break-text">v{p.version} · {p.pluginId} · {sourceLabel(p)} · {p.author}</div>}
                     </div>
-                    <Badge tone={status.tone}>{status.label}</Badge>
+                    <span className="plugin-card-status" data-testid="plugin-card-status">
+                      <Badge tone={status.tone}>{status.label}</Badge>
+                    </span>
                   </div>
-                  <p className="muted-sm row-main">{pluginPresentation(p).summary}</p>
-                  <div className="inline-actions mt-2">
+                  <p className="muted-sm plugin-card-summary">{pluginPresentation(p).summary}</p>
+                  <div className="inline-actions plugin-card-footer" data-testid="plugin-card-actions">
                     {primaryAction()}
                   </div>
                 </div>

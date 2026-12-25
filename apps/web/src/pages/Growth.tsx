@@ -517,7 +517,13 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
     setDiaryBusy(true);
     setDiaryError(null);
     try {
-      await api.post('/growth/day/diary', { date, timeZone: tz });
+      // F059：手动整理正式日记显式走模型链路（useModel: true, modelTier: 'L2'），绝不回退 L0 模板拼接。
+      const res = await api.post<{ diaryStatus?: string; generationStatus?: string; reasonCode?: string }>('/growth/day/diary', {
+        date, timeZone: tz, useModel: true, modelTier: 'L2',
+      });
+      if (res?.diaryStatus === 'failed' || res?.generationStatus === 'failed') {
+        setDiaryError('模型当前不可用或生成未通过质量校验，今天暂未落写正式日记，稍后可重试。');
+      }
       await qc.invalidateQueries({ queryKey: ['growth-day', date, tz] });
       await qc.invalidateQueries({ queryKey: ['growth-timeline'] });
     } catch (err) {
@@ -525,6 +531,24 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
     } finally {
       setDiaryBusy(false);
     }
+  };
+
+  const humanizeOutcomeReason = (code?: string | null): string => {
+    if (!code) return '';
+    const map: Record<string, string> = {
+      NO_VERIFIED_PERCEPTION: '暂无可核验内容',
+      BUDGET_EXHAUSTED: '已达今日额度上限',
+      DAILY_ACTIVITY_LIMIT_REACHED: '已达今日探索上限',
+      PERMISSION_REVOKED: '相关权限已关闭',
+      PERMISSION_REVOKED_MANUAL_MODE: '已切回手动模式',
+      ACTIVITY_PAUSED: '活动已暂停',
+      OWNER_INTERACTION_PRIORITY: '优先响应你的对话',
+      SLEEP_MODE: '休眠中已暂停',
+      QUIET_HOURS_ACTIVE: '安静时段已暂停',
+      NO_CANDIDATES: '暂无合适内容',
+      experience_committed: '已整理为个人经历',
+    };
+    return map[code] ?? '状态已更新';
   };
 
   const activityAction = async (id: string, action: 'pause' | 'resume' | 'cancel') => {
@@ -701,7 +725,7 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
                             调用 {Number(item.usage?.modelCalls ?? 0)} 次 / {Number(item.usage?.totalTokens ?? 0)} tokens
                             {Number(item.usage?.unknownCostAttempts ?? 0) > 0 ? ` · ${Number(item.usage?.unknownCostAttempts)} 次费用未知` : item.usage?.knownCostUsd !== undefined ? ` · 已知费用 $${Number(item.usage.knownCostUsd).toFixed(4)}` : ''}
                             {item.outcome?.experienceFormed ? ' · 已形成经历' : ''}
-                            {item.outcome?.reasonCode ? ` · ${item.outcome.reasonCode}` : ''}
+                            {item.outcome?.reasonCode ? ` · ${humanizeOutcomeReason(item.outcome.reasonCode)}` : ''}
                           </div>
                         </div>
                         <Badge tone={item.lifecycle === 'completed' ? 'green' : item.lifecycle === 'failed' || item.lifecycle === 'unsupported' ? 'amber' : item.lifecycle === 'cancelled' || item.lifecycle === 'superseded' ? 'gray' : 'blue'}>
@@ -889,52 +913,77 @@ function DiaryJournalPanel() {
   };
 
   const items = q.data?.items ?? [];
+  const [selectedDate, setSelectedDate] = useState<string>('');
+  const filteredItems = selectedDate ? items.filter((j) => j.localDate === selectedDate) : items;
   return (
     <Card className="stack-sm" data-testid="diary-journal-panel">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <div className="subtitle">日记原文与可见范围</div>
-          <div className="muted-xs">版本由服务端原子校验；公开（public）只能通过待确认中心的发布审批生效。不存在日记时显示为空，不生成占位内容。</div>
+          <div className="subtitle">她的日记本</div>
+          <div className="muted-xs">按日期阅读她真实写下的记录；没有经历的日子会安静留白。</div>
         </div>
-        <Button variant="secondary" loading={q.isFetching} onClick={() => void refresh()}>刷新</Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="date"
+            aria-label="按日期筛选日记"
+            className="date-input"
+            value={selectedDate}
+            onChange={(e) => setSelectedDate(e.target.value)}
+          />
+          {selectedDate && (
+            <Button variant="ghost" onClick={() => setSelectedDate('')}>查看全部</Button>
+          )}
+          <Button variant="secondary" loading={q.isFetching} onClick={() => void refresh()}>刷新</Button>
+        </div>
       </div>
       {notice && <div role="status" className="notice green">{notice}</div>}
       {err && <div role="alert" className="notice red">{err}</div>}
-      {q.isLoading ? <Spinner text="正在读取日记…" /> : q.isError ? (
+      {q.isLoading ? <Spinner text="正在翻开日记本…" /> : q.isError ? (
         <div role="alert" className="error-inline">读取日记失败：{q.error instanceof Error ? q.error.message : '请稍后再试'}</div>
-      ) : items.length === 0 ? (
-        <Empty text="还没有写下的日记；空白是正常的，不做占位或自动补写。" />
-      ) : items.map((j) => (
-        <div key={`${j.id}-${j.version}`} className="item-card">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="strong">{j.localDate}</span>
-            <Badge tone="blue">v{j.version}</Badge>
-            <Badge tone={j.visibility === 'public' ? 'green' : j.visibility === 'shared' ? 'amber' : 'slate'}>
-              {j.visibility === 'public' ? '已公开（审批生效）' : j.visibility === 'shared' ? '共同共享' : '仅自己可见'}
-            </Badge>
-            <span className="muted-xs">{j.publishedAt ? `公开于 ${formatDate(j.publishedAt)}` : `更新于 ${formatDate(j.updatedAt)}`}</span>
+      ) : filteredItems.length === 0 ? (
+        <Empty text={selectedDate ? `${selectedDate} 这一天还没有写下日记，安静留白。` : '还没有写下的日记；空白是正常的，不做占位或自动补写。'} />
+      ) : filteredItems.map((j) => (
+        <article key={`${j.id}-${j.version}`} className="item-card stack-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="strong">{j.localDate}</span>
+              <Badge tone={j.visibility === 'public' ? 'green' : j.visibility === 'shared' ? 'amber' : 'slate'}>
+                {j.visibility === 'public' ? '已公开' : j.visibility === 'shared' ? '共同共享' : '仅自己可见'}
+              </Badge>
+            </div>
+            <span className="muted-xs">{j.publishedAt ? `公开于 ${formatDate(j.publishedAt)}` : `写于 ${formatDate(j.updatedAt)}`}</span>
           </div>
-          <pre className="code max-h-56">{j.content}</pre>
-          <div className="inline-actions">
-            <Button variant={j.visibility === 'shared' ? 'primary' : 'secondary'} loading={busy === `${j.id}-shared`} disabled={j.visibility === 'public' || j.visibility === 'shared'} onClick={() => void setVisibility(j, 'shared')}>设为共享</Button>
-            <Button variant={j.visibility === 'private' ? 'primary' : 'secondary'} loading={busy === `${j.id}-private`} disabled={j.visibility === 'private'} onClick={() => void setVisibility(j, 'private')}>设为仅自己可见</Button>
-            {j.visibility !== 'public' && (
-              <>
-                <input
-                  aria-label={`公开申请原因 ${j.localDate}`}
-                  className="control flex-1 min-w-[180px]"
-                  placeholder="公开申请原因（可选）"
-                  value={reasonById[j.id] ?? ''}
-                  onChange={(e) => setReasonById((cur) => ({ ...cur, [j.id]: e.target.value }))}
-                />
-                <Button loading={busy === `${j.id}-publish`} onClick={() => void requestPublish(j)}>申请公开发布</Button>
-              </>
-            )}
+          <div className="diary-prose">
+            {j.content.trim()
+              ? j.content.split(/\n{2,}/).filter(Boolean).map((p, idx) => <p key={idx}>{p}</p>)
+              : <span className="muted-sm">这一天安静留白，没有记下正文。</span>}
           </div>
-          {j.visibility === 'shared' && (
-            <div className="muted-xs">共享可见不会进入公开平台；如对方平台尚未接入发布，不会发生外部发送。</div>
-          )}
-        </div>
+          <details className="muted-xs pt-1">
+            <summary className="cursor-pointer">可见范围与发布设置（版本 v{j.version}）</summary>
+            <div className="stack-xs mt-2">
+              <div className="muted-xs">修改可见范围会自动核对最新版本；公开发布需前往待确认中心二次批准。</div>
+              <div className="inline-actions">
+                <Button variant={j.visibility === 'shared' ? 'primary' : 'secondary'} loading={busy === `${j.id}-shared`} disabled={j.visibility === 'public' || j.visibility === 'shared'} onClick={() => void setVisibility(j, 'shared')}>设为共享</Button>
+                <Button variant={j.visibility === 'private' ? 'primary' : 'secondary'} loading={busy === `${j.id}-private`} disabled={j.visibility === 'private'} onClick={() => void setVisibility(j, 'private')}>设为仅自己可见</Button>
+                {j.visibility !== 'public' && (
+                  <>
+                    <input
+                      aria-label={`公开申请原因 ${j.localDate}`}
+                      className="control flex-1 min-w-[180px]"
+                      placeholder="公开申请原因（可选）"
+                      value={reasonById[j.id] ?? ''}
+                      onChange={(e) => setReasonById((cur) => ({ ...cur, [j.id]: e.target.value }))}
+                    />
+                    <Button loading={busy === `${j.id}-publish`} onClick={() => void requestPublish(j)}>申请公开发布</Button>
+                  </>
+                )}
+              </div>
+              {j.visibility === 'shared' && (
+                <div className="muted-xs">共享可见不会进入公开平台；如对方平台尚未接入发布，不会发生外部发送。</div>
+              )}
+            </div>
+          </details>
+        </article>
       ))}
     </Card>
   );

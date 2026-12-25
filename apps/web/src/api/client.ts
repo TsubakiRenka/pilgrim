@@ -108,6 +108,9 @@ export async function uploadFormData<T = unknown>(
     body: form,
     signal: opts.signal,
   });
+  if (res.status === 401 && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('companion:unauthorized'));
+  }
   const body = await safeJson(res);
   if (!res.ok) throw new ApiError(res.status, body);
   return body as T;
@@ -152,6 +155,9 @@ export async function postSse(
   });
 
   if (!res.ok) {
+    if (res.status === 401 && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('companion:unauthorized'));
+    }
     const err = new ApiError(res.status, await safeJson(res));
     handlers.onError?.(err);
     throw err;
@@ -163,37 +169,42 @@ export async function postSse(
   let buffer = '';
   let finalData: any = null;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      // NEW-11：同时兼容 \r\n\r\n 与 \n\n SSE 分隔符，防止反代/网关改写换行导致卡死。
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
 
-    let sepIndex: number;
-    // 事件以空行（\n\n）分隔。
-    while ((sepIndex = buffer.indexOf('\n\n')) !== -1) {
-      const rawEvent = buffer.slice(0, sepIndex);
-      buffer = buffer.slice(sepIndex + 2);
-      let event = 'message';
-      const dataLines: string[] = [];
-      for (const line of rawEvent.split('\n')) {
-        if (line.startsWith('event:')) event = line.slice(6).trim();
-        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+      let sepIndex: number;
+      // 事件以空行（\n\n）分隔。
+      while ((sepIndex = buffer.indexOf('\n\n')) !== -1) {
+        const rawEvent = buffer.slice(0, sepIndex);
+        buffer = buffer.slice(sepIndex + 2);
+        let event = 'message';
+        const dataLines: string[] = [];
+        for (const line of rawEvent.split('\n')) {
+          if (line.startsWith('event:')) event = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+        }
+        if (dataLines.length === 0) continue;
+        let data: any;
+        try {
+          data = JSON.parse(dataLines.join('\n'));
+        } catch {
+          data = { raw: dataLines.join('\n') };
+        }
+        if (event === 'done' || event === 'cancelled') finalData = data;
+        if (event === 'error') {
+          const err = new ApiError(502, { error: data });
+          handlers.onError?.(err);
+          throw err;
+        }
+        handlers.onEvent?.(event, data);
       }
-      if (dataLines.length === 0) continue;
-      let data: any;
-      try {
-        data = JSON.parse(dataLines.join('\n'));
-      } catch {
-        data = { raw: dataLines.join('\n') };
-      }
-      if (event === 'done' || event === 'cancelled') finalData = data;
-      if (event === 'error') {
-        const err = new ApiError(502, { error: data });
-        handlers.onError?.(err);
-        throw err;
-      }
-      handlers.onEvent?.(event, data);
     }
+  } finally {
+    await reader.cancel().catch(() => undefined);
   }
   return finalData;
 }

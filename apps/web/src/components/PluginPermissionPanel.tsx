@@ -588,51 +588,83 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
   }
   if (!data) return null;
 
+  const friendlyReason = (c: CapabilityView): string => {
+    switch (c.reasonCode) {
+      case 'TARGET_REQUIRED': return '请先在下方选择具体好友查看该项权限';
+      case 'GROUP_REQUIRED': return '请先在下方选择具体 QQ 群查看该项权限';
+      case 'CAPABILITY_UNSUPPORTED': return '平台暂不支持此能力';
+      case 'CAPABILITY_DISABLED': return '功能开关尚未开启';
+      case 'LOGIN_REQUIRED': return '请先登录对应平台账号';
+      case 'PLUGIN_DISABLED': return '插件当前未启用';
+      case 'GLOBAL_POLICY_DENIED': return '已被全局安全策略禁止';
+      case 'APPROVAL_REQUIRED': return '执行前需要你逐次确认';
+      case 'QUIET_HOURS_ACTIVE': return '当前处于安静时段，已暂停后台主动行为';
+      case 'SLEEP_MODE': return '当前处于休眠模式';
+      case 'ACTION_POLICY_READ_ONLY': return '当前自主策略为只读模式';
+      default: return c.reason || '默认未授权';
+    }
+  };
+
   const renderCapability = (c: CapabilityView) => {
     const unsupported = c.implementationStatus === 'unsupported';
+    const needsTarget = c.reasonCode === 'TARGET_REQUIRED' || c.reasonCode === 'GROUP_REQUIRED';
     const effectiveText = c.effectiveAllowed
-      ? (c.requiresApproval ? '有效（需逐次审批）' : '当前有效')
-      : (c.requiresApproval ? `需审批：${c.reasonCode ?? 'APPROVAL_REQUIRED'}` : `不可用：${c.reasonCode ?? '未授权'}`);
+      ? (c.requiresApproval ? '已开启（需逐次确认）' : '已开启')
+      : needsTarget
+        ? '按对象单独配置'
+        : unsupported
+          ? '平台暂不支持'
+          : (c.requiresApproval ? '需逐次确认' : '未开启');
     return (
       <div key={c.key} className="item-card stack-xs">
         <div className="flex flex-wrap items-start gap-2">
           <div className="grow">
             <div className="flex flex-wrap items-center gap-2">
               <span className="strong">{c.title}</span>
-              <span className="mono muted-xs">{c.key}</span>
               <AccessBadge accessType={c.accessType} />
+              <span className={c.effectiveAllowed ? 'success-inline text-xs' : needsTarget ? 'muted-xs' : 'error-inline text-xs'}>
+                {effectiveText}
+              </span>
             </div>
             <p className="muted mt-1">{c.description}</p>
+            {!c.effectiveAllowed && !unsupported && (
+              <div className={needsTarget ? 'muted-xs mt-1' : 'error-inline mt-1 text-xs'}>
+                说明：{friendlyReason(c)}
+              </div>
+            )}
           </div>
           <Button
             disabled={unsupported}
             variant="secondary"
             onClick={() => (editing === c.key ? setEditing(null) : startEdit(c))}
           >
-            {unsupported ? '不可配置' : editing === c.key ? '收起默认策略' : `配置默认策略${c.hasPolicy ? ` · ${c.policyMode ?? 'deny'}` : ' · 未配置'}`}
+            {unsupported ? '暂未开放' : editing === c.key ? '收起策略' : `调整策略${c.hasPolicy ? ` · ${MODE_LABEL[c.policyMode ?? 'deny'] ?? c.policyMode}` : ''}`}
           </Button>
         </div>
-        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs">
-          <span>实现：<b>{IMPL_LABEL[c.implementationStatus] ?? c.implementationStatus}</b></span>
-          <span>平台支持：<b>{c.platformSupported ? '是' : '否'}</b></span>
-          <span>用户配置：<b>{c.userConfigured ? '已有配置' : '默认/未配置'}</b>{c.policyVersion ? `（全局策略 v${c.policyVersion}）` : '（无显式策略）'}</span>
-          <span>当前有效：<b className={c.effectiveAllowed ? 'success-inline' : 'error-inline'}>{effectiveText}</b></span>
-          <span>真实环境：<b>{VERIFY_LABEL[c.verificationStatus] ?? c.verificationStatus}</b></span>
-          {c.configSwitch && (
-            <span>
-              配置开关 {c.configSwitch}：显式值 {c.configuredValue === null ? '未配置（继承默认）' : c.configuredValue ? '允许' : '拒绝'}，生效值 {c.effectiveConfigValue ? '允许' : '拒绝'}
-            </span>
+        <details className="muted-xs mt-1">
+          <summary className="cursor-pointer">高级诊断 · 技术标识与校验明细</summary>
+          <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs">
+            <span>能力键：<span className="mono">{c.key}</span></span>
+            <span>实现：<b>{IMPL_LABEL[c.implementationStatus] ?? c.implementationStatus}</b></span>
+            <span>平台支持：<b>{c.platformSupported ? '是' : '否'}</b></span>
+            <span>用户配置：<b>{c.userConfigured ? '已有配置' : '默认/未配置'}</b>{c.policyVersion ? `（策略 v${c.policyVersion}）` : '（无显式策略）'}</span>
+            <span>真实环境：<b>{VERIFY_LABEL[c.verificationStatus] ?? c.verificationStatus}</b></span>
+            {c.configSwitch && (
+              <span>
+                配置开关 {c.configSwitch}：显式值 {c.configuredValue === null ? '未配置（继承默认）' : c.configuredValue ? '允许' : '拒绝'}，生效值 {c.effectiveConfigValue ? '允许' : '拒绝'}
+              </span>
+            )}
+          </div>
+          <div className="muted-xs mt-1">验证说明：{c.verificationNote}</div>
+          {!c.effectiveAllowed && c.reasonCode && <div className="muted-xs mt-1">原因码：{c.reasonCode}</div>}
+          {c.supportsObjectPermission && (
+            <div className="muted-xs mt-1">支持对象级权限：{isQq || isBili ? '是（逐好友/逐群/对象策略）' : '是'}{c.supportsAutonomous ? ' · 支持自主发起' : ' · 不支持自主发起'}</div>
           )}
-        </div>
-        <div className="muted-xs mt-1">验证说明：{c.verificationNote}</div>
-        {!c.effectiveAllowed && c.reason && <div className="error-inline mt-1">拒绝原因：{c.reason}（{c.reasonCode}）</div>}
-        {c.supportsObjectPermission && (
-          <div className="muted-xs mt-1">支持对象级权限：{isQq || isBili ? '是（逐好友/逐群/对象策略）' : '是'}{c.supportsAutonomous ? ' · 支持自主发起' : ' · 不支持自主发起'}</div>
-        )}
+        </details>
         {editing === c.key && !unsupported && (
           <div className="sub-card mt-2">
             <div className="form-grid">
-              <Field label="全局默认策略" hint="默认拒绝；可设为逐次确认或允许（仅对已实现能力）">
+              <Field label="默认授权方式" hint="默认拒绝；可设为逐次确认或允许（仅对已实现能力）">
                 <select value={policyDraft.mode} onChange={(e) => setPolicyDraft((d) => ({ ...d, mode: e.target.value }))}>
                   {Object.entries(MODE_LABEL).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                 </select>
@@ -648,8 +680,8 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
               </Field>
             </div>
             <div className="inline-actions mt-2">
-              <Button variant="primary" busy={busy === `policy-${c.key}`} onClick={() => void savePolicy(c)}>保存默认策略</Button>
-              <span className="muted">写入时携带服务端返回的策略版本 {c.policyVersion}；冲突会被拒绝并重新读取。资源消耗类能力仍需独立授权与逐次确认。</span>
+              <Button variant="primary" busy={busy === `policy-${c.key}`} onClick={() => void savePolicy(c)}>保存策略</Button>
+              <span className="muted">保存时自动校验服务端版本，防止多端覆盖；资源消耗类能力仍需独立确认。</span>
             </div>
           </div>
         )}
@@ -662,25 +694,33 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
       <Panel className="stack">
         <div className="row">
           <div className="grow">
-            <h2>能力与权限（真实接口）</h2>
-            <p className="muted">插件：{data.pluginId} · 实例 {instanceId.slice(0, 8)} · 四维状态分别来自服务端能力目录、配置、有效权限判定与真实环境验证记录。</p>
+            <h2>能力与权限</h2>
+            <p className="muted">控制伙伴在这个插件里能看什么、能做什么；未实现或平台不支持的能力会自动保持关闭。</p>
           </div>
-          <Button busy={busy === 'refresh'} onClick={() => void load()}>刷新服务端状态</Button>
+          <Button busy={busy === 'refresh'} onClick={() => void load()}>刷新状态</Button>
         </div>
         <Facts rows={[
-          ['运行状态', data.enabled ? '插件已启用' : '插件已停用'],
-          ['安装审批', data.runtime?.approved ?? data.installApproved ? '已批准' : '未批准'],
+          ['插件状态', data.enabled ? '已启用' : '已停用'],
           ['账号状态', runtime?.accountStatus ?? data.accountStatus ?? '未知'],
-          ['全局自主策略', `${runtime?.actionPolicyMode ?? 'confirm_each_write'}${runtime?.lowRiskCapabilities?.length ? `（低风险清单：${runtime.lowRiskCapabilities.join('、')}）` : '（低风险自动清单为空）'}`],
-          ['安静/休眠', `${runtime?.sleepMode ? '休眠中' : '未休眠'} · ${runtime?.quietHoursEnabled ? `安静时段 ${runtime.quietHoursStart}–${runtime.quietHoursEnd} ${runtime.quietHoursTimeZone ?? ''}` : '未启用安静时段'}`],
-          ['信任级别', data.trustLevel === 'first_party' ? '第一方插件' : '第三方插件'],
+          ['自主行动模式', runtime?.actionPolicyMode === 'read_only' ? '仅查看（只读）' : runtime?.actionPolicyMode === 'low_risk_auto' ? '低风险可自主执行' : '对外操作逐次确认'],
+          ['安静与休眠', `${runtime?.sleepMode ? '休眠中' : '正常'} · ${runtime?.quietHoursEnabled ? `安静时段 ${runtime.quietHoursStart}–${runtime.quietHoursEnd}` : '未设安静时段'}`],
         ]} />
-        <p className="muted">全局自主策略复用设置中的原控制器，不是插件独立开关；第三方插件默认拒绝，未实现/平台不支持能力不能开启。</p>
+        <details className="muted-xs">
+          <summary className="cursor-pointer">高级状态信息（实例标识、审批与来源）</summary>
+          <div className="mt-2">
+            <Facts rows={[
+              ['插件与实例', `${data.pluginId} · ${instanceId.slice(0, 8)}`],
+              ['安装审批', data.runtime?.approved ?? data.installApproved ? '已批准' : '未批准'],
+              ['信任级别', data.trustLevel === 'first_party' ? '第一方插件' : '第三方插件'],
+              ['低风险自主清单', runtime?.lowRiskCapabilities?.length ? runtime.lowRiskCapabilities.join('、') : '空'],
+            ]} />
+          </div>
+        </details>
         { (notice || err) && (notice ? <div role="status" className="success-inline">{notice}</div> : <State kind="error" text={err ?? ''} retry={() => void load()} />)}
       </Panel>
 
       <Panel className="stack">
-        <h2>能力目录与有效权限（{capabilities.length} 项）</h2>
+        <h2>能力权限列表（{capabilities.length} 项）</h2>
         {capabilities.length === 0 ? <State kind="empty" text="该实例尚未声明能力" /> : capabilities.map(renderCapability)}
       </Panel>
 

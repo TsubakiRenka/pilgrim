@@ -216,8 +216,12 @@ try {
     await ctx.close();
   }
   const mainAudit = routeAudit.filter((r) => r.route !== '/login' && r.route !== '/setup');
+  // F047：任何 seed 步骤失败一律硬失败，严禁静默吞错。
+  const seedFailed = seedLog.filter((s) => !s.ok);
+  check('UI31-SEED', '全部 UI 测试种子数据成功写入', seedFailed.length === 0, JSON.stringify(seedFailed));
   const overflowRoutes = mainAudit.filter((r) => (r.docOverflow ?? 0) > 1 || (r.bodyOverflow ?? 0) > 1);
-  const errorRoutes = mainAudit.filter((r) => r.hasError || r.length === 0 || (r.pageErrors || []).length);
+  // F048：eval-failed 必须视为硬失败，不再漏判为通过。
+  const errorRoutes = mainAudit.filter((r) => r.error === 'eval-failed' || r.hasError || !r.length || (r.pageErrors || []).length);
   const legacyClassRoutes = mainAudit.filter((r) => (r.badClasses ?? 0) > 0);
   const auditedKeys = new Set(mainAudit.map((r) => r.key));
   const expectedKeys = VIEWPORTS.flatMap((vp) => [
@@ -233,7 +237,8 @@ try {
   check('UI31-ERRORS', '所有正式路由无页面异常/白屏/错误边界', errorRoutes.length === 0, JSON.stringify(errorRoutes.slice(0, 10).map((r) => ({ route: r.route, key: r.key, length: r.length, err: r.text, pe: r.pageErrors }))));
   check('UI31-LEGACY-VISUAL', '所有正式路由无旧 Tailwind 视觉类残留（背景/文字/边框/阴影）', legacyClassRoutes.length === 0, JSON.stringify(legacyClassRoutes.slice(0, 8).map((r) => ({ route: r.route, key: r.key, bad: r.badClasses }))));
 
-  // 2) 未登录认证路由（login/setup）浅色/深色、桌面/移动
+  // 2) 未登录认证路由（login/setup）浅色/深色、桌面/移动（F050：显式断言路由与页面标记，不放过静默跳转或 eval-failed）
+  const authChecks = [];
   for (const theme of ['light', 'dark']) {
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'zh-CN', colorScheme: theme === 'dark' ? 'dark' : 'light' });
     await ctx.addInitScript((t) => { try { window.localStorage.setItem('pilgrim:theme', t); } catch { /* ignore */ } }, theme);
@@ -242,11 +247,16 @@ try {
       for (const vp of VIEWPORTS) {
         await pg.setViewportSize({ width: vp.width, height: vp.height });
         const r = await capture(pg, route, `${theme}-${vp.key}`, `auth-${slug}`);
-        if ((r.docOverflow ?? 0) > 1) check(`UI31-AUTH-OVERFLOW-${theme}-${vp.key}-${slug}`, `认证页 ${route} ${theme} ${vp.key} 无横向溢出`, false, JSON.stringify(r));
+        authChecks.push(r);
+        if ((r.docOverflow ?? 0) > 1 || r.error === 'eval-failed') {
+          check(`UI31-AUTH-OVERFLOW-${theme}-${vp.key}-${slug}`, `认证页 ${route} ${theme} ${vp.key} 无横向溢出与评估异常`, false, JSON.stringify(r));
+        }
       }
     }
     await ctx.close();
   }
+  const authFailures = authChecks.filter((r) => r.error === 'eval-failed' || !r.length || (r.route === '/login' && r.pathname !== '/login'));
+  check('UI31-AUTH-ROUTES', '未登录认证页（/login 与已初始化态 /setup 重定向）渲染完整且无评估失败', authFailures.length === 0, JSON.stringify(authFailures.slice(0, 6)));
 
   // 3) 状态审计：真实数据/空状态/加载/错误/禁用/权限不足
   const states = {};
@@ -258,15 +268,42 @@ try {
     states.emptyAlbum = { checked: true, path: await pg.evaluate(() => location.pathname), shot: await capture(pg, '/memories/album', 'state-empty', 'album') };
     await pg.goto(`${WEB}/settings/media`, { waitUntil: 'domcontentloaded' }); await sleep(550);
     states.emptyMedia = await pg.evaluate(() => ({ text: (document.querySelector('main')?.innerText || '').slice(0, 300), buttons: document.querySelectorAll('main button').length }));
-    // QQ/B站插件卡片普通用户描述：卡片只显示简明目标，不暴露 OneBot/WebSocket/适配器等实现细节
+    // QQ/B站插件卡片普通用户描述与真实几何对齐校验（F001/F049：同行卡片等高、按钮贴底对齐、状态徽章不折行）
     await pg.goto(`${WEB}/plugins`, { waitUntil: 'domcontentloaded' }); await sleep(900);
     states.pluginCopy = await pg.evaluate(() => {
-      const cards = [...document.querySelectorAll('main .item-card')];
-      const cardText = (name) => cards.find((el) => (el.innerText || '').includes(name))?.innerText || '';
+      const cards = [...document.querySelectorAll('main [data-testid="plugin-store-card"]')];
+      const fallbackCards = cards.length ? cards : [...document.querySelectorAll('main .item-card')];
+      const cardText = (name) => fallbackCards.find((el) => (el.innerText || '').includes(name))?.innerText || '';
       const qq = cardText('QQ插件');
       const bili = cardText('B站插件');
+      // 几何检查：按行（rect.top 差 <= 4px）分组检查卡片高度差、按钮底部差与徽章单行高度
+      const rows = new Map();
+      let wrappedBadgeCount = 0;
+      for (const el of cards) {
+        const rect = el.getBoundingClientRect();
+        const rowKey = Math.round(rect.top / 10) * 10;
+        const btn = el.querySelector('[data-testid="plugin-card-actions"]');
+        const badge = el.querySelector('[data-testid="plugin-card-status"]');
+        if (badge && badge.getBoundingClientRect().height > 36) wrappedBadgeCount += 1;
+        const list = rows.get(rowKey) || [];
+        list.push({ h: rect.height, btnBottom: btn ? btn.getBoundingClientRect().bottom : rect.bottom });
+        rows.set(rowKey, list);
+      }
+      let maxHeightDelta = 0;
+      let maxButtonDelta = 0;
+      for (const list of rows.values()) {
+        if (list.length < 2) continue;
+        const hs = list.map((x) => x.h);
+        const bs = list.map((x) => x.btnBottom);
+        maxHeightDelta = Math.max(maxHeightDelta, Math.max(...hs) - Math.min(...hs));
+        maxButtonDelta = Math.max(maxButtonDelta, Math.max(...bs) - Math.min(...bs));
+      }
       return {
         qq, bili,
+        cardCount: cards.length,
+        maxHeightDelta: Math.round(maxHeightDelta),
+        maxButtonDelta: Math.round(maxButtonDelta),
+        wrappedBadgeCount,
         qqSimple: qq.includes('连接 QQ 账号') && !/OneBot|WebSocket|结构化消息段/i.test(qq),
         biliSimple: bili.includes('连接 B 站账号') && !/适配器|扫码|字幕|证据|游标/.test(bili),
       };
@@ -318,6 +355,7 @@ try {
   check('UI31-STATE-PERMISSION', '成员访问 owner-only 页面显示无权限说明', states.permissionDenied?.denied === true && states.permissionDenied?.path === '/settings', JSON.stringify(states.permissionDenied));
   check('UI31-STATE-DISABLED', '插件页存在真实禁用控件并明确标注未实现/不支持', (states.disabled?.disabledCount ?? 0) > 0 && states.disabled?.unsupportedMention === true, JSON.stringify(states.disabled));
   check('UI31-PLUGIN-COPY', 'QQ/B站插件卡片使用简明普通用户描述，技术实现细节位于高级说明', states.pluginCopy?.qqSimple === true && states.pluginCopy?.biliSimple === true && states.disabled?.advancedNotePresent === true, JSON.stringify({ pluginCopy: states.pluginCopy, advancedNotePresent: states.disabled?.advancedNotePresent }));
+  check('UI31-PLUGIN-GEOMETRY', '插件商店卡片同行等高、按钮底对齐、状态徽章不折行（F001/F049）', (states.pluginCopy?.cardCount ?? 0) >= 2 && (states.pluginCopy?.maxHeightDelta ?? 999) <= 2 && (states.pluginCopy?.maxButtonDelta ?? 999) <= 2 && (states.pluginCopy?.wrappedBadgeCount ?? 1) === 0, JSON.stringify(states.pluginCopy));
   check('UI31-STATE-ERROR', 'API 失败时页面显示错误状态而非白屏', /失败|错误|不可用|Error|读取/.test(states.error?.text || ''), JSON.stringify(states.error?.text));
   check('UI31-STATE-LOADING', 'API 延迟时页面显示加载状态', /加载|读取|正在|…|\.\.\./.test(states.loading?.text || ''), JSON.stringify(states.loading?.text));
   check('UI31-PAGEERRORS', '全流程无未捕获前端异常', pageErrors.length === 0, pageErrors.slice(0, 10).join(' | '));

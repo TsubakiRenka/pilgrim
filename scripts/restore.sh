@@ -45,8 +45,11 @@ DIR="$(cd "$(dirname "$FILE")" && pwd)"
 BASE="$(basename "$FILE")"
 if [[ -f "$DIR/$BASE.sha256" ]]; then
   (cd "$DIR" && sha256sum -c "$BASE.sha256")
+elif [[ "${RESTORE_SKIP_SHA256:-0}" == "1" ]]; then
+  echo "警告：RESTORE_SKIP_SHA256=1 已显式跳过 $BASE.sha256 校验" >&2
 else
-  echo "警告：未找到 $BASE.sha256，跳过校验和验证" >&2
+  echo "拒绝恢复：未找到 $BASE.sha256 校验文件（如确认来源可信，可显式设置 RESTORE_SKIP_SHA256=1）" >&2
+  exit 1
 fi
 
 TMP=""
