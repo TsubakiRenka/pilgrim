@@ -431,7 +431,8 @@ async function collectDiaryCandidates(tenantId: string, agentId: string, userId:
       out.push({ id: `moment:${r.id}`, kind: 'moment', text: `记住了「${title}」这个片刻`, occurredAt: new Date(String(r.occurred_at)).toISOString(), refs: [{ type: 'growth_moment', id: r.id }] });
     }
   }
-  // 去重：同文本或同引用只保留最早一条；按时间排序，限制素材量。
+  // 去重：同文本或同引用只保留一条；F005 避免按时间盲截前 24 条丢掉晚间和重要事件：
+  // 优先保留 shared_experience/goal/moment/activity/knowledge，再用早/晚平衡抽样补充 conversation，最后按时间排序输出。
   const seen = new Set<string>();
   const deduped: DiaryCandidate[] = [];
   for (const c of out.sort((a, b) => a.occurredAt.localeCompare(b.occurredAt))) {
@@ -440,7 +441,33 @@ async function collectDiaryCandidates(tenantId: string, agentId: string, userId:
     seen.add(key);
     deduped.push(c);
   }
-  return deduped.slice(0, 24);
+  if (deduped.length <= 24) return deduped;
+  const priorityOrder: Record<DiaryCandidate['kind'], number> = {
+    shared_experience: 0,
+    goal: 1,
+    moment: 2,
+    activity: 3,
+    knowledge: 4,
+    conversation: 5,
+  };
+  const nonConv = deduped
+    .filter((c) => c.kind !== 'conversation')
+    .sort((a, b) => priorityOrder[a.kind] - priorityOrder[b.kind] || b.occurredAt.localeCompare(a.occurredAt))
+    .slice(0, 14);
+  const convAll = deduped.filter((c) => c.kind === 'conversation');
+  const convQuota = Math.max(0, 24 - nonConv.length);
+  let pickedConv: DiaryCandidate[] = [];
+  if (convAll.length <= convQuota) {
+    pickedConv = convAll;
+  } else if (convQuota > 0) {
+    // 保留最早开端 + 最晚收尾 + 均匀抽样中段，保证晚间与关键转折不被早间闲聊挤掉。
+    const headCount = Math.min(2, Math.floor(convQuota / 3));
+    const tailCount = Math.max(1, convQuota - headCount);
+    pickedConv = [...convAll.slice(0, headCount), ...convAll.slice(-tailCount)];
+  }
+  return [...nonConv, ...pickedConv]
+    .sort((a, b) => a.occurredAt.localeCompare(b.occurredAt))
+    .slice(0, 24);
 }
 
 function buildL0Diary(candidates: DiaryCandidate[]): { content: string; facts: Array<{ text: string; occurredAt: string; refs: unknown[]; kind: string }> } {
@@ -466,7 +493,31 @@ function buildL0Diary(candidates: DiaryCandidate[]): { content: string; facts: A
   return { content: content.slice(0, 600), facts };
 }
 
-function parseDiaryModelOutput(text: string, allowedRefs: Set<string>): {
+function extractGroundingTokens(text: string): string[] {
+  const tokens = text.match(/[\u4e00-\u9fff]{2,}|[a-zA-Z0-9_]{3,}/g) ?? [];
+  const stop = new Set(['今天', '我们', '一起', '感觉', '觉得', '记录', '一个', '一些', '事情', '片刻', '完成', '认真', '留下', '记得']);
+  const out = new Set<string>();
+  for (const t of tokens) {
+    if (t.length >= 2 && !stop.has(t)) {
+      out.add(t.toLowerCase());
+      if (/^[\u4e00-\u9fff]{4,}$/.test(t)) {
+        for (let i = 0; i < t.length - 1; i += 2) {
+          const seg = t.slice(i, i + 2);
+          if (!stop.has(seg)) out.add(seg);
+        }
+      }
+    }
+  }
+  return Array.from(out);
+}
+
+const DIARY_META_LEAK_RE = /\b(L0|L1|L2|L3|JSON|action-proposal|tool_result|plugin_call)\b|(?:状态机|系统提示词|模型调用|底层工具)/i;
+
+function parseDiaryModelOutput(
+  text: string,
+  allowedRefs: Set<string>,
+  groundingCorpus?: string,
+): {
   content: string; facts: Array<{ text: string; occurredAt?: string; refs: unknown[] }>; feelings: unknown[]; speculation: unknown[];
 } | null {
   let t = text.trim();
@@ -478,6 +529,8 @@ function parseDiaryModelOutput(text: string, allowedRefs: Set<string>): {
   const obj = json as Record<string, unknown>;
   const content = typeof obj.content === 'string' ? obj.content.trim() : '';
   if (!content || content.length > 1200) return null;
+  // F027：正文质量与技术词/元信息泄漏门禁。
+  if (isTechnicalDiaryPhrase(content) || DIARY_META_LEAK_RE.test(content)) return null;
   const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
   const factsRaw = arr(obj.facts);
   const facts: Array<{ text: string; occurredAt?: string; refs: unknown[] }> = [];
@@ -491,14 +544,25 @@ function parseDiaryModelOutput(text: string, allowedRefs: Set<string>): {
     if (refs.length === 0 || refs.some((r) => typeof r !== 'string' || !allowedRefs.has(r))) return null;
     facts.push({ text: ft, ...(item.occurredAt ? { occurredAt: String(item.occurredAt) } : {}), refs });
   }
+  // F027：正文 grounding 门禁——正文必须至少命中一条来自真实候选/事实的语义锚词，防止完全脱离事实的幻觉作文。
+  if (groundingCorpus) {
+    const corpusTokens = extractGroundingTokens(`${groundingCorpus} ${facts.map((f) => f.text).join(' ')}`);
+    if (corpusTokens.length > 0) {
+      const lowered = content.toLowerCase();
+      const grounded = corpusTokens.some((tok) => lowered.includes(tok));
+      if (!grounded) return null;
+    }
+  }
   return { content, facts, feelings: arr(obj.feelings).slice(0, 8), speculation: arr(obj.speculation).slice(0, 8) };
 }
 
 /**
- * S1/M15.5.2 日记生成：
- * - 仅基于真实生活事件；无有效事件时生成空日记（不凑数、不把技术日志当经历）；
- * - L0 规则可独立运行；显式允许时才调用一次 L1/L2 模型精修，失败降级为 L0 并保留 degraded_reason；
- * - 每次生成按 source_hash 幂等，保留历史版本；隐私默认 private，公开发布必须走审批。
+ * S1/M15.5.2 + M15.5.3 统一正式日记门禁（F004/F005/F006/F026/F027/F028/F059）：
+ * - 无有效生活事件时生成空日记（不凑数、不把技术日志当经历）；
+ * - 存在真实候选事件时，正式日记必须经模型链路（L1 提炼 -> L2 主体反思，带统一主体锚点与正文 grounding 门禁）；
+ * - 严禁 L0 模板拼接或 L1/L2 模型失败降级落库冒充正式 state='generated' 日记；
+ * - 模型调用前先按候选输入指纹去重（F028），无增量变化不重复消耗模型额度；
+ * - 历史既有日记行绝不删除或篡改。
  */
 export async function generateGrowthDayDiary(
   tenantId: string,
@@ -526,26 +590,64 @@ export async function generateGrowthDayDiary(
       if (!refObjectById.has(rid)) refObjectById.set(rid, r);
     }
   }
-  const l0 = buildL0Diary(candidates);
-  let content = l0.content;
-  let facts: unknown[] = l0.facts;
+  const useModel = opts.useModel !== false;
+  const requestedTier = opts.modelTier ?? 'L2';
+  const emptyReason = candidates.length === 0 ? 'no_meaningful_events' : null;
+
+  // F004：存在真实候选但显式禁用了模型（useModel=false）时，不得用 L0 模板拼接冒充正式日记。
+  if (candidates.length > 0 && !useModel) {
+    return {
+      ...day,
+      diaryStatus: 'model_required' as const,
+      generationStatus: 'skipped_no_model' as const,
+      reasonCode: 'MODEL_REQUIRED_FOR_FORMAL_DIARY',
+      modelCalls: 0,
+    };
+  }
+
+  // F028：模型调用前先计算输入指纹，若最新正式日记的输入指纹完全一致且未强制刷新，则 0 次模型调用直接返回。
+  const inputFingerprint = createHash('sha256')
+    .update(JSON.stringify({ version: 'diary-input-v4', date, tz, requestedTier: candidates.length === 0 ? 'L0' : requestedTier, candidates }))
+    .digest('hex');
+  const latest = await query(
+    `SELECT id, source_hash, version, state, tier, generation_status, l1_material
+     FROM growth_day_journals
+     WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND local_date=$4
+     ORDER BY version DESC LIMIT 1`,
+    [tenantId, agentId, userId, date],
+  );
+  const latestRow = latest.rows[0] as Record<string, unknown> | undefined;
+  const latestL1Mat = latestRow?.l1_material && typeof latestRow.l1_material === 'object'
+    ? (latestRow.l1_material as Record<string, unknown>)
+    : {};
+  if (
+    !opts.force &&
+    latestRow &&
+    String(latestRow.state ?? '') === 'generated' &&
+    String(latestRow.generation_status ?? 'generated') === 'generated' &&
+    String(latestL1Mat.inputFingerprint ?? '') === inputFingerprint
+  ) {
+    return { ...day, reusedByFingerprint: true, modelCalls: 0 };
+  }
+
+  let content = '';
+  let facts: unknown[] = [];
   let feelings: unknown[] = [];
   let speculation: unknown[] = [];
   let tier: 'L0' | 'L1' | 'L2' = 'L0';
   let generationStatus: 'generated' | 'degraded' = 'generated';
   let degradedReason: string | null = null;
   let modelCalls = 0;
-  let l1Material: Record<string, unknown> = {};
-  const emptyReason = candidates.length === 0 ? 'no_meaningful_events' : null;
+  let l1Material: Record<string, unknown> = { inputFingerprint };
 
-  if (opts.useModel === true && candidates.length > 0) {
-    const requestedTier = opts.modelTier ?? 'L2';
+  if (candidates.length > 0) {
     const candidatePayload = candidates.map((c) => ({
       kind: c.kind,
       text: c.text,
       occurredAt: c.occurredAt,
       refs: c.refs.filter((r) => r && typeof r === 'object' && (r as Record<string, unknown>).id).map((r) => String((r as Record<string, unknown>).id)),
     }));
+    const groundingCorpus = candidates.map((c) => c.text).join(' ');
     let l1Ok = false;
     try {
       await preflightCapability(tenantId, { agentId, userId, taskType: 'summarization', source: 'diary.l1', priorityClass: 'background', cognitiveTier: 'L1', taskPurpose: 'life_diary_l1' } as never, 'llm.chat');
@@ -562,9 +664,10 @@ export async function generateGrowthDayDiary(
         { agentId, userId, taskType: 'summarization', source: 'diary.l1', priorityClass: 'background', cognitiveTier: 'L1', taskPurpose: 'life_diary_l1' } as never,
         { messages: l1Prompt, taskType: 'summarization', timeoutMs: 45000, maxOutputTokens: 1200 },
       );
-      const l1Parsed = parseDiaryModelOutput(l1Res.text, allowedRefIds);
+      const l1Parsed = parseDiaryModelOutput(l1Res.text, allowedRefIds, groundingCorpus);
       if (l1Parsed && l1Parsed.facts.length > 0) {
         l1Material = {
+          inputFingerprint,
           summary: l1Parsed.content,
           facts: l1Parsed.facts,
           feelings: l1Parsed.feelings,
@@ -581,21 +684,50 @@ export async function generateGrowthDayDiary(
       degradedReason = `L1_${(err as { code?: string } | null)?.code ?? 'MODEL_UNAVAILABLE'}`;
     }
 
-    if (l1Ok && requestedTier === 'L1') {
+    // F004 + F006：L1 失败或输出不合格 → 绝不降级为 L0 模板并写入正式日记！
+    if (!l1Ok) {
+      return {
+        ...day,
+        diaryStatus: 'failed' as const,
+        generationStatus: 'failed' as const,
+        reasonCode: degradedReason ?? 'L1_FAILED',
+        modelCalls,
+      };
+    }
+
+    if (requestedTier === 'L1') {
       const l1Parsed = l1Material as { summary: string; facts: Array<{ text: string; occurredAt?: string; refs: string[] }>; feelings: unknown[]; speculation: unknown[] };
-      content = l1Parsed.facts.slice(0, 3).map((f) => f.text).join('；') || l1Parsed.summary || content;
+      content = l1Parsed.facts.slice(0, 3).map((f) => f.text).join('；') || l1Parsed.summary;
       facts = l1Parsed.facts.map((f) => ({ ...f, refs: f.refs.map((rid) => refObjectById.get(String(rid))).filter(Boolean) }));
       feelings = l1Parsed.feelings;
       speculation = l1Parsed.speculation;
       tier = 'L1';
-    } else if (l1Ok) {
+    } else {
+      // F026：为 L2 日记主体注入统一身份锚点与关系边界（而非孤立裸 prompt）。
+      const [idRes, relRes] = await Promise.all([
+        query<{ display_name: string | null; core_values: unknown; personality_traits: unknown; speaking_style: unknown; boundaries: unknown }>(
+          `SELECT display_name, core_values, personality_traits, speaking_style, boundaries
+           FROM identity_profiles WHERE tenant_id=$1 AND agent_id=$2 LIMIT 1`,
+          [tenantId, agentId],
+        ).catch(() => ({ rows: [] as Array<{ display_name: string | null; core_values: unknown; personality_traits: unknown; speaking_style: unknown; boundaries: unknown }> })),
+        query<{ status: string | null; boundaries: unknown }>(
+          `SELECT status, boundaries FROM relationship_states WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 LIMIT 1`,
+          [tenantId, agentId, userId],
+        ).catch(() => ({ rows: [] as Array<{ status: string | null; boundaries: unknown }> })),
+      ]);
+      const idAnchor = idRes.rows[0];
+      const relAnchor = relRes.rows[0];
+      const anchorBlock = idAnchor
+        ? `\n[统一 L2 主体锚点]\n伙伴名：${String(idAnchor.display_name ?? '伙伴')}\n价值观：${JSON.stringify(idAnchor.core_values ?? [])}\n特质：${JSON.stringify(idAnchor.personality_traits ?? [])}\n表达风格：${JSON.stringify(idAnchor.speaking_style ?? {})}\n边界：${JSON.stringify(idAnchor.boundaries ?? [])}\n关系状态：${String(relAnchor?.status ?? 'active')}；关系边界：${JSON.stringify(relAnchor?.boundaries ?? [])}`
+        : '';
+      let l2Ok = false;
       try {
         await preflightCapability(tenantId, { agentId, userId, taskType: 'reflection', source: 'diary.l2', priorityClass: 'background', cognitiveTier: 'L2', taskPurpose: 'life_diary_l2' } as never, 'llm.chat');
         modelCalls += 1;
         const l2Prompt = [
           {
             role: 'system' as const,
-            content: '你是日记主体反思者（L2）。只依据 L1 提炼材料，用第一人称写 1-3 句自然、克制、有温度的日记；不得加入 L1 未支持的经历、感受或判断，不要列清单，不要提及模型/工具/状态机。只输出 JSON：{"content":"...","facts":[{"text":"...","occurredAt":"...","refs":["候选引用id"]}],"feelings":["..."],"speculation":["..."]}。',
+            content: '你是日记主体反思者（L2）。只依据 L1 提炼材料，用第一人称写 1-3 句自然、克制、有温度的日记；不得加入 L1 未支持的经历、感受或判断，不要列清单，不要提及模型/工具/状态机。只输出 JSON：{"content":"...","facts":[{"text":"...","occurredAt":"...","refs":["候选引用id"]}],"feelings":["..."],"speculation":["..."]}。' + anchorBlock,
           },
           { role: 'user' as const, content: JSON.stringify({ date, timeZone: tz, l1Material }) },
         ];
@@ -604,14 +736,8 @@ export async function generateGrowthDayDiary(
           { agentId, userId, taskType: 'reflection', source: 'diary.l2', priorityClass: 'background', cognitiveTier: 'L2', taskPurpose: 'life_diary_l2' } as never,
           { messages: l2Prompt, taskType: 'reflection', timeoutMs: 45000, maxOutputTokens: 1200 },
         );
-        const l2Parsed = parseDiaryModelOutput(l2Res.text, allowedRefIds);
+        const l2Parsed = parseDiaryModelOutput(l2Res.text, allowedRefIds, groundingCorpus);
         if (!l2Parsed) {
-          const l1Parsed = l1Material as { summary: string; facts: Array<{ text: string; occurredAt?: string; refs: string[] }>; feelings: unknown[]; speculation: unknown[] };
-          content = l1Parsed.facts.slice(0, 3).map((f) => f.text).join('；') || l1Parsed.summary || content;
-          facts = l1Parsed.facts.map((f) => ({ ...f, refs: f.refs.map((rid) => refObjectById.get(String(rid))).filter(Boolean) }));
-          feelings = l1Parsed.feelings;
-          speculation = l1Parsed.speculation;
-          tier = 'L1';
           generationStatus = 'degraded';
           degradedReason = 'L2_MODEL_OUTPUT_INVALID_OR_UNGROUNDED';
         } else {
@@ -620,31 +746,32 @@ export async function generateGrowthDayDiary(
           feelings = l2Parsed.feelings;
           speculation = l2Parsed.speculation;
           tier = 'L2';
+          l2Ok = true;
         }
       } catch (err) {
-        const l1Parsed = l1Material as { summary: string; facts: Array<{ text: string; occurredAt?: string; refs: string[] }>; feelings: unknown[]; speculation: unknown[] };
-        content = l1Parsed.facts.slice(0, 3).map((f) => f.text).join('；') || l1Parsed.summary || content;
-        facts = l1Parsed.facts.map((f) => ({ ...f, refs: f.refs.map((rid) => refObjectById.get(String(rid))).filter(Boolean) }));
-        feelings = l1Parsed.feelings;
-        speculation = l1Parsed.speculation;
-        tier = 'L1';
         generationStatus = 'degraded';
         degradedReason = `L2_${(err as { code?: string } | null)?.code ?? 'MODEL_UNAVAILABLE'}`;
+      }
+      // F006：L2 失败或输出不合格 → 绝不降级成 L1 拼接/L0 模板冒充正式日记落库！
+      if (!l2Ok) {
+        return {
+          ...day,
+          diaryStatus: 'failed' as const,
+          generationStatus: 'failed' as const,
+          reasonCode: degradedReason ?? 'L2_FAILED',
+          modelCalls,
+        };
       }
     }
   }
 
   const evidenceRefs = candidates.flatMap((c) => c.refs);
-  const sourceHash = createHash('sha256').update(JSON.stringify({ version: 'diary-v3', date, tz, candidates, content, facts, feelings, speculation, tier, generationStatus, degradedReason, l1Material })).digest('hex');
-  const latest = await query(
-    `SELECT id, source_hash, version, state FROM growth_day_journals WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND local_date=$4 ORDER BY version DESC LIMIT 1`,
-    [tenantId, agentId, userId, date],
-  );
+  const sourceHash = createHash('sha256').update(JSON.stringify({ version: 'diary-v4', date, tz, candidates, content, facts, feelings, speculation, tier, generationStatus, degradedReason, l1Material })).digest('hex');
   if (
     !opts.force &&
-    latest.rows[0] &&
-    String(latest.rows[0].source_hash ?? '') === sourceHash &&
-    String(latest.rows[0].state ?? '') === 'generated'
+    latestRow &&
+    String(latestRow.source_hash ?? '') === sourceHash &&
+    String(latestRow.state ?? '') === 'generated'
   ) {
     return getGrowthDay(tenantId, agentId, userId, date, tz);
   }

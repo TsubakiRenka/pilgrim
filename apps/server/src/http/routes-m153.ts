@@ -109,8 +109,9 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
         ? body.date.trim()
         : new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
     const modelTier = body.modelTier === 'L1' ? 'L1' : body.modelTier === 'L2' ? 'L2' : undefined;
+    // F059：手动生成正式日记默认开启模型链路（useModel !== false），不再默认走 L0 模板。
     return generateGrowthDayDiary(a.tenantId, agentId, a.userId, date, timeZone, {
-      useModel: body.useModel === true,
+      useModel: body.useModel !== false,
       force: body.force === true,
       ...(modelTier ? { modelTier } : {}),
     });

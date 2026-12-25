@@ -540,8 +540,9 @@ async function refineLifeCandidatesWithModel(
       },
     );
     const parsed = safeParseModelJson(res.text);
+    // F031：模型失败或返回非法/越界 JSON 时，严禁把未提炼的原始噪声候选直接落入正式记录；返回空数组并记录降级原因。
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { items: candidates, modelUsed: false, degradedReason: 'MODEL_OUTPUT_INVALID' };
+      return { items: [], modelUsed: false, degradedReason: 'MODEL_OUTPUT_INVALID' };
     }
     const obj = parsed as Record<string, unknown>;
     const rawItems = Array.isArray(obj.items) ? obj.items : [];
@@ -552,7 +553,7 @@ async function refineLifeCandidatesWithModel(
     for (const entry of [...rawItems, ...rawSkipped]) {
       if (!entry || typeof entry !== 'object') continue;
       const id = String((entry as Record<string, unknown>).id ?? '');
-      if (id && !idMap.has(id)) return { items: candidates, modelUsed: false, degradedReason: 'MODEL_OUTPUT_UNKNOWN_ID' };
+      if (id && !idMap.has(id)) return { items: [], modelUsed: false, degradedReason: 'MODEL_OUTPUT_UNKNOWN_ID' };
     }
     const refined: DeriveCandidate[] = [];
     for (const entry of rawItems) {
@@ -571,7 +572,7 @@ async function refineLifeCandidatesWithModel(
     return { items: refined, modelUsed: true, degradedReason: null };
   } catch (err) {
     return {
-      items: candidates,
+      items: [],
       modelUsed: false,
       degradedReason: (err as { code?: string } | null)?.code ?? 'MODEL_UNAVAILABLE',
     };
@@ -592,7 +593,8 @@ async function collectSharedCandidates(tenantId: string, agentId: string, userId
      ORDER BY m.created_at ASC LIMIT 500`,
     [tenantId, agentId, userId, since],
   );
-  const byDay = new Map<string, { userTexts: string[]; assistantTexts: string[]; refs: unknown[]; occurredAt: string }>();
+  // F030：按 (day, conversation_id) 严格匹配真实的“用户发问 -> 助手顺序回复”往返，避免拼凑无关会话的消息。
+  const byConvDay = new Map<string, { pairs: Array<{ user: string; assistant: string }>; pendingUser: string | null; refs: unknown[]; occurredAt: string }>();
   for (const r of msgs.rows) {
     const meta = asRecord(r.meta);
     if (meta.skipDiary === true || meta.skipMemoryExtract === true) continue;
@@ -601,31 +603,34 @@ async function collectSharedCandidates(tenantId: string, agentId: string, userId
     text = text.replace(/```action-proposal[\s\S]*?```/gi, ' ').replace(/<action_proposal>[\s\S]*?<\/action_proposal>/gi, ' ').replace(/\s+/g, ' ').trim();
     if (text.length < 8 || isTechnicalText(text) || isExcludedLifeRecordText(text) || isLowSignalChat(text)) continue;
     const day = ymdInTz(new Date(String(r.created_at)), timeZone);
-    const entry = byDay.get(day) ?? { userTexts: [], assistantTexts: [], refs: [], occurredAt: new Date(String(r.created_at)).toISOString() };
-    if (String(r.role) === 'user') entry.userTexts.push(text.slice(0, 180));
-    else entry.assistantTexts.push(text.slice(0, 180));
-    entry.refs.push({ type: 'message', id: String(r.id) }, { type: 'conversation', id: String(r.conversation_id) });
-    entry.occurredAt = new Date(String(r.created_at)).toISOString();
-    byDay.set(day, entry);
+    const key = `${day}:${String(r.conversation_id)}`;
+    const entry = byConvDay.get(key) ?? { pairs: [], pendingUser: null, refs: [], occurredAt: new Date(String(r.created_at)).toISOString() };
+    if (String(r.role) === 'user') {
+      entry.pendingUser = text.slice(0, 180);
+      entry.refs.push({ type: 'message', id: String(r.id) }, { type: 'conversation', id: String(r.conversation_id) });
+    } else if (entry.pendingUser) {
+      entry.pairs.push({ user: entry.pendingUser, assistant: text.slice(0, 180) });
+      entry.pendingUser = null;
+      entry.refs.push({ type: 'message', id: String(r.id) }, { type: 'conversation', id: String(r.conversation_id) });
+      entry.occurredAt = new Date(String(r.created_at)).toISOString();
+    }
+    byConvDay.set(key, entry);
   }
-  for (const [, entry] of byDay) {
-    // 至少一来一回且用户与助手都表达真实内容，才构成共同经历候选；不把单次问候或系统提示当经历。
-    if (entry.userTexts.length < 1 || entry.assistantTexts.length < 1) continue;
-    if (entry.userTexts.length + entry.assistantTexts.length < 2) continue;
-    const first = entry.userTexts.find((t) => t.length >= 10) ?? entry.userTexts[0]!;
-    const reply = entry.assistantTexts.find((t) => t.length >= 10) ?? entry.assistantTexts[0]!;
+  for (const [, entry] of byConvDay) {
+    if (entry.pairs.length < 1) continue;
+    const bestPair = entry.pairs.find((p) => p.user.length >= 10 && p.assistant.length >= 10) ?? entry.pairs[0]!;
     out.push({
-      title: `和你的对话：${first.slice(0, 26)}${first.length > 26 ? '…' : ''}`,
-      summary: `我们聊了「${first.slice(0, 60)}」，我说「${reply.slice(0, 70)}」。`,
+      title: `和你的对话：${bestPair.user.slice(0, 26)}${bestPair.user.length > 26 ? '…' : ''}`,
+      summary: `我们聊了「${bestPair.user.slice(0, 60)}」，我说「${bestPair.assistant.slice(0, 70)}」。`,
       occurredAt: entry.occurredAt,
       eventRefs: uniqueRefs(entry.refs).slice(0, 16),
       evidenceRefs: uniqueRefs(entry.refs).slice(0, 16),
       sourceKind: 'conversation',
     });
   }
-  // 2) 已完成的共同活动/目标；失败、取消、请求、删除、状态机事件不参与。
+  // F029：已完成的活动/目标仅在存在真实共同参与证据时才作为“共同经历”（solo 自主 B站看视频等不得被写成“一起完成/我们”）。
   const acts = await query(
-    `SELECT id, title, completed_at, updated_at, evidence_refs, progress FROM growth_activities
+    `SELECT id, kind, title, completed_at, updated_at, evidence_refs, progress, plugin_instance_id FROM growth_activities
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND state='completed'
        AND COALESCE(completed_at, updated_at) >= $4 ORDER BY updated_at DESC LIMIT 50`,
     [tenantId, agentId, userId, since],
@@ -633,7 +638,20 @@ async function collectSharedCandidates(tenantId: string, agentId: string, userId
   for (const r of acts.rows) {
     const title = String(r.title ?? '').trim();
     if (!title || isExcludedLifeRecordText(title) || asFailuredProgress(r.progress)) continue;
-    const ev = Array.isArray(r.evidence_refs) && r.evidence_refs.length > 0 ? r.evidence_refs : [{ type: 'growth_activity', id: String(r.id) }];
+    const progress = asRecord(r.progress);
+    const evArr = Array.isArray(r.evidence_refs) ? r.evidence_refs : [];
+    const hasUserConvEvidence = evArr.some((ref) => {
+      if (typeof ref === 'string') return ref.startsWith('message:') || ref.startsWith('conversation:') || ref.startsWith('media:');
+      if (ref && typeof ref === 'object') {
+        const t = String((ref as Record<string, unknown>).type ?? '');
+        return t === 'message' || t === 'conversation' || t === 'media';
+      }
+      return false;
+    });
+    const explicitlyJoint = progress.jointParticipation === true || progress.ownerInvolved === true || progress.sharedWithOwner === true;
+    const isSoloAutonomousPlugin = Boolean(r.plugin_instance_id) && String(r.kind) === 'video_watch' && !explicitlyJoint;
+    if (isSoloAutonomousPlugin || (!explicitlyJoint && !hasUserConvEvidence)) continue;
+    const ev = evArr.length > 0 ? evArr : [{ type: 'growth_activity', id: String(r.id) }];
     out.push({
       title: `一起完成：${title}`,
       summary: `我们认真完成了「${title}」。`,
@@ -644,7 +662,7 @@ async function collectSharedCandidates(tenantId: string, agentId: string, userId
     });
   }
   const goals = await query(
-    `SELECT id, title, updated_at FROM goals
+    `SELECT id, title, updated_at, evidence_refs, owner_type FROM goals
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL
        AND state='completed' AND updated_at >= $4 ORDER BY updated_at DESC LIMIT 30`,
     [tenantId, agentId, userId, since],
@@ -652,6 +670,10 @@ async function collectSharedCandidates(tenantId: string, agentId: string, userId
   for (const r of goals.rows) {
     const title = String(r.title ?? '').trim();
     if (!title || isExcludedLifeRecordText(title)) continue;
+    // F029：仅共同目标（joint）或带有真实对话/互动证据的目标可记为“一起实现”，纯主体个人目标归成长瞬间。
+    const evArr = Array.isArray(r.evidence_refs) ? r.evidence_refs : [];
+    const isJointGoal = String(r.owner_type ?? '') === 'joint' || evArr.some((x) => typeof x === 'string' && (x.startsWith('message:') || x.startsWith('conversation:')));
+    if (!isJointGoal) continue;
     out.push({
       title: `一起实现：${title}`,
       summary: `我们一起把「${title}」这件惦记的事做成了。`,

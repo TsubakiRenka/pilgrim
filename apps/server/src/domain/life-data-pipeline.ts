@@ -49,6 +49,8 @@ export interface LifeDailyCandidate {
   userId: string;
   dateKey: string;
   timeZone: string;
+  /** F025：区分当日晚间生成、22:00 后变化补偿与跨日（昨日）补齐。 */
+  slotKey?: string;
 }
 
 export async function scanLifeDailyCandidates(
@@ -59,8 +61,8 @@ export async function scanLifeDailyCandidates(
   if (!lifePipelineEnabled()) return [];
   const tz = await timeZoneForTenant(tenantId, db);
   const parts = zonedParts(now, tz);
-  if (parts.hour < lifePipelineHour()) return [];
   const dateKey = localDateKey(now, tz);
+  const yesterdayKey = localDateKey(new Date(now.getTime() - 24 * 3600 * 1000), tz);
   const { rows } = await db.query(
     `SELECT r.agent_id, r.user_id
      FROM relationship_states r
@@ -72,19 +74,48 @@ export async function scanLifeDailyCandidates(
      LIMIT 200`,
     [tenantId],
   );
-  return rows.map((r) => ({ tenantId, agentId: String(r.agent_id), userId: String(r.user_id), dateKey, timeZone: tz }));
+  const out: LifeDailyCandidate[] = [];
+  const targetHour = lifePipelineHour();
+  for (const r of rows) {
+    const agentId = String(r.agent_id);
+    const userId = String(r.user_id);
+    // F025：1) 跨日昨日补偿——若昨日尚未生成日记或昨日晚间有新消息且昨日日记未分享/未发布，则补齐昨日；已分享/发布版本不覆盖。
+    const yJournal = await db.query<{ visibility: string | null; shared_at: string | null; published_at: string | null; created_at: string | null }>(
+      `SELECT visibility, shared_at, published_at, created_at FROM growth_day_journals
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND local_date=$4 AND state='generated'
+       ORDER BY version DESC LIMIT 1`,
+      [tenantId, agentId, userId, yesterdayKey],
+    ).catch(() => ({ rows: [] as Array<{ visibility: string | null; shared_at: string | null; published_at: string | null; created_at: string | null }> }));
+    const yRow = yJournal.rows[0];
+    const yLocked = Boolean(yRow && (yRow.shared_at || yRow.published_at || (yRow.visibility && yRow.visibility !== 'private')));
+    if (!yLocked) {
+      if (!yRow) {
+        out.push({ tenantId, agentId, userId, dateKey: yesterdayKey, timeZone: tz, slotKey: 'catchup' });
+      } else if (parts.hour < 4) {
+        // 跨日后凌晨时段：补跑昨日 22:00 之后产生的新变化（输入指纹无变化时 generateGrowthDayDiary 将 0 次模型调用直接返回）。
+        out.push({ tenantId, agentId, userId, dateKey: yesterdayKey, timeZone: tz, slotKey: 'post22_close' });
+      }
+    }
+    // F025：2) 当日达到目标小时后触发，并在 22:00 后每小时检查一次变化（指纹去重确保无变化时不消耗模型）。
+    if (parts.hour >= targetHour) {
+      const slotKey = parts.hour === targetHour ? 'primary' : `h${parts.hour}`;
+      out.push({ tenantId, agentId, userId, dateKey, timeZone: tz, slotKey });
+    }
+  }
+  return out;
 }
 
 export async function enqueueLifeDailyCandidate(c: LifeDailyCandidate): Promise<boolean> {
+  const slot = c.slotKey && c.slotKey !== 'primary' ? `:${c.slotKey}` : '';
   return enqueueJob({ query } as never, {
     tenantId: c.tenantId,
     jobType: LIFE_DAILY_PIPELINE_JOB,
-    idempotencyKey: `life.daily.pipeline:${c.tenantId}:${c.agentId}:${c.userId}:${c.dateKey}`,
+    idempotencyKey: `life.daily.pipeline:${c.tenantId}:${c.agentId}:${c.userId}:${c.dateKey}${slot}`,
     aggregateId: c.agentId,
     partitionKey: `${c.tenantId}:${c.agentId}`,
     priority: 70,
     maxAttempts: 5,
-    payload: { agentId: c.agentId, userId: c.userId, dateKey: c.dateKey, timeZone: c.timeZone, trigger: 'schedule' },
+    payload: { agentId: c.agentId, userId: c.userId, dateKey: c.dateKey, timeZone: c.timeZone, trigger: c.slotKey === 'catchup' ? 'catchup' : 'schedule' },
   });
 }
 
@@ -211,9 +242,11 @@ export async function enqueueLifeEventFollowups(
     if (ok) enqueued += 1;
   };
   if (event.event_type === 'chat.assistant_message') {
-    // 每天首次助手回复后触发一次事件驱动派生；日终调度仍会补齐并合并同日增量。
-    await push(LIFE_SHARED_DERIVE_JOB, `life.shared.derive:${event.tenant_id}:${event.agent_id}:${event.user_id}:${dateKey}`, { sinceDays: 14 });
-    await push(LIFE_GROWTH_DERIVE_JOB, `life.growth.derive:${event.tenant_id}:${event.agent_id}:${event.user_id}:${dateKey}`, { sinceDays: 14 });
+    // F025：按小时窗口支持晚间 22:00 后新增互动继续触发增量派生（而不仅限每日首条回复）。
+    const parts = zonedParts(now, tz);
+    const windowTag = parts.hour >= lifePipelineHour() ? `${dateKey}:h${parts.hour}` : dateKey;
+    await push(LIFE_SHARED_DERIVE_JOB, `life.shared.derive:${event.tenant_id}:${event.agent_id}:${event.user_id}:${windowTag}`, { sinceDays: 14 });
+    await push(LIFE_GROWTH_DERIVE_JOB, `life.growth.derive:${event.tenant_id}:${event.agent_id}:${event.user_id}:${windowTag}`, { sinceDays: 14 });
   } else if (event.event_type === 'goal.completed') {
     await push(LIFE_GROWTH_DERIVE_JOB, `life.growth.derive:goal:${event.tenant_id}:${event.aggregate_id}:${event.aggregate_version}`, { sinceDays: 14 });
   } else if (event.event_type === 'knowledge.supported' || event.event_type === 'knowledge.validated') {

@@ -30,13 +30,22 @@ export interface MediaProbeResult {
 
 function mediaBin(name: 'ffprobe' | 'ffmpeg'): string {
   const env = name === 'ffprobe' ? process.env.FFPROBE_PATH : process.env.FFMPEG_PATH;
-  const fallback = `/usr/bin/${name}`;
   if (env && existsSync(env)) return env;
-  return fallback;
+  for (const candidate of [`/usr/bin/${name}`, `/usr/local/bin/${name}`]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return name;
 }
 
 function minEnv(): NodeJS.ProcessEnv {
-  return { PATH: '/usr/bin:/bin', HOME: process.env.DATA_DIR || '/tmp', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' };
+  if (process.platform === 'win32') {
+    return {
+      PATH: process.env.PATH ?? '',
+      SystemRoot: process.env.SystemRoot ?? 'C:\\Windows',
+      TEMP: process.env.TEMP ?? '',
+    };
+  }
+  return { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: process.env.DATA_DIR || '/tmp', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' };
 }
 
 let activeMediaProcesses = 0;
@@ -65,6 +74,11 @@ function runFixed(bin: string, args: string[], timeoutMs: number, signal?: Abort
       (err, stdout, stderr) => {
         if (err) {
           const aborted = signal?.aborted || (err as { killed?: boolean }).killed;
+          const code = (err as { code?: string }).code;
+          if (code === 'ENOENT') {
+            reject(new AppError('MEDIA_UNSUPPORTED', `未找到媒体工具 ${bin}（请确认运行环境已安装 ffmpeg）`, { retryable: false }));
+            return;
+          }
           reject(new AppError(aborted ? 'EXPIRED' : 'MEDIA_UNSUPPORTED', aborted ? '媒体处理已取消或超时' : '受限媒体探测失败', { retryable: false }));
           return;
         }

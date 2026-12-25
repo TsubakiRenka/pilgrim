@@ -123,6 +123,51 @@ class FakeLlm implements LlmPort {
   private model = 'fake-deterministic';
 
   private buildReply(messages: ChatMessage[], taskType?: string): string {
+    const systemText = messages.find((m) => m.role === 'system')?.content ?? '';
+    const lastUserContent = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+    if (systemText.includes('日记素材提炼器')) {
+      try {
+        const parsed = JSON.parse(lastUserContent) as { candidates?: Array<{ text: string; occurredAt?: string; refs?: string[] }> };
+        const facts = (parsed.candidates ?? [])
+          .filter((c) => Array.isArray(c.refs) && c.refs.length > 0 && c.text)
+          .slice(0, 4)
+          .map((c) => ({ text: c.text, occurredAt: c.occurredAt, refs: c.refs }));
+        return JSON.stringify({
+          content: facts[0]?.text ?? '今天留下一段平静的记录。',
+          facts,
+          feelings: [],
+          speculation: [],
+        });
+      } catch {
+        return JSON.stringify({ content: '', facts: [], feelings: [], speculation: [] });
+      }
+    }
+    if (systemText.includes('日记主体反思者')) {
+      try {
+        const parsed = JSON.parse(lastUserContent) as { l1Material?: { summary?: string; facts?: Array<{ text: string; occurredAt?: string; refs?: string[] }> } };
+        const facts = parsed.l1Material?.facts ?? [];
+        const lead = facts[0]?.text ?? parsed.l1Material?.summary ?? '';
+        return JSON.stringify({
+          content: lead ? `今天最想记住的是：${lead}。` : '',
+          facts,
+          feelings: [],
+          speculation: [],
+        });
+      } catch {
+        return JSON.stringify({ content: '', facts: [], feelings: [], speculation: [] });
+      }
+    }
+    if (systemText.includes('成长瞬间提炼器') || systemText.includes('共同经历提炼器')) {
+      try {
+        const parsed = JSON.parse(lastUserContent) as { items?: Array<{ id: string; title: string; summary: string }> };
+        return JSON.stringify({
+          items: (parsed.items ?? []).map((x) => ({ id: x.id, title: x.title, summary: x.summary })),
+          skipped: [],
+        });
+      } catch {
+        return JSON.stringify({ items: [], skipped: [] });
+      }
+    }
     if (taskType === 'memory_extraction') {
       return FakeLlm.extractMemories(messages);
     }
