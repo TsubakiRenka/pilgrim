@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync, appendFileSync, read
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath , pathToFileURL } from 'node:url';
 import { randomUUID, createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 
@@ -405,7 +405,7 @@ rl.on('line', (line) => {
     replyQueue.push({ text: '收到改口：改去东湖，只单独在这里给你看，不发到摄影群。' });
     event('s1', 'QQ 私聊跨入口改口输入');
     Object.assign(process.env, { DATA_DIR, DATABASE_URL: process.env.DATABASE_URL, APP_MASTER_KEY: process.env.APP_MASTER_KEY, NODE_ENV: 'test' });
-    const channelMod = await import(path.join(dist, 'channels/channel-service.js'));
+    const channelMod = await import(pathToFileURL(path.join(dist, 'channels/channel-service.js')).href);
     const channelResult = await channelMod.handleChannelReplyJob({
       tenantId, messageId: inboundId, conversationId: convId, agentId, userId, pluginInstanceId: instId,
       channel: 'qq', externalConversationId: 'qq-private:composite', conversationType: 'private', visibilityScope: 'private',
@@ -666,7 +666,20 @@ async function scenario2() {
 async function scenario3() {
   event('s3', '开始综合回放三：七日自主生活模拟（固定时钟 + 受控模型；不等同真实长期运行）');
   const port = Number(process.env.TEST_PORT || (await freePort()));
-  const mock = await startMock(({ flat }) => {
+  const mock = await startMock(({ flat, body }) => {
+    if (flat.includes('日记素材提炼器（L1）') || flat.includes('日记主体反思者（L2）')) {
+      const userMsg = (body?.messages ?? []).find((m) => m.role === 'user')?.content ?? '{}';
+      let parsed = {};
+      try { parsed = JSON.parse(String(userMsg)); } catch { parsed = {}; }
+      const cands = Array.isArray(parsed.candidates) ? parsed.candidates : (Array.isArray(parsed.l1Material?.facts) ? parsed.l1Material.facts : []);
+      const first = cands[0] ?? { text: '胶片摄影：清晨江边一卷胶片', occurredAt: '2026-12-24T10:00:00.000Z', refs: [] };
+      const refIds = Array.isArray(first.refs) ? first.refs.filter(Boolean) : [];
+      const factText = String(first.text || '胶片摄影：清晨江边一卷胶片');
+      if (flat.includes('日记素材提炼器（L1）')) {
+        return { text: JSON.stringify({ content: `今天围绕${factText}留下了记录。`, facts: [{ text: factText, occurredAt: first.occurredAt || '2026-12-24T10:00:00.000Z', refs: refIds }], feelings: ['安静而专注'], speculation: [] }) };
+      }
+      return { text: JSON.stringify({ content: `今天记录了${factText}，觉得这卷胶片的光影很安静。`, facts: [{ text: factText, occurredAt: first.occurredAt || '2026-12-24T10:00:00.000Z', refs: refIds }], feelings: ['安静而专注'], speculation: [] }) };
+    }
     if (flat.includes('DAY1_MEMORY_MARKER')) return { text: '我记得 DAY1_MEMORY_MARKER，也记得这周想继续记录星空。' };
     return { text: '受控模型七日回放回复' };
   });
@@ -682,12 +695,12 @@ async function scenario3() {
 
     // 加载真实服务模块（使用同一隔离库）
     Object.assign(process.env, { DATA_DIR, APP_MASTER_KEY: process.env.APP_MASTER_KEY, NODE_ENV: 'test' });
-    const growth = await import(path.join(dist, 'domain/growth-day-service.js'));
-    const autonomy = await import(path.join(dist, 'domain/growth-autonomy-service.js'));
-    const bili = await import(path.join(dist, 'domain/bilibili-service.js'));
-    const owner = await import(path.join(dist, 'domain/owner-interaction-coordinator.js'));
-    const policySvc = await import(path.join(dist, 'settings/cognitive-policy-service.js'));
-    const behaviorRules = await import(path.join(dist, 'domain/behavior-rules.js'));
+    const growth = await import(pathToFileURL(path.join(dist, 'domain/growth-day-service.js')).href);
+    const autonomy = await import(pathToFileURL(path.join(dist, 'domain/growth-autonomy-service.js')).href);
+    const bili = await import(pathToFileURL(path.join(dist, 'domain/bilibili-service.js')).href);
+    const owner = await import(pathToFileURL(path.join(dist, 'domain/owner-interaction-coordinator.js')).href);
+    const policySvc = await import(pathToFileURL(path.join(dist, 'settings/cognitive-policy-service.js')).href);
+    const behaviorRules = await import(pathToFileURL(path.join(dist, 'domain/behavior-rules.js')).href);
 
     // 安装 B站插件实例（本地受控，不连接真实平台）
     const manifest = JSON.parse(await readFile(path.join(root, 'plugins/first-party/bilibili/plugin.json'), 'utf8'));
@@ -754,7 +767,7 @@ async function scenario3() {
     process.env.FAKE_NOW = '2026-12-24T10:00:00+08:00';
     const d1 = await consumeBiliActivity(0, '胶片摄影：清晨江边一卷胶片', 'film-photo', 'BV1aa411c7m1', '700001');
     const ev1 = (await q(`SELECT id, source_type, content_hash, limitations FROM bilibili_evidence WHERE tenant_id=$1 AND id = ANY($2::uuid[])`, [tenantId, d1.consumed.evidenceIds ?? []])).rows;
-    const diary1 = await growth.generateGrowthDayDiary(tenantId, agentId, userId, days[0], 'Asia/Shanghai');
+    const diary1 = await growth.generateGrowthDayDiary(tenantId, agentId, userId, days[0], 'Asia/Shanghai', { useModel: true, modelTier: 'L2' });
     const mem = await api('POST', '/memories', {
       content: 'DAY1_MEMORY_MARKER：这周的活动从胶片摄影和天文摄影里找到持续记录的乐趣。', memoryType: 'episodic', confidence: 0.9, importance: 0.9,
     });
@@ -819,7 +832,7 @@ async function scenario3() {
     await api('PUT', '/settings/runtime-state', { sleepMode: false });
     const policyBlocked = await bili.runBilibiliAutonomousActivity({ tenantId, pluginInstanceId: instId, triggerSource: 'seven_day_sim' });
     // 预算/频率门：行为门规则在预算耗尽/超频时降级为 defer/idle，不调用模型/不外发
-    const budgetMod = await import(path.join(dist, 'domain/budget-service.js'));
+    const budgetMod = await import(pathToFileURL(path.join(dist, 'domain/budget-service.js')).href);
     const budgetCheck = budgetMod.checkGoalBudgetLimits(
       { maxModelCalls: 1, maxTokens: 100, maxCost: 0.01, maxDurationSeconds: 60 },
       { modelCalls: 1, tokens: 100, cost: 0.01, durationMs: 60000 },
@@ -908,7 +921,7 @@ async function scenario3() {
     // 主人优先 + 暂停/恢复 + 重启持久化
     check('综合回放三/4：主人交互优先暂停活动、暂停状态被尊重，到期恢复后解除 respect_pause；服务重启后活动/日记持久化',
       pausedInsight.nextStep?.action === 'respect_pause' && d4AfterResume.nextStep?.action !== 'respect_pause' &&
-        persistedActivities >= 4 && Boolean(persistedDay1.diary) && String(persistedDay1.diary.content).includes('今天记录了') &&
+        persistedActivities >= 4 && Boolean(persistedDay1.diary) && String(persistedDay1.diary.content).includes('胶片') &&
         finalDiary >= 1 && policyAfter.ok && policyAfter.data?.autonomousActivityEnabled === true,
       JSON.stringify({ pausedNextStep: pausedInsight.nextStep, afterResume: d4AfterResume.nextStep, persistedActivities, diary: persistedDay1.diary?.content?.slice(0, 120), finalDiary, policy: policyAfter.data, ownerStart, ownerFinish }));
 

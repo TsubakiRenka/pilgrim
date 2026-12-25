@@ -1734,14 +1734,15 @@ export async function saveBilibiliWatchProgress(
       ? existingLifecycle : (state === 'completed' ? 'completed' : state === 'paused' ? 'paused' : 'selected');
     const nextStep = existingLifecycle && ['selected','queued','acquiring','interpreting','reflecting'].includes(existingLifecycle) && !input.finished && !input.paused
       ? existingLifecycle : (state === 'completed' ? 'watched' : state === 'paused' ? 'paused' : 'watching');
+    const nowTs = clockNow().toISOString();
     await query(
       `UPDATE growth_activities SET progress=$5::jsonb, evidence_refs=$6::jsonb, state=$7,
          pause_reason=CASE WHEN $7='paused' THEN $8 ELSE NULL END, step=$9, lifecycle_state=$10,
-         completed_at=CASE WHEN $7='completed' THEN now() ELSE completed_at END,
-         activity_generation=GREATEST(activity_generation, $11), updated_at=now()
+         completed_at=CASE WHEN $7='completed' THEN $12::timestamptz ELSE completed_at END,
+         activity_generation=GREATEST(activity_generation, $11), updated_at=$12::timestamptz
        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id=$4 AND cancel_intent=false`,
       [tenantId, agentId, userId, activityId, JSON.stringify(progress), JSON.stringify(evidenceRefs), state, input.reason ?? null,
-        nextStep, keepLifecycle, existingGeneration],
+        nextStep, keepLifecycle, existingGeneration, nowTs],
     );
   }
   return {
@@ -2285,6 +2286,7 @@ export async function consumeBilibiliSubtitleRanges(input: {
       coverageRatio: track.duration_ms > 0 ? Math.min(1, track.coverage_ms / track.duration_ms) : 0,
       truncated: track.truncated, verifiedAt: new Date(String(track.fetched_at)).toISOString(), lines: lines.length,
     };
+    const nowTs = clockNow().toISOString();
     await query(
       `UPDATE growth_activities
        SET progress = COALESCE(progress,'{}'::jsonb) || jsonb_build_object(
@@ -2300,10 +2302,10 @@ export async function consumeBilibiliSubtitleRanges(input: {
              SELECT COALESCE(jsonb_agg(DISTINCT v), '[]'::jsonb)
              FROM jsonb_array_elements_text(COALESCE(evidence_refs,'[]'::jsonb) || $7::jsonb) AS t(v)
            ),
-           updated_at=now()
+           updated_at=$8::timestamptz
        WHERE id=$1 AND tenant_id=$2 AND state='active' AND cancel_intent=false`,
       [input.activityId, input.tenantId, JSON.stringify(mergedSubtitleRanges), JSON.stringify(trackMeta), track.coverage_ms,
-        track.duration_ms > 0 ? Math.min(1, track.coverage_ms / track.duration_ms) : 0, JSON.stringify(evidenceIds)],
+        track.duration_ms > 0 ? Math.min(1, track.coverage_ms / track.duration_ms) : 0, JSON.stringify(evidenceIds), nowTs],
     );
   }
   return {

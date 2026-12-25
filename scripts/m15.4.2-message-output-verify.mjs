@@ -9,7 +9,7 @@ import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath , pathToFileURL } from 'node:url';
 import { randomUUID, createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 
@@ -279,7 +279,7 @@ async function main() {
       `（动作 [来源：模型生成] 保留）`,
       '`[来源：AI生成]` 行内代码保留',
     ].join('\n');
-    const contractsMod = await import(path.join(root, 'packages/contracts/dist/index.js'));
+    const contractsMod = await import(pathToFileURL(path.join(root, 'packages/contracts/dist/index.js')).href);
     const inlineExpected = contractsMod.normalizeAssistantOutput(inlineRaw).content;
     streamQueue.push({ text: inlineRaw });
     const inlineChat = await sendChat(convId, '请回复包含中间内部标记的正文', `m1542-msg12-inline-${Date.now()}`);
@@ -431,7 +431,7 @@ rl.on('line', (line) => {
     streamQueue.push({ text: rawHeaderBody });
     // 动态 import dist 并在同一环境/数据目录下调用渠道 job
     Object.assign(process.env, { DATA_DIR, NODE_ENV: 'test', APP_MASTER_KEY: sharedEnv.APP_MASTER_KEY });
-    const channelMod = await import(path.join(dist, 'channels/channel-service.js'));
+    const channelMod = await import(pathToFileURL(path.join(dist, 'channels/channel-service.js')).href);
     const channelResult = await channelMod.handleChannelReplyJob({
       tenantId, messageId: inboundId, conversationId: convId, agentId, userId, pluginInstanceId: instId,
       channel: 'qq', externalConversationId: 'qq-private:fixture', conversationType: 'private', visibilityScope: 'private',
@@ -523,7 +523,7 @@ rl.on('line', (line) => {
       JSON.stringify({ emptyDeliverRes, count: recordsAfterEmpty.length }));
 
     // ---- 5. 主动消息解析与内部上下文一致性（MSG07/10） ----
-    const proactiveMod = await import(path.join(dist, 'domain/proactive-service.js'));
+    const proactiveMod = await import(pathToFileURL(path.join(dist, 'domain/proactive-service.js')).href);
     const proactiveRaw = JSON.stringify({ message: '[来源：AI生成 | 消息:55555555-6666-7777-8888-999999999999]\n主动消息规范正文', reason: 'test' });
     const parsedProactive = proactiveMod.parseProactiveOutputDetailed(proactiveRaw);
     check('MSG07 主动消息解析输出与 Web/QQ 使用同一规范正文且来源摘要一致',

@@ -41,16 +41,24 @@ describe('S2 · F008/F009/F011/F012 认知编排与整合预算', () => {
     expect(sumPlan.steps[0]!.taskType).toBe('summarization');
   });
 
-  it('F012：maxCognitiveDepth=1 时禁止多步 L3->L2 或 L2+L1 嵌套，安全降级并记录 MAX_COGNITIVE_DEPTH', () => {
+  it('F012：maxCognitiveDepth=0 时禁止多步 L3->L2 或 L2+L1 嵌套，默认 depth=1 允许 1 层协作者调用', () => {
     const l3Dec = classifyCognitiveTask({ taskType: 'conversation', text: '帮我做个长期规划，认真想想未来几个月' });
-    const shallow = planCognitiveExecution({
+    const zeroDepth = planCognitiveExecution({
+      decision: l3Dec,
+      policy: { ...defaultPolicy, maxCognitiveDepth: 0 },
+      text: '帮我做个长期规划，认真想想未来几个月',
+    });
+    expect(zeroDepth.mode).toBe('l2_direct');
+    expect(zeroDepth.degraded).toBe(true);
+    expect(zeroDepth.degradedReason).toBe('MAX_COGNITIVE_DEPTH');
+
+    const defaultDepth = planCognitiveExecution({
       decision: l3Dec,
       policy: { ...defaultPolicy, maxCognitiveDepth: 1 },
       text: '帮我做个长期规划，认真想想未来几个月',
     });
-    expect(shallow.mode).toBe('l2_direct');
-    expect(shallow.degraded).toBe(true);
-    expect(shallow.degradedReason).toBe('MAX_COGNITIVE_DEPTH');
+    expect(defaultDepth.mode).toBe('l3_then_l2');
+    expect(defaultDepth.degraded).toBe(false);
   });
 
   it('F011：L3/L1 协作者参考块在 maxContextTokens 紧张时严格裁剪，绝不撑爆 L2 上下文预算', () => {

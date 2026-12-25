@@ -1055,12 +1055,12 @@ export function Interests() {
       ) : list.data?.items?.length ? (
         <div className="card-grid">
           {list.data.items.map((it) => (
-            <article key={it.id} className="item-card stack-sm">
+            <article key={it.id} className="feature-card item-card stack-sm">
               <div className="flex items-start justify-between gap-2">
-                <h2 className="subtitle">{it.displayName ?? it.topicKey ?? '未命名兴趣'}</h2>
+                <h2 className="subtitle feature-card-title">{it.displayName ?? it.topicKey ?? '未命名兴趣'}</h2>
                 <StatusBadge status={it.state ?? it.status} />
               </div>
-              <p className="muted-sm">
+              <p className="muted-sm feature-card-desc">
                 {it.explorationCount
                   ? `已经探索过 ${it.explorationCount} 次`
                   : '还没有开始探索'}

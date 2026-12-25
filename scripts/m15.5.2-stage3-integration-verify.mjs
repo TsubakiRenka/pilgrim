@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath , pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 
@@ -36,9 +36,9 @@ const { Pool } = require('pg');
 const pgPool = new Pool({ connectionString: process.env.DATABASE_URL });
 const q = (sql, params) => pgPool.query(sql, params);
 const n = async (sql, params) => Number((await q(sql, params)).rows[0].n);
-const dbMod = await import(path.join(dist, 'db/pool.js'));
-const permMod = await import(path.join(dist, 'plugins/permission-service.js'));
-const qqFriendMod = await import(path.join(dist, 'domain/qq-friend-service.js'));
+const dbMod = await import(pathToFileURL(path.join(dist, 'db/pool.js')).href);
+const permMod = await import(pathToFileURL(path.join(dist, 'plugins/permission-service.js')).href);
+const qqFriendMod = await import(pathToFileURL(path.join(dist, 'domain/qq-friend-service.js')).href);
 const pool = dbMod.getPool();
 
 async function freePort() { const s = createServer(); await new Promise((r) => s.listen(0, '127.0.0.1', r)); const p = s.address().port; await new Promise((r) => s.close(r)); return p; }
@@ -189,7 +189,7 @@ try {
       context: { mode: 'event', isOwner: false, groupId: '99771', replyToInbound: true },
     });
     // 群未配置应被群策略拦截；先配置 99771 为 natural 再验证 confirm_each_write 要求审批。
-    const qqGroupMod = await import(path.join(dist, 'domain/qq-group-service.js'));
+    const qqGroupMod = await import(pathToFileURL(path.join(dist, 'domain/qq-group-service.js')).href);
     await qqGroupMod.upsertQqGroupSetting(T, qqInst, '99771', { mode: 'natural', proactiveMaxPerHour: 10, proactiveMaxPerDay: 20, dailyTokenBudget: null }, { userId: U });
     const evalWrite2 = await permMod.evaluatePluginPermission({
       tenantId: T, pluginInstanceId: qqInst, agentId: A, capabilityKey: 'qq.group.reply', subjectType: 'group', subjectRef: 'group:99771',
@@ -242,7 +242,7 @@ try {
   });
 
   await verify('S3-qq-private-dispatch-closure', 'QQ 主动私聊审批后派发闭环：权限撤销阻断；未配置 OneBot 真实失败且绝不标记已发送', async () => {
-    const qqGroupMod = await import(path.join(dist, 'domain/qq-group-service.js'));
+    const qqGroupMod = await import(pathToFileURL(path.join(dist, 'domain/qq-group-service.js')).href);
     // 授予主动私聊并显式逐次审批模式。
     await session.api('PUT', '/settings/autonomy-policy', { actionPolicyMode: 'confirm_each_write', lowRiskCapabilities: [] });
     const friendPut = await session.api('PUT', `/plugins/instances/${qqInst}/qq/friends/${FRIEND}`, { initiatePrivate: true, expectedVersion: 5 });

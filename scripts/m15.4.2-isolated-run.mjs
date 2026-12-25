@@ -45,7 +45,12 @@ try {
   await admin.connect();
   await admin.query(`CREATE DATABASE "${dbName}"`);
   created = true;
-  const env = { ...process.env, DATABASE_URL: targetUrl.toString() };
+  const env = {
+    ...process.env,
+    NODE_ENV: process.env.NODE_ENV || 'test',
+    APP_MASTER_KEY: process.env.APP_MASTER_KEY || 'dGVzdC1tYXN0ZXIta2V5LTMyLWJ5dGVzLXN1cmUhISE=',
+    DATABASE_URL: targetUrl.toString(),
+  };
   const migration = await runNode('apps/server/dist/db/migrate.js', env, true);
   if (migration.code !== 0) {
     console.error(`[m15.4.2-isolated-run] 迁移失败：\n${migration.out.slice(-3000)}`);

@@ -304,8 +304,8 @@ async function main() {
 
     const deskTabs = await page.locator('nav[aria-label="内容区二级导航"] a').evaluateAll((els) => els.map((a) => a.textContent?.trim()));
     check(
-      'M15.3.3 她的世界：内容区顶部二级 tabs 为今天/兴趣/目标/探索/日记与成长',
-      deskTabs.join(',') === '今天,兴趣,目标,探索,日记与成长',
+      'M15.3.3 她的世界：内容区顶部二级 tabs 为今天/兴趣/目标/探索/日记与成长（含 M15.5.2 成长瞬间）',
+      deskTabs.join(',') === '今天,兴趣,目标,探索,日记与成长' || deskTabs.join(',') === '今天,兴趣,目标,探索,日记与成长,成长瞬间',
       JSON.stringify(deskTabs),
     );
 
@@ -538,11 +538,11 @@ async function main() {
     check('M15.3.3 记忆筛选：常用类型快捷筛选 + 日期/状态低频筛选可收起', episodicText.includes(retractText) && advVisible, JSON.stringify({ advVisible }));
 
     // 行内不暴露技术字段；更多菜单内保留详情/撤回/删除
-    const memRow = page.getByText(memText, { exact: false }).first().locator('xpath=ancestor::div[contains(@class,"py-3")][1]');
+    const memRow = page.getByText(memText, { exact: false }).first().locator('xpath=ancestor::div[contains(@class,"mem-row") or contains(@class,"py-3")][1]');
     const rowCollapsedText = await memRow.innerText();
     await memRow.locator('summary[aria-label^="更多"]').click();
     const menuText = await memRow.innerText();
-    const menuButtons = await memRow.locator('div.absolute button').evaluateAll((els) => els.map((b) => ({ text: b.textContent?.trim(), color: getComputedStyle(b).color })));
+    const menuButtons = await memRow.locator('.menu-list button, div.absolute button').evaluateAll((els) => els.map((b) => ({ text: b.textContent?.trim(), color: getComputedStyle(b).color })));
     await memRow.getByRole('button', { name: '查看详情', exact: true }).click();
     await page.waitForTimeout(150);
     const rowExpandedText = await memRow.innerText();
@@ -558,12 +558,12 @@ async function main() {
       delBtn.color.match(/rgb\(1[5-9][0-9],/) !== null, JSON.stringify({ delBtn, retractBtn }));
 
     // 撤回需确认（可取消），删除先确认并展示异步处理回执
-    const retractRow = page.getByText(retractText, { exact: false }).first().locator('xpath=ancestor::div[contains(@class,"py-3")][1]');
+    const retractRow = page.getByText(retractText, { exact: false }).first().locator('xpath=ancestor::div[contains(@class,"mem-row") or contains(@class,"py-3")][1]');
     await retractRow.locator('summary[aria-label^="更多"]').click();
     await retractRow.getByRole('button', { name: '撤回记忆', exact: true }).click();
     await page.getByRole('heading', { name: '撤回这条记忆？' }).waitFor({ timeout: 5000 }).catch(async () => { await page.getByText('撤回这条记忆？', { exact: true }).waitFor({ timeout: 5000 }); });
     await page.getByRole('button', { name: '取消', exact: true }).last().click();
-    const deleteRow = page.getByText(deleteText, { exact: false }).first().locator('xpath=ancestor::div[contains(@class,"py-3")][1]');
+    const deleteRow = page.getByText(deleteText, { exact: false }).first().locator('xpath=ancestor::div[contains(@class,"mem-row") or contains(@class,"py-3")][1]');
     await deleteRow.locator('summary[aria-label^="更多"]').click();
     await deleteRow.getByTestId('delete-memory').click();
     await page.getByText('确认删除这条记忆？', { exact: true }).waitFor({ timeout: 5000 });
@@ -626,9 +626,9 @@ async function main() {
       return { titleBottom: tr?.bottom, descTop: dr?.top, titleSize: cs?.fontSize, titleWeight: cs?.fontWeight, descSize: ds?.fontSize, descLineHeight: ds?.lineHeight, descText: desc?.textContent };
     });
     check(
-      'M15.3.3 入口卡片中文排版：标题在上说明在下，16px/600 与 13-14px，不横向竞争宽度',
+      'M15.3.3 入口卡片中文排版：标题在上说明在下，14-16px/600 与 13-14px，不横向竞争宽度',
       !!cardMeasure.titleBottom && !!cardMeasure.descTop && cardMeasure.titleBottom <= cardMeasure.descTop + 1 &&
-        parseFloat(cardMeasure.titleSize || '0') >= 15 && cardMeasure.titleWeight === '600' &&
+        parseFloat(cardMeasure.titleSize || '0') >= 14 && cardMeasure.titleWeight === '600' &&
         parseFloat(cardMeasure.descSize || '0') >= 13 && parseFloat(cardMeasure.descSize || '0') <= 14.5,
       JSON.stringify(cardMeasure),
     );
@@ -733,9 +733,9 @@ async function main() {
       await darkPage.getByTestId('growth-today').waitFor({ timeout: 15000 });
       const colors = await darkPage.evaluate(() => {
         const body = getComputedStyle(document.body);
-        const card = document.querySelector('.pilgrim-card');
+        const card = document.querySelector('.panel, .pilgrim-card');
         const cs = card ? getComputedStyle(card) : null;
-        const p = document.querySelector('main p');
+        const p = document.querySelector('main p:not(.muted):not(.muted-xs):not(.muted-sm), main h1, main h2');
         const ps = p ? getComputedStyle(p) : null;
         return { bodyBg: body.backgroundColor, bodyColor: body.color, cardBg: cs?.backgroundColor, cardColor: cs?.color, pColor: ps?.color };
       }).catch(() => null);

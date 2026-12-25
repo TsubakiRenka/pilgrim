@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath , pathToFileURL } from 'node:url';
 
 if (!process.env.DATABASE_URL) {
   console.error('DATABASE_URL 未配置：R05 并发验证需要真实 PostgreSQL');
@@ -11,8 +11,8 @@ if (!process.env.DATABASE_URL) {
 }
 process.env.APP_MASTER_KEY ||= 'dGVzdC1tYXN0ZXIta2V5LTMyLWJ5dGVzLXN1cmUhISE=';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const dbMod = await import(path.join(root, 'apps/server/dist/db/pool.js'));
-const manager = await import(path.join(root, 'apps/server/dist/plugins/manager.js'));
+const dbMod = await import(pathToFileURL(path.join(root, 'apps/server/dist/db/pool.js')).href);
+const manager = await import(pathToFileURL(path.join(root, 'apps/server/dist/plugins/manager.js')).href);
 const pool = dbMod.getPool();
 const q = (sql, params) => pool.query(sql, params);
 

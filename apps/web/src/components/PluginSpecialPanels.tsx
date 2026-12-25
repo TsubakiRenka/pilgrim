@@ -938,7 +938,7 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
         <div className="subtitle">账号连接</div>
         <div className="inline-actions">
           <Button loading={busy === 'qr'} disabled={busy === 'logout'} onClick={() => void startQr()}>扫码登录</Button>
-          {qrActive && <Button variant="secondary" loading={pollingQr} onClick={() => void pollQr()}>检查扫码结果</Button>}
+          {qrActive && <Button variant="secondary" loading={pollingQr} aria-label="检查扫码结果" onClick={() => void pollQr()}>检查扫码结果</Button>}
           {qrActive && <Button variant="secondary" loading={busy === 'cancel'} onClick={() => void cancelQr()}>取消登录</Button>}
           <Button variant="secondary" loading={busy === 'logout'} disabled={busy === 'logout'} onClick={() => void logout()}>退出登录</Button>
         </div>

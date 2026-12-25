@@ -212,10 +212,10 @@ export function planCognitiveExecution(input: {
     };
     return { decision, mode: 'l1_standalone', steps: [step], degraded: false, policy };
   }
-  // F012：严格落实 maxCognitiveDepth 深度预算（<=1 时禁止多步 L3->L2 或 L2+L1 嵌套调用）。
-  const depthLimit = Number.isFinite(policy.maxCognitiveDepth) ? Math.max(1, Math.floor(policy.maxCognitiveDepth)) : 2;
+  // F012：严格落实 maxCognitiveDepth 协作者嵌套深度预算（默认 1 = 允许 1 层 L3->L2 或 L1->L2；0 = 禁止多步协作者调用，强制降级 l2_direct）。
+  const depthLimit = Number.isFinite(policy.maxCognitiveDepth) ? Math.max(0, Math.floor(policy.maxCognitiveDepth)) : 1;
   if (decision.tier === 'L3') {
-    if (!policy.allowL3 || policy.maxModelCallsPerTurn < 2 || depthLimit < 2) {
+    if (!policy.allowL3 || policy.maxModelCallsPerTurn < 2 || depthLimit < 1) {
       const reason = !policy.allowL3 || policy.maxModelCallsPerTurn < 2 ? 'L3_DISABLED_BY_POLICY' : 'MAX_COGNITIVE_DEPTH';
       const degradedDecision: CognitiveDecision = { ...decision, tier: 'L2', purpose: 'companionship', reasonCode: reason };
       return {
@@ -253,10 +253,10 @@ export function planCognitiveExecution(input: {
   // L2：识别需要调用 L1 的子任务；若调用预算或认知深度不足则记录降级并以 L2 独立完成。
   const needsL1 = hasEffectivePattern(text, L1_PATTERN) && policy.allowL1Consultation;
   if (needsL1) {
-    if (policy.maxModelCallsPerTurn < 2 || depthLimit < 2) {
-      const reason = depthLimit < 2 ? 'MAX_COGNITIVE_DEPTH' : 'MODEL_CALL_BUDGET';
+    if (policy.maxModelCallsPerTurn < 2 || depthLimit < 1) {
+      const reason = depthLimit < 1 ? 'MAX_COGNITIVE_DEPTH' : 'MODEL_CALL_BUDGET';
       return {
-        decision: { ...decision, reasonCode: depthLimit < 2 ? 'L1_CONSULT_SKIPPED_DEPTH_BUDGET' : 'L1_CONSULT_SKIPPED_MODEL_BUDGET' },
+        decision: { ...decision, reasonCode: depthLimit < 1 ? 'L1_CONSULT_SKIPPED_DEPTH_BUDGET' : 'L1_CONSULT_SKIPPED_MODEL_BUDGET' },
         mode: 'l2_direct',
         steps: [{ tier: 'L2', role: 'primary', taskType: 'conversation', purpose: 'companionship', label: 'L2 主体认知（调用/深度预算不足，未调用 L1）' }],
         degraded: true,

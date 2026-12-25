@@ -5,15 +5,16 @@ import https from 'node:https';
 import net from 'node:net';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath , pathToFileURL } from 'node:url';
 import { safeFetch } from '../apps/server/dist/lib/safe-http.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let tmp = process.env.M155_PROXY_DIR || '';
 if (!tmp) {
-  tmp = fs.mkdtempSync('/tmp/m155-proxy-');
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm155-proxy-'));
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', `${tmp}/key.pem`, '-out', `${tmp}/cert.pem`, '-days', '1', '-subj', '/CN=93.184.216.34', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'subjectAltName=IP:93.184.216.34'], { stdio: 'ignore' });
   const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {
     stdio: 'inherit',

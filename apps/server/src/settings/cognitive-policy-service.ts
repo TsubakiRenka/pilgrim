@@ -132,7 +132,7 @@ export function normalizeCognitivePolicy(raw: unknown): CognitivePolicy {
     maxDurationMs: intRange(o.maxDurationMs, DEFAULT_COGNITIVE_POLICY.maxDurationMs, 1000, 120_000),
     maxOutputTokens: intRange(o.maxOutputTokens, DEFAULT_COGNITIVE_POLICY.maxOutputTokens, 128, 4096),
     l1ContextBudget: intRange(o.l1ContextBudget, DEFAULT_COGNITIVE_POLICY.l1ContextBudget, 256, 2048),
-    maxCognitiveDepth: intRange(o.maxCognitiveDepth, DEFAULT_COGNITIVE_POLICY.maxCognitiveDepth, 1, 2),
+    maxCognitiveDepth: intRange(o.maxCognitiveDepth, DEFAULT_COGNITIVE_POLICY.maxCognitiveDepth, 0, 2),
   };
 }
 

@@ -1324,7 +1324,7 @@ export default function Plugins() {
                 );
               };
               return (
-                <div key={p.pluginId} data-testid="plugin-store-card" className="item-card plugin-card stack-sm">
+                <div key={p.pluginId} data-testid="plugin-store-card" className="feature-card item-card plugin-card stack-sm">
                   <div className="plugin-card-head">
                     <div className="row-main min-w-0">
                       <div className="badge-row">

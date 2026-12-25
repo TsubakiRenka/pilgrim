@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath , pathToFileURL } from 'node:url';
 import { randomUUID, createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 
@@ -485,10 +485,10 @@ async function main() {
       JSON.stringify({ status: proxyConn.status, view: proxyConn.data, localReject: { status: localProxyReject.status, data: localProxyReject.data } }));
 
     // ---- D01/D04：兴趣归属写入数据库（用户/伙伴区分）----
-    const dbMod = await import(path.join(dist, 'db/pool.js'));
-    const grs = await import(path.join(dist, 'domain/goal-relationship-service.js'));
-    const ga = await import(path.join(dist, 'domain/growth-autonomy-service.js'));
-    const bili = await import(path.join(dist, 'domain/bilibili-service.js'));
+    const dbMod = await import(pathToFileURL(path.join(dist, 'db/pool.js')).href);
+    const grs = await import(pathToFileURL(path.join(dist, 'domain/goal-relationship-service.js')).href);
+    const ga = await import(pathToFileURL(path.join(dist, 'domain/growth-autonomy-service.js')).href);
+    const bili = await import(pathToFileURL(path.join(dist, 'domain/bilibili-service.js')).href);
     const userInterest = await grs.createInterest(tenantId, agentId, userId, { topicKey: 'film-user', displayName: '用户喜欢的胶片', ownerType: 'user' });
     const agentInterest = await grs.createInterest(tenantId, agentId, userId, { topicKey: 'astronomy-agent', displayName: '她自己发现的天文', ownerType: 'agent' });
     const ownerRows = (await q(`SELECT topic_key, owner_type, owner_user_id FROM interest_profiles WHERE tenant_id=$1 AND id = ANY($2::uuid[])`, [tenantId, [userInterest.id, agentInterest.id]])).rows;
@@ -519,7 +519,7 @@ async function main() {
     )).rows[0];
     const inst = instRow.id;
     // M15.5.1 新契约：消费仅引用服务端验证票据，不信任客户端字幕文本；此处写入受控已验证字幕轨票据后消费。
-    const growthSvc = await import(path.join(dist, 'domain/growth-day-service.js'));
+    const growthSvc = await import(pathToFileURL(path.join(dist, 'domain/growth-day-service.js')).href);
     const e01Act = await growthSvc.createGrowthActivity(tenantId, agentId, userId, {
       kind: 'video_watch', title: '准备观看：胶片冲洗入门', step: 'selected',
       progress: { topicKey: 'film-photo', selectionReason: 'interest_driven', watchedClaim: false },

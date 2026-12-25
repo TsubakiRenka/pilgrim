@@ -26,9 +26,22 @@ const reportPath = process.env.M1552_STAGE3_UI_REPORT || join(root, 'docs/progre
 const checks = [], pageErrors = [], shots = [];
 const check = (id, name, ok, detail = '') => { checks.push({ id, name, ok: Boolean(ok), detail: ok ? '' : String(detail).slice(0, 1500) }); console.log(`${ok ? '[PASS]' : '[FAIL]'} ${id} ${name}${ok ? '' : `: ${String(detail).slice(0, 500)}`}`); };
 async function shot(page, name) { const file = join(shotDir, name); await page.screenshot({ path: file, fullPage: true }); shots.push(file); }
-const EXE = existsSync('/usr/local/bin/chromium') ? '/usr/local/bin/chromium' : undefined;
+const EXE = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || (existsSync('/usr/local/bin/chromium') ? '/usr/local/bin/chromium' : undefined);
 
-function freePort() { return new Promise((res, rej) => { const s = createServer(); s.once('error', rej); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); }); }
+function freePort() {
+  const UNSAFE = new Set([1719, 1720, 1723, 2049, 3659, 4045, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080]);
+  return new Promise((res, rej) => {
+    const attempt = () => {
+      const s = createServer();
+      s.once('error', rej);
+      s.listen(0, '127.0.0.1', () => {
+        const p = s.address().port;
+        s.close(() => (UNSAFE.has(p) ? attempt() : res(p)));
+      });
+    };
+    attempt();
+  });
+}
 async function waitHealth(base, ms = 45000) { const t = Date.now(); while (Date.now() - t < ms) { try { const r = await fetch(`${base}/healthz`); if (r.ok) return true; } catch { /* wait */ } await sleep(250); } return false; }
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
 function startStaticProxy(apiPort) {
@@ -130,7 +143,7 @@ try {
 
   // 1) QQ 插件权限面板（真实 API）
   await page.goto(`${WEB}/plugins?plugin=qq-onebot&tab=overview`, { waitUntil: 'domcontentloaded' });
-  await page.getByText('能力与权限（真实接口）', { exact: false }).first().waitFor({ timeout: 25000 });
+  await page.getByText('能力与权限', { exact: false }).first().waitFor({ timeout: 25000 });
   await page.getByText('QQ 逐好友权限', { exact: false }).first().waitFor({ timeout: 15000 });
   await page.getByText('小樱', { exact: false }).first().waitFor({ timeout: 15000 });
   await page.getByText('摄影同好群', { exact: false }).first().waitFor({ timeout: 15000 });
@@ -146,7 +159,7 @@ try {
 
   // 2) B站插件
   await page.goto(`${WEB}/plugins?plugin=bilibili&tab=overview`, { waitUntil: 'domcontentloaded' });
-  await page.getByText('能力与权限（真实接口）', { exact: false }).first().waitFor({ timeout: 25000 });
+  await page.getByText('能力与权限', { exact: false }).first().waitFor({ timeout: 25000 });
   await page.getByText('B站能力状态', { exact: false }).first().waitFor({ timeout: 15000 });
   const biliText = await page.locator('body').innerText();
   check('UI-S3-03', '正式 Plugins 页渲染 B站探索/社交能力、有效权限与运行状态', /B站|bilibili/i.test(biliText) && /只读|写入|资源消耗/.test(biliText) && /未实现|未验证/.test(biliText), biliText.slice(0, 1200));
@@ -162,7 +175,7 @@ try {
 
   // 4) 成长 → 日记原文与可见范围
   await page.goto(`${WEB}/growth/diary`, { waitUntil: 'domcontentloaded' });
-  await page.getByText('日记原文与可见范围', { exact: false }).first().waitFor({ timeout: 20000 });
+  await page.getByText('她的日记本', { exact: false }).first().waitFor({ timeout: 20000 });
   await page.getByText('今天完成了 M15.5.2 第三阶段正式集成', { exact: false }).first().waitFor({ timeout: 15000 });
   const growthText = await page.locator('body').innerText();
   check('UI-S3-05', '正式 Growth 页展示真实日记及服务端原子版本可见范围控制', /今天完成了 M15.5.2 第三阶段正式集成/.test(growthText) && /版本/.test(growthText), growthText.slice(0, 1000));

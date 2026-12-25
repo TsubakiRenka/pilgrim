@@ -623,7 +623,7 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
               <span className="strong">{c.title}</span>
               <AccessBadge accessType={c.accessType} />
               <span className={c.effectiveAllowed ? 'success-inline text-xs' : needsTarget ? 'muted-xs' : 'error-inline text-xs'}>
-                {effectiveText}
+                有效权限：{effectiveText}
               </span>
             </div>
             <p className="muted mt-1">{c.description}</p>

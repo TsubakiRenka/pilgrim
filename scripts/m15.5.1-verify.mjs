@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, appendFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath , pathToFileURL } from 'node:url';
 import { randomUUID, createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 
@@ -367,10 +367,10 @@ try {
     await q(`INSERT INTO channel_agent_bindings(id,tenant_id,agent_id,channel_key,plugin_instance_id,enabled) VALUES ($1,$2,$3,'bilibili:main',$4,true)`, [randomUUID(), tenantId, agentId, instId]);
     await q(`INSERT INTO interest_profiles(id,tenant_id,agent_id,user_id,topic_key,display_name,state,source_kind,owner_type,affinity,curiosity) VALUES ($1,$2,$3,$4,'film-photo','胶片摄影','established','self_interest','agent',0.86,0.78)`,
       [randomUUID(), tenantId, agentId, userId]);
-    const bili = await import(path.join(dist, 'domain/bilibili-service.js'));
+    const bili = await import(pathToFileURL(path.join(dist, 'domain/bilibili-service.js')).href);
     const imported = await bili.importBilibiliCookie(tenantId, instId, 'SESSDATA=test-sessdata; bili_jct=test-jct; DedeUserID=545398206', { userId });
     check('A00', '受控上游登录凭据导入与账号会话有效（夹具环境）', imported.status === 'valid' && imported.uid === '545398206', JSON.stringify(imported));
-    const pipeline = await import(path.join(dist, 'domain/bilibili-activity-pipeline.js'));
+    const pipeline = await import(pathToFileURL(path.join(dist, 'domain/bilibili-activity-pipeline.js')).href);
 
     try { const pr = await pipeline.precheckAutonomousBilibiliActivity({ tenantId, agentId, userId, pluginInstanceId: instId }); console.log('precheck result', pr); } catch (e) { console.error('PRECHECK_ERR', e.stack || e); }
     try { const rr = await bili.discoverBilibiliVideos(tenantId, instId, { mode: 'popular', maxCandidates: 3 }); console.log('discover result', rr.status, rr.errorCode, rr.items?.length); } catch (e) { console.error('DISCOVER_ERR', e.stack || e); }
@@ -665,8 +665,8 @@ try {
 
     // ---------- A18: 群聊/私聊与记忆可见域隔离 ----------
     {
-      const chatSvc = await import(path.join(dist, 'domain/chat-service.js'));
-      const memorySvc = await import(path.join(dist, 'domain/memory-service.js'));
+      const chatSvc = await import(pathToFileURL(path.join(dist, 'domain/chat-service.js')).href);
+      const memorySvc = await import(pathToFileURL(path.join(dist, 'domain/memory-service.js')).href);
       const conv = await api('POST', '/conversations', { title: 'A18 可见域隔离' });
       assert(conv.ok, `A18 创建对话失败 ${JSON.stringify(conv.data)}`);
       const convId = conv.data.id;
@@ -697,7 +697,7 @@ try {
 
     // ---------- A10: 主人交互暂停/恢复/取消与迟到结果阻断 ----------
     {
-      const growth = await import(path.join(dist, 'domain/growth-day-service.js'));
+      const growth = await import(pathToFileURL(path.join(dist, 'domain/growth-day-service.js')).href);
       const actId = await mkActivity(`a10-${Date.now()}`);
       const before = (await q(`SELECT state, lifecycle_state, activity_generation, progress FROM growth_activities WHERE id=$1`, [actId])).rows[0];
       const conv = await api('POST', '/conversations', { title: 'A10 主人交互' });
@@ -812,7 +812,7 @@ try {
 
     // ---------- A13: 可注入时钟跨日/预算窗口一致性 ----------
     {
-      const clock = await import(path.join(dist, 'lib/clock.js'));
+      const clock = await import(pathToFileURL(path.join(dist, 'lib/clock.js')).href);
       const fixed = new Date('2031-01-02T03:04:05.000Z');
       clock.setClock(() => fixed);
       const created = await pipeline.createOrReuseBilibiliActivity({
@@ -920,7 +920,7 @@ try {
         }
       }
       await q(`INSERT INTO interest_profiles(id,tenant_id,agent_id,user_id,topic_key,display_name,state,source_kind,owner_type,affinity,curiosity,exploration_count) VALUES ($1,$2,$3,$4,'astro','天文','established','self_interest','agent',0.7,0.8,0) ON CONFLICT DO NOTHING`, [randomUUID(), tenantId, agentId, userId]);
-      const insight = await (await import(path.join(dist, 'domain/growth-autonomy-service.js'))).getGrowthAutonomyInsight(tenantId, agentId, userId);
+      const insight = await (await import(pathToFileURL(path.join(dist, 'domain/growth-autonomy-service.js')).href)).getGrowthAutonomyInsight(tenantId, agentId, userId);
       fixture.state.multiPopular = true;
       const callsBefore = mock.requests.length;
       const run = await bili.runBilibiliAutonomousActivity({ tenantId, pluginInstanceId: instId, triggerSource: 'm1551_test', mode: 'popular' });
@@ -972,7 +972,7 @@ try {
       const mem = (await q(`SELECT content FROM memory_records WHERE tenant_id=$1 AND dedupe_key=$2`, [tenantId, `bilibili-experience:${actId}`])).rows[0];
       await q(`UPDATE capability_routes SET enabled=true WHERE tenant_id=$1 AND capability_key='vision.analyze'`, [tenantId]);
       // 直接媒体边界：恶意非视频文件、取消/超时、低体积上限、临时文件清理
-      const vp = await import(path.join(dist, 'media/video-probe.js'));
+      const vp = await import(pathToFileURL(path.join(dist, 'media/video-probe.js')).href);
       const fakeVideo = path.join(tempDir, 'malicious.mp4');
       writeFileSync(fakeVideo, 'not a real mp4 file <script>alert(1)</script>');
       let probeRejected = false; let probeCode = null;

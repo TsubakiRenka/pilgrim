@@ -375,8 +375,9 @@ try {
     const bodyText = (await page.locator('body').innerText().catch(() => '')).slice(-1400);
     const rowsNow = (await db.query(`SELECT role, content, turn_id, reply_to_message_id FROM messages WHERE tenant_id=$1 AND conversation_id=$2 ORDER BY created_at ASC`, [tenantId, convId])).rows;
     await shot(page, 'chat-interrupt-debug.png');
-    writeFileSync('/tmp/m155_ui_debug.json', JSON.stringify({ bodyText, rowsNow, mockRequests, pageReqs, logs }, null, 2));
-    throw new Error('打断发送后未见新回复（详见 /tmp/m155_ui_debug.json）');
+    const debugPath = join(tmpdir(), 'm155_ui_debug.json');
+    writeFileSync(debugPath, JSON.stringify({ bodyText, rowsNow, mockRequests, pageReqs, logs }, null, 2));
+    throw new Error(`打断发送后未见新回复（详见 ${debugPath}）`);
   }
   let chatDb = [];
   for (let i = 0; i < 40; i += 1) {
