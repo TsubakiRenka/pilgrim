@@ -918,7 +918,7 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
     let perceptionPlan = (progress.perceptionPlan && typeof progress.perceptionPlan === 'object' ? progress.perceptionPlan : {}) as Record<string, unknown>;
 
     if (!acquisition.detailConfirmed) {
-      const detail = await getBilibiliVideoDetail(tenantId, pluginInstanceId, `BV${bvidRaw}`);
+      const detail = await getBilibiliVideoDetail(tenantId, pluginInstanceId, `BV${bvidRaw}`, { mode: 'autonomous' });
       if (detail.status !== 'success' || !detail.video) {
         return await markFailedOrUnsupported(row, generation, 'failed', detail.errorCode ?? 'VIDEO_DETAIL_FAILED', { detailStatus: detail.status });
       }
@@ -955,7 +955,7 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
         acquisition = { ...acquisition, subtitleAttempted: true, subtitle: { status: 'disabled', errorCode: 'SUBTITLES_DISABLED' } };
       } else {
         const track = await verifyAndStoreBilibiliSubtitleTrack({
-          tenantId, instanceId: pluginInstanceId, agentId, rawRef: `BV${bvidRaw}`, cid, partRef,
+          tenantId, instanceId: pluginInstanceId, agentId, rawRef: `BV${bvidRaw}`, cid, partRef, mode: 'autonomous',
         });
         if (track.status === 'success' && 'verificationState' in track && track.verificationState === 'verified' && 'verificationId' in track && track.verificationId) {
           // 写证据前复检取消/暂停/世代，阻断主人交互打断后的迟到提交。

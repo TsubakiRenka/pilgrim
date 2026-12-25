@@ -675,10 +675,23 @@ export async function verifyDraftForDispatch(tenantId: string, userId: string, d
       subjectRef = String(audience.groupId ?? targetRef.groupId ?? audience.conversationId ?? targetRef.conversationId ?? '');
     } else if (platform === 'bilibili' && /comment\.(create|reply)/.test(action)) {
       capabilityKey = /reply/.test(action) ? 'bilibili.comment.reply' : 'bilibili.comment.create';
-      subjectRef = String(targetRef.videoRef ?? targetRef.bvid ?? audience.videoRef ?? '');
+      const rawVideo = String(targetRef.videoRef ?? targetRef.bvid ?? audience.videoRef ?? '').trim();
+      subjectRef = rawVideo ? (rawVideo.startsWith('video:') ? rawVideo : `video:${rawVideo}`) : '';
     } else if (platform === 'bilibili' && /(like|favorite|follow|coin|dynamic\.publish|dm\.)/.test(action)) {
       capabilityKey = action.startsWith('bilibili.') ? action : `bilibili.${action}`;
-      subjectRef = String(targetRef.videoRef ?? targetRef.targetRef ?? audience.externalUserId ?? '');
+      // F043：按真实目标实体前缀绑定（follow -> up:UID，favorite -> folder:ID，like -> video:BVID）。
+      if (capabilityKey === 'bilibili.follow') {
+        const upUid = String(targetRef.ownerUid ?? targetRef.upUid ?? targetRef.targetRef ?? '').trim();
+        subjectRef = upUid ? (upUid.startsWith('up:') ? upUid : `up:${upUid}`) : '';
+      } else if (capabilityKey === 'bilibili.favorite') {
+        const folder = String(targetRef.folderId ?? targetRef.targetRef ?? '').trim();
+        subjectRef = folder ? (folder.startsWith('folder:') ? folder : `folder:${folder}`) : '';
+      } else if (capabilityKey === 'bilibili.like') {
+        const v = String(targetRef.videoRef ?? targetRef.bvid ?? targetRef.targetRef ?? '').trim();
+        subjectRef = v ? (v.startsWith('video:') ? v : `video:${v}`) : '';
+      } else {
+        subjectRef = String(targetRef.videoRef ?? targetRef.targetRef ?? audience.externalUserId ?? '');
+      }
     }
     if (capabilityKey) {
       const { evaluatePluginPermission } = await import('../plugins/permission-service.js');

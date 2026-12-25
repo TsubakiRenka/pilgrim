@@ -17,9 +17,12 @@ import { listQqOneBotFriends } from './qq-onebot-directory.js';
 import {
   evaluatePluginPermission,
   evaluateQqFriendPermission,
+  reservePluginActionRate,
+  finalizePluginActionRate,
   type PermissionDecision,
 } from '../plugins/permission-service.js';
 import { enqueueJob } from '../jobs/queue.js';
+import { assertCurrentJobActive } from '../jobs/job-execution-context.js';
 
 export interface QqFriendPermissionView {
   id: string;
@@ -107,18 +110,39 @@ export async function syncQqFriends(
          ) VALUES ($1,$2,$3,$4,$5,$6,true,now(),$7)
          ON CONFLICT (tenant_id, plugin_instance_id, external_user_id) DO UPDATE SET
            display_name=COALESCE(EXCLUDED.display_name, qq_friend_permissions.display_name),
-           relationship=CASE WHEN qq_friend_permissions.relationship='owner' OR EXCLUDED.relationship='owner' THEN 'owner' ELSE 'third_party' END,
+           relationship=EXCLUDED.relationship,
            is_friend=true,
            synced_at=now(),
            updated_at=now()`,
         [newId(), tenantId, pluginInstanceId, uid, f.nickname ?? null, relationship, actor.userId],
       );
     }
+    // F041 + NEW-09：已校验 live.ok=true，真实空好友列表也应将旧好友标记为 is_friend=false，并同步解除已失效的 owner 标记。
     if (seen.length > 0) {
       await client.query(
         `UPDATE qq_friend_permissions SET is_friend=false, updated_at=now()
          WHERE tenant_id=$1 AND plugin_instance_id=$2 AND NOT (external_user_id = ANY($3::text[]))`,
         [tenantId, pluginInstanceId, seen],
+      );
+    } else {
+      await client.query(
+        `UPDATE qq_friend_permissions SET is_friend=false, updated_at=now()
+         WHERE tenant_id=$1 AND plugin_instance_id=$2`,
+        [tenantId, pluginInstanceId],
+      );
+    }
+    if (owners.size > 0) {
+      await client.query(
+        `UPDATE qq_friend_permissions SET relationship='third_party', updated_at=now()
+         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND relationship='owner'
+           AND NOT (external_user_id = ANY($3::text[]))`,
+        [tenantId, pluginInstanceId, Array.from(owners)],
+      );
+    } else {
+      await client.query(
+        `UPDATE qq_friend_permissions SET relationship='third_party', updated_at=now()
+         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND relationship='owner'`,
+        [tenantId, pluginInstanceId],
       );
     }
   });
@@ -424,7 +448,7 @@ export async function handleSocialPrivateReplyJob(
     return { sent: false, status: decision.requiresApproval ? 'approval_required' : 'denied', reasonCode: decision.reasonCode, requiresApproval: decision.requiresApproval };
   }
 
-  // 幂等领取：同一事件只允许一个执行者；sent/unknown 绝不重发。
+  // 幂等领取：同一事件只允许一个执行者；sent/unknown 绝不重发；明确发送前失败（failed）允许重试接续（NEW-07）。
   const receipt = await withTransaction(async (client) => {
     const id = newId();
     const claim = await client.query<{ id: string }>(
@@ -440,7 +464,16 @@ export async function handleSocialPrivateReplyJob(
       `SELECT id, status FROM social_delivery_receipts WHERE tenant_id=$1 AND idempotency_key=$2 FOR UPDATE`,
       [tenantId, `qq-private-delivery:${eventId}`],
     );
-    return { skip: true as const, status: prior.rows[0]?.status ?? 'unknown' };
+    const row = prior.rows[0];
+    if (row && row.status === 'failed') {
+      await client.query(
+        `UPDATE social_delivery_receipts SET status='in_progress', attempts=attempts+1, error_code=NULL, updated_at=now()
+         WHERE id=$1 AND tenant_id=$2`,
+        [row.id, tenantId],
+      );
+      return { skip: false as const, receiptId: row.id };
+    }
+    return { skip: true as const, status: row?.status ?? 'unknown' };
   });
   if (receipt.skip) return { idempotentReplay: true, sent: receipt.status === 'sent', status: receipt.status };
 
@@ -505,12 +538,14 @@ export async function handleSocialPrivateReplyJob(
     throw new AppError(code === 'POLICY_DENIED' ? 'POLICY_DENIED' : 'PROVIDER_UNAVAILABLE', '好友私聊回复生成失败', { retryable: true });
   }
   if (!text) {
-    await query(`UPDATE social_delivery_receipts SET status='sent', error_code='EMPTY_REPLY_SILENT', updated_at=now() WHERE id=$1 AND tenant_id=$2`, [receipt.receiptId, tenantId]);
-    await query(`UPDATE social_inbound_events SET state='observed', decision=decision || $3::jsonb WHERE tenant_id=$1 AND id=$2`, [tenantId, eventId, JSON.stringify({ action: 'silent', reasonCode: 'EMPTY_REPLY' })]);
+    // F042：空回复保持沉默不记为 sent，删除未发送的占位回执并更新事件为 observed/silent，避免污染发送统计与限流计数。
+    await query(`DELETE FROM social_delivery_receipts WHERE id=$1 AND tenant_id=$2`, [receipt.receiptId, tenantId]);
+    await query(`UPDATE social_inbound_events SET state='observed', decision=decision || $3::jsonb WHERE tenant_id=$1 AND id=$2`, [tenantId, eventId, JSON.stringify({ action: 'silent', reasonCode: 'EMPTY_REPLY', silent: true })]);
     return { sent: false, status: 'silent' };
   }
-  // F040 / AT-03：生成回复后、实际对外发送前，重新校验最新权限（撤权竞态防护）。
-  // completeChat 耗时可能较长，期间主人可能撤权；撤权后尚未发出的消息不得发送。
+  // F040 / AT-03：生成回复后、实际对外发送前，重新校验最新权限（撤权竞态防护）与任务取消态（NEW-07）。
+  // completeChat 耗时可能较长，期间主人可能撤权或取消任务；撤权/取消后尚未发出的消息不得发送。
+  assertCurrentJobActive();
   const fresh = await evaluateQqFriendPermission({
     tenantId, pluginInstanceId, externalUserId,
     capabilityKey: 'qq.private.reply',
@@ -526,8 +561,23 @@ export async function handleSocialPrivateReplyJob(
     }).catch(() => undefined);
     return { sent: false, status: 'denied', reasonCode: fresh.reasonCode ?? 'REVOKED_BEFORE_SEND', revokedBeforeSend: true };
   }
+  // F039：外发前按逻辑操作键原子预留频率额度，防并发穿透。
+  const rateOpKey = `qq-private-delivery:${eventId}`;
+  let rateReserved = false;
+  if (typeof reservePluginActionRate === 'function') {
+    const rateRes = await reservePluginActionRate({
+      tenantId, pluginInstanceId, capabilityKey: 'qq.private.reply',
+      subjectType: 'friend', subjectRef: externalUserId, logicalOperationKey: rateOpKey,
+    });
+    if (!rateRes.allowed) {
+      await query(`UPDATE social_delivery_receipts SET status='failed', error_code=$3, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [receipt.receiptId, tenantId, rateRes.reasonCode ?? 'ACTION_RATE_LIMITED']);
+      return { sent: false, status: 'denied', reasonCode: rateRes.reasonCode ?? 'ACTION_RATE_LIMITED' };
+    }
+    rateReserved = Boolean(rateRes.reservationId);
+  }
   let raw: Record<string, unknown>;
   try {
+    assertCurrentJobActive();
     raw = await deliverViaPluginInstance(tenantId, pluginInstanceId, {
       externalConversationId: conversationRef,
       conversationType: 'private',
@@ -537,11 +587,23 @@ export async function handleSocialPrivateReplyJob(
     });
   } catch (err) {
     const code = err instanceof AppError ? err.code : 'DELIVERY_FAILED';
-    return fail(code, /timeout|超时/i.test(err instanceof Error ? err.message : '') ? 'unknown' : 'failed');
+    const isUnknown = /timeout|超时/i.test(err instanceof Error ? err.message : '');
+    if (rateReserved && typeof finalizePluginActionRate === 'function') {
+      await finalizePluginActionRate(tenantId, rateOpKey, isUnknown ? 'unknown_outcome' : 'released');
+    }
+    return fail(code, isUnknown ? 'unknown' : 'failed');
   }
   const ok = raw.ok === true && Boolean(String(raw.externalMessageId ?? '').trim());
   const unknownOutcome = raw.unknownOutcome === true || raw.errorCode === 'unknown_external_outcome';
-  if (!ok) return fail(String(raw.errorCode ?? 'DELIVERY_FAILED').slice(0, 80), unknownOutcome ? 'unknown' : 'failed');
+  if (!ok) {
+    if (rateReserved && typeof finalizePluginActionRate === 'function') {
+      await finalizePluginActionRate(tenantId, rateOpKey, unknownOutcome ? 'unknown_outcome' : 'released');
+    }
+    return fail(String(raw.errorCode ?? 'DELIVERY_FAILED').slice(0, 80), unknownOutcome ? 'unknown' : 'failed');
+  }
+  if (rateReserved && typeof finalizePluginActionRate === 'function') {
+    await finalizePluginActionRate(tenantId, rateOpKey, 'consumed');
+  }
   const externalMessageId = String(raw.externalMessageId).trim();
   await withTransaction(async (client) => {
     await client.query(`UPDATE social_delivery_receipts SET status='sent', external_message_id=$3, error_code=NULL, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [receipt.receiptId, tenantId, externalMessageId]);

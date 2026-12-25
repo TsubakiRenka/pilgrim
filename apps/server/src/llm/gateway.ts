@@ -2,6 +2,7 @@ import type { ResolvedProvider } from '../settings/provider-service.js';
 import { AppError } from '../lib/errors.js';
 import { safeFetch } from '../lib/safe-http.js';
 import { localNetworkPolicyForUrl, modelEndpointUrl } from '../connections/model-network-policy.js';
+import { estimateTokensFromText, estimateLlmInputTokens } from '../capabilities/registry.js';
 
 export type ChatRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool';
 export interface ChatToolCall {
@@ -62,13 +63,18 @@ export interface LlmPort {
   embed(input: string, signal?: AbortSignal): Promise<EmbedResult>;
 }
 
-/** 无 usage 返回时的保守估算（字符数），标记为估算，绝不记为 0。 */
+/** 兼容既有上下文窗口估算口径（m82 契约）；LLM 费用/用量回退估算统一走 estimateUsageTokens / estimateLlmInputTokens（F058/NEW-06）。 */
 export function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }
 
-function sumInput(messages: ChatMessage[]): number {
-  return messages.reduce((acc, m) => acc + estimateTokens(m.content) + 4, 0);
+export function estimateUsageTokens(text: string): number {
+  if (!text) return 1;
+  return Math.max(1, estimateTokensFromText(text));
+}
+
+function sumInput(args: ChatArgs): number {
+  return estimateLlmInputTokens(args as unknown as Record<string, unknown>);
 }
 
 /** FIX-27：HTTP 状态分类（纯函数便于单测）：不回显上游原始响应体，避免泄露敏感信息。 */
@@ -315,7 +321,7 @@ class FakeLlm implements LlmPort {
 
   async *streamChat(args: ChatArgs): AsyncIterable<StreamChunk> {
     const reply = this.buildReply(args.messages, args.taskType);
-    const inputTokens = sumInput(args.messages);
+    const inputTokens = sumInput(args);
     const step = 8;
     for (let i = 0; i < reply.length; i += step) {
       if (args.signal?.aborted) {
@@ -325,7 +331,7 @@ class FakeLlm implements LlmPort {
       }
       yield { type: 'delta', text: reply.slice(i, i + step) };
     }
-    const outputTokens = estimateTokens(reply);
+    const outputTokens = estimateUsageTokens(reply);
     yield {
       type: 'done',
       usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, estimated: true },
@@ -336,8 +342,8 @@ class FakeLlm implements LlmPort {
 
   async complete(args: ChatArgs): Promise<CompleteResult> {
     const text = this.buildReply(args.messages, args.taskType);
-    const inputTokens = sumInput(args.messages);
-    const outputTokens = estimateTokens(text);
+    const inputTokens = sumInput(args);
+    const outputTokens = estimateUsageTokens(text);
     return {
       text,
       usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, estimated: true },
@@ -437,13 +443,16 @@ class OpenAiCompatibleLlm implements LlmPort {
     return 'max_tokens';
   }
 
-  private buildChatBody(args: ChatArgs, stream: boolean): Record<string, unknown> {
+  private buildChatBody(args: ChatArgs, stream: boolean, includeStreamOptions = true): Record<string, unknown> {
     const body: Record<string, unknown> = {
       model: this.provider.chatModel ?? 'default',
       messages: args.messages.map(serializeChatMessage),
       stream,
     };
-    if (stream) body.stream_options = { include_usage: true };
+    const cfgIncludeUsage = this.provider.config?.streamIncludeUsage !== false;
+    if (stream && includeStreamOptions && cfgIncludeUsage) {
+      body.stream_options = { include_usage: true };
+    }
     if (args.temperature !== undefined) body.temperature = args.temperature;
     if (args.maxOutputTokens !== undefined) body[this.maxTokensField()] = args.maxOutputTokens;
     if (Array.isArray(args.tools) && args.tools.length > 0) body.tools = args.tools;
@@ -481,6 +490,7 @@ class OpenAiCompatibleLlm implements LlmPort {
     const timeoutMs = args.timeoutMs ?? 60_000;
     const { signal, cancel } = this.timeoutSignal(timeoutMs, args.signal);
     let res: Response;
+    const sentStreamOptions = this.provider.config?.streamIncludeUsage !== false;
     try {
       res = await safeFetch(this.endpoint('/chat/completions'), {
         method: 'POST',
@@ -490,8 +500,22 @@ class OpenAiCompatibleLlm implements LlmPort {
         maxBytes: 50 * 1024 * 1024,
         allowAuthorization: true,
         ...this.localNetworkOptions('/chat/completions'),
-        body: JSON.stringify(this.buildChatBody(args, true)),
+        body: JSON.stringify(this.buildChatBody(args, true, sentStreamOptions)),
       });
+      // NEW-10：部分 OpenAI 兼容网关/旧版 Ollama 不支持 stream_options，返回 400/422 时降级去掉该字段重试一次。
+      if ((res.status === 400 || res.status === 422) && sentStreamOptions && !args.signal?.aborted) {
+        await res.body?.cancel().catch(() => undefined);
+        res = await safeFetch(this.endpoint('/chat/completions'), {
+          method: 'POST',
+          headers: this.headers(),
+          signal,
+          timeoutMs,
+          maxBytes: 50 * 1024 * 1024,
+          allowAuthorization: true,
+          ...this.localNetworkOptions('/chat/completions'),
+          body: JSON.stringify(this.buildChatBody(args, true, false)),
+        });
+      }
     } catch (err) {
       cancel();
       yield chunkFromError(classifyNetworkError(err, args.signal?.aborted === true));
@@ -574,8 +598,8 @@ class OpenAiCompatibleLlm implements LlmPort {
     }
 
     if (!usage) {
-      const outputTokens = estimateTokens(outputText);
-      const inputTokens = sumInput(args.messages);
+      const outputTokens = estimateUsageTokens(outputText);
+      const inputTokens = sumInput(args);
       usage = { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, estimated: true };
     }
     const streamToolCalls: ChatToolCall[] = [...toolAccum.entries()]
@@ -637,8 +661,8 @@ class OpenAiCompatibleLlm implements LlmPort {
               : {}),
           }
         : (() => {
-            const outputTokens = estimateTokens(text);
-            const inputTokens = sumInput(args.messages);
+            const outputTokens = estimateUsageTokens(text);
+            const inputTokens = sumInput(args);
             return { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, estimated: true };
           })();
       return {

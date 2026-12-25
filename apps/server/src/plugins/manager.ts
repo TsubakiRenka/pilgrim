@@ -1443,7 +1443,7 @@ export async function executePluginCapabilityCall(
   }
 }
 
-/** 插件→宿主 RPC 的唯一入口：严格校验能力声明 + 路由绑定 + 媒体归属。 */
+/** 插件→宿主 RPC 的唯一入口：严格校验实时实例状态 + 统一权限门/全局禁止 + 能力声明 + 路由绑定 + 媒体归属（F045/F046）。 */
 async function handleHostRequest(
   entry: RuntimeEntry,
   method: string,
@@ -1451,6 +1451,28 @@ async function handleHostRequest(
   hostContext: Record<string, unknown> = {},
 ): Promise<unknown> {
   const { tenantId, manifest, trustLevel } = entry;
+  // F045：实时校验实例启用状态与安装未删除（停用/删除后立即生效，不依赖内存缓存）。
+  if (method === 'capabilities.call' || method === 'capabilities.stream' || method === 'media.get' || method === 'media.put') {
+    const liveInst = await query<{ enabled: boolean; deleted_at: string | null }>(
+      `SELECT i.enabled, p.deleted_at FROM plugin_instances i
+       JOIN plugin_installations p ON p.id=i.installation_id AND p.tenant_id=i.tenant_id
+       WHERE i.tenant_id=$1 AND i.id=$2 LIMIT 1`,
+      [tenantId, entry.instanceId],
+    );
+    if (!liveInst.rows[0] || liveInst.rows[0].deleted_at || !liveInst.rows[0].enabled) {
+      throw new AppError('PLUGIN_NOT_ALLOWED', '插件实例已停用或安装已删除');
+    }
+    // 全局通配禁止（subject_type='global' action='*' mode='deny'）即时阻断宿主能力与媒体访问。
+    const globalWildcardDeny = await query<{ id: string }>(
+      `SELECT id FROM plugin_social_policies
+       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND subject_type='global'
+         AND subject_ref IN ('', '*') AND action='*' AND mode='deny' LIMIT 1`,
+      [tenantId, entry.instanceId],
+    );
+    if (globalWildcardDeny.rows[0]) {
+      throw new AppError('POLICY_DENIED', '该插件实例已被全局策略禁止访问宿主能力');
+    }
+  }
   if (method === 'capabilities.call' || method === 'capabilities.stream') {
     const capabilityKey = String(params.capabilityKey ?? '');
     const declared = manifest.permissions.capabilities.includes(capabilityKey as never);
@@ -1463,6 +1485,24 @@ async function handleHostRequest(
     }
     const actor = actorFromHostContext(hostContext);
     if (!actor) throw new AppError('POLICY_DENIED', '插件能力调用缺少可信用户/伙伴上下文');
+    // F045：能力级全局/策略禁止检查（含精确能力 deny 与后台自主策略检查）。
+    const capDeny = await query<{ id: string }>(
+      `SELECT id FROM plugin_social_policies
+       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND subject_type='global'
+         AND subject_ref IN ('', '*') AND action=$3 AND mode='deny' LIMIT 1`,
+      [tenantId, entry.instanceId, capabilityKey],
+    );
+    if (capDeny.rows[0]) {
+      throw new AppError('POLICY_DENIED', `能力 ${capabilityKey} 已被全局策略禁止`);
+    }
+    const rawHostMode = String(hostContext.permissionMode ?? (hostContext.taskType === 'background' ? 'autonomous' : 'interactive'));
+    if (rawHostMode !== 'interactive') {
+      const { getAutonomyPolicy, isQuietHoursNow } = await import('../settings/cognitive-policy-service.js');
+      const policy = await getAutonomyPolicy(tenantId).catch(() => null);
+      if (!policy) throw new AppError('POLICY_DENIED', '自主策略读取失败，已暂停后台插件能力调用');
+      if (policy.sleepMode) throw new AppError('POLICY_DENIED', '休眠模式暂停后台插件能力调用');
+      if (isQuietHoursNow(policy, new Date())) throw new AppError('POLICY_DENIED', '安静时段暂停后台插件能力调用');
+    }
     await query(
       `SELECT 1 FROM users u JOIN agents a ON a.tenant_id=u.tenant_id AND a.deleted_at IS NULL
        WHERE u.tenant_id=$1 AND u.id=$2 AND u.disabled_at IS NULL AND a.id=$3`,
@@ -1487,23 +1527,17 @@ async function handleHostRequest(
     const mediaId = String(params.mediaId ?? '');
     if (!mediaId) throw AppError.validation('缺少 mediaId');
     const actor = actorFromHostContext(hostContext);
+    if (!actor) throw new AppError('POLICY_DENIED', '插件读取媒体缺少可信用户上下文');
     if (trustLevel === 'third_party') {
-      // F046：仅允许读取"本次调用"(host_call_id→context.mediaIds)登记传入的媒体，实例内并发调用彼此隔离。
+      // F046：第三方插件仅允许读取"本次调用"(host_call_id→context.mediaIds)登记传入且归属当前 actor.userId 的媒体，实例内并发调用彼此隔离。
       const callMediaIds = Array.isArray(hostContext.mediaIds) ? hostContext.mediaIds.map((v) => String(v)) : [];
       if (!callMediaIds.includes(mediaId)) throw new AppError('POLICY_DENIED', '第三方插件只能读取本次调用传入的媒体');
-    } else {
-      if (!actor) throw new AppError('POLICY_DENIED', '第一方插件读取媒体缺少可信用户上下文');
-      const owned = await query(
-        `SELECT id FROM media_objects WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND deleted_at IS NULL`,
-        [mediaId, tenantId, actor.userId],
-      );
-      if (!owned.rows[0]) throw new AppError('MEDIA_NOT_FOUND', '媒体不存在或无权访问');
     }
-    const row = await query(
-      `SELECT id FROM media_objects WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`,
-      [mediaId, tenantId],
+    const owned = await query(
+      `SELECT id FROM media_objects WHERE id=$1 AND tenant_id=$2 AND user_id=$3 AND deleted_at IS NULL`,
+      [mediaId, tenantId, actor.userId],
     );
-    if (!row.rows[0]) throw new AppError('MEDIA_NOT_FOUND', '媒体不存在或已删除');
+    if (!owned.rows[0]) throw new AppError('MEDIA_NOT_FOUND', '媒体不存在或无权访问');
     const { buffer, mimeType } = await readTenantMedia(tenantId, mediaId);
     return { mimeType, dataBase64: buffer.toString('base64'), sha256: createHash('sha256').update(buffer).digest('hex') };
   }
@@ -1690,19 +1724,28 @@ export async function executeSubjectPluginAction(
   instanceId: string,
   params: { invocationId: string; actionKind: string; payload: Record<string, unknown>; deadlineMs?: number; context?: Record<string, unknown> },
 ) {
-  // FIX-057：主对话工具/自主任务/事件/重试触发的插件动作统一经过权限门（在配额预留与真正执行之前）。
+  // FIX-057 + F044：主对话工具/自主任务/事件/重试触发的插件动作统一经过权限门；
+  // 执行模式必须由可信宿主显式传入有效值（仅读取 params.context，绝不信任 payload），缺失或非法一律 fail-closed。
   const ctx = params.context ?? {};
-  // F044：自主执行模式须由可信调用链显式传递；记录是否缺省(modeDefaulted)以便审计发现自主链路漏传。
-  const modeDefaulted = ctx.permissionMode === undefined && ctx.mode === undefined;
-  const rawMode = String(ctx.permissionMode ?? ctx.mode ?? 'interactive');
-  const permissionMode = ['interactive', 'autonomous', 'scheduled', 'event', 'retry'].includes(rawMode)
-    ? rawMode as 'interactive' | 'autonomous' | 'scheduled' | 'event' | 'retry' : 'interactive';
-  const { evaluatePluginPermission } = await import('./permission-service.js');
+  const rawMode = ctx.permissionMode !== undefined ? String(ctx.permissionMode) : (ctx.mode !== undefined ? String(ctx.mode) : '');
+  const validModes = ['interactive', 'autonomous', 'scheduled', 'event', 'retry'] as const;
+  if (!validModes.includes(rawMode as (typeof validModes)[number])) {
+    await recordPluginCall(tenantId, instanceId, params.actionKind, 'host', 'denied', 'INVALID_EXECUTION_MODE', 0).catch(() => undefined);
+    throw new AppError('POLICY_DENIED', `缺少或非法的插件执行模式（${rawMode || 'missing'}）`, {
+      details: { reasonCode: 'INVALID_EXECUTION_MODE', capabilityKey: params.actionKind, pluginInstanceId: instanceId },
+    });
+  }
+  const permissionMode = rawMode as (typeof validModes)[number];
+  const subjectType = (['friend', 'contact', 'group', 'object', 'account', 'owner'].includes(String(ctx.subjectType))
+    ? String(ctx.subjectType) as 'friend' | 'contact' | 'group' | 'object' | 'account' | 'owner'
+    : 'object');
+  const subjectRef = typeof ctx.subjectRef === 'string' ? ctx.subjectRef : undefined;
+  const { evaluatePluginPermission, reservePluginActionRate, finalizePluginActionRate } = await import('./permission-service.js');
   const gate = await evaluatePluginPermission({
     tenantId, pluginInstanceId: instanceId, agentId: typeof ctx.agentId === 'string' ? ctx.agentId : undefined,
     capabilityKey: params.actionKind,
-    subjectType: (['friend', 'contact', 'group', 'object', 'account', 'owner'].includes(String(ctx.subjectType)) ? String(ctx.subjectType) as 'friend' | 'contact' | 'group' | 'object' | 'account' | 'owner' : 'object'),
-    subjectRef: typeof ctx.subjectRef === 'string' ? ctx.subjectRef : undefined,
+    subjectType,
+    subjectRef,
     context: {
       mode: permissionMode,
       isOwner: ctx.isOwner === true,
@@ -1720,7 +1763,7 @@ export async function executeSubjectPluginAction(
       tenantId, actorType: 'system', actorId: 'plugin.permission', action: 'plugin.action.denied',
       targetType: 'plugin_instance', targetId: instanceId, outcome: 'denied',
       reasonCode: gate.reasonCode ?? 'PERMISSION_DENIED',
-      metadata: { capabilityKey: params.actionKind, mode: permissionMode, modeDefaulted, requiresApproval: gate.requiresApproval },
+      metadata: { capabilityKey: params.actionKind, mode: permissionMode, requiresApproval: gate.requiresApproval },
     }).catch(() => undefined);
     const details = {
       reasonCode: gate.reasonCode, reason: gate.reason, capabilityKey: params.actionKind, pluginInstanceId: instanceId,
@@ -1732,10 +1775,31 @@ export async function executeSubjectPluginAction(
     if (gate.reasonCode === 'PLUGIN_NOT_INSTANCE') throw new AppError('PLUGIN_NOT_FOUND', '插件实例不存在', { details });
     throw new AppError('POLICY_DENIED', gate.reason ?? '插件动作权限未通过', { details });
   }
+  const rateOpKey = `subject-plugin:${instanceId}:${params.invocationId}`;
+  let rateReserved = false;
+  if (permissionMode !== 'interactive' && gate.capability && (gate.capability.accessType === 'write' || gate.capability.accessType === 'resource')) {
+    const rateRes = await reservePluginActionRate({
+      tenantId, pluginInstanceId: instanceId, capabilityKey: params.actionKind,
+      subjectType, subjectRef, groupId: typeof ctx.groupId === 'string' ? ctx.groupId : undefined,
+      logicalOperationKey: rateOpKey,
+    });
+    if (!rateRes.allowed) {
+      throw new AppError('POLICY_DENIED', rateRes.reason ?? '插件动作触发频率限制', {
+        details: { reasonCode: rateRes.reasonCode ?? 'ACTION_RATE_LIMITED', capabilityKey: params.actionKind, pluginInstanceId: instanceId },
+      });
+    }
+    rateReserved = Boolean(rateRes.reservationId);
+  }
   const reservation = await reservePluginQuota(tenantId, instanceId, 'plugin');
   const startedAt = Date.now();
   try {
     const res = await executeWithInstance(tenantId, instanceId, params);
+    if (rateReserved) {
+      await finalizePluginActionRate(
+        tenantId, rateOpKey,
+        res.status === 'succeeded' ? 'consumed' : res.status === 'unknown_external_outcome' ? 'unknown_outcome' : 'released',
+      );
+    }
     await finalizePluginQuota(reservation, 'settled', {
       tenantId, instanceId, capabilityKey: params.actionKind, source: 'plugin',
       status: res.status === 'succeeded' ? 'succeeded' : 'failed',
@@ -1743,6 +1807,11 @@ export async function executeSubjectPluginAction(
     });
     return res;
   } catch (err) {
+    if (rateReserved) {
+      const code = err instanceof AppError ? err.code : '';
+      const unknown = code === 'PROVIDER_TIMEOUT' || code === 'UNKNOWN_EXTERNAL_OUTCOME';
+      await finalizePluginActionRate(tenantId, rateOpKey, unknown ? 'unknown_outcome' : 'released');
+    }
     const code = err instanceof AppError ? err.code : 'PLUGIN_EXECUTION_FAILED';
     await finalizePluginQuota(reservation, 'released', {
       tenantId, instanceId, capabilityKey: params.actionKind, source: 'plugin',

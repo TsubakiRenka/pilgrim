@@ -30,6 +30,8 @@ vi.mock('../../src/plugins/manager.js', () => ({
 vi.mock('../../src/plugins/permission-service.js', () => ({
   evaluatePluginPermission: vi.fn(),
   evaluateQqFriendPermission: (...args: unknown[]) => evaluateQqFriendPermissionMock(...args),
+  reservePluginActionRate: vi.fn().mockResolvedValue({ allowed: true, reservationId: null, reasonCode: null, reason: null }),
+  finalizePluginActionRate: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('../../src/lib/audit.js', () => ({
   writeAudit: (...args: unknown[]) => writeAuditMock(...args),

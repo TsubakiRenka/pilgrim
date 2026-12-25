@@ -84,11 +84,11 @@ describe('S1 · F058 中文/英文/代码/工具上下文 Token 预估', () => {
     console.log(`[F058][英文] 字符=${en.length} 旧=${oldEstimate(en)} 新=${est}`);
   });
 
-  it('代码样本：ASCII 符号按 4 字符≈1 token', () => {
+  it('代码样本：结构化 ASCII 代码符号保守加权（不低于 4 字符≈1 token）', () => {
     const code = 'export function add(a: number, b: number): number { return a + b; }';
     const est = estimateTokensFromText(code);
     expect(est).toBeGreaterThan(0);
-    expect(est).toBe(Math.ceil(code.length / 4));
+    expect(est).toBeGreaterThanOrEqual(Math.ceil(code.length / 4));
     console.log(`[F058][代码] 字符=${code.length} 新=${est}`);
   });
 

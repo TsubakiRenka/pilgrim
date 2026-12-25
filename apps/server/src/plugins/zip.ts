@@ -35,7 +35,8 @@ export function readZipEntries(buf: Buffer): ZipEntry[] {
   if (cdOffset >= buf.length) throw new AppError('PLUGIN_INSTALL_INVALID', 'zip 中央目录损坏');
 
   const entries: ZipEntry[] = [];
-  let total = 0;
+  let totalDeclared = 0;
+  let totalActual = 0;
   let p = cdOffset;
   for (let i = 0; i < count; i++) {
     if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) {
@@ -80,21 +81,24 @@ export function readZipEntries(buf: Buffer): ZipEntry[] {
     const dataStart = localOffset + 30 + lfn + lex;
     if (dataStart + compSize > buf.length) throw new AppError('PLUGIN_INSTALL_INVALID', 'zip 文件数据损坏');
     if (uncompSize > MAX_UNCOMPRESSED) throw new AppError('PLUGIN_INSTALL_INVALID', '插件解压后文件过大');
-    total += uncompSize;
-    if (total > MAX_UNCOMPRESSED) throw new AppError('PLUGIN_INSTALL_INVALID', '插件解压总大小过大');
+    totalDeclared += uncompSize;
+    if (totalDeclared > MAX_UNCOMPRESSED) throw new AppError('PLUGIN_INSTALL_INVALID', '插件解压总大小过大');
+    const remainingBudget = MAX_UNCOMPRESSED - totalActual;
+    if (remainingBudget < 0) throw new AppError('PLUGIN_INSTALL_INVALID', '插件解压总大小过大');
     const compressed = buf.subarray(dataStart, dataStart + compSize);
     let data: Buffer;
     if (method === 0) data = Buffer.from(compressed);
     else if (method === 8) {
       try {
-        data = inflateRawSync(compressed, { maxOutputLength: MAX_UNCOMPRESSED });
+        data = inflateRawSync(compressed, { maxOutputLength: Math.max(1, remainingBudget) });
       } catch {
         throw new AppError('PLUGIN_INSTALL_INVALID', 'zip 解压失败（可能为 zip bomb 或损坏包）');
       }
     } else {
       throw new AppError('PLUGIN_INSTALL_INVALID', `不支持的 zip 压缩方式：${method}`);
     }
-    if (data.length > MAX_UNCOMPRESSED || (uncompSize > 0 && data.length !== uncompSize)) {
+    totalActual += data.length;
+    if (data.length > MAX_UNCOMPRESSED || totalActual > MAX_UNCOMPRESSED || data.length !== uncompSize) {
       throw new AppError('PLUGIN_INSTALL_INVALID', 'zip 文件长度校验失败');
     }
     entries.push({ name, data, mode: (extAttr >>> 16) & 0o777 });

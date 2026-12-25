@@ -52,15 +52,20 @@ export class LoginRateLimiter {
     return `${username.toLowerCase()}::${ip}`;
   }
 
-  /** 清理过期条目；容量超限时按最早过期淘汰（防止内存无限增长）。 */
-  private sweep(now: number): void {
-    if (now - this.lastSweep < 60_000 && this.fails.size < this.maxEntries) return;
+  /** 清理过期条目；容量超限时按最早过期淘汰（优先淘汰未锁定项，避免把活跃锁定清零或污染 lastSweep）。 */
+  private sweep(now: number, force = false): void {
+    if (!force && now - this.lastSweep < 60_000 && this.fails.size < this.maxEntries) return;
     this.lastSweep = now;
     for (const [k, rec] of this.fails) {
       if (rec.resetAt <= now) this.fails.delete(k);
     }
     if (this.fails.size >= this.maxEntries) {
-      const entries = [...this.fails.entries()].sort((a, b) => a[1].resetAt - b[1].resetAt);
+      const entries = [...this.fails.entries()].sort((a, b) => {
+        const aLocked = a[1].count >= this.maxFailures ? 1 : 0;
+        const bLocked = b[1].count >= this.maxFailures ? 1 : 0;
+        if (aLocked !== bLocked) return aLocked - bLocked;
+        return a[1].resetAt - b[1].resetAt;
+      });
       const remove = Math.max(1, Math.ceil(this.maxEntries * 0.1));
       for (let i = 0; i < remove && i < entries.length; i++) {
         this.fails.delete(entries[i]![0]);
@@ -88,7 +93,7 @@ export class LoginRateLimiter {
     const k = this.key(username, ip);
     const existing = this.fails.get(k);
     if (!existing || existing.resetAt <= now) {
-      if (this.fails.size >= this.maxEntries) this.sweep(now + 86_400_000);
+      if (this.fails.size >= this.maxEntries) this.sweep(now, true);
       this.fails.set(k, { count: 1, resetAt: now + this.windowMs });
       return 1;
     }

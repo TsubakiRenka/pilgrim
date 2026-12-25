@@ -1,0 +1,22 @@
+# Pilgrim M15.5.3 E1: 统一文本文件换行符为 LF，防止 Windows core.autocrlf=true 导致 CRLF 与 LF 静态门禁误报。
+* text=auto eol=lf
+
+# 显式二进制与归档资产不做换行转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.zip binary
+*.gz binary
+*.tar binary
+*.pdf binary
+*.mp3 binary
+*.mp4 binary
+*.wav binary
+*.ogg binary
+*.opus binary

@@ -32,8 +32,35 @@ import { callOperationCapability } from '../operations/operation-service.js';
 import { acquireLocalModelSlot, releaseLocalModelSlot, isLocalOnlyConnection, resolveLocalModelLimits, type AcquiredLocalSlot } from './local-model-limits.js';
 import { withJobSignal } from '../jobs/job-execution-context.js';
 
-/** F057：llm.chat 输出 Token 不可突破的硬上限，与 registry 请求 schema max(32_000) 一致。 */
+/** F057：llm.chat 输出 Token 不可突破的系统硬上限，与默认输出长度(1024)严格分离。 */
 const HARD_MAX_OUTPUT_TOKENS = 32_000;
+
+function positiveIntOrNull(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : null;
+}
+
+/**
+ * F057：计算当前候选路由/连接/系统的不可突破输出硬上限（多来源取最小值）。
+ * 显式区分 defaultMaxOutputTokens（仅调用方未指定时作为默认）与 hard cap（任何来源均不得突破）。
+ */
+function resolveHardMaxOutputTokensCap(
+  constraints: Record<string, unknown>,
+  routeParams: Record<string, unknown>,
+  conn: ConnectionRecord,
+): number {
+  const connCfg = (conn.config ?? {}) as Record<string, unknown>;
+  const caps = [
+    HARD_MAX_OUTPUT_TOKENS,
+    positiveIntOrNull(constraints.maxOutputTokensCap),
+    positiveIntOrNull(constraints.hardMaxOutputTokens),
+    positiveIntOrNull(routeParams.maxOutputTokensCap),
+    positiveIntOrNull(routeParams.hardMaxOutputTokens),
+    positiveIntOrNull(connCfg.maxOutputTokensCap),
+    positiveIntOrNull(connCfg.hardMaxOutputTokens),
+    positiveIntOrNull(connCfg.maxOutputTokens),
+  ].filter((n): n is number => n !== null);
+  return Math.max(1, Math.min(...caps));
+}
 
 export interface CapabilityCallContext {
   agentId?: string | null;
@@ -923,8 +950,13 @@ export async function callCapability<T = unknown>(
       if (effectiveSignal?.aborted) throw new AppError('EXPIRED', '生成已取消');
       const constraints = (route.constraints ?? {}) as Record<string, unknown>;
       const routeParams = candidate.params ?? {};
+      const routeDefaultMaxOut =
+        positiveIntOrNull(routeParams.defaultMaxOutputTokens) ??
+        positiveIntOrNull(routeParams.maxOutputTokens) ??
+        positiveIntOrNull(constraints.defaultMaxOutputTokens) ??
+        positiveIntOrNull(constraints.maxOutputTokens);
       const mergedParams: Record<string, unknown> = {
-        ...(typeof constraints.maxOutputTokens === 'number' ? { maxOutputTokens: constraints.maxOutputTokens } : {}),
+        ...(routeDefaultMaxOut !== null ? { maxOutputTokens: routeDefaultMaxOut } : {}),
         ...(typeof constraints.temperature === 'number' ? { temperature: constraints.temperature } : {}),
         ...routeParams,
       };
@@ -943,9 +975,13 @@ export async function callCapability<T = unknown>(
         const valid = typeof declared === 'number' && Number.isFinite(declared) && declared > 0;
         // R04：预算估算与真实请求必须共享同一个显式输出上限。
         effectiveInput.maxOutputTokens = valid ? Math.floor(declared) : 1024;
-        // F057：默认输出长度(1024)与不可突破硬上限(HARD_MAX_OUTPUT_TOKENS)分离；
-        // 任何来源(调用方/路由约束)的声明值都不得突破硬上限，在显式上限基础上再封顶。
+        // F057：默认输出长度(1024)与不可突破硬上限(HARD_MAX_OUTPUT_TOKENS / 路由 / 模型上限)分离并逐候选封顶。
         effectiveInput.maxOutputTokens = Math.min(effectiveInput.maxOutputTokens as number, HARD_MAX_OUTPUT_TOKENS);
+        const hardCap = resolveHardMaxOutputTokensCap(constraints, routeParams, conn);
+        effectiveInput.maxOutputTokens = Math.min(effectiveInput.maxOutputTokens as number, hardCap);
+      } else if (capabilityKey === 'vision.analyze' && typeof effectiveInput.maxOutputTokens === 'number') {
+        const hardCap = resolveHardMaxOutputTokensCap(constraints, routeParams, conn);
+        effectiveInput.maxOutputTokens = Math.min(Math.floor(effectiveInput.maxOutputTokens), hardCap);
       }
       const candidateModel =
         candidate.model ??
@@ -1286,15 +1322,20 @@ export async function streamChatCapability(
           (typeof constraints.temperature === 'number' ? constraints.temperature : undefined);
         const requestedMaxOutputTokens =
           args.maxOutputTokens ??
-          (typeof routeParams.maxOutputTokens === 'number' ? routeParams.maxOutputTokens : undefined) ??
-          (typeof constraints.maxOutputTokens === 'number' ? constraints.maxOutputTokens : undefined);
-        // R04：始终下发显式上限，并让预算估算与实际请求使用同一个值。
-        const maxOutputTokens =
+          positiveIntOrNull(routeParams.defaultMaxOutputTokens) ??
+          positiveIntOrNull(routeParams.maxOutputTokens) ??
+          positiveIntOrNull(constraints.defaultMaxOutputTokens) ??
+          positiveIntOrNull(constraints.maxOutputTokens) ??
+          undefined;
+        // R04 + F057：流式与非流式统一执行默认长度 + 多来源硬上限取最小值（含所有回退候选），确保预留与实际请求同值封顶。
+        const rawMaxOutputTokens =
           typeof requestedMaxOutputTokens === 'number' &&
           Number.isFinite(requestedMaxOutputTokens) &&
           requestedMaxOutputTokens > 0
             ? Math.floor(requestedMaxOutputTokens)
             : 1024;
+        const hardCap = resolveHardMaxOutputTokensCap(constraints, routeParams, conn);
+        const maxOutputTokens = Math.min(rawMaxOutputTokens, HARD_MAX_OUTPUT_TOKENS, hardCap);
         const meta: CapabilityCallMeta = {
           capabilityKey: 'llm.chat',
           connectionId: conn.id,

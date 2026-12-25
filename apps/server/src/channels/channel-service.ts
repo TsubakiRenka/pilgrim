@@ -1058,6 +1058,9 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
           tenantId,
           pluginInstanceId,
           messageId: assistantMessageId,
+          channel,
+          userId,
+          agentId,
           externalConversationId,
           conversationType,
           correlationId,
@@ -1113,7 +1116,7 @@ export async function handleChannelDeliverJob(payload: Record<string, unknown>):
     return { messageId, status: 'suppressed', delivered: false, suppressed: true, reason: 'EMPTY_OUTPUT' };
   }
   const idempotencyKey = `channel-deliver:${messageId}`;
-  // QQ12：入队后发送前再次检查群授权/停用/账号代际，避免已撤销群仍发出。
+  // QQ12 + F040：入队后实际外发前再次实时校验权限/停用/撤权/账号代际，避免入队后被撤权的消息继续发出。
   const msgMetaRes = await query<{ agent_id: string; user_id: string }>(
     `SELECT a.id AS agent_id, COALESCE(c.user_id, $3::uuid) AS user_id
      FROM messages m
@@ -1123,12 +1126,61 @@ export async function handleChannelDeliverJob(payload: Record<string, unknown>):
      LIMIT 1`,
     [messageId, tenantId, isUuid(payload.userId) ? payload.userId : null],
   ).catch(() => ({ rows: [] as Array<{ agent_id: string; user_id: string }> }));
-  if (conversationType === 'group' && payload.channel === 'qq' && msgMetaRes.rows[0]) {
+  const instChannelRes = await query<{ channel: string | null }>(
+    `SELECT p.manifest->'provides'->>'channel' AS channel
+     FROM plugin_instances i
+     JOIN plugin_installations p ON p.id=i.installation_id AND p.tenant_id=i.tenant_id
+     WHERE i.tenant_id=$1 AND i.id=$2 LIMIT 1`,
+    [tenantId, pluginInstanceId],
+  ).catch(() => ({ rows: [] as Array<{ channel: string | null }> }));
+  const effectiveChannel = String(payload.channel || instChannelRes.rows[0]?.channel || '');
+  const metaAgentId = msgMetaRes.rows[0]?.agent_id ?? (isUuid(payload.agentId) ? String(payload.agentId) : '');
+  const metaUserId = msgMetaRes.rows[0]?.user_id ?? (isUuid(payload.userId) ? String(payload.userId) : '');
+
+  if (conversationType === 'group' && effectiveChannel === 'qq') {
     const preflight = await preflightQqGroupSend(tenantId, pluginInstanceId, externalConversationId, {
       connectionId: typeof payload.connectionId === 'string' ? payload.connectionId : null,
     });
     if (!preflight.allowed) {
       throw new AppError('POLICY_DENIED', `群发送预检未通过：${preflight.reason ?? 'denied'}`);
+    }
+    const groupGate = await evaluatePluginPermission({
+      tenantId, pluginInstanceId, agentId: metaAgentId || undefined,
+      capabilityKey: 'qq.group.reply', subjectType: 'group', subjectRef: externalConversationId,
+      context: { mode: 'interactive', isOwner: false, agentId: metaAgentId || undefined, replyToInbound: true },
+    });
+    if (!groupGate.allowed) {
+      throw new AppError('POLICY_DENIED', `群发送前实时权限复检未通过：${groupGate.reasonCode ?? 'REVOKED_BEFORE_SEND'}`, {
+        details: { reasonCode: groupGate.reasonCode ?? 'REVOKED_BEFORE_SEND', revokedBeforeSend: true },
+      });
+    }
+  } else if (conversationType === 'private' && effectiveChannel === 'qq') {
+    const peer = metaUserId
+      ? await resolveQqPrivatePeer(tenantId, pluginInstanceId, metaUserId, externalConversationId)
+      : externalConversationId.replace(/^private:/, '');
+    const roleRow = metaUserId
+      ? await query<{ role: string }>(`SELECT role FROM users WHERE tenant_id=$1 AND id=$2`, [tenantId, metaUserId]).catch(() => ({ rows: [] as Array<{ role: string }> }))
+      : { rows: [] as Array<{ role: string }> };
+    const isOwnerUser = roleRow.rows[0]?.role === 'owner';
+    const privateGate = await evaluatePluginPermission({
+      tenantId, pluginInstanceId, agentId: metaAgentId || undefined,
+      capabilityKey: 'qq.private.reply', subjectType: 'friend', subjectRef: peer,
+      context: { mode: 'interactive', isOwner: isOwnerUser, userId: metaUserId || undefined, agentId: metaAgentId || undefined, replyToInbound: true },
+    });
+    if (!privateGate.allowed) {
+      await query(
+        `UPDATE messages SET meta = meta || $3::jsonb WHERE id=$1 AND tenant_id=$2`,
+        [messageId, tenantId, JSON.stringify({ delivery: 'denied', reason: privateGate.reasonCode ?? 'REVOKED_BEFORE_SEND' })],
+      ).catch(() => undefined);
+      await writeAudit(getPool(), {
+        tenantId, actorType: 'system', actorId: 'channel.deliver', action: 'channel.deliver.revoked_before_send',
+        targetType: 'message', targetId: messageId, outcome: 'denied',
+        reasonCode: privateGate.reasonCode ?? 'REVOKED_BEFORE_SEND', correlationId,
+        metadata: { pluginInstanceId, externalConversationId, revokedBeforeSend: true },
+      }).catch(() => undefined);
+      throw new AppError('POLICY_DENIED', `私聊发送前实时权限复检未通过：${privateGate.reasonCode ?? 'REVOKED_BEFORE_SEND'}`, {
+        details: { reasonCode: privateGate.reasonCode ?? 'REVOKED_BEFORE_SEND', revokedBeforeSend: true },
+      });
     }
   }
 
@@ -1181,6 +1233,7 @@ export async function handleChannelDeliverJob(payload: Record<string, unknown>):
 
   let result: ChannelDeliveryResult;
   try {
+    assertCurrentJobActive();
     const raw = await deliverViaPluginInstance(tenantId, pluginInstanceId, {
       externalConversationId,
       conversationType,

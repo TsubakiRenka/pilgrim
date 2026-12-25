@@ -96,13 +96,38 @@ describe('S1 · F038 自主策略读取失败 fail-closed', () => {
     expect(decision.reasonCode).toBe('AUTONOMY_UNAVAILABLE');
   });
 
-  it('后台 read 能力：策略读取失败仍可只读放行（安全降级不等于全阻断）', async () => {
+  it('后台第三方/敏感 read 能力：策略读取失败 → AUTONOMY_UNAVAILABLE（F038 敏感读取 fail-closed）', async () => {
     queryMock.mockImplementation(async (sql: string) => dbFor(sql, {
       accessType: 'read',
       policies: [{ subject_type: 'global', subject_ref: '', action: 'tool.act', mode: 'allow', config: {}, version: 1 }],
     }));
     getAutonomyPolicyMock.mockRejectedValue(new Error('DB down'));
     const decision = await evaluatePluginPermission({ ...baseReq, context: { mode: 'autonomous' } } as never);
+    expect(decision.allowed).toBe(false);
+    expect(decision.reasonCode).toBe('AUTONOMY_UNAVAILABLE');
+  });
+
+  it('后台公开低风险第一方 read 能力（bilibili.video.popular）：策略读取失败可受限只读降级', async () => {
+    queryMock.mockImplementation(async (sql: string) => {
+      const s = String(sql);
+      if (s.includes('plugin_instances')) {
+        return {
+          rows: [{
+            id: INSTANCE_ID, enabled: true, config: { allowPopular: true }, platform_binding: {},
+            plugin_id: 'bilibili', trust_level: 'first_party',
+            manifest: { provides: { channel: 'bilibili' }, requires: { capabilities: [] } },
+            approved_permissions: { capabilities: [] },
+          }],
+        };
+      }
+      if (s.includes('plugin_social_policies')) return { rows: [] };
+      return { rows: [], rowCount: 1 };
+    });
+    getAutonomyPolicyMock.mockRejectedValue(new Error('DB down'));
+    const decision = await evaluatePluginPermission({
+      tenantId: 'tenant-1', pluginInstanceId: INSTANCE_ID, capabilityKey: 'bilibili.video.popular',
+      context: { mode: 'autonomous' },
+    } as never);
     expect(decision.allowed).toBe(true);
   });
 });

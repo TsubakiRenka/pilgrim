@@ -5,12 +5,21 @@ import type {
   SelectedRefs,
 } from './types.js';
 
-/** 按 token 预算裁剪文本；预算 <=0 时不返回内容（来源标签由调用方保留）。 */
+/** 按 token 预算精确裁剪文本（使用与预算一致的 estimateTokens，兼容中英/Emoji/代码）；预算 <=0 时不返回内容。 */
 export function clampToTokens(text: string, maxTokens: number): string {
-  if (maxTokens <= 0) return '';
-  const maxChars = maxTokens * 4;
-  if (text.length <= maxChars) return text;
-  return `${text.slice(0, Math.max(0, maxChars - 1))}…`;
+  const limit = Math.floor(maxTokens);
+  if (limit <= 0 || !text) return '';
+  if (estimateTokens(text) <= limit) return text;
+  if (limit === 1) return '…';
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = `${text.slice(0, mid)}…`;
+    if (estimateTokens(candidate) <= limit) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo > 0 ? `${text.slice(0, lo)}…` : '…';
 }
 
 export interface MandatoryBudgetPlan {
