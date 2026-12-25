@@ -35,7 +35,7 @@ WORKDIR /app
 # 从同架构 Debian Bookworm 构建阶段直接复用 Node 22 运行时，并安装 ffmpeg/ffprobe（修复 NEW-05 视频抽帧）与 ca-certificates。
 COPY --from=build /usr/local/bin/node /usr/local/bin/node
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+ && apt-get install -y --no-install-recommends ffmpeg ca-certificates libatomic1 \
  && rm -rf /var/lib/apt/lists/* \
  && node -v \
  && ffmpeg -version | head -n 1 \
