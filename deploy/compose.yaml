@@ -8,6 +8,9 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
+      args:
+        APT_MIRROR: ${APT_MIRROR:-}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
     image: ${PILGRIM_IMAGE:-pilgrim:latest}
     container_name: ${PILGRIM_CONTAINER_NAME:-pilgrim}
     env_file: [.env]

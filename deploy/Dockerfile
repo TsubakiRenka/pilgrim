@@ -32,9 +32,18 @@ ENV NODE_ENV=production \
     POSTGRES_USER=companion
 WORKDIR /app
 
-# 从同架构 Debian Bookworm 构建阶段直接复用 Node 22 运行时，并安装 ffmpeg/ffprobe（修复 NEW-05 视频抽帧）与 ca-certificates。
+# 从同架构 Debian 构建阶段复用 Node 22 运行时，并安装 ffmpeg/ffprobe（修复 NEW-05 视频抽帧）、ca-certificates 与 libatomic1。
+# 支持通过 APT_MIRROR 指定镜像源，默认在官方源超时时自动回退至 mirrors.aliyun.com，兼顾国内 NAS 与海外 CI。
+ARG APT_MIRROR=""
 COPY --from=build /usr/local/bin/node /usr/local/bin/node
-RUN apt-get update \
+RUN set -eux \
+ && rm -f /etc/apt/sources.list.d/pgdg.list /etc/apt/sources.list.d/pgdg.sources \
+ && if [ -n "${APT_MIRROR}" ]; then \
+      find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) -exec sed -i "s|deb\.debian\.org|${APT_MIRROR}|g; s|security\.debian\.org|${APT_MIRROR}|g" {} +; \
+    elif ! apt-get update -o Acquire::http::Timeout=10 -o Acquire::Retries=1; then \
+      find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) -exec sed -i 's|deb\.debian\.org|mirrors.aliyun.com|g; s|security\.debian\.org|mirrors.aliyun.com|g' {} +; \
+    fi \
+ && apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg ca-certificates libatomic1 \
  && rm -rf /var/lib/apt/lists/* \
  && node -v \
