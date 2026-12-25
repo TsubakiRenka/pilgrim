@@ -202,7 +202,8 @@ try {
       `SELECT id, content, status, semantic_kind, memory_type, provenance_type, provenance_source, epistemic_status,
               evidence_count, evidence_refs, confidence, version
        FROM memory_records
-       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL AND evidence_refs @> $4::jsonb
+       WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND deleted_at IS NULL
+         AND (source_refs @> $4::jsonb OR evidence_refs @> $4::jsonb)
        ORDER BY created_at ASC, id`,
       [T, A, U, JSON.stringify([assistId])],
     )).rows;

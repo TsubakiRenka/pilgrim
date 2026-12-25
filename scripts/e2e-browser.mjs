@@ -3158,7 +3158,7 @@ async function run() {
         `SELECT count(*)::int AS n FROM usage_records WHERE tenant_id=$1 AND connection_id=$2`,
         [tenantId, localConnId],
       )).rows[0].n);
-      const startedAt = new Date();
+      const startedAt = (await dbA1Local.query('SELECT now() AS t')).rows[0]?.t ?? new Date();
       const message = `A1 本地视觉失败不得静默迁云端 ${ts}`;
       await page.getByLabel('输入消息').fill(message);
       await page.getByTestId('send-message').click();

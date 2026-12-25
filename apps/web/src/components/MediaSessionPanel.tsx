@@ -494,6 +494,9 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
   const beginAudioPipeline = (stream: MediaStream, s: SessionDto, token: number) => {
     const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const ctx = new Ctx();
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => undefined);
+    }
     audioCtxRef.current = ctx;
     sampleRateRef.current = ctx.sampleRate;
     pendingPcmRef.current = [];

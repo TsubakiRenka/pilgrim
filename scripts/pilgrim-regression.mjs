@@ -70,17 +70,24 @@ try {
     assert.ok(row);
     assert.ok(!row.content.includes('表示认可'),row.status+' '+row.content);
   });
+  const relMem=await createUserMemory(...args,{content:'双方明确约定先放慢沟通节奏，待彼此确认关系边界',memoryType:'relationship',confidence:1,importance:0.8});
   const cases=[
-    ['identity','modify',{background:'摄影笔记'}],
-    ['memory','add',{content:'喜欢晨光',memoryType:'preference'}],
-    ['interest','add',{topicKey:'photo',displayName:'摄影'}],
-    ['goal_strategy','modify',{goalId:g,toState:'evaluating'}],
-    ['world_state','add',{facts:['展览周六开幕']}],
-    ['relationship','modify',{toState:'repair_pending'}],
+    ['identity','modify',{background:'摄影笔记'},[first]],
+    ['memory','add',{content:'喜欢晨光',memoryType:'preference'},[first]],
+    ['interest','add',{topicKey:'photo',displayName:'摄影'},[first]],
+    ['goal_strategy','modify',{goalId:g,toState:'evaluating'},[first]],
+    ['world_state','add',{facts:['展览周六开幕']},[first]],
+    ['relationship','modify',{toState:'repair_pending'},['memory:'+relMem.id]],
   ];
-  for(const [targetType,operation,proposedPatch] of cases){
+  await check('关系提案缺少已确认关系记忆被拒绝（FIX-054）',async()=>{
+    const unconfirmed=await createProposal(...args,{targetType:'relationship',operation:'modify',proposedPatch:{toState:'repair_pending'},evidenceRefs:[first]});
+    let rejected=false;
+    try { await approveProposal(...args,unconfirmed.id); } catch(e){ rejected=String(e?.code||e?.message||'').includes('RELATIONSHIP_EVIDENCE_UNCONFIRMED')||String(e?.message||'').includes('关系状态提案'); }
+    assert.ok(rejected,'仅引用普通消息 ID 的关系提案应被拒绝');
+  });
+  for(const [targetType,operation,proposedPatch,evidenceRefs] of cases){
     await check('审批 '+targetType,async()=>{
-      const proposal=await createProposal(...args,{targetType,operation,proposedPatch,evidenceRefs:[first]});
+      const proposal=await createProposal(...args,{targetType,operation,proposedPatch,evidenceRefs});
       const applied=await approveProposal(...args,proposal.id);
       assert.equal(applied.state,'applied');
       assert.ok(applied.resultRef);

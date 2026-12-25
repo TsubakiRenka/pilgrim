@@ -43,7 +43,7 @@ const VIEWPORTS = [
 const THEME_COMBINATIONS = VIEWPORTS.reduce((n, vp) => n + Number(vp.light) + Number(vp.dark), 0);
 const checks = [], pageErrors = [], routeAudit = [];
 const check = (id, name, ok, detail = '') => { checks.push({ id, name, ok: Boolean(ok), detail: ok ? '' : String(detail).slice(0, 1800) }); console.log(`${ok ? '[PASS]' : '[FAIL]'} ${id} ${name}${ok ? '' : `: ${String(detail).slice(0, 700)}`}`); };
-const EXE = existsSync('/usr/local/bin/chromium') ? '/usr/local/bin/chromium' : undefined;
+const EXE = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || (existsSync('/usr/local/bin/chromium') ? '/usr/local/bin/chromium' : undefined);
 
 function freePort() { return new Promise((res, rej) => { const s = createServer(); s.once('error', rej); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); }); }
 async function waitHealth(base, ms = 45000) { const t = Date.now(); while (Date.now() - t < ms) { try { const r = await fetch(`${base}/healthz`); if (r.ok) return true; } catch { /* wait */ } await sleep(250); } return false; }
@@ -125,6 +125,13 @@ try {
   if (bili) {
     await seed('bili-permission', async () => { const r = await api(`/api/plugins/instances/${bili.id}/permissions`, { method: 'PUT', body: { capabilityKey: 'bilibili.video.browse', subjectType: 'global', subjectRef: '*', mode: 'allow', config: { maxPerDay: 20 }, expectedVersion: 0 } }); if (!r.res.ok) throw new Error(`${r.status} ${r.text.slice(0, 160)}`); return r.data; });
   }
+  await seed('conversation-greeting', async () => {
+    const conv = await api('/api/conversations', { method: 'POST', body: { title: '周五的胶片整理' } });
+    if (!conv.res.ok) throw new Error(`${conv.status} ${conv.text.slice(0, 160)}`);
+    const msg = await api(`/api/conversations/${conv.data.id}/messages`, { method: 'POST', body: { content: '今晚一起整理这周的胶片照片吧。', clientMessageId: randomUUID() } });
+    if (!msg.res.ok) throw new Error(`${msg.status} ${msg.text.slice(0, 160)}`);
+    return conv.data;
+  });
   await seed('model-connection', async () => {
     const r = await api('/api/connections', { method: 'POST', body: { connectionKey: 'demo-cloud', displayName: '演示模型服务', kind: 'model_api', adapter: 'openai_compatible', baseUrl: 'https://api.example.com/v1', authType: 'bearer', secret: 'sk-demo-not-real', declaredCapabilities: ['llm.chat'], config: { chatModel: 'gpt-4o-mini' }, dataPolicy: { processingLocation: 'approved_cloud', allowPrivateNetwork: false }, enabled: true } });
     if (!r.res.ok) throw new Error(`${r.status} ${r.text.slice(0, 160)}`);
@@ -141,13 +148,6 @@ try {
     const preq = await api(`/api/life/diary/${diaryId}/publish-request`, { method: 'POST', body: { expectedJournalVersion: 1, reason: '希望公开这一天的日记' } });
     if (!preq.res.ok) throw new Error(`${preq.status} ${preq.text.slice(0, 200)}`);
     return { diaryId };
-  });
-  await seed('conversation-greeting', async () => {
-    const conv = await api('/api/conversations', { method: 'POST', body: { title: '周五的胶片整理' } });
-    if (!conv.res.ok) throw new Error(`${conv.status} ${conv.text.slice(0, 160)}`);
-    const msg = await api(`/api/conversations/${conv.data.id}/messages`, { method: 'POST', body: { content: '今晚一起整理这周的胶片照片吧。', clientMessageId: randomUUID() } });
-    if (!msg.res.ok) throw new Error(`${msg.status} ${msg.text.slice(0, 160)}`);
-    return conv.data;
   });
 
   // 成员账号（owner-only 拒绝态）与待确认/错误/加载态使用，不修改业务权限。

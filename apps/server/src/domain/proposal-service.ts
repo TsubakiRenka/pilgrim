@@ -809,6 +809,7 @@ async function applyGoalStrategy(
 }
 
 const RELATIONSHIP_METRIC_KEY_RE = /(affection|intimacy|closeness|trust|dependency|love|score|level|familiarity|attachment|好感|亲密|信任度|依赖度|关系数值)/i;
+const RELATIONSHIP_RELEVANT_EVIDENCE_RE = /(关系|边界|称呼|相处|沟通|交流|风格|陪伴|约定|承诺|朋友|恋人|伙伴|信任|距离|打扰|私聊|语气|节奏|共同)/;
 
 function assertRelationshipPatchShape(patch: Record<string, unknown>): void {
   for (const key of Object.keys(patch)) {
@@ -822,8 +823,9 @@ function assertRelationshipPatchShape(patch: Record<string, unknown>): void {
 }
 
 /**
- * FIX-054：关系状态提案只能引用已确认证据（active/validated 且非主体推断/非玩笑记忆）。
- * 候选记忆、单方面玩笑/称呼或推断不能作为关系状态迁移依据；通过后仍走 transitionRelationshipInTx 状态机/版本/审计。
+ * FIX-054 + F020：关系状态提案只能引用已确认证据（active/validated 且非主体推断/非玩笑记忆），
+ * 且必须与关系/边界/沟通偏好/双方约定具备语义相关性，不能拿无关生活事实充当关系依据；
+ * 通过后仍走 transitionRelationshipInTx 状态机/版本/审计。
  */
 async function assertRelationshipProposalEvidence(
   client: TxClient,
@@ -842,17 +844,25 @@ async function assertRelationshipProposalEvidence(
   if (memoryIds.length === 0) {
     throw new AppError('RELATIONSHIP_EVIDENCE_UNCONFIRMED', '关系状态提案必须引用已确认记忆证据（候选记忆、单方面玩笑或纯推断不能驱动关系变化）');
   }
-  const confirmed = await client.query<{ id: string }>(
-    `SELECT id FROM memory_records
+  const confirmed = await client.query<{ id: string; memory_type: string; semantic_kind: string | null; content: string }>(
+    `SELECT id, memory_type, semantic_kind, content FROM memory_records
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id = ANY($4::uuid[])
        AND deleted_at IS NULL AND status IN ('active','validated')
        AND COALESCE(semantic_kind,'unknown') <> 'agent_inference'
-       AND COALESCE(provenance_type,'') NOT IN ('agent_inference','inference','model_generated')
-     LIMIT 1`,
+       AND COALESCE(provenance_type,'') NOT IN ('agent_inference','inference','model_generated')`,
     [tenantId, agentId, userId, memoryIds],
   );
   if (confirmed.rows.length === 0) {
     throw new AppError('RELATIONSHIP_EVIDENCE_UNCONFIRMED', '关系状态提案缺少已确认的正式记忆证据；候选记忆/推断/单方面表达不得直接改变关系状态');
+  }
+  const hasRelevantEvidence = confirmed.rows.some((r) =>
+    r.memory_type === 'relationship'
+    || r.semantic_kind === 'mutual_agreement'
+    || r.semantic_kind === 'shared_experience'
+    || RELATIONSHIP_RELEVANT_EVIDENCE_RE.test(String(r.content ?? '')),
+  );
+  if (!hasRelevantEvidence) {
+    throw new AppError('RELATIONSHIP_EVIDENCE_UNCONFIRMED', '关系状态提案引用的记忆与关系/边界/约定无语义相关性，拒绝应用');
   }
 }
 
