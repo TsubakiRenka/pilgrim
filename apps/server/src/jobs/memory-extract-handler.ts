@@ -51,23 +51,26 @@ const extractedMemorySchema = z.object({
 type ParsedMemoryDraft = z.infer<typeof extractedMemorySchema>;
 const extractedMemoriesSchema = z.object({ memories: z.array(z.unknown()).max(20).default([]) });
 
-function parseMemories(text: string): ParsedMemoryDraft[] {
+/** F019：区分合法空数组 `{ "memories": [] }` 与非 JSON/截断/格式错误，避免解析失败时误推进游标导致漏提。 */
+function parseMemoriesStrict(text: string): { ok: true; items: ParsedMemoryDraft[] } | { ok: false; reason: string } {
   const cleaned = text.replace(/```json/gi, '').replace(/```/g, '').trim();
   const start = cleaned.indexOf('{');
   const end = cleaned.lastIndexOf('}');
-  if (start === -1 || end === -1 || end <= start) return [];
+  if (start === -1 || end === -1 || end <= start) {
+    return { ok: false, reason: 'missing_json_object' };
+  }
   try {
     const raw = JSON.parse(cleaned.slice(start, end + 1)) as unknown;
     const outer = extractedMemoriesSchema.safeParse(raw);
-    if (!outer.success) return [];
+    if (!outer.success) return { ok: false, reason: 'invalid_memories_schema' };
     const out: ParsedMemoryDraft[] = [];
     for (const item of outer.data.memories) {
       const parsed = extractedMemorySchema.safeParse(item);
       if (parsed.success) out.push(parsed.data);
     }
-    return out;
+    return { ok: true, items: out };
   } catch {
-    return [];
+    return { ok: false, reason: 'json_parse_error' };
   }
 }
 
@@ -383,15 +386,42 @@ export async function handleMemoryExtractJob(job: JobLike): Promise<void> {
     throw err;
   }
 
-  const rawCandidates = parseMemories(result.text).filter((c) => !isTechnicalContaminationText(c.content));
+  const parsedOut = parseMemoriesStrict(result.text);
+  if (!parsedOut.ok) {
+    // F019：模型返回截断/非 JSON/非法结构不得静默当作空结果并推进游标，写 failed 回执并抛可重试错误。
+    await writeRunReceipt({
+      tenantId: job.tenant_id,
+      jobId: job.id,
+      conversationId,
+      assistantMessageId,
+      outcome: 'failed',
+      reason: `parse_failed:${parsedOut.reason}`,
+      fromMessageId: firstNew.id,
+      toMessageId: lastNew.id,
+      extractedCount: 0,
+    }).catch(() => undefined);
+    throw new AppError('PROVIDER_INVALID_OUTPUT', `记忆抽取输出解析失败（${parsedOut.reason}），未推进游标`, {
+      retryable: true,
+    });
+  }
+  const rawCandidates = parsedOut.items.filter((c) => !isTechnicalContaminationText(c.content));
   let conflicted = 0;
   let acceptedCount = 0;
   const qualityRejected: Record<string, number> = {};
   const actions: string[] = [];
   if (rawCandidates.length > 0) {
     await withTransaction(async (client) => {
-      const evidenceRefs = Array.from(new Set([assistantMessageId, ...newMessages.map((m) => m.id)]));
+      // F015：区分批次 provenance（sourceRefs）与单条候选的直接证据（evidenceRefs），不把无关消息一股脑挂为直接证据。
+      const batchSourceRefs = Array.from(new Set([assistantMessageId, ...newMessages.map((m) => m.id)]));
       for (const c of rawCandidates) {
+        const matchedMsgIds = c.evidenceQuote
+          ? newMessages
+              .filter((m) => m.role === 'user' && isEvidenceQuoteInTranscript(c.evidenceQuote, String(m.content ?? '')))
+              .map((m) => m.id)
+          : [];
+        const directEvidenceRefs = matchedMsgIds.length > 0
+          ? Array.from(new Set(matchedMsgIds))
+          : Array.from(new Set([assistantMessageId, ...(newMessages.length > 0 ? [newMessages[newMessages.length - 1]!.id] : [])]));
         // FIX-052：混合的心理动机推断与客观事实拆开保存；推断只作为 agent_inference 候选。
         const explicitKind = c.semanticKind ? inferSemanticKind({ content: c.content, memoryType: c.memoryType, explicit: c.semanticKind }) : undefined;
         const split = explicitKind === 'agent_inference'
@@ -425,7 +455,8 @@ export async function handleMemoryExtractJob(job: JobLike): Promise<void> {
             userId: conv.user_id,
             content: d.content,
             memoryType: c.memoryType,
-            evidenceRefs,
+            evidenceRefs: directEvidenceRefs,
+            sourceRefs: batchSourceRefs,
             visibilityScope: derivedVis,
             groupId: derivedVis === 'group' ? conv.group_id : null,
             semanticKind: assessment.semanticKind,

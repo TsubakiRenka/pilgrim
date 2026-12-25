@@ -27,6 +27,35 @@ const L3_PATTERN = /(深度研究|系统性梳理|长期规划|人生规划|认�
 const L1_PATTERN = /(只要.{0,12}(?:文字|字幕|转写)|转写即可|翻译成|格式转换|列个清单|计算一下|查一下|写一段代码|改个错|调试|摘要|总结一下|提取要点)/;
 const SUBJECTIVE_PATTERN = /(你(?:怎么看|怎么想|觉得|同意|喜欢|感受|判断|意见|会怎么|希望)|你的(?:看法|感受|判断|意见|想法)|陪我|安慰|想你了|抱抱|喜欢我)/;
 const L0_PATTERN = /^(?:现在|当前)?(?:状态|进度)(?:怎么样|如何|呢)?[？?]?$|^(?:查看|查一下)(?:当前)?(?:状态|进度)$/;
+// F009：否定/引述/转述他人要求/倾诉语气保护——避免把"别给我总结一下""今天老板让我写一段代码好累"误分到 L1/L3。
+const NEGATED_TASK_RE = /(?:不要|别|不用|不必|不想|没想|不是要|无须|无需|停止).{0,10}(?:深度研究|系统性梳理|长期规划|人生规划|反思一下|复盘|翻译成|格式转换|列个清单|计算一下|查一下|写一段代码|改个错|调试|摘要|总结一下|提取要点)/;
+const REPORTED_NARRATION_RE = /(?:刚才|刚刚|今天|昨天|之前|老板|同事|老师|朋友|他|她).{0,12}(?:让我|叫我|要我|跟我说|说要).{0,14}(?:写一段代码|调试|总结一下|翻译成|长期规划|复盘|格式转换|摘要)/;
+
+function stripQuotedSegments(text: string): string {
+  return text
+    .replace(/[“「『"][^”」』"]{1,120}[”」』"]/g, '')
+    .replace(/‘[^’]{1,120}’/g, '');
+}
+
+function hasEffectivePattern(text: string, pattern: RegExp): boolean {
+  if (!pattern.test(text)) return false;
+  if (NEGATED_TASK_RE.test(text)) return false;
+  if (REPORTED_NARRATION_RE.test(text)) return false;
+  const unquoted = stripQuotedSegments(text).trim();
+  if (!unquoted || !pattern.test(unquoted)) return false;
+  return true;
+}
+
+/** F008：依据具体专业子任务意图分配合适的 L1 路由任务类型与标签，不把翻译/代码/计算全部糊成 summarization。 */
+function resolveL1StepSpec(text: string): { taskType: CognitiveStepTaskType; label: string } {
+  if (/(写一段代码|改个错|调试)/.test(text)) {
+    return { taskType: 'conversation', label: 'L1 专业认知（代码/调试子任务）' };
+  }
+  if (/(翻译成|格式转换|计算一下|列个清单|查一下)/.test(text)) {
+    return { taskType: 'conversation', label: 'L1 专业认知（翻译/格式化/计算子任务）' };
+  }
+  return { taskType: 'summarization', label: 'L1 专业认知（摘要/要点提取）' };
+}
 
 /** 确定性任务分级：仅依据入口与文本特征，不调用模型，不把“消息短”当作降级理由。 */
 export function classifyCognitiveTask(input: {
@@ -60,14 +89,14 @@ export function classifyCognitiveTask(input: {
   if (input.hasTranscription && /(只要|只需要|直接给|发我).{0,14}(?:文字|转写|字幕)/.test(text) && !/(怎么看|怎么想|建议|感受|陪我说)/.test(text)) {
     return { ...base, tier: 'L0', purpose: 'structured_perception', reasonCode: 'transcription_only_ready', modelConsultation: 'forbidden' };
   }
-  if (L3_PATTERN.test(text)) {
+  if (hasEffectivePattern(text, L3_PATTERN)) {
     return { ...base, tier: 'L3', purpose: taskType === 'research' ? 'research' : 'planning', reasonCode: 'explicit_deep_analysis', modelConsultation: 'required' };
   }
   // 专业子任务 + 主观/关系表达：由 L2 主体承担最终表达，L2 按需调用 L1 专业能力后整合，不把整轮交给 L1 人格替代。
-  if (L1_PATTERN.test(text) && SUBJECTIVE_PATTERN.test(text)) {
+  if (hasEffectivePattern(text, L1_PATTERN) && SUBJECTIVE_PATTERN.test(text)) {
     return { ...base, tier: 'L2', purpose: 'companionship', reasonCode: 'companion_with_professional_subtask', modelConsultation: 'required' };
   }
-  if (L1_PATTERN.test(text)) {
+  if (hasEffectivePattern(text, L1_PATTERN)) {
     return { ...base, tier: 'L1', purpose: 'professional_task', reasonCode: 'explicit_professional_task', modelConsultation: 'optional' };
   }
   return { ...base, tier: 'L2', purpose: 'companionship', reasonCode: 'default_companion_subject', modelConsultation: 'required' };
@@ -173,24 +202,28 @@ export function planCognitiveExecution(input: {
     return { decision, mode: 'l0_local', steps: [], degraded: false, policy };
   }
   if (decision.tier === 'L1') {
+    const spec = resolveL1StepSpec(text);
     const step: PlannedCognitiveStep = {
       tier: 'L1',
       role: 'standalone',
-      taskType: 'summarization',
+      taskType: spec.taskType,
       purpose: 'professional_task',
-      label: 'L1 专业认知独立完成',
+      label: spec.label,
     };
     return { decision, mode: 'l1_standalone', steps: [step], degraded: false, policy };
   }
+  // F012：严格落实 maxCognitiveDepth 深度预算（<=1 时禁止多步 L3->L2 或 L2+L1 嵌套调用）。
+  const depthLimit = Number.isFinite(policy.maxCognitiveDepth) ? Math.max(1, Math.floor(policy.maxCognitiveDepth)) : 2;
   if (decision.tier === 'L3') {
-    if (!policy.allowL3 || policy.maxModelCallsPerTurn < 2) {
-      const degradedDecision: CognitiveDecision = { ...decision, tier: 'L2', purpose: 'companionship', reasonCode: 'L3_DISABLED_BY_POLICY' };
+    if (!policy.allowL3 || policy.maxModelCallsPerTurn < 2 || depthLimit < 2) {
+      const reason = !policy.allowL3 || policy.maxModelCallsPerTurn < 2 ? 'L3_DISABLED_BY_POLICY' : 'MAX_COGNITIVE_DEPTH';
+      const degradedDecision: CognitiveDecision = { ...decision, tier: 'L2', purpose: 'companionship', reasonCode: reason };
       return {
         decision: degradedDecision,
         mode: 'l2_direct',
-        steps: [{ tier: 'L2', role: 'primary', taskType: 'conversation', purpose: 'companionship', label: 'L2 主体认知（L3 被策略限制，降级由主体处理）' }],
+        steps: [{ tier: 'L2', role: 'primary', taskType: 'conversation', purpose: 'companionship', label: 'L2 主体认知（L3 被策略/深度预算限制，降级由主体处理）' }],
         degraded: true,
-        degradedReason: 'L3_DISABLED_BY_POLICY',
+        degradedReason: reason,
         policy,
       };
     }
@@ -217,24 +250,26 @@ export function planCognitiveExecution(input: {
       ],
     };
   }
-  // L2：识别需要调用 L1 的子任务；若仅剩一次调用预算则记录降级并以 L2 独立完成。
-  const needsL1 = L1_PATTERN.test(text) && policy.allowL1Consultation;
+  // L2：识别需要调用 L1 的子任务；若调用预算或认知深度不足则记录降级并以 L2 独立完成。
+  const needsL1 = hasEffectivePattern(text, L1_PATTERN) && policy.allowL1Consultation;
   if (needsL1) {
-    if (policy.maxModelCallsPerTurn < 2) {
+    if (policy.maxModelCallsPerTurn < 2 || depthLimit < 2) {
+      const reason = depthLimit < 2 ? 'MAX_COGNITIVE_DEPTH' : 'MODEL_CALL_BUDGET';
       return {
-        decision: { ...decision, reasonCode: 'L1_CONSULT_SKIPPED_MODEL_BUDGET' },
+        decision: { ...decision, reasonCode: depthLimit < 2 ? 'L1_CONSULT_SKIPPED_DEPTH_BUDGET' : 'L1_CONSULT_SKIPPED_MODEL_BUDGET' },
         mode: 'l2_direct',
-        steps: [{ tier: 'L2', role: 'primary', taskType: 'conversation', purpose: 'companionship', label: 'L2 主体认知（调用预算不足，未调用 L1）' }],
+        steps: [{ tier: 'L2', role: 'primary', taskType: 'conversation', purpose: 'companionship', label: 'L2 主体认知（调用/深度预算不足，未调用 L1）' }],
         degraded: true,
-        degradedReason: 'MODEL_CALL_BUDGET',
+        degradedReason: reason,
         policy,
       };
     }
+    const spec = resolveL1StepSpec(text);
     return {
       decision,
       mode: 'l2_with_l1',
       steps: [
-        { tier: 'L1', role: 'consult', taskType: 'summarization', purpose: 'professional_task', label: 'L1 专业协作者处理子任务' },
+        { tier: 'L1', role: 'consult', taskType: spec.taskType, purpose: 'professional_task', label: spec.label },
         { tier: 'L2', role: 'integrate', taskType: 'conversation', purpose: 'companionship', label: 'L2 主体认知整合并对外表达' },
       ],
       degraded: false,

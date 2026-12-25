@@ -129,7 +129,7 @@ function v6Groups(groups: (number | string)[]): bigint {
 
 const BLOCKED_V6: [bigint, number][] = [
   [v6Groups([]), 128], // ::/128 未指定
-  [v6Groups([1]), 128], // ::1/128 环回（值 1）
+  [v6Groups([0, 0, 0, 0, 0, 0, 0, 1]), 128], // ::1/128 环回（值 1）
   [v6Groups([]), 96], // ::/96 IPv4-compatible（含 ::127.0.0.1）
   [v6Groups([0, 0, 0, 0, 0, 'ffff', 0, 0]), 96], // ::ffff:0:0/96 IPv4-mapped（含十六进制形式）
   [v6Groups([0, 0, 0, 0, 'ffff', 0, 0, 0]), 96], // ::ffff:0:0:0/96 IPv4-translated（RFC 2765）

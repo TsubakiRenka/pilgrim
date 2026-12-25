@@ -13,6 +13,7 @@ export interface ActivitySlice {
   state?: string;
   pauseReason?: string | null;
   resumeAfter?: string | null;
+  updatedAt?: string | null;
   progress?: Record<string, unknown>;
 }
 
@@ -38,13 +39,25 @@ export function evaluatePathDependency(input: {
   dominantTopic: string | null;
   ratio: number;
   sampleCount: number;
+  attemptCount: number;
+  failedAttemptCount: number;
   suggestion: 'none' | 'explore_alternate';
   alternate: { topicKey: string; displayName?: string } | null;
   reasonCode: string;
 } {
+  // F034：区分失败/阻塞尝试与有效活动样本，避免重复失败或阻塞重试人为拉高主题集中度。
   const counts = new Map<string, number>();
+  let attemptCount = 0;
+  let failedAttemptCount = 0;
   for (const a of input.activities) {
-    if (['cancelled', 'expired'].includes(String(a.state ?? ''))) continue;
+    const st = String(a.state ?? '');
+    if (['cancelled', 'expired'].includes(st)) continue;
+    attemptCount += 1;
+    const lc = String((a.progress as Record<string, unknown> | undefined)?.lifecycle_state ?? (a.progress as Record<string, unknown> | undefined)?.lifecycle ?? '');
+    if (st === 'failed' || st === 'unsupported' || lc === 'failed' || lc === 'unsupported') {
+      failedAttemptCount += 1;
+      continue;
+    }
     const t = activityTopic(a);
     counts.set(t, (counts.get(t) ?? 0) + 1);
   }
@@ -61,6 +74,8 @@ export function evaluatePathDependency(input: {
     dominantTopic,
     ratio: Math.round(ratio * 1000) / 1000,
     sampleCount,
+    attemptCount,
+    failedAttemptCount,
     suggestion: concentrated && alternative ? 'explore_alternate' : 'none',
     alternate: concentrated && alternative ? alternative : null,
     reasonCode: concentrated ? (alternative ? 'PATH_CONCENTRATED_ALTERNATE_AVAILABLE' : 'PATH_CONCENTRATED_NO_ALTERNATE') : 'PATH_BALANCED',
@@ -98,20 +113,42 @@ export function planAutonomousNextStep(input: {
   if (dependency.suggestion === 'explore_alternate' && dependency.alternate && !blockedTopics.has(dependency.alternate.topicKey)) {
     return { action: 'explore_alternate', topicKey: dependency.alternate.topicKey, reasonCode: 'PATH_DEPENDENCY_ALTERNATE_SELECTED', externalSideEffectAllowed: false, modelCalls: 0 };
   }
-  const last = input.activities[input.activities.length - 1];
-  if (!last) {
-    // 没有任何可继续活动时不得返回 continue_existing，应由 L0 走新建/保持安静分支。
+  // F060 + F033：DB 查询按 updated_at DESC 返回，优先按 updatedAt DESC 取最近活动（无时间戳时取索引 0）；
+  // 并且 continue_existing 分支同样必须检查 blockedTopics，禁止继续用户要求减少的主题。
+  const eligible = input.activities.filter((a) => {
+    const st = String(a.state ?? '');
+    return !['cancelled', 'expired', 'failed', 'unsupported'].includes(st);
+  });
+  const sortedNewestFirst = [...eligible].sort((a, b) => {
+    const ta = a.updatedAt ? new Date(a.updatedAt).getTime() : NaN;
+    const tb = b.updatedAt ? new Date(b.updatedAt).getTime() : NaN;
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
+    return 0;
+  });
+  const newestAllowed = sortedNewestFirst.find((a) => !blockedTopics.has(activityTopic(a)));
+  if (!newestAllowed) {
+    // 没有任何非屏蔽的可继续活动时：优先寻找非屏蔽替代兴趣，否则进入 choose_new。
+    const openAlt = (input.alternatives ?? []).find((x) => x.topicKey && !blockedTopics.has(x.topicKey));
+    if (openAlt) {
+      return {
+        action: 'explore_alternate',
+        topicKey: openAlt.topicKey,
+        reasonCode: 'RECENT_TOPIC_REDUCED_ALTERNATE_SELECTED',
+        externalSideEffectAllowed: false,
+        modelCalls: 0,
+      };
+    }
     return {
       action: 'choose_new',
       topicKey: null,
-      reasonCode: 'NO_EXISTING_ACTIVITY_CHOOSE_NEW',
+      reasonCode: sortedNewestFirst.length > 0 ? 'EXISTING_TOPICS_BLOCKED_CHOOSE_NEW' : 'NO_EXISTING_ACTIVITY_CHOOSE_NEW',
       externalSideEffectAllowed: false,
       modelCalls: 0,
     };
   }
   return {
     action: 'continue_existing',
-    topicKey: activityTopic(last),
+    topicKey: activityTopic(newestAllowed),
     reasonCode: dependency.concentrated ? 'ALTERNATE_BLOCKED_OR_UNAVAILABLE' : 'NO_PATH_DEPENDENCY',
     externalSideEffectAllowed: false,
     modelCalls: 0,
@@ -132,7 +169,7 @@ export async function getGrowthAutonomyInsight(tenantId: string, agentId: string
   );
   const activities: ActivitySlice[] = activitiesRes.rows.map((r) => ({
     id: r.id, kind: r.kind, title: r.title, state: r.state, pauseReason: r.pause_reason,
-    resumeAfter: r.resume_after, progress: r.progress ?? {},
+    resumeAfter: r.resume_after, updatedAt: r.updated_at ? new Date(String(r.updated_at)).toISOString() : null, progress: r.progress ?? {},
   }));
   const insights = await query<{ topic_key: string; display_name: string }>(
     `SELECT topic_key, display_name FROM interest_profiles

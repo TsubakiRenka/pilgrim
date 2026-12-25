@@ -578,12 +578,23 @@ export async function createInterest(
         : sourceKind === 'user_interest' ? 'user'
           : sourceKind === 'joint_interest' ? 'joint'
             : 'unknown');
-    const uniqueEvidence = Array.from(new Set((input.evidenceRefs ?? []).filter((r) => typeof r === 'string' && r.trim())));
+    // F024：校验并规范 evidenceRefs（拒绝空串、超长非法引用，仅接受结构化 ref 或 UUID，限制上限 50）。
+    const VALID_EVIDENCE_REF_RE = /^[a-z0-9_.-]{1,40}:[a-zA-Z0-9_.:/-]{1,120}$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const uniqueEvidence = Array.from(
+      new Set(
+        (input.evidenceRefs ?? [])
+          .filter((r): r is string => typeof r === 'string')
+          .map((r) => r.trim())
+          .filter((r) => r.length > 0 && r.length <= 160 && VALID_EVIDENCE_REF_RE.test(r)),
+      ),
+    ).slice(0, 50);
     const initialEvidenceCount = uniqueEvidence.length;
     // 初始回访不写死 1 天：有真实证据 3 天后复审；零证据 14 天后再尝试，避免空转消耗预算。
     const initialDays = initialEvidenceCount > 0 ? 3 : 14;
     const initialNextReviewAt = new Date(Date.now() + initialDays * 24 * 3600 * 1000);
     const initialReason = initialEvidenceCount > 0 ? 'initial_with_evidence' : 'initial_without_evidence';
+    // F023：ON CONFLICT 合并已有与新增有效 evidence_refs 并重算去重后的 evidence_count，不再覆盖丢失旧证据；
+    // F024：不以未知/冲突归属覆盖已确认 owner_type/source_kind。
     const { rows } = await c.query(
       `INSERT INTO interest_profiles(
          id, tenant_id, agent_id, user_id, topic_key, display_name, state,
@@ -592,10 +603,22 @@ export async function createInterest(
        ) VALUES ($1,$2,$3,$4,$5,$6,'discovered',$7,$8,$9,$10,$11,$12,$13,0,0,$14,
                  CASE WHEN $14 > 0 THEN now() ELSE NULL END, $15)
        ON CONFLICT (tenant_id, agent_id, (COALESCE(user_id, '00000000-0000-0000-0000-000000000000'::uuid)), topic_key) DO UPDATE SET
-         evidence_refs = CASE WHEN jsonb_array_length(COALESCE(EXCLUDED.evidence_refs,'[]'::jsonb)) > 0 THEN EXCLUDED.evidence_refs ELSE interest_profiles.evidence_refs END,
-         evidence_count = GREATEST(interest_profiles.evidence_count, EXCLUDED.evidence_count),
-         last_evidence_at = CASE WHEN EXCLUDED.evidence_count > 0 THEN COALESCE(interest_profiles.last_evidence_at, now()) ELSE interest_profiles.last_evidence_at END,
-         owner_type = CASE WHEN interest_profiles.owner_type='unknown' THEN EXCLUDED.owner_type ELSE interest_profiles.owner_type END,
+         evidence_refs = COALESCE((
+           SELECT jsonb_agg(DISTINCT v)
+           FROM jsonb_array_elements_text(
+             COALESCE(interest_profiles.evidence_refs, '[]'::jsonb) || COALESCE(EXCLUDED.evidence_refs, '[]'::jsonb)
+           ) AS t(v)
+           WHERE length(trim(v)) > 0
+         ), '[]'::jsonb),
+         evidence_count = COALESCE((
+           SELECT count(DISTINCT v)::int
+           FROM jsonb_array_elements_text(
+             COALESCE(interest_profiles.evidence_refs, '[]'::jsonb) || COALESCE(EXCLUDED.evidence_refs, '[]'::jsonb)
+           ) AS t(v)
+           WHERE length(trim(v)) > 0
+         ), interest_profiles.evidence_count),
+         last_evidence_at = CASE WHEN EXCLUDED.evidence_count > 0 THEN now() ELSE interest_profiles.last_evidence_at END,
+         owner_type = CASE WHEN interest_profiles.owner_type='unknown' AND EXCLUDED.owner_type <> 'unknown' THEN EXCLUDED.owner_type ELSE interest_profiles.owner_type END,
          owner_user_id = COALESCE(interest_profiles.owner_user_id, EXCLUDED.owner_user_id),
          source_kind = CASE WHEN interest_profiles.source_kind='unknown' AND EXCLUDED.source_kind <> 'unknown' THEN EXCLUDED.source_kind ELSE interest_profiles.source_kind END,
          affinity = CASE WHEN interest_profiles.source_kind='unknown' THEN GREATEST(interest_profiles.affinity, EXCLUDED.affinity) ELSE interest_profiles.affinity END,

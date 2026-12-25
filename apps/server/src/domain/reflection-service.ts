@@ -294,6 +294,9 @@ export async function loadReflectionContext(
        JOIN conversations c ON c.id=m.conversation_id
        WHERE m.tenant_id=$1 AND c.user_id=$2 AND c.agent_id=$4
          AND m.deleted_at IS NULL AND c.deleted_at IS NULL
+         AND COALESCE(c.visibility_scope, 'private') = 'private'
+         AND COALESCE((m.meta->>'technicalOnly')::boolean, false) = false
+         AND m.role IN ('user','assistant')
          AND ($3::uuid IS NULL OR m.conversation_id=$3::uuid)
        ORDER BY m.created_at DESC LIMIT 10`,
       [tenantId, userId, conversationId ?? null, agentId],
