@@ -1,146 +1,44 @@
-# New installs use pilgrim. Existing installs must keep their original Compose project
-# (-p ORIGINAL_NAME), deploy directory, .env and data mounts. See README before upgrading.
+# Pilgrim 单容器 All-in-One 部署配置（PostgreSQL 16 + pgvector + API/Web + Worker + ffmpeg）。
+# 单端口（默认 8080）+ 单数据目录（./data 挂载至容器内 /data，含 /data/pgdata 与 /data/app）。
+# 升级已有旧 4 容器安装时，请先备份旧库与 deploy/.env，再按升级指南迁移 data/pg -> data/pgdata、data/app -> data/app。
 name: pilgrim
 
 services:
-  db:
-    image: pgvector/pgvector:pg16
+  pilgrim:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: ${PILGRIM_IMAGE:-pilgrim:latest}
+    container_name: ${PILGRIM_CONTAINER_NAME:-pilgrim}
+    env_file: [.env]
     environment:
+      NODE_ENV: production
+      PORT: "8080"
+      PGDATA: /data/pgdata
+      DATA_DIR: /data/app
+      WEB_DIST_DIR: /app/apps/web/dist
       POSTGRES_DB: ${POSTGRES_DB:-companion}
       POSTGRES_USER: ${POSTGRES_USER:-companion}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请先运行 bash scripts/gen-secrets.sh 生成 deploy/.env}
-    # 8GB 内存 NAS 建议 shared_buffers=512MB、最大连接 50（文档 5.4）。
-    command:
-      - postgres
-      - -c
-      - shared_buffers=512MB
-      - -c
-      - max_connections=50
+      PG_SHARED_BUFFERS: ${PG_SHARED_BUFFERS:-512MB}
+      PG_MAX_CONNECTIONS: ${PG_MAX_CONNECTIONS:-60}
+      # 如有外部反向代理（Nginx/Caddy/Synology 反向代理），可按需设置 TRUSTED_PROXIES。
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+    ports:
+      - "${HTTP_PORT:-8080}:8080"
     volumes:
-      - ./data/pg:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-    networks: [internal]
+      - ./data:/data
+    stop_grace_period: 45s
     restart: unless-stopped
-    mem_limit: 2g
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  api:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-    command: ["node", "apps/server/dist/main.js"]
-    env_file: [.env]
-    environment:
-      NODE_ENV: production
-      DATA_DIR: /data
-      DATABASE_URL: postgres://${POSTGRES_USER:-companion}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-companion}
-      # 仅信任 Docker 内部网段的代理头（Caddy 在 internal 网络中转发）。
-      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
-    depends_on:
-      db:
-        condition: service_healthy
-    volumes:
-      - ./data/app:/data
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
-    pids_limit: 256
+    mem_limit: ${PILGRIM_MEM_LIMIT:-3g}
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 10s
       timeout: 5s
       retries: 12
-      start_period: 10s
-    networks: [internal]
-    restart: unless-stopped
-    mem_limit: 768m
+      start_period: 30s
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
-
-  worker:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-    command: ["node", "apps/server/dist/worker.js"]
-    env_file: [.env]
-    environment:
-      NODE_ENV: production
-      DATA_DIR: /data
-      DATABASE_URL: postgres://${POSTGRES_USER:-companion}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-companion}
-    depends_on:
-      db:
-        condition: service_healthy
-      api:
-        condition: service_healthy
-    volumes:
-      - ./data/app:/data
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
-    pids_limit: 256
-    # worker 不监听 HTTP，覆盖镜像自带 HEALTHCHECK，避免被误判为 unhealthy。
-    healthcheck:
-      disable: true
-    networks: [internal]
-    restart: unless-stopped
-    mem_limit: 1g
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  caddy:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile.caddy
-    ports:
-      - "${HTTP_PORT:-8080}:8080"
-    depends_on:
-      api:
-        condition: service_healthy
-    read_only: true
-    # caddy 以 uid 10001 运行，tmpfs 挂载点需归属该用户，否则无法写 autosave/存储目录。
-    tmpfs:
-      - /tmp
-      - "/config:uid=10001,gid=10001,mode=0700"
-      - "/data:uid=10001,gid=10001,mode=0700"
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
-    pids_limit: 128
-    healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 5s
-    networks: [internal]
-    restart: unless-stopped
-    mem_limit: 128m
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-networks:
-  internal:
-    driver: bridge

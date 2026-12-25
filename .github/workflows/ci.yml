@@ -24,6 +24,7 @@ jobs:
           bash -n scripts/backup.sh
           bash -n scripts/restore.sh
           bash -n scripts/restore-drill.sh
+          bash -n deploy/entrypoint.sh
           node --check scripts/e2e-browser.mjs
           node --check scripts/m15.3.1-ui-verify.mjs
           node --check scripts/m15.3.2-ui-verify.mjs
