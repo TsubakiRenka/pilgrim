@@ -80,8 +80,8 @@ export function normalizeCompareText(text: string): string {
     .toLowerCase()
     .replace(/[\s\u3000]+/g, '')
     .replace(/[，。！？、；：,.!?;:"'“”‘’()（）\[\]【】]/g, '')
-    .replace(/^(用户|主人|对方|ai助手|助手|伙伴|我记得|他|她)/, '')
-    .replace(/(非常|特别|真的|比较|挺|蛮|很|一直|平时|通常|经常|总是|也|都|其实|可能|大概|似乎|好像)/g, '')
+    .replace(/^(用户|主人|对方|ai助手|助手|伙伴|我记得)/, '')
+    .replace(/(非常|特别|真的|比较|挺|蛮|很|一直|平时|通常|经常|总是|也|都|其实)/g, '')
     .replace(/(吧|呢|啊|呀|哦|嘛|啦)$/g, '')
     .trim();
 }
@@ -119,15 +119,31 @@ function numericTokens(text: string): string[] {
 }
 
 const NEGATION_RE = /(不|没|别|讨厌|厌恶|不再|拒绝|停止|从不|忌口|过敏)/;
+const NON_NEGATION_IDIOM_RE = /(好不好|行不行|能不能|是不是|对不对|要不要|可不可以|没问题|不错|不用谢|不客气|不好意思|差不多)/g;
+const UNCERTAINTY_RE = /(可能|大概|似乎|好像|也许|或许|不确定|怀疑|猜测)/;
+const UNILATERAL_WISH_RE = /(好不好|可以吗|行不行|能不能|行吗|好吗)[？?]?$|^(我想|我希望|要是能|如果能)/;
+
+function hasSubstantiveNegation(text: string): boolean {
+  return NEGATION_RE.test(String(text ?? '').replace(NON_NEGATION_IDIOM_RE, ''));
+}
+
+function detectSubjectRole(text: string): 'third_party' | 'agent' | 'user' | 'unknown' {
+  const t = String(text ?? '').trim();
+  if (/^(他|她|朋友|同事|家人|父母|老板|同学|室友|那个人)/.test(t)) return 'third_party';
+  if (/^(助手|ai助手|伙伴|我方)/i.test(t)) return 'agent';
+  if (/^(用户|主人|我)/.test(t)) return 'user';
+  return 'unknown';
+}
 
 export type MemoryOverlap = 'duplicate' | 'near_duplicate' | 'conflict' | 'distinct';
 
 /**
- * FIX-051 判定：
- * - 规范化后完全一致（或相似度≥0.94）→ duplicate（追加证据，不新增重复记录）；
- * - 同语义类别且相似度≥0.90、否定极性一致 → near_duplicate（合并巩固证据）；
- * - 一方否定另一方肯定 → conflict（保留双方并标记冲突，不自动覆盖）；
- * - 其余 → distinct（保留独立记忆，避免把不同经历强行合并）。
+ * FIX-051 + F016 判定：
+ * - 保留否定极性、不确定语气与主语角色差异，绝不把"可能喜欢"合并进"确定喜欢"，也不把"他喜欢"合并进"用户喜欢"；
+ * - 规范化后完全一致（或相似度≥0.94）且极性/确定性/主语一致 → duplicate；
+ * - 同语义类别且相似度≥0.70、极性/确定性/主语一致 → near_duplicate；
+ * - 一方否定另一方肯定且同主语 → conflict；
+ * - 其余 → distinct。
  */
 export function classifyMemoryOverlap(
   a: string,
@@ -138,13 +154,20 @@ export function classifyMemoryOverlap(
   const na = normalizeCompareText(a);
   const nb = normalizeCompareText(b);
   if (!na || !nb) return { overlap: 'distinct', similarity };
-  const negDiff = NEGATION_RE.test(na) !== NEGATION_RE.test(nb);
+  const subjA = detectSubjectRole(a);
+  const subjB = detectSubjectRole(b);
+  if (subjA !== 'unknown' && subjB !== 'unknown' && subjA !== subjB) {
+    return { overlap: 'distinct', similarity };
+  }
+  const negDiff = hasSubstantiveNegation(a) !== hasSubstantiveNegation(b);
+  const uncDiff = UNCERTAINTY_RE.test(a) !== UNCERTAINTY_RE.test(b);
   const numA = numericTokens(na);
   const numB = numericTokens(nb);
   const numericConflict = (numA.length > 0 || numB.length > 0) && numA.join(',') !== numB.join(',');
-  if (na === nb || (similarity >= 0.94 && !negDiff && !numericConflict)) return { overlap: 'duplicate', similarity };
+  if (na === nb && !negDiff && !uncDiff) return { overlap: 'duplicate', similarity };
+  if (similarity >= 0.94 && !negDiff && !uncDiff && !numericConflict) return { overlap: 'duplicate', similarity };
   if (similarity >= 0.62 && negDiff) return { overlap: 'conflict', similarity };
-  if (numericConflict) return { overlap: 'distinct', similarity };
+  if (uncDiff || numericConflict) return { overlap: 'distinct', similarity };
   const scopeOk = opts.sameScope !== false;
   const kindOk = opts.sameSemanticKind !== false;
   if (scopeOk && kindOk && similarity >= 0.7 && !negDiff) return { overlap: 'near_duplicate', similarity };
@@ -300,8 +323,13 @@ export function assessMemoryDraft(input: {
   };
   if (!content || content.length < 3) return { ...base, reason: 'empty_or_too_short' };
   if (GREETING_ONLY_RE.test(content)) return { ...base, reason: 'greeting_or_acknowledgement' };
-  const joke = HYPNOTIC_OR_JOKE_RE.test(content) && !SERIOUS_MARKER_RE.test(content);
+  const quoteText = String(input.evidenceQuote ?? '').trim();
+  const joke = (HYPNOTIC_OR_JOKE_RE.test(content) && !SERIOUS_MARKER_RE.test(content))
+    || (quoteText.length > 0 && HYPNOTIC_OR_JOKE_RE.test(quoteText) && !SERIOUS_MARKER_RE.test(quoteText));
   if (joke) return { ...base, semanticKind, longTermValue: 'temporary_chitchat', reason: 'joke_or_hypothetical_not_long_term' };
+  // F013：引文与草稿的否定极性必须一致（如原话“我不喜欢咖啡”而草稿提取为“用户喜欢咖啡”时禁止晋升为正式记忆）。
+  const quotePolarityConflict = quoteText.length > 0 && (hasSubstantiveNegation(content) !== hasSubstantiveNegation(quoteText));
+  const quoteValidated = input.quoteVerified === true && !quotePolarityConflict;
   if (semanticKind === 'agent_inference') {
     return { ...base, accept: true, reason: 'inference_candidate_requires_confirmation', semanticKind, provenanceType: 'agent_inference', provenanceSource: 'system_generated', epistemicStatus: 'inferred', confidence: 0.3 };
   }
@@ -322,9 +350,10 @@ export function assessMemoryDraft(input: {
   }
   const formalKinds: SemanticKind[] = ['objective_fact', 'user_statement', 'user_preference', 'mutual_agreement', 'shared_experience'];
   const canFormalByKind = formalKinds.includes(semanticKind) || (semanticKind === 'behavior_observation' && longTermValue === 'important_experience');
-  if (canFormalByKind && input.quoteVerified === true) {
-    // 明确约定必须是双方约定；单方说“以后一起”不算双方承诺。
-    if (semanticKind === 'mutual_agreement' && !(input.explicitAgreement === true && AGREEMENT_RE.test(content) && /(我们|一起|双方|彼此)/.test(content))) {
+  if (canFormalByKind && quoteValidated) {
+    // F014：明确约定必须是双方明确达成，单方试探问句或未确认愿望（即使模型误标 explicitAgreement=true）不得晋升正式约定。
+    const unilateralQuote = quoteText.length > 0 && UNILATERAL_WISH_RE.test(quoteText) && !/(说好|说定了|约定好|同意|答应|没问题)/.test(quoteText);
+    if (semanticKind === 'mutual_agreement' && (!(input.explicitAgreement === true && AGREEMENT_RE.test(content) && /(我们|一起|双方|彼此)/.test(content)) || unilateralQuote)) {
       return { ...base, accept: true, reason: 'agreement_needs_both_parties_candidate', semanticKind: 'user_statement', provenanceType: 'agent_inference', provenanceSource: 'system_generated', epistemicStatus: 'extracted', confidence: 0.35 };
     }
     const epistemic = semanticKind === 'behavior_observation' || semanticKind === 'shared_experience' ? 'observed' : 'asserted';
@@ -343,7 +372,9 @@ export function assessMemoryDraft(input: {
   return {
     ...base,
     accept: true,
-    reason: input.quoteVerified === true ? 'no_formal_eligibility_candidate' : 'quote_missing_or_unverified_candidate',
+    reason: quotePolarityConflict
+      ? 'quote_polarity_mismatch_candidate'
+      : input.quoteVerified === true ? 'no_formal_eligibility_candidate' : 'quote_missing_or_unverified_candidate',
     semanticKind,
     provenanceType: 'agent_inference',
     provenanceSource: 'system_generated',

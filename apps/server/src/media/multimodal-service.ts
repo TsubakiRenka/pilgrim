@@ -584,7 +584,7 @@ export async function analyzeOwnedVideo(
     maxFrames?: number;
     beforePersist?: (mediaId: string) => Promise<void>;
   } = {},
-): Promise<{ observation: ProcessedObservation | null; text: string; model: string | null; frames: number; timestampsMs: number[]; limitations: string[] }> {
+): Promise<{ observation: ProcessedObservation | null; text: string; model: string | null; frames: number; timestampsMs: number[]; failedTimestampsMs: number[]; limitations: string[] }> {
   await assertMediaReadable(tenantId, userId, mediaId);
   const row = await getOwnedMedia(tenantId, userId, mediaId, agentId);
   if (String(row.kind) !== 'video') throw new AppError('MEDIA_UNSUPPORTED', '仅视频可进行视频关键帧感知');
@@ -596,6 +596,8 @@ export async function analyzeOwnedVideo(
       timeoutMs: 15_000,
     });
     const descriptions: string[] = [];
+    const succeededTimestampsMs: number[] = [];
+    const failedTimestampsMs: number[] = [];
     const failures: string[] = [];
     let model: string | null = null;
     for (const frame of sampled.actualFrames) {
@@ -612,9 +614,11 @@ export async function analyzeOwnedVideo(
           frame.buffer,
         );
         model = model ?? out.model;
+        succeededTimestampsMs.push(frame.timestampMs);
         descriptions.push(`[${(frame.timestampMs / 1000).toFixed(2)}s] ${out.content}`);
       } catch (err) {
         const f = classifyMediaFailure(err, 'image');
+        failedTimestampsMs.push(frame.timestampMs);
         failures.push(`frame@${frame.timestampMs}ms:${f.code}`);
         // 同意被撤销/额度不足属于整段失败，立即中止，避免继续消耗或绕过同意。
         if (f.code === 'CONSENT_REQUIRED' || f.code === 'RESOURCE_BUDGET_EXCEEDED') throw err;
@@ -636,7 +640,8 @@ export async function analyzeOwnedVideo(
       });
     }
     await markMediaUnderstanding(tenantId, mediaId, { status: 'understood', errorCode: null, errorMessage: null, model });
-    return { observation, text, model, frames: descriptions.length, timestampsMs: sampled.actualFrames.map((f) => f.timestampMs), limitations };
+    // F035：timestampsMs 仅返回真正完成视觉理解的成功帧时间戳，失败帧单独列在 failedTimestampsMs，不夸大覆盖范围。
+    return { observation, text, model, frames: descriptions.length, timestampsMs: succeededTimestampsMs, failedTimestampsMs, limitations };
   } catch (err) {
     const failure = classifyMediaFailure(err, 'image');
     await markMediaUnderstanding(tenantId, mediaId, { status: 'failed', errorCode: failure.code, errorMessage: failure.message });

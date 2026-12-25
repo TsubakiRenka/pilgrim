@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 
@@ -44,15 +44,16 @@ const { Pool } = require('pg');
 const pgPool = new Pool({ connectionString: process.env.DATABASE_URL });
 const q = (sql, params) => pgPool.query(sql, params);
 const n = async (sql, params) => Number((await q(sql, params)).rows[0].n);
-const dbMod = await import(path.join(dist, 'db/pool.js'));
-const permMod = await import(path.join(dist, 'plugins/permission-service.js'));
-const qqFriendMod = await import(path.join(dist, 'domain/qq-friend-service.js'));
-const qqGroupMod = await import(path.join(dist, 'domain/qq-group-service.js'));
-const channelMod = await import(path.join(dist, 'channels/channel-service.js'));
-const socialMod = await import(path.join(dist, 'domain/social-service.js'));
-const biliMod = await import(path.join(dist, 'domain/bilibili-service.js'));
-const managerMod = await import(path.join(dist, 'plugins/manager.js'));
-const contracts = await import(path.join(root, 'packages/contracts/dist/index.js'));
+const importFile = (p) => import(pathToFileURL(p).href);
+const dbMod = await importFile(path.join(dist, 'db/pool.js'));
+const permMod = await importFile(path.join(dist, 'plugins/permission-service.js'));
+const qqFriendMod = await importFile(path.join(dist, 'domain/qq-friend-service.js'));
+const qqGroupMod = await importFile(path.join(dist, 'domain/qq-group-service.js'));
+const channelMod = await importFile(path.join(dist, 'channels/channel-service.js'));
+const socialMod = await importFile(path.join(dist, 'domain/social-service.js'));
+const biliMod = await importFile(path.join(dist, 'domain/bilibili-service.js'));
+const managerMod = await importFile(path.join(dist, 'plugins/manager.js'));
+const contracts = await importFile(path.join(root, 'packages/contracts/dist/index.js'));
 const pool = dbMod.getPool();
 
 async function freePort() {

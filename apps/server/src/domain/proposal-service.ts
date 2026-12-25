@@ -131,17 +131,27 @@ export async function createProposalInTx(
     if (relationMemoryIds.length === 0) {
       throw new AppError('RELATIONSHIP_EVIDENCE_UNCONFIRMED', '关系状态提案必须引用已确认记忆证据（候选/推断/单方面表达不得改变关系）');
     }
-    const confirmedEvidence = await client.query<{ id: string }>(
-      `SELECT id FROM memory_records
+    const confirmedEvidence = await client.query<{ id: string; memory_type: string; semantic_kind: string | null; content: string }>(
+      `SELECT id, memory_type, semantic_kind, content FROM memory_records
        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id = ANY($4::uuid[])
          AND deleted_at IS NULL AND status IN ('active','validated')
          AND COALESCE(semantic_kind,'unknown') <> 'agent_inference'
-         AND COALESCE(provenance_type,'') NOT IN ('agent_inference','inference','model_generated')
-       LIMIT 1`,
+         AND COALESCE(provenance_type,'') NOT IN ('agent_inference','inference','model_generated')`,
       [tenantId, agentId, userId, relationMemoryIds],
     );
     if (confirmedEvidence.rows.length === 0) {
       throw new AppError('RELATIONSHIP_EVIDENCE_UNCONFIRMED', '关系状态提案缺少已确认正式记忆证据，拒绝创建');
+    }
+    // F020：关系状态提案不仅要求证据为已确认记忆，还必须与关系/边界/沟通偏好/双方约定语义相关，不能用无关生活事实充当关系依据。
+    const RELATION_RELEVANT_RE = /(关系|边界|称呼|相处|沟通|交流|风格|陪伴|约定|承诺|朋友|恋人|伙伴|信任|距离|打扰|私聊|语气|节奏|共同)/;
+    const hasRelevantEvidence = confirmedEvidence.rows.some((r) =>
+      r.memory_type === 'relationship'
+      || r.semantic_kind === 'mutual_agreement'
+      || r.semantic_kind === 'shared_experience'
+      || RELATION_RELEVANT_RE.test(String(r.content ?? '')),
+    );
+    if (!hasRelevantEvidence) {
+      throw new AppError('RELATIONSHIP_EVIDENCE_UNCONFIRMED', '关系状态提案引用的记忆与关系/边界/约定无语义相关性，拒绝创建');
     }
   }
   const id = newId();
@@ -296,12 +306,14 @@ export async function createMemoryCandidate(
     const mergedSrc = Array.from(new Set([...prevSrc, ...sourceIncoming]));
     const addedEv = mergedEv.filter((x) => !prevEv.includes(x));
     const addedSrc = mergedSrc.filter((x) => !prevSrc.includes(x));
+    // F018：evidence_count 幂等增长——仅当确实引入新证据引用（addedEv.length > 0）时才 +1，重试/重复投递不再虚增计数。
+    const evidenceDelta = addedEv.length > 0 ? 1 : 0;
     const promote = formal && !['active', 'validated'].includes(existing.status);
     const nextStatus = promote ? 'active' : existing.status;
     await client.query(
       `UPDATE memory_records
        SET evidence_refs=$5::jsonb, source_refs=$6::jsonb,
-           evidence_count=COALESCE(evidence_count,0)+1,
+           evidence_count=COALESCE(evidence_count,0)+$14,
            confidence=GREATEST(COALESCE(confidence,0), $7),
            status=$8,
            provenance_type=CASE WHEN $9 THEN $10 ELSE provenance_type END,
@@ -314,6 +326,7 @@ export async function createMemoryCandidate(
         existing.id, input.tenantId, input.agentId, input.userId,
         JSON.stringify(mergedEv), JSON.stringify(mergedSrc),
         confidence, nextStatus, promote, provenanceType, provenanceSource, epistemicStatus, semanticKind,
+        evidenceDelta,
       ],
     );
     await appendEvent(client, {
@@ -358,7 +371,7 @@ export async function createMemoryCandidate(
     if (scopedExisting.rows[0]) return mergeEvidence(scopedExisting.rows[0], 'evidence_appended');
   }
 
-  // 2) 同可见域内近似去重/合并/冲突检测：只在语义类别一致且相似度达到阈值时追加证据，真实差异保留独立记忆。
+  // 2) 同可见域内近似去重/合并/冲突检测：除最近 300 条外，补充关键词/锚词检索历史旧记忆（F017），防止长期使用超过 300 条后漏检重复与冲突。
   const actives = await client.query<ExistingRow>(
     `SELECT ${selectCols} FROM memory_records
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
@@ -369,8 +382,36 @@ export async function createMemoryCandidate(
      ORDER BY updated_at DESC LIMIT 300`,
     [input.tenantId, input.agentId, input.userId, visScope, String(groupId ?? ''), String(ownerId)],
   );
+  const candidateMap = new Map<string, ExistingRow>(actives.rows.map((r) => [r.id, r]));
+  // 抽取有辨识度的核心词（CJK 2-4 字片段或 ASCII 词 >=3 字符），仅在总记录可能超出 300 条时补充历史召回。
+  if (actives.rows.length >= 300) {
+    const terms = Array.from(
+      new Set(
+        (rawContent.match(/[\u4e00-\u9fff]{2,4}|[a-zA-Z0-9_]{3,20}/g) ?? [])
+          .filter((t) => !['用户', '主人', '喜欢', '不喜欢', '习惯', '每天', '一直'].includes(t)),
+      ),
+    ).slice(0, 6);
+    if (terms.length > 0) {
+      const patterns = terms.map((t) => `%${t.replace(/[%_\\]/g, '\\$&')}%`);
+      const older = await client.query<ExistingRow>(
+        `SELECT ${selectCols} FROM memory_records
+         WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
+           AND deleted_at IS NULL AND status IN ('candidate','validated','active','conflicted')
+           AND COALESCE(visibility_scope,'private')=$4
+           AND COALESCE(group_id::text,'')=$5
+           AND COALESCE(owner_user_id::text,'')=$6
+           AND content ILIKE ANY($7::text[])
+         ORDER BY updated_at DESC LIMIT 100`,
+        [input.tenantId, input.agentId, input.userId, visScope, String(groupId ?? ''), String(ownerId), patterns],
+      ).catch(() => ({ rows: [] as ExistingRow[] }));
+      for (const r of older.rows) {
+        if (!candidateMap.has(r.id)) candidateMap.set(r.id, r);
+      }
+    }
+  }
+  const allCandidateRows = Array.from(candidateMap.values());
   type Scored = { row: ExistingRow; overlap: 'duplicate' | 'near_duplicate' | 'conflict' | 'distinct'; similarity: number };
-  const scored: Scored[] = actives.rows.map((row) => {
+  const scored: Scored[] = allCandidateRows.map((row) => {
     const kindRow = inferSemanticKind({ content: row.content, memoryType: row.memory_type, explicit: row.semantic_kind });
     const sameKind = kindRow === semanticKind || kindRow === 'unknown' || semanticKind === 'unknown';
     const c = classifyMemoryOverlap(rawContent, row.content, { sameSemanticKind: sameKind, sameScope: true });
@@ -768,6 +809,7 @@ async function applyGoalStrategy(
 }
 
 const RELATIONSHIP_METRIC_KEY_RE = /(affection|intimacy|closeness|trust|dependency|love|score|level|familiarity|attachment|好感|亲密|信任度|依赖度|关系数值)/i;
+const RELATIONSHIP_RELEVANT_EVIDENCE_RE = /(关系|边界|称呼|相处|沟通|交流|风格|陪伴|约定|承诺|朋友|恋人|伙伴|信任|距离|打扰|私聊|语气|节奏|共同)/;
 
 function assertRelationshipPatchShape(patch: Record<string, unknown>): void {
   for (const key of Object.keys(patch)) {
@@ -781,8 +823,9 @@ function assertRelationshipPatchShape(patch: Record<string, unknown>): void {
 }
 
 /**
- * FIX-054：关系状态提案只能引用已确认证据（active/validated 且非主体推断/非玩笑记忆）。
- * 候选记忆、单方面玩笑/称呼或推断不能作为关系状态迁移依据；通过后仍走 transitionRelationshipInTx 状态机/版本/审计。
+ * FIX-054 + F020：关系状态提案只能引用已确认证据（active/validated 且非主体推断/非玩笑记忆），
+ * 且必须与关系/边界/沟通偏好/双方约定具备语义相关性，不能拿无关生活事实充当关系依据；
+ * 通过后仍走 transitionRelationshipInTx 状态机/版本/审计。
  */
 async function assertRelationshipProposalEvidence(
   client: TxClient,
@@ -801,17 +844,25 @@ async function assertRelationshipProposalEvidence(
   if (memoryIds.length === 0) {
     throw new AppError('RELATIONSHIP_EVIDENCE_UNCONFIRMED', '关系状态提案必须引用已确认记忆证据（候选记忆、单方面玩笑或纯推断不能驱动关系变化）');
   }
-  const confirmed = await client.query<{ id: string }>(
-    `SELECT id FROM memory_records
+  const confirmed = await client.query<{ id: string; memory_type: string; semantic_kind: string | null; content: string }>(
+    `SELECT id, memory_type, semantic_kind, content FROM memory_records
      WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id = ANY($4::uuid[])
        AND deleted_at IS NULL AND status IN ('active','validated')
        AND COALESCE(semantic_kind,'unknown') <> 'agent_inference'
-       AND COALESCE(provenance_type,'') NOT IN ('agent_inference','inference','model_generated')
-     LIMIT 1`,
+       AND COALESCE(provenance_type,'') NOT IN ('agent_inference','inference','model_generated')`,
     [tenantId, agentId, userId, memoryIds],
   );
   if (confirmed.rows.length === 0) {
     throw new AppError('RELATIONSHIP_EVIDENCE_UNCONFIRMED', '关系状态提案缺少已确认的正式记忆证据；候选记忆/推断/单方面表达不得直接改变关系状态');
+  }
+  const hasRelevantEvidence = confirmed.rows.some((r) =>
+    r.memory_type === 'relationship'
+    || r.semantic_kind === 'mutual_agreement'
+    || r.semantic_kind === 'shared_experience'
+    || RELATIONSHIP_RELEVANT_EVIDENCE_RE.test(String(r.content ?? '')),
+  );
+  if (!hasRelevantEvidence) {
+    throw new AppError('RELATIONSHIP_EVIDENCE_UNCONFIRMED', '关系状态提案引用的记忆与关系/边界/约定无语义相关性，拒绝应用');
   }
 }
 

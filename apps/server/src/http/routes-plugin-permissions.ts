@@ -64,6 +64,7 @@ export default async function pluginPermissionRoutes(app: FastifyInstance): Prom
    * 返回运行状态、策略运行时与明确拒绝原因。支持 ?subjectType=&subjectRef=&groupId=。
    */
   app.get('/plugins/instances/:id/capabilities', async (req) => {
+    requireOwner(req, '仅所有者可查询插件能力与有效权限');
     const a = req.auth!;
     const { id } = req.params as { id: string };
     const q = asRecord(req.query);
@@ -91,6 +92,7 @@ export default async function pluginPermissionRoutes(app: FastifyInstance): Prom
   });
 
   app.get('/plugins/instances/:id/permissions', async (req) => {
+    requireOwner(req, '仅所有者可查询插件有效权限');
     const a = req.auth!;
     const { id } = req.params as { id: string };
     const q = asRecord(req.query);
@@ -254,6 +256,7 @@ export default async function pluginPermissionRoutes(app: FastifyInstance): Prom
 
   /** 对象列表（好友/群/拉黑）：含逐对象配置与有效权限摘要，供前端对象级管理页使用。 */
   app.get('/plugins/instances/:id/permission-objects', async (req) => {
+    requireOwner(req, '仅所有者可查看插件权限对象与拉黑名单');
     const a = req.auth!;
     const { id } = req.params as { id: string };
     const q = asRecord(req.query);

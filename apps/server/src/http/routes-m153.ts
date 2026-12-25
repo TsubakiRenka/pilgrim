@@ -68,6 +68,16 @@ function agentOf(req: { auth?: { agentId?: string | null } }): string {
   return agentId;
 }
 
+function requireOwner(req: { auth?: { role?: string } }, message: string): void {
+  if (req.auth?.role !== 'owner') throw AppError.forbidden(message);
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function assertUuidParam(id: string, label = 'ID'): string {
+  if (!UUID_RE.test(id)) throw AppError.validation(`${label} 格式非法`);
+  return id;
+}
+
 function asRecord(v: unknown): Record<string, unknown> {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 }
@@ -99,8 +109,9 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
         ? body.date.trim()
         : new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
     const modelTier = body.modelTier === 'L1' ? 'L1' : body.modelTier === 'L2' ? 'L2' : undefined;
+    // F059：手动生成正式日记默认开启模型链路（useModel !== false），不再默认走 L0 模板。
     return generateGrowthDayDiary(a.tenantId, agentId, a.userId, date, timeZone, {
-      useModel: body.useModel === true,
+      useModel: body.useModel !== false,
       force: body.force === true,
       ...(modelTier ? { modelTier } : {}),
     });
@@ -117,6 +128,7 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
     const a = req.auth!;
     const agentId = agentOf(req);
     const { id } = req.params as { id: string };
+    assertUuidParam(id, '日记 ID');
     const res = await query(
       `UPDATE growth_day_journals SET state='deleted', updated_at=now()
        WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3 AND id=$4 RETURNING id, state`,
@@ -219,6 +231,7 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/plugins/instances/:id/social-replay', async (req) => {
+    requireOwner(req, '仅所有者可执行社交模拟回放');
     const a = req.auth!;
     const { id } = req.params as { id: string };
     const body = asRecord(req.body);
@@ -236,6 +249,7 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
 
   // S6：公开草稿与逐稿审批绑定
   app.post('/social/outbox/advance', async (req) => {
+    requireOwner(req, '仅所有者可推进社交外发状态');
     const a = req.auth!;
     const agentId = agentOf(req);
     const body = asRecord(req.body);
@@ -295,6 +309,7 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
   app.get('/social/drafts/:id', async (req) => {
     const a = req.auth!;
     const { id } = req.params as { id: string };
+    assertUuidParam(id, '草稿 ID');
     const res = await query(`SELECT * FROM social_drafts WHERE tenant_id=$1 AND user_id=$2 AND id=$3`, [a.tenantId, a.userId, id]);
     if (!res.rows[0]) throw new AppError('NOT_FOUND', '草稿不存在');
     return res.rows[0];
@@ -499,6 +514,7 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
 
   // M15.5.1：服务端 WBI 校验并持久化字幕轨，返回短期验证票据；客户端不能自行提交字幕文本作为已观看证据。
   app.post('/plugins/instances/:id/bilibili/subtitles/verify', async (req) => {
+    requireOwner(req, '仅所有者可触发 B站字幕校验');
     const a = req.auth!;
     const agentId = agentOf(req);
     const { id } = req.params as { id: string };
@@ -508,6 +524,7 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
       rawRef: String(body.ref ?? body.bvid ?? ''),
       cid: typeof body.cid === 'string' ? body.cid : undefined,
       partRef: typeof body.partRef === 'string' ? body.partRef : undefined,
+      mode: 'interactive',
     });
   });
 
@@ -523,14 +540,20 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/plugins/instances/:id/bilibili/activities/:activityId/retry', async (req) => {
+    requireOwner(req, '仅所有者可重试 B站自主活动');
     const a = req.auth!;
     const { id, activityId } = req.params as { id: string; activityId: string };
-    const own = await query(`SELECT 1 FROM growth_activities WHERE tenant_id=$1 AND id=$2 AND plugin_instance_id=$3`, [a.tenantId, activityId, id]);
+    assertUuidParam(activityId, '活动 ID');
+    const own = await query(
+      `SELECT 1 FROM growth_activities WHERE tenant_id=$1 AND id=$2 AND plugin_instance_id=$3 AND user_id=$4`,
+      [a.tenantId, activityId, id, a.userId],
+    );
     if (!own.rows[0]) throw new AppError('NOT_FOUND', '活动不存在');
     return retryBilibiliActivity(a.tenantId, activityId, { userId: a.userId, correlationId: req.correlationId ?? null });
   });
 
   app.post('/plugins/instances/:id/bilibili/media/fetch', async (req) => {
+    requireOwner(req, '仅所有者可拉取 B站媒体流');
     const a = req.auth!;
     const agentId = agentOf(req);
     const { id } = req.params as { id: string };
@@ -552,6 +575,7 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/plugins/instances/:id/bilibili/evidence', async (req) => {
+    requireOwner(req, '仅所有者可写入 B站观看证据');
     const a = req.auth!;
     const agentId = agentOf(req);
     const { id } = req.params as { id: string };
@@ -574,6 +598,7 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/plugins/instances/:id/bilibili/watch/progress', async (req) => {
+    requireOwner(req, '仅所有者可记录 B站观看进度');
     const a = req.auth!;
     const agentId = agentOf(req);
     const { id } = req.params as { id: string };
@@ -626,6 +651,7 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/plugins/instances/:id/bilibili/notifications/poll', async (req) => {
+    requireOwner(req, '仅所有者可轮询 B站通知');
     const a = req.auth!;
     const { id } = req.params as { id: string };
     return pollBilibiliNotifications(a.tenantId, id);
@@ -638,6 +664,7 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
   });
 
   app.post('/plugins/instances/:id/bilibili/actions/:action', async (req) => {
+    requireOwner(req, '仅所有者可执行 B站互动写操作');
     const a = req.auth!;
     const { id, action } = req.params as { id: string; action: string };
     const body = asRecord(req.body);
@@ -648,6 +675,8 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
         bvid: String(body.bvid ?? body.videoRef ?? ''),
         idempotencyKey: String(body.idempotencyKey ?? `bili-${action}-${randomUUID()}`),
         folderId: body.folderId ? String(body.folderId) : null,
+        mode: 'interactive',
+        approvalConfirmed: body.approvalConfirmed === true,
       }, { correlationId: req.correlationId ?? null });
     }
     await getBilibiliAccountStatus(a.tenantId, id);
@@ -656,6 +685,7 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
 
   // 手动触发一次自主活动链路（仍受 activityMode=autonomous/启用/登录与模型路由约束；非发布接口）。
   app.post('/plugins/instances/:id/bilibili/activity/run', async (req) => {
+    requireOwner(req, '仅所有者可触发 B站自主活动');
     const a = req.auth!;
     const { id } = req.params as { id: string };
     const body = asRecord(req.body);
@@ -666,8 +696,9 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
     });
   });
 
-  // B站视频分享给 QQ：只创建经审批的草稿（目标群必须已授权），不绕过核心动作/审批网关。
+  // B站视频分享给 QQ：只创建经审批的草稿（目标群必须已授权且经统一权限门），不绕过核心动作/审批网关。
   app.post('/plugins/instances/:id/bilibili/share-qq', async (req) => {
+    requireOwner(req, '仅所有者可创建 B站分享到 QQ 的草稿');
     const a = req.auth!;
     const agentId = agentOf(req);
     const { id } = req.params as { id: string };
@@ -680,6 +711,15 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
     const qqInstanceId = String(body.qqInstanceId ?? '');
     const groupId = String(body.groupId ?? '');
     if (!qqInstanceId || !groupId) throw AppError.validation('缺少 qqInstanceId/groupId');
+    const { evaluatePluginPermission } = await import('../plugins/permission-service.js');
+    const qqGate = await evaluatePluginPermission({
+      tenantId: a.tenantId, pluginInstanceId: qqInstanceId, agentId,
+      capabilityKey: 'qq.group.reply', subjectType: 'group', subjectRef: `group:${groupId}`,
+      context: { mode: 'interactive', isOwner: true, userId: a.userId, agentId, groupId, replyToInbound: true },
+    });
+    if (!qqGate.allowed && !qqGate.requiresApproval) {
+      return { status: 'blocked', errorCode: qqGate.reasonCode ?? 'QQ_GROUP_NOT_AUTHORIZED' };
+    }
     const group = await getQqGroupSetting(a.tenantId, qqInstanceId, groupId);
     if (!group || !group.enabled || group.mode === 'close' || group.mode === 'listen') {
       return { status: 'blocked', errorCode: 'QQ_GROUP_NOT_AUTHORIZED' };

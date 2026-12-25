@@ -1,6 +1,8 @@
 import Fastify, { type FastifyError } from 'fastify';
 import cookie from '@fastify/cookie';
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { extname, join, resolve, sep } from 'node:path';
 import { getConfig } from '../config.js';
 import { AppError } from '../lib/errors.js';
 import { isUuid } from '../lib/ids.js';
@@ -32,8 +34,45 @@ import m155CloseoutRoutes from './routes-m155-closeout.js';
 import m1552Routes from './routes-m1552.js';
 import pluginPermissionRoutes from './routes-plugin-permissions.js';
 
+const STATIC_MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+const API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const WEB_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+function resolveWebDistDir(): string | null {
+  const configured = process.env.WEB_DIST_DIR?.trim();
+  if (configured) {
+    const abs = resolve(configured);
+    return existsSync(join(abs, 'index.html')) ? abs : null;
+  }
+  // 仅在显式配置或非 test 环境自动发现内置 Web 产物，保持 API-only 单测 404 语义不变。
+  if (process.env.NODE_ENV === 'test' || process.env.SERVE_WEB === 'false') return null;
+  const fallback = resolve(process.cwd(), 'apps/web/dist');
+  return existsSync(join(fallback, 'index.html')) ? fallback : null;
+}
+
 export async function buildApp() {
   const config = getConfig();
+  const webDistDir = resolveWebDistDir();
   // FIX-24：仅信任配置的可信代理列表（默认不信任任何代理头）。
   const trustedProxies = config.TRUSTED_PROXIES
     .split(',')
@@ -64,15 +103,17 @@ export async function buildApp() {
     reply.header('x-correlation-id', correlationId);
   });
 
-  // 安全响应头（文档 5.3/13.1 / FIX-31）：含 CSP、Permissions-Policy 与 TLS 下的 HSTS。
+  // 安全响应头（文档 5.3/13.1 / FIX-31）：区分 API 严格 CSP 与单容器内置 Web SPA CSP，含 Permissions-Policy 与 TLS 下的 HSTS。
   app.addHook('onSend', async (req, reply) => {
+    const rawUrl = req.url || '/';
+    const isApiOrHealth = rawUrl === '/api' || rawUrl.startsWith('/api/') || rawUrl === '/healthz' || rawUrl.startsWith('/healthz?');
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('Referrer-Policy', 'no-referrer');
     reply.header('X-Frame-Options', 'DENY');
     reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     reply.header(
       'Content-Security-Policy',
-      "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+      isApiOrHealth || !webDistDir ? API_CSP : WEB_CSP,
     );
     const https = req.protocol === 'https' || getConfig().COOKIE_SECURE;
     if (https) {
@@ -120,7 +161,53 @@ export async function buildApp() {
     });
   });
 
-  app.setNotFoundHandler((_req, reply) => {
+  app.setNotFoundHandler((req, reply) => {
+    const urlPath = (req.url || '/').split('?')[0] || '/';
+    const isApi = urlPath === '/api' || urlPath.startsWith('/api/');
+    if (webDistDir && !isApi && (req.method === 'GET' || req.method === 'HEAD')) {
+      let decoded = '/';
+      try {
+        decoded = decodeURIComponent(urlPath);
+      } catch {
+        reply.status(400).send({ error: { code: 'VALIDATION_ERROR', message: '非法请求路径', retryable: false } });
+        return;
+      }
+      const rel = decoded.replace(/^\/+/, '');
+      const candidate = resolve(webDistDir, rel || 'index.html');
+      if (candidate !== webDistDir && !candidate.startsWith(webDistDir + sep)) {
+        reply.status(403).send({ error: { code: 'FORBIDDEN', message: '禁止访问该路径', retryable: false } });
+        return;
+      }
+      let targetFile = candidate;
+      let isStaticFile = false;
+      try {
+        isStaticFile = statSync(candidate).isFile();
+      } catch {
+        isStaticFile = false;
+      }
+      if (!isStaticFile) {
+        // 明确请求 /assets/* 但文件不存在时返回 404，避免把缺失 JS/CSS 误返回为 index.html。
+        if (rel.startsWith('assets/')) {
+          reply.status(404).type('text/plain; charset=utf-8').send('Not Found');
+          return;
+        }
+        targetFile = join(webDistDir, 'index.html');
+      }
+      const ext = extname(targetFile).toLowerCase();
+      const mime = STATIC_MIME[ext] || 'application/octet-stream';
+      const isHashedAsset = isStaticFile && rel.startsWith('assets/');
+      reply.header(
+        'Cache-Control',
+        isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-store, no-cache, must-revalidate, max-age=0',
+      );
+      reply.type(mime);
+      if (req.method === 'HEAD') {
+        reply.status(200).send();
+        return;
+      }
+      reply.status(200).send(readFileSync(targetFile));
+      return;
+    }
     reply.status(404).send({
       error: { code: 'NOT_FOUND', message: '接口不存在', retryable: false },
     });

@@ -18,11 +18,16 @@ export interface JobRow {
   tenant_id: string;
   job_type: string;
   aggregate_id: string | null;
+  partition_key?: string | null;
   idempotency_key: string;
   payload: Record<string, unknown>;
   status: string;
   attempts: number;
   max_attempts: number;
+  lease_token?: string | null;
+  lease_generation?: number;
+  external_outcome_state?: string;
+  terminated_reason?: string | null;
   correlation_id?: string | null;
   root_id?: string | null;
 }
@@ -207,35 +212,198 @@ async function dispatchOutbox(workerId: string): Promise<void> {
 }
 
 /**
- * 领取并执行一个 Job（FIX-07/08）。
- * - 领取条件同时覆盖 pending 到期任务与 running 但租约已过期（locked_until < now）的崩溃恢复任务；
- * - 心跳、成功、重试/死亡更新全部带 `locked_by=$workerId AND status='running'` 围栏，rowCount=0 时不覆盖；
- * - 重试耗尽写 dead_letters。
+ * F052 / F055：陈旧失租 running 任务对账清扫（不删除历史记录）。
+ * 崩溃残留的过期/已取消/耗尽 running 任务必须显式收敛到终态，释放其分区互斥位，避免同分区永久死锁。
  */
-async function processOneJob(workerId: string): Promise<boolean> {
+export async function sweepStaleRunningJobs(
+  db: import('pg').Pool | import('pg').PoolClient = getPool(),
+  now: Date = clockNow(),
+): Promise<{ expired: number; cancelled: number; dead: number }> {
+  const cfg = getConfig();
+  const expiredRes = await db.query(
+    `UPDATE jobs
+        SET status = 'expired',
+            locked_by = NULL,
+            locked_until = NULL,
+            lease_token = NULL,
+            external_outcome_state = CASE WHEN external_outcome_state = 'none' THEN 'unknown' ELSE external_outcome_state END,
+            terminated_reason = COALESCE(terminated_reason, 'stale_running_expired'),
+            updated_at = now()
+      WHERE status = 'running'
+        AND locked_until IS NOT NULL
+        AND locked_until < $1
+        AND expires_at IS NOT NULL
+        AND expires_at <= $1`,
+    [now],
+  );
+  const cancelledRes = await db.query(
+    `UPDATE jobs
+        SET status = 'cancelled',
+            locked_by = NULL,
+            locked_until = NULL,
+            lease_token = NULL,
+            external_outcome_state = CASE WHEN external_outcome_state = 'none' THEN 'unknown' ELSE external_outcome_state END,
+            terminated_reason = COALESCE(terminated_reason, 'stale_running_cancelled'),
+            updated_at = now()
+      WHERE status = 'running'
+        AND locked_until IS NOT NULL
+        AND locked_until < $1
+        AND cancel_requested_at IS NOT NULL`,
+    [now],
+  );
+  const deadRes = await db.query<{ id: string; tenant_id: string; job_type: string; attempts: number }>(
+    `UPDATE jobs
+        SET status = 'dead',
+            locked_by = NULL,
+            locked_until = NULL,
+            lease_token = NULL,
+            external_outcome_state = CASE WHEN external_outcome_state = 'none' THEN 'unknown' ELSE external_outcome_state END,
+            last_error_code = COALESCE(last_error_code, 'LEASE_EXHAUSTED'),
+            last_error_detail = COALESCE(last_error_detail, '任务租约多次过期，已超过最大尝试次数'),
+            terminated_reason = COALESCE(terminated_reason, 'stale_running_exhausted'),
+            updated_at = now()
+      WHERE status = 'running'
+        AND locked_until IS NOT NULL
+        AND locked_until < $1
+        AND attempts >= COALESCE(NULLIF(max_attempts, 0), $2)
+      RETURNING id, tenant_id, job_type, attempts`,
+    [now, cfg.JOB_MAX_ATTEMPTS],
+  );
+  for (const d of deadRes.rows) {
+    await writeDeadLetter(db, {
+      tenantId: d.tenant_id,
+      jobId: d.id,
+      eventId: null,
+      consumerName: d.job_type,
+      code: 'LEASE_EXHAUSTED',
+      detail: '任务租约多次过期，已超过最大尝试次数',
+      attempts: d.attempts,
+    }).catch(() => undefined);
+  }
+  return {
+    expired: expiredRes.rowCount ?? 0,
+    cancelled: cancelledRes.rowCount ?? 0,
+    dead: deadRes.rowCount ?? 0,
+  };
+}
+
+/**
+ * 强原子领取单个可执行 Job（F052/F054/F055）：
+ * - 先对账失租终态任务，避免过期/已取消 running 永久死锁分区；
+ * - 事务内对候选分区执行非阻塞 pg_try_advisory_xact_lock（争用分区立即跳过，不阻塞其他分区或无分区任务）；
+ * - 数据库层由 0062 部分唯一索引 jobs_active_partition_uq 兜底，遇到 23505/40P01/40001 自动有界重试；
+ * - 每次成功领取签发全新 lease_token 并递增 lease_generation，供后续心跳/成功/失败/取消全量围栏校验。
+ */
+async function claimNextJob(
+  workerId: string,
+): Promise<(JobRow & { cancel_requested_at?: Date | null; lease_token: string; lease_generation: number }) | null> {
   const cfg = getConfig();
   const pool = getPool();
 
-  const claim = await pool.query<JobRow & { cancel_requested_at?: Date | null }>(
-    `UPDATE jobs SET status='running', locked_by=$1,
-            locked_until=now() + make_interval(secs => $2),
-            attempts=attempts+1, updated_at=now()
-     WHERE id = (
-       SELECT id FROM jobs
-       WHERE (
-         (status='pending' AND available_at <= now() AND cancel_requested_at IS NULL
-           AND (expires_at IS NULL OR expires_at > now()))
-         OR (status='running' AND locked_until IS NOT NULL AND locked_until < now())
-       )
-       -- 低优先级任务随等待时间获得老化提升（每等 10 秒提升 1 优先级，最多 1000），防止持续高优先级流量造成永久饥饿。
-       ORDER BY GREATEST(0, priority - LEAST(1000, FLOOR(EXTRACT(EPOCH FROM (now() - available_at)) / 10))) ASC, available_at ASC
-       FOR UPDATE SKIP LOCKED LIMIT 1
-     )
-     RETURNING *`,
-    [workerId, cfg.JOB_LEASE_SECONDS],
-  );
-  const job = claim.rows[0];
+  // 快速清理已失租的过期/取消/耗尽任务，释放分区位（走 jobs_running_lease_idx 极轻量）。
+  await sweepStaleRunningJobs(pool, new Date()).catch(() => undefined);
+
+  const maxClaimAttempts = 3;
+  for (let attempt = 0; attempt < maxClaimAttempts; attempt++) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const candidates = await client.query<{ id: string; tenant_id: string; partition_key: string | null }>(
+        `SELECT id, tenant_id, partition_key FROM jobs
+         WHERE (
+           (status='pending' AND available_at <= now() AND cancel_requested_at IS NULL
+             AND (expires_at IS NULL OR expires_at > now()))
+           OR (status='running' AND locked_until IS NOT NULL AND locked_until < now()
+             AND cancel_requested_at IS NULL AND (expires_at IS NULL OR expires_at > now()))
+         )
+         -- F055：分区内串行契约——带 partition_key 的任务，同分区同时仅允许一个 running；
+         -- 不同分区并行、无 partition_key 任务全并发，不将所有任务全局串行化。
+         AND (
+           partition_key IS NULL
+           OR NOT EXISTS (
+             SELECT 1 FROM jobs j2
+             WHERE j2.tenant_id = jobs.tenant_id AND j2.partition_key = jobs.partition_key
+               AND j2.status = 'running' AND j2.id <> jobs.id
+           )
+         )
+         -- 低优先级任务随等待时间获得老化提升（每等 10 秒提升 1 优先级，最多 1000），防止持续高优先级流量造成永久饥饿。
+         ORDER BY GREATEST(0, priority - LEAST(1000, FLOOR(EXTRACT(EPOCH FROM (now() - available_at)) / 10))) ASC, available_at ASC
+         LIMIT 16`,
+      );
+      let claimed: (JobRow & { cancel_requested_at?: Date | null; lease_token: string; lease_generation: number }) | null = null;
+      for (const cand of candidates.rows) {
+        if (cand.partition_key !== null) {
+          const lockKey = `job-part:${cand.tenant_id}:${cand.partition_key}`;
+          const lk = await client.query<{ ok: boolean }>(
+            `SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS ok`,
+            [lockKey],
+          );
+          if (!lk.rows[0]?.ok) continue;
+        }
+        const leaseToken = newId();
+        const upd = await client.query<JobRow & { cancel_requested_at?: Date | null; lease_token: string; lease_generation: number }>(
+          `UPDATE jobs SET status='running', locked_by=$1,
+                  locked_until=now() + make_interval(secs => $2),
+                  lease_token=$3::uuid,
+                  lease_generation=COALESCE(lease_generation, 0) + 1,
+                  attempts=attempts+1, updated_at=now()
+           WHERE id = (
+             SELECT id FROM jobs
+             WHERE id = $4
+               AND (
+                 (status='pending' AND available_at <= now() AND cancel_requested_at IS NULL
+                   AND (expires_at IS NULL OR expires_at > now()))
+                 OR (status='running' AND locked_until IS NOT NULL AND locked_until < now()
+                   AND cancel_requested_at IS NULL AND (expires_at IS NULL OR expires_at > now()))
+               )
+               AND (
+                 partition_key IS NULL
+                 OR NOT EXISTS (
+                   SELECT 1 FROM jobs j2
+                   WHERE j2.tenant_id = jobs.tenant_id AND j2.partition_key = jobs.partition_key
+                     AND j2.status = 'running' AND j2.id <> jobs.id
+                 )
+               )
+             FOR UPDATE SKIP LOCKED
+           )
+           RETURNING *`,
+          [workerId, cfg.JOB_LEASE_SECONDS, leaseToken, cand.id],
+        );
+        if (upd.rows[0]) {
+          claimed = upd.rows[0];
+          break;
+        }
+      }
+      await client.query('COMMIT');
+      return claimed;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      const pgCode = err && typeof err === 'object' && 'code' in err ? String((err as { code: unknown }).code) : '';
+      if ((pgCode === '23505' || pgCode === '40P01' || pgCode === '40001') && attempt + 1 < maxClaimAttempts) {
+        continue;
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+  return null;
+}
+
+/**
+ * 领取并执行一个 Job（FIX-07/08，F052/F053/F054/F055）。
+ * - 领取条件同时覆盖 pending 到期任务与 running 但租约已过期（locked_until < now）的崩溃恢复任务；
+ * - 心跳、休眠重入队、成功、重试/死亡、取消写回全部带 `locked_by + lease_token + status='running'` 围栏；
+ * - catch 失败写回带 `cancel_requested_at IS NULL` 围栏，禁止把已取消任务复活回 pending；
+ * - 重试耗尽写 dead_letters。
+ */
+export async function processOneJob(workerId: string): Promise<boolean> {
+  const cfg = getConfig();
+  const pool = getPool();
+
+  const job = await claimNextJob(workerId);
   if (!job) return false;
+  const leaseToken = job.lease_token;
 
   const maxAttempts = job.max_attempts || cfg.JOB_MAX_ATTEMPTS;
   // 崩溃恢复领取后若尝试次数已超上限，直接进入死信，不再执行。
@@ -243,10 +411,10 @@ async function processOneJob(workerId: string): Promise<boolean> {
     const code = 'LEASE_EXHAUSTED';
     const detail = '任务租约多次过期，已超过最大尝试次数';
     const dead = await pool.query(
-      `UPDATE jobs SET status='dead', locked_by=NULL, locked_until=NULL,
-              last_error_code=$3, last_error_detail=$4, updated_at=now()
-       WHERE id=$1 AND locked_by=$2 AND status='running'`,
-      [job.id, workerId, code, detail],
+      `UPDATE jobs SET status='dead', locked_by=NULL, locked_until=NULL, lease_token=NULL,
+              last_error_code=$3, last_error_detail=$4, terminated_reason='lease_exhausted', updated_at=now()
+       WHERE id=$1 AND locked_by=$2 AND status='running' AND lease_token=$5::uuid`,
+      [job.id, workerId, code, detail, leaseToken],
     );
     if ((dead.rowCount ?? 0) > 0) {
       await writeDeadLetter(pool, {
@@ -264,23 +432,26 @@ async function processOneJob(workerId: string): Promise<boolean> {
 
   if (job.cancel_requested_at) {
     await pool.query(
-      `UPDATE jobs SET status='cancelled', locked_by=NULL, locked_until=NULL, updated_at=now()
-       WHERE id=$1 AND locked_by=$2 AND status='running'`,
-      [job.id, workerId],
+      `UPDATE jobs SET status='cancelled', locked_by=NULL, locked_until=NULL, lease_token=NULL,
+              terminated_reason='cancelled_before_start', updated_at=now()
+       WHERE id=$1 AND locked_by=$2 AND status='running' AND lease_token=$3::uuid`,
+      [job.id, workerId, leaseToken],
     );
     return true;
   }
 
   // 休眠模式：后台认知/主动任务延后，不消耗模型调用；主人实时对话（channel.reply/deliver）不受影响。
   if (!isForegroundJobType(job.job_type) && job.job_type !== 'sleep.probe') {
-    const sleeping = await isSleepMode(job.tenant_id).catch(() => false);
+    // F053：休眠策略读取失败安全降级为"暂停后台任务"（fail-closed），不得在状态未知时继续消耗模型/外部操作。
+    // 仅影响后台任务；主人实时对话为 foreground job（isForegroundJobType），不进入此分支，不受影响。
+    const sleeping = await isSleepMode(job.tenant_id).catch(() => true);
     if (sleeping) {
       await pool.query(
-        `UPDATE jobs SET status='pending', locked_by=NULL, locked_until=NULL,
+        `UPDATE jobs SET status='pending', locked_by=NULL, locked_until=NULL, lease_token=NULL,
                 available_at=now() + interval '60 seconds',
                 attempts=GREATEST(attempts-1, 0), updated_at=now()
-         WHERE id=$1 AND locked_by=$2 AND status='running'`,
-        [job.id, workerId],
+         WHERE id=$1 AND locked_by=$2 AND status='running' AND lease_token=$3::uuid AND locked_until > now() AND cancel_requested_at IS NULL`,
+        [job.id, workerId, leaseToken],
       ).catch(() => undefined);
       return true;
     }
@@ -292,8 +463,8 @@ async function processOneJob(workerId: string): Promise<boolean> {
     const res = await pool
       .query(
         `UPDATE jobs SET locked_until=now() + make_interval(secs => $3), updated_at=now()
-         WHERE id=$1 AND locked_by=$2 AND status='running' AND cancel_requested_at IS NULL`,
-        [job.id, workerId, cfg.JOB_LEASE_SECONDS],
+         WHERE id=$1 AND locked_by=$2 AND status='running' AND cancel_requested_at IS NULL AND lease_token=$4::uuid AND locked_until > now()`,
+        [job.id, workerId, cfg.JOB_LEASE_SECONDS, leaseToken],
       )
       .catch(() => null);
     if (!res || (res.rowCount ?? 0) === 0) {
@@ -319,28 +490,39 @@ async function processOneJob(workerId: string): Promise<boolean> {
     );
     if (!leaseValid) {
       logger.warn('job 租约已丢失或已取消，跳过成功写回（fencing）', { jobId: job.id, type: job.job_type });
+      // 仅在仍持有同一 lease_token 且已请求取消时收敛为 cancelled 并如实标注可能已发生的外部副作用。
       await pool.query(
-        `UPDATE jobs SET status='cancelled', locked_by=NULL, locked_until=NULL, updated_at=now()
-         WHERE id=$1 AND locked_by=$2 AND status='running' AND cancel_requested_at IS NOT NULL`,
-        [job.id, workerId],
+        `UPDATE jobs SET status='cancelled', locked_by=NULL, locked_until=NULL, lease_token=NULL,
+                external_outcome_state='confirmed_after_cancel', terminated_reason='cancelled_during_execution', updated_at=now()
+         WHERE id=$1 AND locked_by=$2 AND status='running' AND cancel_requested_at IS NOT NULL AND lease_token=$3::uuid`,
+        [job.id, workerId, leaseToken],
       ).catch(() => undefined);
       return true;
     }
+    // F054：成功写回必须带取消与租约代次原子围栏——执行期间取消或租约过期接管时绝不得覆盖为成功（AT-19）。
     const done = await pool.query(
-      `UPDATE jobs SET status='succeeded', locked_by=NULL, locked_until=NULL, updated_at=now()
-       WHERE id=$1 AND locked_by=$2 AND status='running'`,
-      [job.id, workerId],
+      `UPDATE jobs SET status='succeeded', locked_by=NULL, locked_until=NULL, lease_token=NULL, updated_at=now()
+       WHERE id=$1 AND locked_by=$2 AND status='running' AND cancel_requested_at IS NULL AND lease_token=$3::uuid AND locked_until > now()`,
+      [job.id, workerId, leaseToken],
     );
     if ((done.rowCount ?? 0) === 0) {
-      logger.warn('job 成功写回被 fencing 拒绝（由其他 worker 接管）', { jobId: job.id });
+      // 被 fencing 拒绝：可能已被取消或由其他 worker 接管。仅当仍为本租约且已取消时收敛为 cancelled，绝不覆盖新租约。
+      logger.warn('job 成功写回被 fencing 拒绝（已取消或由其他 worker 接管）', { jobId: job.id });
+      await pool.query(
+        `UPDATE jobs SET status='cancelled', locked_by=NULL, locked_until=NULL, lease_token=NULL,
+                external_outcome_state='confirmed_after_cancel', terminated_reason='cancelled_before_commit', updated_at=now()
+         WHERE id=$1 AND locked_by=$2 AND status='running' AND cancel_requested_at IS NOT NULL AND lease_token=$3::uuid`,
+        [job.id, workerId, leaseToken],
+      ).catch(() => undefined);
     }
   } catch (err) {
     if (!leaseValid) {
       logger.warn('job 失败但租约已丢失或已取消，不覆盖当前持有者状态', { jobId: job.id });
       await pool.query(
-        `UPDATE jobs SET status='cancelled', locked_by=NULL, locked_until=NULL, updated_at=now()
-         WHERE id=$1 AND locked_by=$2 AND status='running' AND cancel_requested_at IS NOT NULL`,
-        [job.id, workerId],
+        `UPDATE jobs SET status='cancelled', locked_by=NULL, locked_until=NULL, lease_token=NULL,
+                external_outcome_state='unknown', terminated_reason='cancelled_on_error', updated_at=now()
+         WHERE id=$1 AND locked_by=$2 AND status='running' AND cancel_requested_at IS NOT NULL AND lease_token=$3::uuid`,
+        [job.id, workerId, leaseToken],
       ).catch(() => undefined);
       return true;
     }
@@ -351,22 +533,26 @@ async function processOneJob(workerId: string): Promise<boolean> {
     const detail = errorDetail(err);
 
     try {
+      let transitioned = 0;
       if (willRetry) {
-        await pool.query(
-          `UPDATE jobs SET status='pending', locked_by=NULL, locked_until=NULL,
+        // F054：catch 写回同样受 cancel_requested_at IS NULL + lease_token + locked_until 围栏保护，绝不把已取消任务复活回 pending。
+        const upd = await pool.query(
+          `UPDATE jobs SET status='pending', locked_by=NULL, locked_until=NULL, lease_token=NULL,
                   available_at=now() + make_interval(secs => $2),
                   last_error_code=$3, last_error_detail=$4, updated_at=now()
-           WHERE id=$1 AND locked_by=$5 AND status='running'`,
-          [job.id, backoffMs(attempts) / 1000, code, detail, workerId],
+           WHERE id=$1 AND locked_by=$5 AND status='running' AND cancel_requested_at IS NULL AND lease_token=$6::uuid AND locked_until > now()`,
+          [job.id, backoffMs(attempts) / 1000, code, detail, workerId, leaseToken],
         );
+        transitioned = upd.rowCount ?? 0;
       } else {
         const dead = await pool.query(
-          `UPDATE jobs SET status='dead', locked_by=NULL, locked_until=NULL,
-                  last_error_code=$2, last_error_detail=$3, updated_at=now()
-           WHERE id=$1 AND locked_by=$4 AND status='running'`,
-          [job.id, code, detail, workerId],
+          `UPDATE jobs SET status='dead', locked_by=NULL, locked_until=NULL, lease_token=NULL,
+                  last_error_code=$2, last_error_detail=$3, terminated_reason='max_attempts_or_non_retryable', updated_at=now()
+           WHERE id=$1 AND locked_by=$4 AND status='running' AND cancel_requested_at IS NULL AND lease_token=$5::uuid AND locked_until > now()`,
+          [job.id, code, detail, workerId, leaseToken],
         );
-        if ((dead.rowCount ?? 0) > 0) {
+        transitioned = dead.rowCount ?? 0;
+        if (transitioned > 0) {
           await writeDeadLetter(pool, {
             tenantId: job.tenant_id,
             jobId: job.id,
@@ -377,6 +563,14 @@ async function processOneJob(workerId: string): Promise<boolean> {
             attempts,
           });
         }
+      }
+      if (transitioned === 0) {
+        await pool.query(
+          `UPDATE jobs SET status='cancelled', locked_by=NULL, locked_until=NULL, lease_token=NULL,
+                  external_outcome_state='unknown', terminated_reason='cancelled_on_error', updated_at=now()
+           WHERE id=$1 AND locked_by=$2 AND status='running' AND cancel_requested_at IS NOT NULL AND lease_token=$3::uuid`,
+          [job.id, workerId, leaseToken],
+        ).catch(() => undefined);
       }
     } catch (updateErr) {
       logger.error('job 失败状态写回异常', { jobId: job.id, error: errorDetail(updateErr) });
@@ -439,9 +633,10 @@ async function schedulerTick(): Promise<void> {
     }
     await client.query(
       `UPDATE jobs SET status='expired', updated_at=now()
-       WHERE status='pending' AND expires_at IS NOT NULL AND expires_at < $1`,
+       WHERE status='pending' AND expires_at IS NOT NULL AND expires_at <= $1`,
       [now],
     );
+    await sweepStaleRunningJobs(client, now);
   } finally {
     if (acquired) {
       // 必须在同一个连接上释放，否则锁会泄漏在连接池里。

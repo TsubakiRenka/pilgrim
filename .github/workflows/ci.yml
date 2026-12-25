@@ -24,6 +24,7 @@ jobs:
           bash -n scripts/backup.sh
           bash -n scripts/restore.sh
           bash -n scripts/restore-drill.sh
+          bash -n deploy/entrypoint.sh
           node --check scripts/e2e-browser.mjs
           node --check scripts/m15.3.1-ui-verify.mjs
           node --check scripts/m15.3.2-ui-verify.mjs
@@ -42,6 +43,19 @@ jobs:
           node --check scripts/test-migration-0049-upgrade.mjs
           node --check scripts/test-migration-0049-rollback.mjs
           node --check scripts/test-migration-0050-upgrade.mjs
+          node --check scripts/test-migration-0051-upgrade.mjs
+          node --check scripts/test-migration-0052-upgrade.mjs
+          node --check scripts/test-migration-0053-upgrade.mjs
+          node --check scripts/test-migration-0054-upgrade.mjs
+          node --check scripts/test-migration-0055-upgrade.mjs
+          node --check scripts/test-migration-0056-upgrade.mjs
+          node --check scripts/test-migration-0057-upgrade.mjs
+          node --check scripts/test-migration-0058-memory-quality.mjs
+          node --check scripts/test-migration-0059-closeout.mjs
+          node --check scripts/test-migration-0060-plugin-permissions.mjs
+          node --check scripts/test-migration-0061-group-budget.mjs
+          node --check scripts/test-migration-0062-upgrade.mjs
+          node --check scripts/test-m1553-s11-pg.mjs
           node --check scripts/m15.3-budget-concurrency.mjs
           node --check scripts/m15.3-social-replay.mjs
           node --check scripts/m15.3-cost-quality.mjs
@@ -120,6 +134,20 @@ jobs:
           node scripts/test-migration-0049-upgrade.mjs
           node scripts/test-migration-0049-rollback.mjs
           node scripts/test-migration-0050-upgrade.mjs
+          node scripts/test-migration-0051-upgrade.mjs
+          node scripts/test-migration-0052-upgrade.mjs
+          node scripts/test-migration-0053-upgrade.mjs
+          node scripts/test-migration-0054-upgrade.mjs
+          node scripts/test-migration-0055-upgrade.mjs
+          node scripts/test-migration-0056-upgrade.mjs
+          node scripts/test-migration-0057-upgrade.mjs
+          node scripts/test-migration-0058-memory-quality.mjs
+          node scripts/test-migration-0059-closeout.mjs
+          node scripts/test-migration-0060-plugin-permissions.mjs
+          node scripts/test-migration-0061-group-budget.mjs
+          node scripts/test-migration-0062-upgrade.mjs
+          npm run build:server
+          node scripts/test-m1553-s11-pg.mjs
       - name: M15.2 plugin SDK templates/photo example (mock host, non-container)
         run: |
           for d in plugins/templates/input-processor plugins/templates/output-executor plugins/templates/tool plugins/templates/input-channel plugins/examples/photo-note-demo; do
@@ -170,7 +198,7 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
       - name: Build before regression (no skipped compile)
         run: npm run build
       - name: Targeted PostgreSQL regression (A1-A7)

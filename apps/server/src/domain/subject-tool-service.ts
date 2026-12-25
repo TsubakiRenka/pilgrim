@@ -342,6 +342,8 @@ export async function executeSubjectTool(input: {
   toolName: string;
   args: Record<string, unknown>;
   source: 'deterministic' | 'model_action_proposal' | 'api';
+  /** F044：自主执行模式由可信调用链显式传递；缺省按主对话 interactive，自主后台任务必须显式传 autonomous/scheduled/event/retry。 */
+  permissionMode?: 'interactive' | 'autonomous' | 'scheduled' | 'event' | 'retry';
   correlationId?: string | null;
   invocationId?: string;
 }): Promise<SubjectToolExecutionResult> {
@@ -398,7 +400,7 @@ export async function executeSubjectTool(input: {
         actionKind: toolName,
         payload: { ...safeArgs, args: safeArgs, source, channel, invocationId },
         deadlineMs: toolName === 'communication.voice' ? 45_000 : 15_000,
-        context: { tenantId, agentId, userId, invocationId, actionKind: toolName, source, channel },
+        context: { tenantId, agentId, userId, invocationId, actionKind: toolName, source, channel, permissionMode: input.permissionMode ?? 'interactive' },
       });
       if (res.status === 'succeeded') {
         const { summary, message } = summarizeOutput(toolName, res.outputSummary);
@@ -611,6 +613,8 @@ export async function invokeSubjectToolForConversation(input: {
   toolName: string;
   args: Record<string, unknown>;
   source: 'deterministic' | 'model_action_proposal' | 'api';
+  /** F044：自主执行模式显式透传；主对话缺省 interactive。 */
+  permissionMode?: 'interactive' | 'autonomous' | 'scheduled' | 'event' | 'retry';
   correlationId?: string | null;
 }): Promise<{ result: SubjectToolExecutionResult; toolMessageId: string | null }> {
   const result = await executeSubjectTool(input);

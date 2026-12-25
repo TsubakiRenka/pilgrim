@@ -162,8 +162,10 @@ export default async function m155CloseoutRoutes(app: FastifyInstance): Promise<
       duration_ms: number | null; created_at: string;
     }>(
       `SELECT id, trace_id, task_id, conversation_id, mode, decision, steps, final_tier, status, duration_ms, created_at
-         FROM cognitive_traces WHERE tenant_id=$1 AND agent_id=$2 ORDER BY created_at DESC LIMIT $3`,
-      [a.tenantId, agentId, limit],
+         FROM cognitive_traces
+        WHERE tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL)
+        ORDER BY created_at DESC LIMIT $4`,
+      [a.tenantId, agentId, a.userId, limit],
     );
     return {
       traces: rows.map((r) => ({

@@ -11,7 +11,7 @@ import { AppError } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
 import { getConfig } from '../config.js';
 import { extractPricing } from '../connections/connection-service.js';
-import { estimateTokensFromText } from './registry.js';
+import { estimateTokensFromText, estimateLlmInputTokens } from './registry.js';
 
 type Queryable = Pick<pg.Pool, 'query'> | Pick<pg.PoolClient, 'query'>;
 
@@ -67,31 +67,44 @@ function roundUsd6(value: number): number {
   return Math.round(value * 1_000_000) / 1_000_000;
 }
 
-/** 免费/fake/本地/全 0 单价能力不占付费预算。 */
+/**
+ * F056：免费/fake/明确全 0 单价/无定价且未显式计费的本地模型不占付费预算。
+ * - 若连接显式配置了非零单价（即使 processingLocation=local_only），必须纳入预算预留与结算，不再因 local_only 静默豁免；
+ * - 只有明确标记 localBudgetMode='exempt'|'free'、adapter='fake'、全 0 单价、或无定价表且 local_only（非 priced）才豁免；
+ * - 云端缺价格永不豁免（未知成本 ≠ 0）。
+ */
 export function budgetExempt(conn: BudgetConnection, capabilityKey: string): boolean {
   if (conn.adapter === 'fake') return true;
   const policy = (conn.data_policy ?? {}) as Record<string, unknown>;
   const location = String(policy.processingLocation ?? policy.processing_location ?? '');
+  const localBudgetMode = String(policy.localBudgetMode ?? '');
+  if (localBudgetMode === 'exempt' || localBudgetMode === 'free') return true;
   const pricing = extractPricing(conn.config);
-  // M15.5：本地模型无价格配置时沿用升级前“不占付费预算”的兼容策略；
-  // 显式配置价格表后自动纳入预算（零价单价仍免除，非零单价按实际成本结算）。
-  if (location === 'local_only' && policy.localBudgetMode !== 'priced') return true;
-  if (!pricing || !pricing.version || !pricing.currency) return false;
   const zero = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v === 0;
-  switch (capabilityKey) {
-    case 'llm.chat':
-      return zero(pricing.inputPer1k) && zero(pricing.outputPer1k);
-    case 'embedding':
-      return zero(pricing.inputPer1k);
-    case 'vision.analyze':
-      return zero(pricing.perImage);
-    case 'audio.transcribe':
-      return zero(pricing.perAudioSecond);
-    case 'audio.synthesize':
-      return zero(pricing.perCharacter);
-    default:
-      return false;
+  const isZeroPriced = (): boolean => {
+    if (!pricing || !pricing.version || !pricing.currency) return false;
+    switch (capabilityKey) {
+      case 'llm.chat':
+        return zero(pricing.inputPer1k) && zero(pricing.outputPer1k);
+      case 'embedding':
+        return zero(pricing.inputPer1k);
+      case 'vision.analyze':
+        return zero(pricing.perImage);
+      case 'audio.transcribe':
+        return zero(pricing.perAudioSecond);
+      case 'audio.synthesize':
+        return zero(pricing.perCharacter);
+      default:
+        return false;
+    }
+  };
+  if (pricing && pricing.version && pricing.currency) {
+    // 显式定价表存在时：全 0 单价免除；任何非零或未知单价必须纳入预算（含 local_only）。
+    return isZeroPriced();
   }
+  // 无定价表：仅兼容未配置价格且非显式 priced 的 local_only 本地模型（并发/时长仍受 local-model-limits 约束）。
+  if (location === 'local_only' && localBudgetMode !== 'priced') return true;
+  return false;
 }
 
 /** 估算候选调用需要预留的预算上限；缺价格/缺计费量时退回保守 unknown 预留，绝不按 0 处理。 */
@@ -111,7 +124,8 @@ export function estimateBudgetReserve(
     switch (capabilityKey) {
       case 'llm.chat': {
         if (typeof pricing.inputPer1k !== 'number' || typeof pricing.outputPer1k !== 'number') return fallback;
-        const inTokens = Math.max(1, estimateTokensFromText(JSON.stringify(data.messages ?? data)).valueOf());
+        // F058：同时计入 messages + 每条消息框架开销 + tools + responseSchema + toolChoice，不再因存在 messages 而漏算工具定义。
+        const inTokens = Math.max(1, estimateLlmInputTokens(data));
         const maxOut = positiveNum(data.maxOutputTokens);
         // 明确全 0 单价的免费路由按已知 0 成本预留；付费路由缺输出计费量时仍保守按未知预留。
         if (maxOut === null && pricing.inputPer1k === 0 && pricing.outputPer1k === 0) return { reserveUsd: 0, pricingKnown: true };

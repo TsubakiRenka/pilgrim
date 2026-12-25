@@ -346,10 +346,73 @@ export function listCapabilityDescriptors(): CapabilityDescriptorInternal[] {
   return capabilityKeys.map((k) => getCapabilityDescriptor(k)!);
 }
 
+// F058：CJK/韩文/假名/Emoji/非拉丁脚本/密集代码标点保守加权估算，避免预算预留系统性低估。
+function isCjkBmpCodePoint(code: number): boolean {
+  return (
+    (code >= 0x2e80 && code <= 0x303f) || // CJK 部首/标点
+    (code >= 0x3040 && code <= 0x31ff) || // 日文平/片假名、注音、韩文兼容字母
+    (code >= 0x3400 && code <= 0x4dbf) || // CJK 扩展 A
+    (code >= 0x4e00 && code <= 0x9fff) || // CJK 统一表意文字
+    (code >= 0xf900 && code <= 0xfaff) || // CJK 兼容表意文字
+    (code >= 0xff00 && code <= 0xffef)    // 全角 ASCII/半角片假名
+  );
+}
+
+function isCjkSupplementaryOrHangul(code: number): boolean {
+  return (
+    (code >= 0x20000 && code <= 0x2fa1f) || // CJK 扩展 B–I 与兼容扩展
+    (code >= 0x1100 && code <= 0x11ff) ||   // Hangul Jamo
+    (code >= 0xac00 && code <= 0xd7af)      // Hangul Syllables
+  );
+}
+
+function isEmojiOrSymbolCodePoint(code: number): boolean {
+  return (
+    (code >= 0x1f000 && code <= 0x1faff) || // Emoji/象形/扩展符号
+    (code >= 0x2600 && code <= 0x27bf) ||   // 杂项符号/装饰符号
+    code === 0x200d ||                      // ZWJ
+    (code >= 0xfe00 && code <= 0xfe0f)      // 变体选择符
+  );
+}
+
+function isDenseCodePunctuation(code: number): boolean {
+  // 仅对代码/JSON 结构符号加权（{}[]():;=<>/\+*&|^~"@#$%），普通英文标点（.,!?'-）保持常规英文权重。
+  return (
+    code === 0x22 || // "
+    code === 0x23 || // #
+    code === 0x24 || // $
+    code === 0x25 || // %
+    code === 0x26 || // &
+    code === 0x28 || // (
+    code === 0x29 || // )
+    code === 0x2a || // *
+    code === 0x2b || // +
+    code === 0x2f || // /
+    (code >= 0x3a && code <= 0x3e) || // : ; < = >
+    code === 0x40 || // @
+    (code >= 0x5b && code <= 0x60) || // [ \ ] ^ _ `
+    (code >= 0x7b && code <= 0x7e)    // { | } ~
+  );
+}
+
 export function estimateTokensFromText(text: string): number {
   if (!text) return 0;
-  // 粗略估算：按字符数/4，至少 1；仅用于无 usage 的本地/假适配器/嵌入调用。
-  return Math.max(1, Math.ceil(text.length / 4));
+  // F058：按字符类型加权估算（仅用于无 usage 预留/本地/假适配器，usage.estimated=true；真实结算以供应商 usage 为准）。
+  // - Emoji/代理对符号：约 2 tokens/字符；
+  // - CJK 扩展 B–I / 韩文音节：约 1.5 tokens/字符；
+  // - CJK BMP/假名/全角/其他非 ASCII 脚本：约 1 token/字符；
+  // - 密集代码/JSON 符号：约 0.4 token/字符（~2.5 字符/token）；
+  // - 普通 ASCII 英文/数字/空白：约 0.25 token/字符（~4 字符/token）。
+  let weighted = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (isEmojiOrSymbolCodePoint(code)) weighted += 2.0;
+    else if (isCjkSupplementaryOrHangul(code)) weighted += 1.5;
+    else if (isCjkBmpCodePoint(code) || code > 0x7f) weighted += 1.0;
+    else if (isDenseCodePunctuation(code)) weighted += 0.4;
+    else weighted += 0.25;
+  }
+  return Math.max(1, Math.ceil(weighted));
 }
 
 export function estimateTokensFromUnknown(value: unknown): number {
@@ -359,4 +422,38 @@ export function estimateTokensFromUnknown(value: unknown): number {
   } catch {
     return 1;
   }
+}
+
+/** F058：估算 llm.chat 完整输入 Token（messages + 每条消息 4 token 框架开销 + tools + responseSchema + toolChoice）。 */
+export function estimateLlmInputTokens(data: Record<string, unknown>): number {
+  let total = 0;
+  if (Array.isArray(data.messages)) {
+    for (const raw of data.messages) {
+      const m = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+      if (!m) {
+        total += estimateTokensFromUnknown(raw) + 4;
+        continue;
+      }
+      total += 4; // 角色与消息边界框架开销
+      if (typeof m.content === 'string') total += estimateTokensFromText(m.content);
+      else if (m.content !== undefined) total += estimateTokensFromUnknown(m.content);
+      if (typeof m.name === 'string' && m.name) total += estimateTokensFromText(m.name) + 1;
+      if (typeof m.tool_call_id === 'string' && m.tool_call_id) total += estimateTokensFromText(m.tool_call_id);
+      if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        total += estimateTokensFromUnknown(m.tool_calls);
+      }
+    }
+  } else {
+    total += estimateTokensFromUnknown(data);
+  }
+  if (Array.isArray(data.tools) && data.tools.length > 0) {
+    total += estimateTokensFromUnknown(data.tools) + data.tools.length * 8;
+  }
+  if (data.responseSchema && typeof data.responseSchema === 'object') {
+    total += estimateTokensFromUnknown(data.responseSchema) + 8;
+  }
+  if (data.toolChoice !== undefined && data.toolChoice !== null) {
+    total += estimateTokensFromUnknown(data.toolChoice);
+  }
+  return Math.max(1, total);
 }

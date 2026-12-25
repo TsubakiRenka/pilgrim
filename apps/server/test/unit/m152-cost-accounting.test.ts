@@ -38,16 +38,38 @@ describe('M15.2 B1/B2 费用归属与预算契约', () => {
     expect(res.cost).toBeNull();
   });
 
-  it('免费/fake/本地/全 0 单价不占付费预算，付费连接按上界预留', () => {
+  it('免费/fake/未定价本地/全 0 单价不占付费预算，显式定价本地与付费连接按上界预留', () => {
     const fake = { id: 'c1', adapter: 'fake', config: {}, data_policy: { processingLocation: 'approved_cloud' } };
     expect(budgetExempt(fake, 'llm.chat')).toBe(true);
-    const local = {
-      id: 'c2',
+    const localUnpriced = {
+      id: 'c2-unpriced',
+      adapter: 'openai_compatible',
+      config: {},
+      data_policy: { processingLocation: 'local_only' },
+    };
+    expect(budgetExempt(localUnpriced, 'llm.chat')).toBe(true);
+    const localZero = {
+      id: 'c2-zero',
+      adapter: 'openai_compatible',
+      config: { pricing: { version: 'v1', currency: 'USD', inputPer1k: 0, outputPer1k: 0 } },
+      data_policy: { processingLocation: 'local_only' },
+    };
+    expect(budgetExempt(localZero, 'llm.chat')).toBe(true);
+    const localPriced = {
+      id: 'c2-priced',
       adapter: 'openai_compatible',
       config: { pricing: { version: 'v1', currency: 'USD', inputPer1k: 1, outputPer1k: 1 } },
       data_policy: { processingLocation: 'local_only' },
     };
-    expect(budgetExempt(local, 'llm.chat')).toBe(true);
+    // F056：local_only 若显式配置非零单价，不再自动豁免付费预算（显式 localBudgetMode='exempt' 才豁免）。
+    expect(budgetExempt(localPriced, 'llm.chat')).toBe(false);
+    const localExplicitExempt = {
+      id: 'c2-exempt',
+      adapter: 'openai_compatible',
+      config: { pricing: { version: 'v1', currency: 'USD', inputPer1k: 1, outputPer1k: 1 } },
+      data_policy: { processingLocation: 'local_only', localBudgetMode: 'exempt' },
+    };
+    expect(budgetExempt(localExplicitExempt, 'llm.chat')).toBe(true);
     const paid = {
       id: 'c3',
       adapter: 'openai_compatible',

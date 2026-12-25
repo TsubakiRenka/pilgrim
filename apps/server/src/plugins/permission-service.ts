@@ -15,9 +15,16 @@
  * 不新建第二套插件运行时、不重复认知/任务调度系统；所有撤销状态保存在数据库表/策略行中，
  * 重启、服务恢复或插件升级不重置；判定每次实时查库，排队/重试/待审批任务在真正执行前重新校验。
  */
-import { query } from '../db/pool.js';
+import type pg from 'pg';
+import { query, withTransaction } from '../db/pool.js';
 import { AppError } from '../lib/errors.js';
+import { newId } from '../lib/ids.js';
 import { getAutonomyPolicy, isQuietHoursNow, type AutonomyPolicy } from '../settings/cognitive-policy-service.js';
+
+type Queryable = {
+  query: <T extends pg.QueryResultRow = pg.QueryResultRow>(text: string, params?: unknown[]) => Promise<{ rows: T[] }>;
+};
+const VALID_PERMISSION_MODES = new Set<PermissionContextMode>(['interactive', 'autonomous', 'scheduled', 'event', 'retry']);
 
 export type PluginAccessType = 'read' | 'write' | 'resource';
 export type PluginImplementationStatus = 'implemented' | 'partial' | 'draft_only' | 'unsupported';
@@ -41,6 +48,8 @@ export interface PluginCapabilityDefinition {
   /** B站实例配置开关名（若有）；QQ 使用结构化好友/群设置。 */
   configSwitch?: string;
   requiresLogin?: boolean;
+  /** F038：隐私/群聊/私聊/登录态/第三方等敏感读能力在自主策略不可用时同样 fail-closed。 */
+  sensitiveRead?: boolean;
   /** 声明式能力配置字段（第三方 manifest 或内置开关的通用描述）；仅元数据，不含密钥值。 */
   configFields?: Array<Record<string, unknown>>;
   uiTemplate?: string;
@@ -122,20 +131,20 @@ const BILIBILI_SWITCH_LABELS: Record<string, string> = {
 /** 内置第一方能力目录（qq-onebot / bilibili）；第三方清单声明在运行时合并。 */
 export const BUILTIN_CAPABILITY_CATALOG: PluginCapabilityDefinition[] = [
   // ---------------- QQ 逐好友（FIX-058） ----------------
-  cap({ pluginId: 'qq-onebot', key: 'qq.private.receive', title: '接收并理解好友私聊', description: '接收授权好友的 QQ 私聊并进入隔离社交事件区；不写入主人 canonical 会话/记忆。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny' }),
+  cap({ pluginId: 'qq-onebot', key: 'qq.private.receive', title: '接收并理解好友私聊', description: '接收授权好友的 QQ 私聊并进入隔离社交事件区；不写入主人 canonical 会话/记忆。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny', sensitiveRead: true }),
   cap({ pluginId: 'qq-onebot', key: 'qq.private.reply', title: '回复好友私聊', description: '对授权好友私聊生成并发送隔离回复（OneBot send_private_msg）。', accessType: 'write', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny' }),
   cap({ pluginId: 'qq-onebot', key: 'qq.private.initiate', title: '主动发起好友私聊', description: '主动联系指定好友；需独立权限并逐次审批，审批通过后经 OneBot send_private_msg 真实派发，失败如实回报。', accessType: 'write', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: '已接入审批后 OneBot 派发与回执；真实 QQ 环境尚未验收', supportsObjectPermission: true, supportsAutonomous: true, approvalRequirement: 'confirm_each_time', defaultPermission: 'deny' }),
-  cap({ pluginId: 'qq-onebot', key: 'qq.qzone.read', title: '阅读好友 QQ 空间动态', description: 'OneBot v11 标准未提供空间接口；平台不支持。', accessType: 'read', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'OneBot v11 标准接口不支持读取 QQ 空间动态', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny' }),
-  cap({ pluginId: 'qq-onebot', key: 'qq.qzone.read_comments', title: '阅读 QQ 空间评论', description: 'OneBot v11 标准未提供空间评论接口；平台不支持。', accessType: 'read', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'OneBot v11 标准接口不支持读取 QQ 空间评论', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny' }),
+  cap({ pluginId: 'qq-onebot', key: 'qq.qzone.read', title: '阅读好友 QQ 空间动态', description: 'OneBot v11 标准未提供空间接口；平台不支持。', accessType: 'read', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'OneBot v11 标准接口不支持读取 QQ 空间动态', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny', sensitiveRead: true }),
+  cap({ pluginId: 'qq-onebot', key: 'qq.qzone.read_comments', title: '阅读 QQ 空间评论', description: 'OneBot v11 标准未提供空间评论接口；平台不支持。', accessType: 'read', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'OneBot v11 标准接口不支持读取 QQ 空间评论', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny', sensitiveRead: true }),
   cap({ pluginId: 'qq-onebot', key: 'qq.qzone.publish', title: '发布 QQ 空间动态', description: 'OneBot v11 标准未提供空间发布接口；平台不支持。', accessType: 'write', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'OneBot v11 标准接口不支持发布 QQ 空间动态', supportsObjectPermission: true, supportsAutonomous: true, approvalRequirement: 'confirm_each_time', defaultPermission: 'deny' }),
   cap({ pluginId: 'qq-onebot', key: 'qq.qzone.comment', title: '评论好友 QQ 空间动态', description: 'OneBot v11 标准未提供空间评论接口；平台不支持。', accessType: 'write', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'OneBot v11 标准接口不支持评论 QQ 空间动态', supportsObjectPermission: true, supportsAutonomous: true, approvalRequirement: 'confirm_each_time', defaultPermission: 'deny' }),
   cap({ pluginId: 'qq-onebot', key: 'qq.qzone.reply', title: '回复 QQ 空间评论', description: 'OneBot v11 标准未提供空间回复接口；平台不支持。', accessType: 'write', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'OneBot v11 标准接口不支持回复 QQ 空间评论', supportsObjectPermission: true, supportsAutonomous: true, approvalRequirement: 'confirm_each_time', defaultPermission: 'deny' }),
 
   // ---------------- QQ 逐群（FIX-059） ----------------
-  cap({ pluginId: 'qq-onebot', key: 'qq.group.receive', title: '接收群消息', description: '在群模式为关闭以外的授权群接收消息；关闭群不落库、不进入模型。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny' }),
-  cap({ pluginId: 'qq-onebot', key: 'qq.group.perceive.text', title: '理解群文字消息', description: '允许文字段进入群上下文/主体判断（受群模式与媒体开关约束）。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'allow' }),
-  cap({ pluginId: 'qq-onebot', key: 'qq.group.perceive.image', title: '感知群图片', description: '允许图片元数据/句柄进入群上下文；真实图片下载与理解尚未接入，未验证。', accessType: 'read', implementationStatus: 'partial', verificationStatus: 'unverified', verificationNote: '仅保留受限图片段，未下载/未调用视觉模型', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny' }),
-  cap({ pluginId: 'qq-onebot', key: 'qq.group.perceive.audio', title: '感知群语音', description: '允许语音元数据/句柄进入群上下文；真实语音下载与 ASR 尚未接入，未验证。', accessType: 'read', implementationStatus: 'partial', verificationStatus: 'unverified', verificationNote: '仅保留受限语音段，未下载/未转写', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny' }),
+  cap({ pluginId: 'qq-onebot', key: 'qq.group.receive', title: '接收群消息', description: '在群模式为关闭以外的授权群接收消息；关闭群不落库、不进入模型。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny', sensitiveRead: true }),
+  cap({ pluginId: 'qq-onebot', key: 'qq.group.perceive.text', title: '理解群文字消息', description: '允许文字段进入群上下文/主体判断（受群模式与媒体开关约束）。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'allow', sensitiveRead: true }),
+  cap({ pluginId: 'qq-onebot', key: 'qq.group.perceive.image', title: '感知群图片', description: '允许图片元数据/句柄进入群上下文；真实图片下载与理解尚未接入，未验证。', accessType: 'read', implementationStatus: 'partial', verificationStatus: 'unverified', verificationNote: '仅保留受限图片段，未下载/未调用视觉模型', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny', sensitiveRead: true }),
+  cap({ pluginId: 'qq-onebot', key: 'qq.group.perceive.audio', title: '感知群语音', description: '允许语音元数据/句柄进入群上下文；真实语音下载与 ASR 尚未接入，未验证。', accessType: 'read', implementationStatus: 'partial', verificationStatus: 'unverified', verificationNote: '仅保留受限语音段，未下载/未转写', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny', sensitiveRead: true }),
   cap({ pluginId: 'qq-onebot', key: 'qq.group.reply', title: '回复群聊', description: '在仅回应提及/自然参与/主动参与模式回复群消息；仅观察与关闭模式不允许。', accessType: 'write', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny' }),
   cap({ pluginId: 'qq-onebot', key: 'qq.group.proactive', title: '主动参与群聊', description: '自然接续/主动开话题；受群模式、主体判断、频率与资源预算约束，不设强制发言指标。', accessType: 'write', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: true, supportsAutonomous: true, approvalRequirement: 'policy', defaultPermission: 'deny' }),
 
@@ -144,8 +153,8 @@ export const BUILTIN_CAPABILITY_CATALOG: PluginCapabilityDefinition[] = [
   cap({ pluginId: 'bilibili', key: 'bilibili.video.search', title: '搜索视频', description: '按关键词搜索公开视频。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: false, supportsAutonomous: true, approvalRequirement: 'policy', defaultPermission: 'allow', configSwitch: 'allowSearch' }),
   cap({ pluginId: 'bilibili', key: 'bilibili.video.recommend', title: '推荐视频流', description: '读取推荐/热榜候选并按规则粗排。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: false, supportsAutonomous: true, approvalRequirement: 'policy', defaultPermission: 'allow', configSwitch: 'allowRecommend' }),
   cap({ pluginId: 'bilibili', key: 'bilibili.video.popular', title: '热门视频', description: '读取热门视频候选。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: false, supportsAutonomous: true, approvalRequirement: 'policy', defaultPermission: 'allow', configSwitch: 'allowPopular' }),
-  cap({ pluginId: 'bilibili', key: 'bilibili.video.following', title: '关注动态视频', description: '读取关注列表/关注视频（需要有效登录凭据）。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: false, supportsAutonomous: true, approvalRequirement: 'policy', defaultPermission: 'allow', configSwitch: 'allowFollowing', requiresLogin: true }),
-  cap({ pluginId: 'bilibili', key: 'bilibili.dynamic.read', title: '阅读 B站动态', description: '读取动态流/动态详情；第三方内容不进入主人私域记忆。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: false, supportsAutonomous: true, approvalRequirement: 'policy', defaultPermission: 'allow', configSwitch: 'allowFeedRead' }),
+  cap({ pluginId: 'bilibili', key: 'bilibili.video.following', title: '关注动态视频', description: '读取关注列表/关注视频（需要有效登录凭据）。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: false, supportsAutonomous: true, approvalRequirement: 'policy', defaultPermission: 'allow', configSwitch: 'allowFollowing', requiresLogin: true, sensitiveRead: true }),
+  cap({ pluginId: 'bilibili', key: 'bilibili.dynamic.read', title: '阅读 B站动态', description: '读取动态流/动态详情；第三方内容不进入主人私域记忆。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: false, supportsAutonomous: true, approvalRequirement: 'policy', defaultPermission: 'allow', configSwitch: 'allowFeedRead', sensitiveRead: true }),
   cap({ pluginId: 'bilibili', key: 'bilibili.comment.read', title: '阅读评论区', description: '读取视频评论/回复；第三方内容不进入主人私域记忆。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: false, supportsAutonomous: true, approvalRequirement: 'policy', defaultPermission: 'allow', configSwitch: 'allowCommentRead' }),
   cap({ pluginId: 'bilibili', key: 'bilibili.perceive.subtitle', title: '字幕感知', description: '读取并校验字幕证据。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: false, supportsAutonomous: true, approvalRequirement: 'policy', defaultPermission: 'allow', configSwitch: 'allowSubtitles' }),
   cap({ pluginId: 'bilibili', key: 'bilibili.perceive.image', title: '图片/关键帧视觉感知', description: '下载图片/抽帧并经已配置视觉模型路由分析。', accessType: 'read', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: REAL_UNVERIFIED, supportsObjectPermission: false, supportsAutonomous: true, approvalRequirement: 'policy', defaultPermission: 'deny', configSwitch: 'allowVision' }),
@@ -162,7 +171,7 @@ export const BUILTIN_CAPABILITY_CATALOG: PluginCapabilityDefinition[] = [
   cap({ pluginId: 'bilibili', key: 'bilibili.coin', title: '投币（资源消耗）', description: '资源消耗操作，默认关闭且必须独立授权；真实投币接口未实现/未验证。', accessType: 'resource', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: '未实现/未验证，始终返回 UNSUPPORTED_BILIBILI_COIN，不伪造成功', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'confirm_each_time', defaultPermission: 'deny', configSwitch: 'allowCoin', requiresLogin: true }),
 
   // ---------------- B站私信（FIX-062） ----------------
-  cap({ pluginId: 'bilibili', key: 'bilibili.dm.receive', title: '阅读 B站私信', description: '平台私信读取接口尚未实现/未验证；按真实能力状态返回 unsupported。', accessType: 'read', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: '当前 B站适配器未实现真实私信读取接口', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny', configSwitch: 'allowDmReceive' }),
+  cap({ pluginId: 'bilibili', key: 'bilibili.dm.receive', title: '阅读 B站私信', description: '平台私信读取接口尚未实现/未验证；按真实能力状态返回 unsupported。', accessType: 'read', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: '当前 B站适配器未实现真实私信读取接口', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny', configSwitch: 'allowDmReceive', sensitiveRead: true }),
   cap({ pluginId: 'bilibili', key: 'bilibili.dm.reply', title: '回复 B站私信', description: '平台私信回复接口尚未实现/未验证；仅可保留草稿，真实发送 unsupported。', accessType: 'write', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'bilibiliUnsupportedCapability(dm.reply) 显式返回 unsupported', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'confirm_each_time', defaultPermission: 'deny', configSwitch: 'allowDmReply', requiresLogin: true }),
   cap({ pluginId: 'bilibili', key: 'bilibili.dm.initiate', title: '主动发起 B站私信', description: '陌生人默认禁止主动联系；平台主动私信接口尚未实现/未验证。', accessType: 'write', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'bilibiliUnsupportedCapability(dm.initiate) 显式返回 unsupported；陌生人默认禁联', supportsObjectPermission: true, supportsAutonomous: true, approvalRequirement: 'confirm_each_time', defaultPermission: 'deny', configSwitch: 'allowDmInitiate', requiresLogin: true }),
 ];
@@ -367,10 +376,105 @@ async function loadQqFriendContext(tenantId: string, instanceId: string, externa
   };
 }
 
+type CanonicalSubjectType = 'global' | 'contact' | 'group' | 'account' | 'object';
+
+interface CanonicalSubject {
+  type: CanonicalSubjectType | null;
+  rawRef: string;
+  /** 不含 contact/group/account 冗余前缀的裸引用；保留 video:/up:/folder: 语义前缀防止跨实体冲突。 */
+  refId: string;
+  /** 规范复合键（例如 contact:123 / group:123 / object:video:BV1xx / object:up:99）。 */
+  key: string;
+  conflict: boolean;
+  conflictDetail?: string;
+}
+
+function canonicalizePolicyType(raw: string | undefined | null): CanonicalSubjectType | null {
+  if (!raw) return null;
+  if (raw === 'friend' || raw === 'owner' || raw === 'contact' || raw === 'qq_friend') return 'contact';
+  if (raw === 'group' || raw === 'qq_group') return 'group';
+  if (raw === 'account') return 'account';
+  if (raw === 'object') return 'object';
+  if (raw === 'global') return 'global';
+  return null;
+}
+
+/**
+ * F037 + NEW-02：统一规范对象类型与对象引用。
+ * - 将 friend/owner 映射到 DB 约束一致的 contact（修复 S1 将 friend 与 DB contact 比较导致策略失效的回归）；
+ * - 拒绝显式 subjectType 与 subjectRef 前缀冲突（如 friend + group:123）；
+ * - 保留 video:/up:/folder: 前缀，杜绝同数字 ID 在不同实体间串用。
+ */
+function resolveCanonicalSubject(
+  subjectType?: PermissionSubjectType | string | null,
+  subjectRef?: string | null,
+  groupId?: string | null,
+): CanonicalSubject {
+  const explicitType = canonicalizePolicyType(subjectType ?? null);
+  const raw = String(subjectRef ?? (explicitType === 'group' && groupId ? `group:${String(groupId).replace(/^group:/, '')}` : '')).trim();
+  const prefixMatch = /^(group|friend|contact|account):(.+)$/.exec(raw);
+  const prefixType = prefixMatch ? canonicalizePolicyType(prefixMatch[1]) : null;
+  const entityPrefixMatch = /^(video|up|folder):(.+)$/.exec(raw);
+
+  if (explicitType && prefixType && explicitType !== 'object' && explicitType !== prefixType) {
+    return {
+      type: explicitType,
+      rawRef: raw,
+      refId: raw,
+      key: `${explicitType}:${raw}`,
+      conflict: true,
+      conflictDetail: `subjectType=${explicitType} 与 subjectRef 前缀 ${prefixType} 冲突`,
+    };
+  }
+  if (explicitType && explicitType !== 'object' && explicitType !== 'global' && entityPrefixMatch) {
+    return {
+      type: explicitType,
+      rawRef: raw,
+      refId: raw,
+      key: `${explicitType}:${raw}`,
+      conflict: true,
+      conflictDetail: `subjectType=${explicitType} 不能匹配实体前缀 ${entityPrefixMatch[1]}:`,
+    };
+  }
+
+  const effectiveType = explicitType ?? prefixType ?? (entityPrefixMatch ? 'object' : null);
+  const refId = prefixMatch ? prefixMatch[2]!.trim() : raw;
+  const key = effectiveType && refId ? `${effectiveType}:${refId}` : raw;
+  return { type: effectiveType, rawRef: raw, refId, key, conflict: false };
+}
+
+function policyRowMatchesSubject(row: PolicyRow, subject: CanonicalSubject): boolean {
+  const rowType = canonicalizePolicyType(row.subject_type);
+  if (!rowType || rowType === 'global') return false;
+  if (!subject.type) {
+    // 调用方未传类型且未带前缀时，仅允许匹配显式同 ref 的 object 行，不跨 group/contact 误匹配。
+    if (!subject.refId) return false;
+    return rowType === 'object' && (row.subject_ref === subject.refId || row.subject_ref === '*' || row.subject_ref === '');
+  }
+  // 严格类型隔离：contact/group/account 之间永不串用；object 通用策略可按完全匹配 ref 作用于同 ref。
+  if (rowType !== subject.type && !(rowType === 'object' && subject.type === 'object')) {
+    return false;
+  }
+  const rowRefRaw = String(row.subject_ref ?? '').trim();
+  if (rowRefRaw === '' || rowRefRaw === '*') return true;
+  const rowPrefix = /^(group|friend|contact|account):(.+)$/.exec(rowRefRaw);
+  const rowRefId = rowPrefix ? rowPrefix[2]!.trim() : rowRefRaw;
+  if (!subject.refId) return false;
+  return rowRefId === subject.refId || rowRefRaw === subject.rawRef || rowRefRaw === subject.key;
+}
+
 interface ActionRateConfig {
   maxPerHour: number | null;
   maxPerDay: number | null;
   cooldownSeconds: number;
+}
+
+type ActionRateScope = 'instance' | 'capability' | 'object_all' | 'object_capability';
+
+interface ActionRateLayer {
+  scope: ActionRateScope;
+  lockKey: string;
+  rate: ActionRateConfig;
 }
 
 function parseActionRateConfig(raw: Record<string, unknown> | null | undefined): ActionRateConfig | null {
@@ -391,50 +495,144 @@ function parseActionRateConfig(raw: Record<string, unknown> | null | undefined):
   };
 }
 
-function pickActionRateConfig(rows: PolicyRow[], subjectRef?: string | null): ActionRateConfig | null {
-  const norm = (v: string) => v.replace(/^(group|friend|contact):/, '');
-  const ref = subjectRef ? norm(subjectRef) : '';
-  const withRate = rows
-    .map((r) => ({ row: r, rate: parseActionRateConfig(r.config) }))
-    .filter((x): x is { row: PolicyRow; rate: ActionRateConfig } => Boolean(x.rate));
-  if (!withRate.length) return null;
-  if (ref) {
-    const obj = withRate.find((x) => ['object', 'contact', 'friend', 'group', 'account'].includes(x.row.subject_type)
-      && (norm(x.row.subject_ref) === ref || x.row.subject_ref === ''));
-    if (obj) return obj.rate;
+/**
+ * F039：收集全部生效的频率层级（绝不用 .find() 截断，也不让对象级覆盖全局或能力级）。
+ * - global + action='*' -> 实例全能力全对象聚合（instance）
+ * - global + action=cap -> 实例该能力跨对象聚合（capability）
+ * - object + action='*' -> 指定对象全能力聚合（object_all）
+ * - object + action=cap -> 指定对象该能力聚合（object_capability）
+ */
+function pickActionRateLayers(
+  rows: PolicyRow[],
+  tenantId: string,
+  instanceId: string,
+  capabilityKey: string,
+  subject: CanonicalSubject,
+): ActionRateLayer[] {
+  const layers: ActionRateLayer[] = [];
+  for (const r of rows) {
+    const rate = parseActionRateConfig(r.config);
+    if (!rate) continue;
+    if (r.subject_type === 'global' && (r.subject_ref === '' || r.subject_ref === '*')) {
+      const scope: ActionRateScope = r.action === '*' ? 'instance' : 'capability';
+      layers.push({
+        scope,
+        lockKey: scope === 'instance'
+          ? `rate:${tenantId}:${instanceId}:*`
+          : `rate:${tenantId}:${instanceId}:cap:${capabilityKey}`,
+        rate,
+      });
+    } else if (policyRowMatchesSubject(r, subject)) {
+      const scope: ActionRateScope = r.action === '*' ? 'object_all' : 'object_capability';
+      layers.push({
+        scope,
+        lockKey: scope === 'object_all'
+          ? `rate:${tenantId}:${instanceId}:subj:${subject.key}:*`
+          : `rate:${tenantId}:${instanceId}:subj:${subject.key}:cap:${capabilityKey}`,
+        rate,
+      });
+    }
   }
-  const global = withRate.find((x) => x.row.subject_type === 'global' && (x.row.subject_ref === '' || x.row.subject_ref === '*'));
-  return global?.rate ?? null;
+  return layers;
 }
 
-async function actionOutcomeStats(
-  tenantId: string, pluginId: string, instanceId: string, capabilityKey: string, subjectRef: string | null | undefined,
+async function reservationStatsForScope(
+  db: Queryable,
+  tenantId: string,
+  instanceId: string,
+  capabilityKey: string,
+  subjectKey: string,
+  scope: ActionRateScope,
+): Promise<{ hour: number; day: number; activeHour: number; activeDay: number; newestAt: number | null }> {
+  const capFilter = scope === 'capability' || scope === 'object_capability' ? 'AND capability_key=$3' : '';
+  const subjFilter = scope === 'object_all' || scope === 'object_capability'
+    ? (capFilter ? 'AND subject_key=$4' : 'AND subject_key=$3')
+    : '';
+  const params: unknown[] = [tenantId, instanceId];
+  if (capFilter) params.push(capabilityKey);
+  if (subjFilter) params.push(subjectKey);
+  const res = await db.query<{
+    done_hour: number; done_day: number; active_hour: number; active_day: number; newest: string | Date | null;
+  }>(
+    `SELECT
+       count(*) FILTER (WHERE status IN ('consumed','unknown_outcome') AND created_at > now() - interval '1 hour')::int AS done_hour,
+       count(*) FILTER (WHERE status IN ('consumed','unknown_outcome') AND created_at > now() - interval '24 hours')::int AS done_day,
+       count(*) FILTER (WHERE status = 'reserved' AND expires_at > now() AND created_at > now() - interval '1 hour')::int AS active_hour,
+       count(*) FILTER (WHERE status = 'reserved' AND expires_at > now() AND created_at > now() - interval '24 hours')::int AS active_day,
+       max(created_at) FILTER (WHERE status IN ('consumed','unknown_outcome') OR (status = 'reserved' AND expires_at > now())) AS newest
+     FROM plugin_action_rate_reservations
+     WHERE tenant_id=$1 AND plugin_instance_id=$2 ${capFilter} ${subjFilter}`,
+    params,
+  ).catch(() => ({ rows: [] as Array<{ done_hour: number; done_day: number; active_hour: number; active_day: number; newest: string | Date | null }> }));
+  const r = res.rows[0];
+  return {
+    hour: Number(r?.done_hour ?? 0),
+    day: Number(r?.done_day ?? 0),
+    activeHour: Number(r?.active_hour ?? 0),
+    activeDay: Number(r?.active_day ?? 0),
+    newestAt: r?.newest ? new Date(String(r.newest)).getTime() : null,
+  };
+}
+
+async function historicalOutcomeStatsForScope(
+  db: Queryable,
+  tenantId: string,
+  pluginId: string,
+  instanceId: string,
+  capabilityKey: string,
+  subject: CanonicalSubject,
+  scope: ActionRateScope,
 ): Promise<{ hour: number; day: number; newestAt: number | null }> {
-  const normRef = String(subjectRef ?? '').replace(/^(group|friend|contact):/, '');
+  const byObject = scope === 'object_all' || scope === 'object_capability';
+  const byCap = scope === 'capability' || scope === 'object_capability';
+  const normRef = subject.refId;
   if (pluginId === 'qq-onebot') {
-    if (capabilityKey === 'qq.private.reply' || capabilityKey === 'qq.group.reply' || capabilityKey === 'qq.group.proactive') {
+    if (capabilityKey === 'qq.private.reply' || capabilityKey === 'qq.group.reply' || capabilityKey === 'qq.group.proactive' || !byCap) {
       const conv = capabilityKey === 'qq.private.reply' ? `private:${normRef}` : `group:${normRef}`;
-      const res = await query<{ hour: number; day: number; newest: string | Date | null }>(
-        `SELECT count(*) FILTER (WHERE updated_at > now() - interval '1 hour')::int AS hour,
-                count(*) FILTER (WHERE updated_at > now() - interval '24 hours')::int AS day,
-                max(updated_at) AS newest
-         FROM social_delivery_receipts
-         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND status='sent' AND external_conversation_id=$3`,
-        [tenantId, instanceId, conv],
-      );
+      const res = byObject
+        ? await db.query<{ hour: number; day: number; newest: string | Date | null }>(
+            `SELECT count(*) FILTER (WHERE updated_at > now() - interval '1 hour')::int AS hour,
+                    count(*) FILTER (WHERE updated_at > now() - interval '24 hours')::int AS day,
+                    max(updated_at) AS newest
+             FROM social_delivery_receipts
+             WHERE tenant_id=$1 AND plugin_instance_id=$2 AND status='sent' AND external_conversation_id=$3`,
+            [tenantId, instanceId, conv],
+          )
+        : await db.query<{ hour: number; day: number; newest: string | Date | null }>(
+            `SELECT count(*) FILTER (WHERE updated_at > now() - interval '1 hour')::int AS hour,
+                    count(*) FILTER (WHERE updated_at > now() - interval '24 hours')::int AS day,
+                    max(updated_at) AS newest
+             FROM social_delivery_receipts
+             WHERE tenant_id=$1 AND plugin_instance_id=$2 AND status='sent'
+               AND ($3::boolean = false OR (
+                 ($4 = 'qq.private.reply' AND external_conversation_id LIKE 'private:%')
+                 OR ($4 IN ('qq.group.reply','qq.group.proactive') AND external_conversation_id LIKE 'group:%')
+               ))`,
+            [tenantId, instanceId, byCap, capabilityKey],
+          );
       const r = res.rows[0];
       return { hour: Number(r?.hour ?? 0), day: Number(r?.day ?? 0), newestAt: r?.newest ? new Date(String(r.newest)).getTime() : null };
     }
     if (capabilityKey === 'qq.private.initiate') {
-      const res = await query<{ hour: number; day: number; newest: string | Date | null }>(
-        `SELECT count(*) FILTER (WHERE created_at > now() - interval '1 hour')::int AS hour,
-                count(*) FILTER (WHERE created_at > now() - interval '24 hours')::int AS day,
-                max(created_at) AS newest
-         FROM social_drafts
-         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND platform='qq' AND action='private.initiate'
-           AND audience->>'externalUserId'=$3 AND state NOT IN ('rejected','cancelled')`,
-        [tenantId, instanceId, normRef],
-      );
+      const res = byObject
+        ? await db.query<{ hour: number; day: number; newest: string | Date | null }>(
+            `SELECT count(*) FILTER (WHERE created_at > now() - interval '1 hour')::int AS hour,
+                    count(*) FILTER (WHERE created_at > now() - interval '24 hours')::int AS day,
+                    max(created_at) AS newest
+             FROM social_drafts
+             WHERE tenant_id=$1 AND plugin_instance_id=$2 AND platform='qq' AND action='private.initiate'
+               AND audience->>'externalUserId'=$3 AND state NOT IN ('rejected','cancelled')`,
+            [tenantId, instanceId, normRef],
+          )
+        : await db.query<{ hour: number; day: number; newest: string | Date | null }>(
+            `SELECT count(*) FILTER (WHERE created_at > now() - interval '1 hour')::int AS hour,
+                    count(*) FILTER (WHERE created_at > now() - interval '24 hours')::int AS day,
+                    max(created_at) AS newest
+             FROM social_drafts
+             WHERE tenant_id=$1 AND plugin_instance_id=$2 AND platform='qq' AND action='private.initiate'
+               AND state NOT IN ('rejected','cancelled')`,
+            [tenantId, instanceId],
+          );
       const r = res.rows[0];
       return { hour: Number(r?.hour ?? 0), day: Number(r?.day ?? 0), newestAt: r?.newest ? new Date(String(r.newest)).getTime() : null };
     }
@@ -446,29 +644,149 @@ async function actionOutcomeStats(
       'bilibili.dynamic.publish': 'dynamic.publish', 'bilibili.coin': 'coin',
     };
     const action = map[capabilityKey];
-    if (action) {
-      const res = await query<{ hour: number; day: number; newest: string | Date | null }>(
+    if (action || !byCap) {
+      const res = await db.query<{ hour: number; day: number; newest: string | Date | null }>(
         `SELECT count(*) FILTER (WHERE created_at > now() - interval '1 hour')::int AS hour,
                 count(*) FILTER (WHERE created_at > now() - interval '24 hours')::int AS day,
                 max(created_at) AS newest
          FROM bilibili_write_operations
-         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND action=$3 AND status NOT IN ('failed','rejected')`,
-        [tenantId, instanceId, action],
+         WHERE tenant_id=$1 AND plugin_instance_id=$2
+           AND ($3::text IS NULL OR action=$3)
+           AND status NOT IN ('failed','rejected')`,
+        [tenantId, instanceId, byCap ? (action ?? null) : null],
       );
       const r = res.rows[0];
       return { hour: Number(r?.hour ?? 0), day: Number(r?.day ?? 0), newestAt: r?.newest ? new Date(String(r.newest)).getTime() : null };
     }
   }
-  const res = await query<{ hour: number; day: number; newest: string | Date | null }>(
-    `SELECT count(*) FILTER (WHERE created_at > now() - interval '1 hour')::int AS hour,
-            count(*) FILTER (WHERE created_at > now() - interval '24 hours')::int AS day,
-            max(created_at) AS newest
-     FROM plugin_call_logs
-     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND capability_key=$3 AND status='succeeded'`,
-    [tenantId, instanceId, capabilityKey],
-  );
+  const res = byCap
+    ? await db.query<{ hour: number; day: number; newest: string | Date | null }>(
+        `SELECT count(*) FILTER (WHERE created_at > now() - interval '1 hour')::int AS hour,
+                count(*) FILTER (WHERE created_at > now() - interval '24 hours')::int AS day,
+                max(created_at) AS newest
+         FROM plugin_call_logs
+         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND capability_key=$3 AND status='succeeded'`,
+        [tenantId, instanceId, capabilityKey],
+      )
+    : await db.query<{ hour: number; day: number; newest: string | Date | null }>(
+        `SELECT count(*) FILTER (WHERE created_at > now() - interval '1 hour')::int AS hour,
+                count(*) FILTER (WHERE created_at > now() - interval '24 hours')::int AS day,
+                max(created_at) AS newest
+         FROM plugin_call_logs
+         WHERE tenant_id=$1 AND plugin_instance_id=$2 AND status='succeeded'`,
+        [tenantId, instanceId],
+      );
   const r = res.rows[0];
   return { hour: Number(r?.hour ?? 0), day: Number(r?.day ?? 0), newestAt: r?.newest ? new Date(String(r.newest)).getTime() : null };
+}
+
+async function actionOutcomeStatsForScope(
+  db: Queryable,
+  tenantId: string,
+  pluginId: string,
+  instanceId: string,
+  capabilityKey: string,
+  subject: CanonicalSubject,
+  scope: ActionRateScope,
+): Promise<{ hour: number; day: number; newestAt: number | null }> {
+  const [hist, resv] = await Promise.all([
+    historicalOutcomeStatsForScope(db, tenantId, pluginId, instanceId, capabilityKey, subject, scope),
+    reservationStatsForScope(db, tenantId, instanceId, capabilityKey, subject.key, scope),
+  ]);
+  const hour = Math.max(hist.hour, resv.hour) + resv.activeHour;
+  const day = Math.max(hist.day, resv.day) + resv.activeDay;
+  const newestAt = hist.newestAt !== null && resv.newestAt !== null
+    ? Math.max(hist.newestAt, resv.newestAt)
+    : (hist.newestAt ?? resv.newestAt);
+  return { hour, day, newestAt };
+}
+
+/**
+ * F039：多层行动频率原子预留守卫（事务内按字典序加 pg_advisory_xact_lock 防止并发穿透与死锁）。
+ * 同一 logicalOperationKey 幂等返回既有预留，重试绝不重复计数。
+ */
+export async function reservePluginActionRate(input: {
+  tenantId: string;
+  pluginInstanceId: string;
+  capabilityKey: string;
+  subjectType?: PermissionSubjectType;
+  subjectRef?: string | null;
+  groupId?: string | null;
+  logicalOperationKey: string;
+  ttlSeconds?: number;
+  now?: Date;
+}): Promise<{ allowed: boolean; reservationId: string | null; duplicate?: boolean; reasonCode: string | null; reason: string | null }> {
+  const inst = await loadInstanceContext(input.tenantId, input.pluginInstanceId);
+  if (!inst) return { allowed: false, reservationId: null, reasonCode: 'PLUGIN_NOT_INSTANCE', reason: '插件实例不存在' };
+  const family = pluginFamily(inst);
+  const subject = resolveCanonicalSubject(input.subjectType, input.subjectRef, input.groupId);
+  if (subject.conflict) {
+    return { allowed: false, reservationId: null, reasonCode: 'SUBJECT_TYPE_CONFLICT', reason: subject.conflictDetail ?? '对象类型冲突' };
+  }
+  const policyRows = await loadPolicyRows(input.tenantId, inst.id, input.capabilityKey);
+  const layers = pickActionRateLayers(policyRows, input.tenantId, inst.id, input.capabilityKey, subject);
+  if (!layers.length) {
+    return { allowed: true, reservationId: null, reasonCode: null, reason: null };
+  }
+  const lockKeys = Array.from(new Set(layers.map((l) => l.lockKey))).sort((a, b) => a.localeCompare(b));
+  const nowMs = (input.now ?? new Date()).getTime();
+  const ttlSec = Math.max(30, Math.min(3600, input.ttlSeconds ?? 300));
+
+  return withTransaction(async (client) => {
+    for (const lk of lockKeys) {
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [lk]);
+    }
+    const existing = await client.query<{ id: string; status: string }>(
+      `SELECT id, status FROM plugin_action_rate_reservations WHERE tenant_id=$1 AND logical_operation_key=$2 LIMIT 1`,
+      [input.tenantId, input.logicalOperationKey],
+    );
+    if (existing.rows[0] && existing.rows[0].status !== 'released') {
+      return { allowed: true, reservationId: existing.rows[0].id, duplicate: true, reasonCode: null, reason: null };
+    }
+    for (const layer of layers) {
+      const stats = await actionOutcomeStatsForScope(client, input.tenantId, family, inst.id, input.capabilityKey, subject, layer.scope);
+      if (layer.rate.cooldownSeconds > 0 && stats.newestAt !== null && nowMs - stats.newestAt < layer.rate.cooldownSeconds * 1000) {
+        return { allowed: false, reservationId: null, reasonCode: 'ACTION_COOLDOWN_ACTIVE', reason: `该能力在冷却期内（${layer.scope}:${layer.rate.cooldownSeconds}s）` };
+      }
+      if (layer.rate.maxPerHour !== null && stats.hour >= layer.rate.maxPerHour) {
+        return { allowed: false, reservationId: null, reasonCode: 'ACTION_RATE_LIMITED', reason: `该能力已达到每小时上限（${layer.scope}:${layer.rate.maxPerHour}）` };
+      }
+      if (layer.rate.maxPerDay !== null && stats.day >= layer.rate.maxPerDay) {
+        return { allowed: false, reservationId: null, reasonCode: 'ACTION_RATE_LIMITED', reason: `该能力已达到每日上限（${layer.scope}:${layer.rate.maxPerDay}）` };
+      }
+    }
+    const id = existing.rows[0]?.id ?? newId();
+    if (existing.rows[0]) {
+      await client.query(
+        `UPDATE plugin_action_rate_reservations
+            SET status='reserved', expires_at=now() + make_interval(secs => $3), updated_at=now()
+          WHERE tenant_id=$1 AND id=$2`,
+        [input.tenantId, id, ttlSec],
+      );
+    } else {
+      await client.query(
+        `INSERT INTO plugin_action_rate_reservations(
+           id, tenant_id, plugin_instance_id, capability_key, subject_key, logical_operation_key, status, expires_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,'reserved',now() + make_interval(secs => $7))`,
+        [id, input.tenantId, inst.id, input.capabilityKey, subject.key, input.logicalOperationKey, ttlSec],
+      );
+    }
+    return { allowed: true, reservationId: id, reasonCode: null, reason: null };
+  });
+}
+
+/** F039：动作发送结束后回写预留结果（成功 consumed / 发送前失败 released / 外部超时未知 unknown_outcome）。 */
+export async function finalizePluginActionRate(
+  tenantId: string,
+  logicalOperationKey: string,
+  status: 'consumed' | 'released' | 'unknown_outcome',
+): Promise<void> {
+  if (!logicalOperationKey) return;
+  await query(
+    `UPDATE plugin_action_rate_reservations SET status=$3, updated_at=now()
+     WHERE tenant_id=$1 AND logical_operation_key=$2`,
+    [tenantId, logicalOperationKey, status],
+  ).catch(() => undefined);
 }
 
 const FRIEND_FLAG_BY_CAPABILITY: Record<string, keyof NonNullable<QqFriendContext['friendRow']>> = {
@@ -596,21 +914,45 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
   const instanceStatus = { enabled: true, approved: true, accountStatus: account.status };
 
   const ctx = req.context ?? {};
-  const mode = ctx.mode ?? 'interactive';
+  // F044：执行模式必须由可信宿主显式传入有效值，缺失或非法模式一律 fail-closed，不再静默降级为 interactive。
+  if (!ctx.mode || !VALID_PERMISSION_MODES.has(ctx.mode)) {
+    return {
+      ...deny('INVALID_EXECUTION_MODE', `缺少或非法的执行模式（${String(ctx.mode ?? 'missing')}），已安全拒绝`, def),
+      instanceStatus,
+    };
+  }
+  const mode = ctx.mode;
+  const canonicalSubject = resolveCanonicalSubject(req.subjectType, req.subjectRef, ctx.groupId);
+  if (canonicalSubject.conflict) {
+    return {
+      ...deny('SUBJECT_TYPE_CONFLICT', canonicalSubject.conflictDetail ?? '对象类型与对象引用前缀冲突', def),
+      instanceStatus,
+    };
+  }
   const policyRows = await loadPolicyRows(req.tenantId, inst.id, def.key);
 
-  // 全局硬禁止永远优先（包括通配 '*' 与主人/第一方）。
+  // 全局硬禁止永远优先（含通配 '*' 与精确能力；deny 优先于任何局部/全局 allow，不受 selectPolicy 精确优先影响）。
+  // loadPolicyRows 已按 action IN (key,'*') 过滤，故此处所有行均匹配当前能力。
+  const globalDenyRow = policyRows.find((r) => r.subject_type === 'global' && (r.subject_ref === '' || r.subject_ref === '*') && policyModeToPermission(r.mode) === 'deny');
+  if (globalDenyRow) {
+    return { ...deny('GLOBAL_POLICY_DENIED', '该能力已被全局策略禁止（含通配拒绝），局部允许不可突破', def), instanceStatus };
+  }
+  // 已无全局 deny；selectPolicy 精确优先仅用于解析 allow/confirm 默认行为。
   const globalRow = selectPolicy(policyRows, (r) => r.subject_type === 'global' && (r.subject_ref === '' || r.subject_ref === '*'));
   const globalPerm = globalRow ? policyModeToPermission(globalRow.mode) : null;
-  if (globalPerm === 'deny') {
-    return { ...deny('GLOBAL_POLICY_DENIED', '该能力已被全局策略禁止，局部允许不可突破', def), instanceStatus };
-  }
   add('global_policy', true, globalRow ? `mode=${globalRow.mode}` : 'no_override');
 
   // 自主行动总策略/安静时段（非交互上下文生效；主人实时对话优先，不受影响）。
   let autonomy: AutonomyPolicy | null = null;
+  let autonomyLoadFailed = false;
   if (mode !== 'interactive') {
-    autonomy = await getAutonomyPolicy(req.tenantId).catch(() => null);
+    autonomy = await getAutonomyPolicy(req.tenantId).catch(() => { autonomyLoadFailed = true; return null; });
+    // F038：自主策略读取失败时对写类、资源类以及敏感/私域/登录态/第三方读能力一律 fail-closed（AUTONOMY_UNAVAILABLE）；
+    // 仅低风险公开只读感知在有独立显式授权时可保留受限只读；主人实时对话走 interactive 不受影响。
+    const isSensitiveRead = def.accessType === 'read' && (def.sensitiveRead === true || def.requiresLogin === true || inst.trustLevel === 'third_party');
+    if (autonomyLoadFailed && (def.accessType === 'write' || def.accessType === 'resource' || isSensitiveRead)) {
+      return { ...deny('AUTONOMY_UNAVAILABLE', '自主行动策略读取失败，已安全暂停后台写入、资源及敏感读取操作（主人实时对话不受影响）', def), instanceStatus };
+    }
     if (autonomy) {
       if (autonomy.sleepMode) {
         return { ...deny('SLEEP_MODE', '休眠模式暂停后台自主/主动行为，仅保留主人实时对话', def), instanceStatus };
@@ -690,10 +1032,14 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
       effectiveAllowed = true; effectiveSource = 'config';
     }
   } else if (family === 'qq-onebot' && (def.key.startsWith('qq.private.') || def.key.startsWith('qq.qzone.'))) {
-    const externalUserId = String(req.subjectRef ?? '').trim();
+    const externalUserId = canonicalSubject.refId;
     if (!externalUserId) return { ...deny('TARGET_REQUIRED', '好友能力必须指定 QQ 联系人对象', def), instanceStatus };
     const friend = await loadQqFriendContext(req.tenantId, inst.id, externalUserId);
     if (friend.blocked) return { ...deny('USER_BLOCKED', '该 QQ 用户已被拉黑', def), instanceStatus };
+    // NEW-09：好友已从好友列表移除（is_friend=false）且非绑定主人时，禁止继续收发。
+    if (friend.friendRow && friend.friendRow.is_friend === false && friend.relationship !== 'owner') {
+      return { ...deny('NOT_A_FRIEND', '对方已不在当前 QQ 好友列表中，已停止授权', def), instanceStatus };
+    }
     add('privacy_block', true, friend.relationship);
     const flag = FRIEND_FLAG_BY_CAPABILITY[def.key];
     const explicit = flag && friend.friendRow ? friend.friendRow[flag] : null;
@@ -738,13 +1084,15 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
     add('generic_default', true, `default=${def.defaultPermission}, trust=${inst.trustLevel}`);
   }
 
-  // 对象级策略（plugin_social_policies）：对 QQ 群/好友同样生效，可进一步拒绝或要求确认，不能突破配置拒绝/全局禁止。
-  const normRef = (v: string) => v.replace(/^(group|friend|contact):/, '');
-  const objectRow = selectPolicy(policyRows, (r) => ['object', 'account', 'contact', 'group', 'friend'].includes(r.subject_type)
-    && (!req.subjectRef || normRef(r.subject_ref) === normRef(String(req.subjectRef)) || r.subject_ref === ''));
+  // 对象级策略（plugin_social_policies）：规范对象类型映射（friend/owner -> contact）+ 严格跨类型隔离 + 对象级 deny-first（F036/F037/NEW-02）。
+  const matchingObjectRows = policyRows.filter((r) => policyRowMatchesSubject(r, canonicalSubject));
+  const objectDenyRow = matchingObjectRows.find((r) => policyModeToPermission(r.mode) === 'deny');
+  if (objectDenyRow) {
+    return { ...deny('OBJECT_POLICY_DENIED', '对象级策略禁止此能力（含对象通配拒绝）', def), instanceStatus };
+  }
+  const objectRow = selectPolicy(matchingObjectRows, () => true);
   if (objectRow) {
     const op = policyModeToPermission(objectRow.mode);
-    if (op === 'deny') return { ...deny('OBJECT_POLICY_DENIED', '对象级策略禁止此能力', def), instanceStatus };
     if (op === 'confirm') { requiresApproval = true; }
     if (op === 'allow') {
       if (effectiveAllowed) {
@@ -762,22 +1110,25 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
     return { ...deny(inst.trustLevel === 'third_party' ? 'THIRD_PARTY_NOT_GRANTED' : 'PERMISSION_DENIED', '能力未获得授权（默认拒绝）', def), instanceStatus };
   }
 
-  // 行动频率：按插件实例 + 能力（global 策略 config）与对象（对象级策略 config）限制非交互写入/资源消耗。
+  // 行动频率：全局/能力/对象级所有匹配层级同时生效（F039），按各自真实统计维度分别聚合校验，对象级绝不覆盖全局。
   if (mode !== 'interactive' && (def.accessType === 'write' || def.accessType === 'resource')) {
-    const rate = pickActionRateConfig(policyRows, req.subjectRef ?? ctx.groupId ?? null);
-    if (rate) {
-      const stats = await actionOutcomeStats(req.tenantId, family, inst.id, def.key, req.subjectRef ?? ctx.groupId ?? null);
+    const layers = pickActionRateLayers(policyRows, req.tenantId, inst.id, def.key, canonicalSubject);
+    if (layers.length) {
       const nowMs = (ctx.now ?? new Date()).getTime();
-      if (rate.cooldownSeconds > 0 && stats.newestAt !== null && nowMs - stats.newestAt < rate.cooldownSeconds * 1000) {
-        return { ...deny('ACTION_COOLDOWN_ACTIVE', `该能力在冷却期内（${rate.cooldownSeconds}s）`, def), instanceStatus };
+      const dbPool: Queryable = { query };
+      for (const layer of layers) {
+        const stats = await actionOutcomeStatsForScope(dbPool, req.tenantId, family, inst.id, def.key, canonicalSubject, layer.scope);
+        if (layer.rate.cooldownSeconds > 0 && stats.newestAt !== null && nowMs - stats.newestAt < layer.rate.cooldownSeconds * 1000) {
+          return { ...deny('ACTION_COOLDOWN_ACTIVE', `该能力在冷却期内（${layer.scope}:${layer.rate.cooldownSeconds}s）`, def), instanceStatus };
+        }
+        if (layer.rate.maxPerHour !== null && stats.hour >= layer.rate.maxPerHour) {
+          return { ...deny('ACTION_RATE_LIMITED', `该能力已达到每小时上限（${layer.scope}:${layer.rate.maxPerHour}）`, def), instanceStatus };
+        }
+        if (layer.rate.maxPerDay !== null && stats.day >= layer.rate.maxPerDay) {
+          return { ...deny('ACTION_RATE_LIMITED', `该能力已达到每日上限（${layer.scope}:${layer.rate.maxPerDay}）`, def), instanceStatus };
+        }
       }
-      if (rate.maxPerHour !== null && stats.hour >= rate.maxPerHour) {
-        return { ...deny('ACTION_RATE_LIMITED', `该能力已达到每小时上限（${rate.maxPerHour}）`, def), instanceStatus };
-      }
-      if (rate.maxPerDay !== null && stats.day >= rate.maxPerDay) {
-        return { ...deny('ACTION_RATE_LIMITED', `该能力已达到每日上限（${rate.maxPerDay}）`, def), instanceStatus };
-      }
-      add('action_rate_limit', true, `hour=${stats.hour}/${rate.maxPerHour ?? '-'},day=${stats.day}/${rate.maxPerDay ?? '-'}`);
+      add('action_rate_limit', true, `layers=${layers.length}`);
     }
   }
 
@@ -831,7 +1182,7 @@ export async function assertPluginPermission(req: PermissionRequest): Promise<Pe
   if (decision.requiresApproval || decision.reasonCode === 'APPROVAL_REQUIRED') {
     throw new AppError('APPROVAL_REQUIRED', decision.reason ?? '该操作需要审批', { details: common });
   }
-  if (decision.reasonCode === 'GLOBAL_POLICY_DENIED' || decision.reasonCode === 'USER_BLOCKED' || decision.reasonCode === 'FRIEND_NOT_AUTHORIZED' || decision.reasonCode === 'FRIEND_OVERRIDE_DENIED' || decision.reasonCode === 'GROUP_NOT_AUTHORIZED' || decision.reasonCode === 'GROUP_CLOSED' || decision.reasonCode === 'GROUP_LISTEN_ONLY' || decision.reasonCode === 'GROUP_MENTION_ONLY' || decision.reasonCode === 'ACTION_POLICY_READ_ONLY' || decision.reasonCode === 'QUIET_HOURS_ACTIVE' || decision.reasonCode === 'SLEEP_MODE' || decision.reasonCode === 'OWNER_CAPABILITY_NOT_GRANTED' || decision.reasonCode === 'THIRD_PARTY_NOT_GRANTED' || decision.reasonCode === 'OBJECT_POLICY_DENIED' || decision.reasonCode === 'OBJECT_POLICY_CANNOT_BYPASS' || decision.reasonCode === 'CAPABILITY_UNSUPPORTED' || decision.reasonCode === 'CAPABILITY_DRAFT_ONLY' || decision.reasonCode === 'CAPABILITY_DISABLED' || decision.reasonCode === 'CAPABILITY_NOT_DECLARED' || decision.reasonCode === 'PERMISSION_DENIED') {
+  if (decision.reasonCode === 'GLOBAL_POLICY_DENIED' || decision.reasonCode === 'USER_BLOCKED' || decision.reasonCode === 'FRIEND_NOT_AUTHORIZED' || decision.reasonCode === 'FRIEND_OVERRIDE_DENIED' || decision.reasonCode === 'GROUP_NOT_AUTHORIZED' || decision.reasonCode === 'GROUP_CLOSED' || decision.reasonCode === 'GROUP_LISTEN_ONLY' || decision.reasonCode === 'GROUP_MENTION_ONLY' || decision.reasonCode === 'ACTION_POLICY_READ_ONLY' || decision.reasonCode === 'QUIET_HOURS_ACTIVE' || decision.reasonCode === 'SLEEP_MODE' || decision.reasonCode === 'OWNER_CAPABILITY_NOT_GRANTED' || decision.reasonCode === 'THIRD_PARTY_NOT_GRANTED' || decision.reasonCode === 'OBJECT_POLICY_DENIED' || decision.reasonCode === 'OBJECT_POLICY_CANNOT_BYPASS' || decision.reasonCode === 'CAPABILITY_UNSUPPORTED' || decision.reasonCode === 'CAPABILITY_DRAFT_ONLY' || decision.reasonCode === 'CAPABILITY_DISABLED' || decision.reasonCode === 'CAPABILITY_NOT_DECLARED' || decision.reasonCode === 'AUTONOMY_UNAVAILABLE' || decision.reasonCode === 'PERMISSION_DENIED') {
     throw new AppError('POLICY_DENIED', decision.reason ?? '权限检查未通过', { details: common });
   }
   if (decision.reasonCode === 'GROUP_TOKEN_BUDGET_EXCEEDED') {

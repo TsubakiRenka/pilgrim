@@ -41,3 +41,4 @@ fi
 # 保留最近 BACKUP_KEEP_DAYS 天（默认 14）
 find "$BACKUP_DIR" -maxdepth 1 -type f \( -name 'companion-*.dump' -o -name 'companion-*.dump.enc' -o -name '*.sha256' \) -mtime +"${BACKUP_KEEP_DAYS:-14}" -delete 2>/dev/null || true
 echo "备份完成：$FILE"
+echo "提示：完整灾难恢复请同时妥善备份 /data（媒体与插件数据）以及 deploy/.env 中的 APP_MASTER_KEY（切勿明文提交到仓库）。"
