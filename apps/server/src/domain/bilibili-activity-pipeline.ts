@@ -949,7 +949,8 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
     }
 
     // 字幕获取：只保存服务端 WBI 验证过的字幕轨票据，再按其生成分段证据；失败/隔离不写有效证据。
-    if (!acquisition.subtitleAttempted) {
+    const prevSubtitle = (acquisition.subtitle && typeof acquisition.subtitle === 'object' ? acquisition.subtitle : null) as Record<string, unknown> | null;
+    if (!acquisition.subtitleAttempted || prevSubtitle?.status === 'failed') {
       await assertAlive(row, generation);
       if (!runtime.config.allowSubtitles) {
         acquisition = { ...acquisition, subtitleAttempted: true, subtitle: { status: 'disabled', errorCode: 'SUBTITLES_DISABLED' } };
@@ -1643,9 +1644,20 @@ export async function retryBilibiliActivity(tenantId: string, activityId: string
     }
     if (row.cancel_intent) throw AppError.conflict('IDEMPOTENCY_CONFLICT', '已取消的活动不能重试');
     const oldProgress = (row.progress ?? {}) as Record<string, unknown>;
+    const oldAcq = (oldProgress.acquisition && typeof oldProgress.acquisition === 'object' ? oldProgress.acquisition : {}) as Record<string, unknown>;
+    const oldSub = (oldAcq.subtitle && typeof oldAcq.subtitle === 'object' ? oldAcq.subtitle : null) as Record<string, unknown> | null;
+    const oldVis = (oldAcq.vision && typeof oldAcq.vision === 'object' ? oldAcq.vision : null) as Record<string, unknown> | null;
+    const resetAcq: Record<string, unknown> = {
+      ...oldAcq,
+      ...(oldSub?.status === 'verified' ? {} : { subtitleAttempted: false, subtitle: null }),
+      ...(oldVis?.status === 'frames_sampled' ? {} : { visionAttempted: false, vision: null }),
+    };
     const nextGen = Number(row.activity_generation ?? 1) + 1;
     const nextProgress = {
       ...oldProgress,
+      acquisition: resetAcq,
+      outcome: null,
+      failureCode: null,
       lifecycle: 'queued', lifecycleSeq: Number(oldProgress.lifecycleSeq ?? 0) + 1,
       lifecycleHistory: [...(Array.isArray(oldProgress.lifecycleHistory) ? oldProgress.lifecycleHistory as unknown[] : []).slice(-40), { lifecycle: 'queued', at: clockNow().toISOString(), reasonCode: 'owner_retry_same_activity', generation: nextGen }],
       attempts: 0, lastErrorCode: null, lastErrorMessage: null,

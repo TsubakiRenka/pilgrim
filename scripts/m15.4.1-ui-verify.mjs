@@ -194,12 +194,52 @@ async function startServices() {
 
 
 async function main() {
+  const useRealBilibili = process.env.RUN_REAL_BILIBILI === '1';
+  let passportMock = null;
+  let passportOrigin = '';
+  if (!useRealBilibili) {
+    let qrSeq = 0;
+    passportMock = createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      const send = (payload) => {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(payload));
+      };
+      if (u.pathname === '/x/passport-login/web/qrcode/generate') {
+        qrSeq += 1;
+        const key = `m1541-qr-key-${qrSeq}`;
+        return send({
+          code: 0,
+          message: '0',
+          ttl: 1,
+          data: {
+            url: `https://passport.bilibili.com/h5-app/passport/login/scan?navhide=1&qrcode_key=${key}`,
+            qrcode_key: key,
+          },
+        });
+      }
+      if (u.pathname === '/x/passport-login/web/qrcode/poll') {
+        return send({
+          code: 0,
+          message: '0',
+          ttl: 1,
+          data: { url: '', refresh_token: '', timestamp: 0, code: 86101, message: '未扫码' },
+        });
+      }
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end('{"code":-404,"message":"not found"}');
+    });
+    await new Promise((r) => passportMock.listen(0, '127.0.0.1', r));
+    passportOrigin = `http://127.0.0.1:${passportMock.address().port}`;
+  }
+
   apiPort = await freePort();
   apiBase = `http://127.0.0.1:${apiPort}`;
   serverEnv = {
     ...process.env, NODE_ENV: 'test', PORT: String(apiPort), DATA_DIR: dataDir, COOKIE_SECURE: 'false',
     APP_MASTER_KEY: MASTER_KEY, LOG_LEVEL: 'error', SCHEDULER_TICK_SECONDS: '3600',
     LOGIN_RATE_LIMIT: '100/1m', SETUP_RATE_LIMIT: '100/1m', PARTNER_CREATE_RATE_LIMIT: '100/1m',
+    ...(passportOrigin ? { PILGRIM_TEST_BILIBILI_UPSTREAM: passportOrigin } : {}),
   };
   await startServices();
 
@@ -498,6 +538,7 @@ async function main() {
     check('M15.4.1 插件 UI 真实环境联调', false, e instanceof Error ? e.stack : String(e));
   } finally {
     try { gateway.close(); } catch { /* ignore */ }
+    try { passportMock?.close(); } catch { /* ignore */ }
   }
 
   check('M15.4.1 无未捕获前端异常（pageerror）', pageErrors.length === 0, JSON.stringify(pageErrors.slice(0, 5)));
@@ -505,7 +546,9 @@ async function main() {
   const report = {
     generatedAt: new Date().toISOString(),
     head: process.env.GIT_HEAD || null,
-    scopeNote: '真实 Chromium/Playwright 点击 + 真实 API/Worker + 真实 PostgreSQL + 本机受控 OneBot HTTP 网关 + 真实 B站 passport 二维码生成/取消接口。不含真实账号手机扫码确认、真实 QQ 平台、真实模型/TTS。',
+    scopeNote: useRealBilibili
+      ? '真实 Chromium/Playwright 点击 + 真实 API/Worker + 真实 PostgreSQL + 本机受控 OneBot HTTP 网关 + 真实 B站 passport 二维码生成/取消接口。不含真实账号手机扫码确认、真实 QQ 平台、真实模型/TTS。'
+      : '真实 Chromium/Playwright 点击 + 真实 API/Worker + 真实 PostgreSQL + 本机受控 OneBot HTTP 网关 + 本机受控 B站 passport 二维码契约上游（未设置 RUN_REAL_BILIBILI=1）。不含真实外部 B站 passport/账号扫码确认、真实 QQ 平台、真实模型/TTS。',
     total: results.length, passed: results.filter((r) => r.ok).length, failed: failures.length, failures, pageErrors, api5xx, results,
   };
   const reportPath = process.env.M1541_UI_REPORT_PATH || join(root, 'docs/progress/m15.4.1-ui-verify.json');

@@ -96,20 +96,22 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Build contracts before migration/plugin/character validation
         run: npm run build:contracts
-      - name: Use PostgreSQL 16 client tools
+      - name: Install PostgreSQL 16 client tools, ffmpeg, and openssl
         run: |
-          if [ ! -x /usr/lib/postgresql/16/bin/pg_dump ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends postgresql-client-16
-          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client-16 ffmpeg openssl
           echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
-      - name: Verify PostgreSQL 16 client tools
+      - name: Verify PostgreSQL 16 client tools, ffmpeg, and openssl
         run: |
           pg_dump --version
           pg_restore --version
           psql --version
           pg_dump --version | grep -Eq ' 16\.'
           pg_restore --version | grep -Eq ' 16\.'
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+          ffmpeg -encoders | grep -q libx264
+          openssl version
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
       # 关键升级兼容路径：fresh 0001-0039 -> 0040 -> 0041、已应用旧版 0040 -> 0041、

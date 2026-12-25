@@ -479,17 +479,26 @@ try {
     // 重新驱动已有经历记忆的嵌入（通过受控重放 API 或重新入队同幂等任务）
     let memId = memories[0].id;
     assert(memId, '缺少用于 embedding 验证的经历记忆');
+    const waitEmbedSettled = async (targetMemId, maxWaitMs = 15000) => {
+      const deadline = Date.now() + maxWaitMs;
+      let stateRow = null;
+      while (Date.now() < deadline) {
+        stateRow = (await q(`SELECT embedding_status, embedding_error FROM memory_records WHERE id=$1`, [targetMemId])).rows[0];
+        if (stateRow && stateRow.embedding_status !== 'pending') return stateRow;
+        await sleep(250);
+      }
+      return stateRow;
+    };
     const replay1 = await api('POST', `/memories/${memId}/embed`, {});
     assert(replay1.ok, `嵌入重放 API 失败 ${JSON.stringify(replay1.data)}`);
-    await sleep(4500);
+    const memAfterEmbed = await waitEmbedSettled(memId, 15000);
     const embRows1 = (await q(`SELECT count(*)::int AS n FROM memory_embeddings WHERE tenant_id=$1 AND memory_id=$2`, [tenantId, memId])).rows[0].n;
-    const memAfterEmbed = (await q(`SELECT embedding_status, embedding_error FROM memory_records WHERE id=$1`, [memId])).rows[0];
     check('A15', '受控嵌入路由可用时 memory.embed 完成 ready 并记录向量，重放/幂等不重复',
       embRows1 >= 1 && memAfterEmbed?.embedding_status === 'ready' && !memAfterEmbed?.embedding_error,
       JSON.stringify({ routesBefore, replay1: { status: replay1.status, data: replay1.data }, embRows1, memAfterEmbed, embedReqs: mock.requests.filter((r) => r.url.includes('/embeddings')).length }));
     const replay2 = await api('POST', `/memories/${memId}/embed`, {});
     assert(replay2.ok, `第二次嵌入重放 API 失败 ${JSON.stringify(replay2.data)}`);
-    await sleep(2500);
+    await waitEmbedSettled(memId, 15000);
     const embRows2 = (await q(`SELECT count(*)::int AS n FROM memory_embeddings WHERE tenant_id=$1 AND memory_id=$2`, [tenantId, memId])).rows[0].n;
     check('A15b', '重复 embedding 重放幂等：向量记录不重复增长', embRows2 === embRows1, JSON.stringify({ embRows1, embRows2 }));
 
@@ -500,8 +509,7 @@ try {
     const blockedId = memBlocked.data.id ?? memBlocked.data.memory?.id;
     const blockReplay = await api('POST', `/memories/${blockedId}/embed`, {});
     assert(blockReplay.ok, `缺少路由时嵌入重放失败 ${JSON.stringify(blockReplay.data)}`);
-    await sleep(3500);
-    const blockedState = (await q(`SELECT embedding_status, embedding_error FROM memory_records WHERE id=$1`, [blockedId])).rows[0];
+    const blockedState = await waitEmbedSettled(blockedId, 15000);
     const blockedVec = (await q(`SELECT count(*)::int AS n FROM memory_embeddings WHERE tenant_id=$1 AND memory_id=$2`, [tenantId, blockedId])).rows[0].n;
     check('A16a', '缺少 embedding 路由时 memory.embed 明确 blocked/failed 且不伪造向量正常',
       ['blocked', 'failed'].includes(String(blockedState?.embedding_status)) && Boolean(blockedState?.embedding_error) && blockedVec === 0,
@@ -911,10 +919,10 @@ try {
     {
       const oldPolicy = (await api('GET', '/settings/autonomy-policy')).data;
       await api('PUT', '/settings/autonomy-policy', { ...oldPolicy, backgroundMaxActivitiesPerDay: 50 });
-      // 确保至少 3 个非取消活动集中在 film-photo，同时存在不同主题的替代兴趣。
-      const existingCount = (await q(`SELECT count(*)::int AS n FROM growth_activities WHERE tenant_id=$1 AND agent_id=$2 AND state NOT IN ('cancelled','expired') AND COALESCE(progress->>'topicKey','film-photo')='film-photo'`, [tenantId, agentId])).rows[0].n;
-      if (existingCount < 3) {
-        for (let i = existingCount; i < 3; i += 1) {
+      // 确保有效完成样本（F034 仅统计非失败/非不支持的有效活动）至少 4 个集中在 film-photo，同时存在不同主题的替代兴趣。
+      const existingCount = (await q(`SELECT count(*)::int AS n FROM growth_activities WHERE tenant_id=$1 AND agent_id=$2 AND state='completed' AND progress->>'topicKey'='film-photo'`, [tenantId, agentId])).rows[0].n;
+      if (existingCount < 4) {
+        for (let i = existingCount; i < 4; i += 1) {
           await q(`INSERT INTO growth_activities(id,tenant_id,agent_id,user_id,kind,title,step,state,progress,lifecycle_state) VALUES ($1,$2,$3,$4,'video_watch','历史摄影探索','completed','completed',$5::jsonb,'completed')`,
             [randomUUID(), tenantId, agentId, userId, JSON.stringify({ topicKey: 'film-photo', videoRef: 'BV1u7UQzYEuc' })]);
         }

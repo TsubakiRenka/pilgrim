@@ -139,7 +139,7 @@ export async function requestMemoryEmbedding(
       [memoryId, tenantId],
     );
     await appendEvent(client, {
-      tenantId, userId, correlationId: correlationId ?? null, eventType: 'memory.validated',
+      tenantId, agentId, userId, correlationId: correlationId ?? null, eventType: 'memory.validated',
       aggregateType: 'memory', aggregateId: memoryId, aggregateVersion: Number(row.version ?? 1),
       payload: { memoryId, agentId, userId, replay: true },
       idempotencyKey: `memory.embed.request:${memoryId}:${randomUUID()}`,

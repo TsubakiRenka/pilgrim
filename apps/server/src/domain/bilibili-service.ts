@@ -589,10 +589,15 @@ async function expirePendingQrIfCurrent(
 export async function generateBilibiliQr(tenantId: string, instanceId: string, actor: { userId: string; correlationId?: string | null }) {
   const inst = await getBilibiliInstance(tenantId, instanceId);
   if (!inst.enabled) throw new AppError('POLICY_DENIED', '请先启用 B站插件');
-  const res = await safeFetch(`https://${PASSPORT_HOST}/x/passport-login/web/qrcode/generate`, {
-    headers: { 'User-Agent': 'Mozilla/5.0 (compatible; PilgrimBilibiliAdapter/1.0)', Referer: 'https://www.bilibili.com/' },
-    timeoutMs: 10_000, maxBytes: 256 * 1024, maxRedirects: 0, allowedHosts: [PASSPORT_HOST],
-  });
+  const headers = { 'User-Agent': 'Mozilla/5.0 (compatible; PilgrimBilibiliAdapter/1.0)', Referer: 'https://www.bilibili.com/' };
+  const testBase = testBilibiliUpstream();
+  const res = testBase
+    ? await platformFetch(new URL('/x/passport-login/web/qrcode/generate', testBase), {
+        headers, timeoutMs: 10_000, maxBytes: 256 * 1024,
+      })
+    : await safeFetch(`https://${PASSPORT_HOST}/x/passport-login/web/qrcode/generate`, {
+        headers, timeoutMs: 10_000, maxBytes: 256 * 1024, maxRedirects: 0, allowedHosts: [PASSPORT_HOST],
+      });
   const json = await res.json().catch(() => null) as Record<string, unknown> | null;
   if (Number(json?.code ?? -1) !== 0) {
     const mapped = mapBiliError(Number(json?.code ?? -1), json?.message);
@@ -633,10 +638,15 @@ export async function pollBilibiliQr(tenantId: string, instanceId: string, actor
       const updated = await expirePendingQrIfCurrent(inst, expectedGeneration, expectedQrKey, { loginState: 'expired', errorCode: 'QR_EXPIRED' });
       return updated ? { status: 'expired', errorCode: 'QR_EXPIRED' } : { status: 'superseded', errorCode: 'QR_SUPERSEDED' };
     }
-    const res = await safeFetch(`https://${PASSPORT_HOST}/x/passport-login/web/qrcode/poll?qrcode_key=${encodeURIComponent(expectedQrKey)}`, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; PilgrimBilibiliAdapter/1.0)', Referer: 'https://www.bilibili.com/' },
-      timeoutMs: 10_000, maxBytes: 512 * 1024, maxRedirects: 0, allowedHosts: [PASSPORT_HOST],
-    });
+    const headers = { 'User-Agent': 'Mozilla/5.0 (compatible; PilgrimBilibiliAdapter/1.0)', Referer: 'https://www.bilibili.com/' };
+    const testBase = testBilibiliUpstream();
+    const res = testBase
+      ? await platformFetch(new URL(`/x/passport-login/web/qrcode/poll?qrcode_key=${encodeURIComponent(expectedQrKey)}`, testBase), {
+          headers, timeoutMs: 10_000, maxBytes: 512 * 1024,
+        })
+      : await safeFetch(`https://${PASSPORT_HOST}/x/passport-login/web/qrcode/poll?qrcode_key=${encodeURIComponent(expectedQrKey)}`, {
+          headers, timeoutMs: 10_000, maxBytes: 512 * 1024, maxRedirects: 0, allowedHosts: [PASSPORT_HOST],
+        });
     const json = await res.json().catch(() => null) as Record<string, unknown> | null;
     if (Number(json?.code ?? -1) !== 0) {
       const mapped = mapBiliError(Number(json?.code ?? -1), json?.message);

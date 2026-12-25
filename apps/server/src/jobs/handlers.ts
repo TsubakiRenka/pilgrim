@@ -510,12 +510,16 @@ registerEventConsumer(
   'memory-embedding',
   ['memory.validated', 'memory.candidate_created'],
   async (client, event: EventRow) => {
-    if (!event.agent_id) return;
+    const agentId = event.agent_id ?? (typeof event.payload.agentId === 'string' ? event.payload.agentId : null);
+    if (!agentId) return;
+    const isReplay = event.payload.replay === true;
     await enqueueJob(client, {
       tenantId: event.tenant_id,
       jobType: 'memory.embed',
-      idempotencyKey: `embed:${event.aggregate_id}:${event.aggregate_version}`,
-      payload: { memoryId: event.aggregate_id },
+      idempotencyKey: isReplay
+        ? `embed:replay:${event.event_id}`
+        : `embed:${event.aggregate_id}:${event.aggregate_version}`,
+      payload: { memoryId: event.aggregate_id, ...(isReplay ? { replay: true } : {}) },
       aggregateId: event.aggregate_id,
       partitionKey: `memory:${event.aggregate_id}`,
     });
