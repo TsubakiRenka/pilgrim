@@ -10,7 +10,7 @@
     "recommended": true,
     "order": 10
   },
-  "description": "QQ插件（第一方可选）：通过 OneBot v11 反向 WebSocket 接收私聊/群聊，保留结构化消息段并由宿主统一完成群授权、去重、指向分类与社交隔离；QQ空间动作仅保留草稿/模拟，平台写入未核实。",
+  "description": "QQ插件（第一方可选）：通过 OneBot v11 反向 WebSocket 接收私聊/群聊，保留结构化消息段并由宿主统一完成群授权、去重、指向分类与社交隔离；QQ 空间需宿主配置专用桥接，默认关闭，真实账号待验证。",
   "entry": {
     "type": "process",
     "command": "node",

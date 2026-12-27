@@ -41,7 +41,7 @@ const PLUGIN_PRESENTATIONS: Record<string, { summary: string; advanced: string }
   'qq-onebot': {
     summary: '连接 QQ 账号，让她在你授权的范围内接收并回复私聊、参与群聊。',
     advanced:
-      '通过 OneBot v11 反向 WebSocket 接收私聊/群聊消息，由宿主统一完成群授权、去重、消息分类与社交隔离。QQ 空间相关能力尚未接入，界面中保持禁用或“平台不支持”状态；真实 QQ 平台收发尚未在当前环境验证，默认关闭平台写入并受逐次审批约束。',
+      '通过 OneBot v11 反向 WebSocket 接收私聊/群聊消息，由宿主统一完成群授权、去重、消息分类与社交隔离。QQ 空间需单独配置桥接并登录相同账号，默认禁用。真实 QQ 平台收发尚未在当前环境验证，默认关闭平台写入并受逐次审批约束。',
   },
   bilibili: {
     summary: '连接 B 站账号，让她在你授权的范围内发现和观看感兴趣的内容，并按需互动。',

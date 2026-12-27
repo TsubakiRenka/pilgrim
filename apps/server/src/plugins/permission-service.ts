@@ -16,6 +16,7 @@
  * 重启、服务恢复或插件升级不重置；判定每次实时查库，排队/重试/待审批任务在真正执行前重新校验。
  */
 import type pg from 'pg';
+import { spaceConfig } from '../connections/qzone-http.js';
 import { query, withTransaction } from '../db/pool.js';
 import { AppError } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
@@ -136,6 +137,7 @@ export const BUILTIN_CAPABILITY_CATALOG: PluginCapabilityDefinition[] = [
   cap({ pluginId: 'qq-onebot', key: 'qq.private.initiate', title: '主动发起好友私聊', description: '主动联系指定好友；需独立权限并逐次审批，审批通过后经 OneBot send_private_msg 真实派发，失败如实回报。', accessType: 'write', implementationStatus: 'implemented', verificationStatus: 'unverified', verificationNote: '已接入审批后 OneBot 派发与回执；真实 QQ 环境尚未验收', supportsObjectPermission: true, supportsAutonomous: true, approvalRequirement: 'confirm_each_time', defaultPermission: 'deny' }),
   cap({ pluginId: 'qq-onebot', key: 'qq.qzone.read', title: '阅读好友 QQ 空间动态', description: 'OneBot v11 标准未提供空间接口；平台不支持。', accessType: 'read', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'OneBot v11 标准接口不支持读取 QQ 空间动态', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny', sensitiveRead: true }),
   cap({ pluginId: 'qq-onebot', key: 'qq.qzone.read_comments', title: '阅读 QQ 空间评论', description: 'OneBot v11 标准未提供空间评论接口；平台不支持。', accessType: 'read', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'OneBot v11 标准接口不支持读取 QQ 空间评论', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'policy', defaultPermission: 'deny', sensitiveRead: true }),
+  cap({ pluginId: 'qq-onebot', key: 'qq.qzone.like', title: '点赞 QQ 空间动态', description: '需要独立空间桥接', accessType: 'write', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: '未配置桥接', supportsObjectPermission: true, supportsAutonomous: false, approvalRequirement: 'confirm_each_time', defaultPermission: 'deny' }),
   cap({ pluginId: 'qq-onebot', key: 'qq.qzone.publish', title: '发布 QQ 空间动态', description: 'OneBot v11 标准未提供空间发布接口；平台不支持。', accessType: 'write', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'OneBot v11 标准接口不支持发布 QQ 空间动态', supportsObjectPermission: true, supportsAutonomous: true, approvalRequirement: 'confirm_each_time', defaultPermission: 'deny' }),
   cap({ pluginId: 'qq-onebot', key: 'qq.qzone.comment', title: '评论好友 QQ 空间动态', description: 'OneBot v11 标准未提供空间评论接口；平台不支持。', accessType: 'write', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'OneBot v11 标准接口不支持评论 QQ 空间动态', supportsObjectPermission: true, supportsAutonomous: true, approvalRequirement: 'confirm_each_time', defaultPermission: 'deny' }),
   cap({ pluginId: 'qq-onebot', key: 'qq.qzone.reply', title: '回复 QQ 空间评论', description: 'OneBot v11 标准未提供空间回复接口；平台不支持。', accessType: 'write', implementationStatus: 'unsupported', verificationStatus: 'unsupported', verificationNote: 'OneBot v11 标准接口不支持回复 QQ 空间评论', supportsObjectPermission: true, supportsAutonomous: true, approvalRequirement: 'confirm_each_time', defaultPermission: 'deny' }),
@@ -230,6 +232,14 @@ async function loadInstanceContext(tenantId: string, pluginInstanceId: string): 
 export function resolveCapabilityDefinition(inst: InstanceContext, capabilityKey: string): PluginCapabilityDefinition | null {
   const family = pluginFamily(inst);
   const builtin = BUILTIN_BY_KEY.get(`${family}:${capabilityKey}`);
+  if (builtin && family === 'qq-onebot' && capabilityKey.startsWith('qq.qzone.') && inst.trustLevel === 'first_party' && inst.pluginId === 'qq-onebot') {
+    const live = spaceConfig(inst.id);
+    if (live && builtin.accessType === 'write' && !live.writes) return { ...builtin, supportsAutonomous: false, description: '当前空间桥接为只读模式。', verificationNote: '写入开关已关闭。' };
+    if (live && (builtin.accessType === 'read' || live.writes)) {
+      return { ...builtin, description: '使用独立空间桥接，限主人在网页中操作。写入需逐次确认。', implementationStatus: 'partial', supportsAutonomous: false,
+        verificationStatus: 'verified_controlled', verificationNote: '已通过隔离测试，未验证真实账号。' };
+    }
+  }
   if (builtin) return builtin;
   const declarations = Array.isArray(inst.manifest.capabilityDeclarations) ? inst.manifest.capabilityDeclarations as Record<string, unknown>[] : [];
   const declared = declarations.find((d) => String(d?.key ?? '') === capabilityKey);
@@ -796,7 +806,6 @@ const FRIEND_FLAG_BY_CAPABILITY: Record<string, keyof NonNullable<QqFriendContex
   'qq.private.initiate': 'initiate_private',
   'qq.qzone.read': 'read_qzone',
   'qq.qzone.read_comments': 'read_qzone',
-  'qq.qzone.publish': 'read_qzone',
   'qq.qzone.comment': 'comment_qzone',
   'qq.qzone.reply': 'reply_qzone_comment',
 };
@@ -923,6 +932,8 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
     };
   }
   const mode = ctx.mode;
+  const space = def.key.startsWith('qq.qzone.') && pluginFamily(inst) === 'qq-onebot';
+  if (space && mode !== 'interactive') return deny('MANUAL_ONLY', '空间仅接受主人主动操作', def);
   const canonicalSubject = resolveCanonicalSubject(req.subjectType, req.subjectRef, ctx.groupId);
   if (canonicalSubject.conflict) {
     return {
@@ -932,6 +943,8 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
   }
   const policyRows = await loadPolicyRows(req.tenantId, inst.id, def.key);
 
+  if (space && policyRows.some(r => (r.subject_type === 'global' || policyRowMatchesSubject(r, canonicalSubject)) && ['allow_simulated','draft'].includes(r.mode)))
+    return deny('GLOBAL_POLICY_DENIED', '模拟或草稿权限不能用于真实空间', def);
   // 全局硬禁止永远优先（含通配 '*' 与精确能力；deny 优先于任何局部/全局 allow，不受 selectPolicy 精确优先影响）。
   // loadPolicyRows 已按 action IN (key,'*') 过滤，故此处所有行均匹配当前能力。
   const globalDenyRow = policyRows.find((r) => r.subject_type === 'global' && (r.subject_ref === '' || r.subject_ref === '*') && policyModeToPermission(r.mode) === 'deny');
@@ -1042,6 +1055,8 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
       return { ...deny('NOT_A_FRIEND', '对方已不在当前 QQ 好友列表中，已停止授权', def), instanceStatus };
     }
     add('privacy_block', true, friend.relationship);
+    if (space && def.key !== 'qq.qzone.publish' && !friend.friendRow?.is_friend)
+      return deny('NOT_A_FRIEND', '请先同步并授权该好友', def);
     const flag = FRIEND_FLAG_BY_CAPABILITY[def.key];
     const explicit = flag && friend.friendRow ? friend.friendRow[flag] : null;
     // 系统默认：主人接收/回复允许；第三方默认拒绝；主动发起/空间能力默认拒绝。
@@ -1153,6 +1168,7 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
     if (def.approvalRequirement === 'confirm_each_time' && !ctx.approvalConfirmed) requiresApproval = true;
   }
 
+  if (space && ctx.approvalConfirmed && mode === 'interactive' && ctx.isOwner) requiresApproval = false;
   if (ctx.approvalConfirmed && inst.trustLevel==='third_party' && inst.manifest.kind==='tool' && mode==='interactive' && ctx.isOwner) requiresApproval=false;
   if (requiresApproval) {
     add('approval_required', false, def.key);
@@ -1282,7 +1298,7 @@ export async function getInstanceCapabilities(
   if (!inst) throw new AppError('PLUGIN_NOT_FOUND', '插件实例不存在');
   const defs: PluginCapabilityDefinition[] = [];
   const family = pluginFamily(inst);
-  for (const d of BUILTIN_CAPABILITY_CATALOG.filter((x) => x.pluginId === family)) defs.push(d);
+  for (const d of BUILTIN_CAPABILITY_CATALOG.filter((x) => x.pluginId === family)) defs.push(resolveCapabilityDefinition(inst,d.key) ?? d);
   const declared = Array.isArray(inst.manifest.capabilityDeclarations) ? inst.manifest.capabilityDeclarations as Record<string, unknown>[] : [];
   for (const d of declared) {
     const key = String(d?.key ?? '');

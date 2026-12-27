@@ -132,6 +132,10 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
   fi
   echo "==> npm run test:integration（目标库：已设置 DATABASE_URL，请确保是隔离测试库）"
   npm run test:integration
+  if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    echo "==> Q-R2 审批与浏览器测试（临时 PostgreSQL 与本机模拟空间）"
+    run_logged /tmp/qzone-isolated.out node scripts/m15.4.2-isolated-run.mjs --script scripts/qzone-isolated.mjs
+  fi
   echo "==> M15.3 S2/S5/S6/H2/H3/H5 服务级真实 PG 流程验证（不替代 HTTP/浏览器/真实平台）"
   run_logged /tmp/m15.3-integration.json node scripts/m15.3-integration.mjs
   echo "==> M15.4 QQ/B站专项服务级真实 PG 流程验证（群授权/指向/隔离/证据/开关；非真实 QQ/B站平台 E2E）"

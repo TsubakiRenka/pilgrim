@@ -183,6 +183,9 @@ export default async function pluginPermissionRoutes(app: FastifyInstance): Prom
     if (!['deny', 'draft', 'confirm', 'allow_simulated', 'allow'].includes(mode)) {
       throw AppError.validation('mode 仅支持 deny/draft/confirm/allow_simulated/allow');
     }
+    if (action.startsWith('qq.qzone.') && mode !== 'deny' && mode !== (action.startsWith('qq.qzone.read') ? 'allow' : 'confirm')) {
+      throw AppError.validation('空间只读权限只能选允许或拒绝，写入只能选逐次确认或拒绝');
+    }
     const expectedVersion = parseExpectedVersion(body);
     const providedConfig = body.config === undefined
       ? undefined
