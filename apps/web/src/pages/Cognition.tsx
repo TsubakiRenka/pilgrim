@@ -165,8 +165,11 @@ export function Memories() {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [expandedDays, setExpandedDays] = useState<Record<string, boolean>>({});
   const [deleteTarget, setDeleteTarget] = useState<Record<string, any> | null>(null);
   const [retractTarget, setRetractTarget] = useState<Record<string, any> | null>(null);
+  const [correctTarget, setCorrectTarget] = useState<Record<string, any> | null>(null);
+  const [correctDraft, setCorrectDraft] = useState('');
   const [deleteReceipt, setDeleteReceipt] = useState<string | null>(null);
   const [content, setContent] = useState('');
   const [memoryType, setMemoryType] = useState('semantic');
@@ -260,6 +263,56 @@ export function Memories() {
     setCreateOpen(false);
   };
 
+  const submitCorrection = async () => {
+    if (!correctTarget || !correctDraft.trim()) return;
+    const target = correctTarget;
+    const nextText = correctDraft.trim();
+    await run(
+      () =>
+        api.patch(`/memories/${target.id}`, {
+          content: nextText,
+          expectedVersion: Number(target.version ?? 1),
+        }),
+      ['memories'],
+    );
+    setCorrectTarget(null);
+    setCorrectDraft('');
+  };
+
+  // E-19：同日相似记忆聚合（保留原文与来源，严格校验同一主体，绝不合并不同主体如 owner 与 agent）
+  const clusterDayMemories = (rows: Record<string, any>[]) => {
+    const normSig = (text: string) =>
+      text
+        .toLowerCase()
+        .replace(/[^\u4e00-\u9fffa-z0-9]/g, '')
+        .slice(0, 18);
+    const clusters: Array<{ primary: Record<string, any>; duplicates: Record<string, any>[] }> = [];
+    const sorted = [...rows].sort((a, b) => {
+      const impDiff = Number(b.importance ?? 0.5) - Number(a.importance ?? 0.5);
+      if (Math.abs(impDiff) > 0.01) return impDiff;
+      return Date.parse(String(b.updatedAt ?? b.createdAt ?? '')) - Date.parse(String(a.updatedAt ?? a.createdAt ?? ''));
+    });
+    for (const m of sorted) {
+      const subj = String(m.subjectRole ?? 'unknown');
+      const sig = normSig(String(m.content ?? ''));
+      const match =
+        sig.length >= 6
+          ? clusters.find((c) => {
+              const cSubj = String(c.primary.subjectRole ?? 'unknown');
+              if (cSubj !== subj) return false;
+              const cSig = normSig(String(c.primary.content ?? ''));
+              return cSig === sig || (cSig.length >= 8 && (cSig.startsWith(sig) || sig.startsWith(cSig)));
+            })
+          : undefined;
+      if (match) {
+        match.duplicates.push(m);
+      } else {
+        clusters.push({ primary: m, duplicates: [] });
+      }
+    }
+    return clusters;
+  };
+
   const transition = (m: Record<string, any>, action: string) =>
     run(
       () => api.post(`/memories/${m.id}/${action}`, { expectedVersion: m.version, version: m.version }),
@@ -271,7 +324,7 @@ export function Memories() {
       <PageHeader
         eyebrow="共同回忆"
         title="她的记忆"
-        description="这里是她记住的关于你们的事。可以按日期、类型或关键词查找，也可以手动补充一条。"
+        description="按时间、类型或关键词，找回一起经历的事。"
         action={<Button onClick={() => setCreateOpen(true)}>添加记忆</Button>}
       />
 
@@ -283,7 +336,7 @@ export function Memories() {
       )}
 
       <div className="stack-sm">
-        <div className="toolbar-row">
+        <div className="toolbar-row memory-search">
           <Input
             aria-label="按关键词筛选记忆"
             placeholder="搜索她记住的事…"
@@ -333,11 +386,10 @@ export function Memories() {
             <Field label="状态">
               <Select aria-label="按状态筛选记忆" value={status} onChange={(e) => setStatus(e.target.value)} className="w-40">
                 <option value="">全部状态</option>
-                <option value="candidate">候选</option>
-                <option value="validated">已校验</option>
                 <option value="active">生效中</option>
+                <option value="validated">已确认</option>
                 <option value="conflicted">存在冲突</option>
-                <option value="superseded">已替代</option>
+                <option value="superseded">已更新</option>
                 <option value="retracted">已撤回</option>
               </Select>
             </Field>
@@ -357,26 +409,51 @@ export function Memories() {
 
       <Modal open={createOpen} title="添加一条记忆" onClose={() => setCreateOpen(false)}>
         <ErrorText error={error} />
-        <Field label="记忆内容">
+        <Field label="记忆内容" hint="直接写下希望她记住的事实、偏好或约定，系统会自动识别分类。">
           <Textarea
             aria-label="记忆内容"
-            placeholder="例如：用户不喜欢被催促。"
+            placeholder="例如：我不喜欢被催促。"
             value={content}
             onChange={(e) => setContent(e.target.value)}
           />
         </Field>
-        <Field label="类型">
-          <Select aria-label="记忆类型" value={memoryType} onChange={(e) => setMemoryType(e.target.value)}>
-            {MEMORY_TYPES.map(([v, l]) => (
-              <option key={v} value={v}>
-                {l}
-              </option>
-            ))}
-          </Select>
-        </Field>
+        <details className="sub-card mt-2">
+          <summary className="details-summary muted-xs">可选：手动指定分类（默认由系统自动处理）</summary>
+          <div className="mt-2">
+            <Field label="类型">
+              <Select aria-label="记忆类型" value={memoryType} onChange={(e) => setMemoryType(e.target.value)}>
+                {MEMORY_TYPES.map(([v, l]) => (
+                  <option key={v} value={v}>
+                    {l}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+          </div>
+        </details>
         <div className="modal-foot">
           <Button variant="secondary" onClick={() => setCreateOpen(false)}>取消</Button>
           <Button onClick={() => void create()} loading={busy} disabled={!content.trim()}>保存记忆</Button>
+        </div>
+      </Modal>
+
+      <Modal open={!!correctTarget} title="纠正这条记忆" onClose={() => { setCorrectTarget(null); setCorrectDraft(''); }}>
+        <div className="stack-sm">
+          <ErrorText error={error} />
+          <p className="muted-xs">保存后会生成新版本替代旧记录，同时保留历史版本可追溯。</p>
+          <Field label="更正后的内容">
+            <Textarea
+              aria-label="更正后的记忆内容"
+              value={correctDraft}
+              onChange={(e) => setCorrectDraft(e.target.value)}
+            />
+          </Field>
+          <div className="modal-foot">
+            <Button variant="secondary" onClick={() => { setCorrectTarget(null); setCorrectDraft(''); }}>取消</Button>
+            <Button onClick={() => void submitCorrection()} loading={busy} disabled={!correctDraft.trim() || correctDraft.trim() === String(correctTarget?.content ?? '').trim()}>
+              保存更正
+            </Button>
+          </div>
         </div>
       </Modal>
 
@@ -418,17 +495,32 @@ export function Memories() {
         <ErrorText error={query.error} />
       ) : visibleMemories.length ? (
         <div className="stack-lg">
-          {grouped.map(([dayKey, rows]) => (
-            <section key={dayKey} className="stack-xs">
-              <h2 className="day-head">
-                {dayLabel(dayKey)}
-              </h2>
+          {grouped.map(([dayKey, rows], dayIndex) => {
+            const clusters = clusterDayMemories(rows);
+            const showAllForDay = hasFilters || expandedDays[dayKey] === true;
+            const visibleClusters = showAllForDay ? clusters : clusters.slice(0, 5);
+            const hiddenCount = clusters.length - visibleClusters.length;
+            return (
+            <details key={dayKey} className="stack-xs" open={dayIndex < 3 || hasFilters}>
+              <summary className="day-head cursor-pointer">
+                {dayLabel(dayKey)}（{rows.length} 条）
+              </summary>
               <div className="entry-list">
-                {rows.map((m) => {
+                {visibleClusters.map(({ primary: m, duplicates }) => {
                   const expanded = expandedId === String(m.id);
                   const sourceMsg = m.sourceMessageId ?? m.source_message_id;
                   const sourceConv = m.sourceConversationId ?? m.source_conversation_id;
                   const abnormal = ['retracted', 'superseded', 'conflicted'].includes(String(m.status));
+                  const subjLabel =
+                    m.subjectRole === 'owner'
+                      ? '关于你'
+                      : m.subjectRole === 'agent'
+                        ? '关于她'
+                        : m.subjectRole === 'joint'
+                          ? '你们共同'
+                          : m.subjectRole === 'third_party'
+                            ? '第三方转述'
+                            : null;
                   return (
                     <div key={m.id} className="mem-row">
                       <div className="panel-head">
@@ -436,9 +528,24 @@ export function Memories() {
                           <p className="mem-content">{m.content}</p>
                           <div className="badge-row muted-xs">
                             <Badge>{MEMORY_TYPES.find(([v]) => v === m.memoryType)?.[1] ?? '记忆'}</Badge>
+                            {subjLabel && <Badge tone="blue">{subjLabel}</Badge>}
+                            {duplicates.length > 0 && <Badge tone="amber">已合并 {duplicates.length + 1} 条相似记录</Badge>}
                             {abnormal && <StatusBadge status={m.status} />}
                             <time dateTime={String(m.createdAt ?? m.updatedAt ?? '')}>{formatDate(m.createdAt ?? m.updatedAt)}</time>
                           </div>
+                          {duplicates.length > 0 && (
+                            <details className="muted-xs mt-1">
+                              <summary className="cursor-pointer">展开其余 {duplicates.length} 条相似原文与来源</summary>
+                              <ul className="sub-card stack-xs mt-1">
+                                {duplicates.map((dup) => (
+                                  <li key={dup.id}>
+                                    <div>{dup.content}</div>
+                                    <div className="muted-xs">{formatDate(dup.createdAt ?? dup.updatedAt)}</div>
+                                  </li>
+                                ))}
+                              </ul>
+                            </details>
+                          )}
                         </div>
                         <details className="relative shrink-0">
                           <summary
@@ -463,6 +570,16 @@ export function Memories() {
                               onClick={() => setExpandedId(expanded ? null : String(m.id))}
                             >
                               {expanded ? '收起详情' : '查看详情'}
+                            </button>
+                            <button
+                              type="button"
+                              className="menu-item"
+                              onClick={() => {
+                                setCorrectTarget(m);
+                                setCorrectDraft(String(m.content ?? ''));
+                              }}
+                            >
+                              纠正内容
                             </button>
                             {(sourceMsg || sourceConv) && (
                               <a
@@ -535,9 +652,20 @@ export function Memories() {
                     </div>
                   );
                 })}
+              {hiddenCount > 0 && (
+                <div className="mt-2">
+                  <Button
+                    variant="ghost"
+                    onClick={() => setExpandedDays((cur) => ({ ...cur, [dayKey]: true }))}
+                  >
+                    展开当天全部（还有 {hiddenCount} 条）
+                  </Button>
+                </div>
+              )}
               </div>
-            </section>
-          ))}
+            </details>
+            );
+          })}
           {query.hasNextPage && (
             <div className="center-row">
               <Button
@@ -1054,11 +1182,23 @@ export function Interests() {
         <ErrorText error={list.error} />
       ) : list.data?.items?.length ? (
         <div className="card-grid">
-          {list.data.items.map((it) => (
+          {list.data.items.map((it) => {
+            const rawSource = String(it.source ?? '').toLowerCase();
+            const isAutonomous =
+              rawSource.includes('autonom') ||
+              rawSource.includes('explor') ||
+              rawSource.includes('bilibili') ||
+              rawSource.includes('agent') ||
+              (!rawSource && Number(it.explorationCount ?? 0) > 0);
+            const originLabel = isAutonomous ? '自主形成' : '主人建议';
+            return (
             <article key={it.id} className="feature-card item-card stack-sm">
               <div className="flex items-start justify-between gap-2">
                 <h2 className="subtitle feature-card-title">{it.displayName ?? it.topicKey ?? '未命名兴趣'}</h2>
-                <StatusBadge status={it.state ?? it.status} />
+                <div className="badge-row">
+                  <Badge tone={isAutonomous ? 'blue' : 'amber'}>{originLabel}</Badge>
+                  <StatusBadge status={it.state ?? it.status} />
+                </div>
               </div>
               <p className="muted-sm feature-card-desc">
                 {it.explorationCount
@@ -1092,14 +1232,14 @@ export function Interests() {
               <details className="muted-xs mt-1">
                 <summary className="details-summary">更多信息</summary>
                 <div className="sub-card stack-xs mt-1">
-                  {it.topicKey && <div>主题标识：{String(it.topicKey)}</div>}
-                  {it.source && <div>来源：{String(it.source)}</div>}
-                  {Array.isArray(it.evidenceRefs) && <div>相关证据：{it.evidenceRefs.length} 条</div>}
+                  <div>形成方式：{originLabel}</div>
+                  {Array.isArray(it.evidenceRefs) && <div>相关依据：{it.evidenceRefs.length} 条</div>}
                   <div><VersionLine version={it.version} /></div>
                 </div>
               </details>
             </article>
-          ))}
+            );
+          })}
         </div>
       ) : (
         <Card>

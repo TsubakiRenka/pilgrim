@@ -1,5 +1,5 @@
 import { getCapabilityDescriptor } from '../capabilities/registry.js';
-import { callCapability } from '../capabilities/gateway.js';
+import { callCapability, preflightCapability } from '../capabilities/gateway.js';
 import { storeMedia } from '../media/media-service.js';
 import { executeWithInstance, findEnabledInstanceByProvider } from '../plugins/manager.js';
 import { AppError } from '../lib/errors.js';
@@ -54,6 +54,13 @@ async function loadStoredVoice(tenantId: string, mediaId: string): Promise<Voice
  * 朗读：优先走启用的第一方 voice-output 插件（execute）；未安装/未启用时直接走 audio.synthesize 能力网关 + 媒体存储。
  * 策略/确认由 ActionGateway 在调用前完成；本函数只负责执行与落媒体。
  */
+// C-11：未配置语音合成路由时短时熔断自动重复探测（15 秒），避免后台或界面轮询反复触发错误日志，同时保持明确可诊断提示。
+const voiceRouteMissingUntil = new Map<string, number>();
+export function clearVoiceRouteCircuitBreaker(tenantId?: string): void {
+  if (tenantId) voiceRouteMissingUntil.delete(tenantId);
+  else voiceRouteMissingUntil.clear();
+}
+
 export async function voiceSpeak(input: {
   tenantId: string;
   userId: string;
@@ -105,6 +112,38 @@ export async function voiceSpeak(input: {
       const message = err instanceof Error ? err.message : '语音插件执行失败';
       throw new AppError((err instanceof AppError ? err.code : 'PROVIDER_UNAVAILABLE') as never, message, { retryable: false });
     }
+  }
+
+  const blockedUntil = voiceRouteMissingUntil.get(input.tenantId) ?? 0;
+  if (blockedUntil > Date.now()) {
+    throw new AppError(
+      'ROUTE_NOT_CONFIGURED',
+      '尚未配置语音合成（TTS）服务路由；请在「设置 -> 模型与能力」中绑定语音模型或启用语音插件后再试。',
+      { retryable: false },
+    );
+  }
+  try {
+    await preflightCapability(
+      input.tenantId,
+      {
+        userId: input.userId,
+        agentId: input.agentId,
+        taskType: 'conversation',
+        source: 'voice.output',
+        correlationId: input.correlationId ?? null,
+      },
+      'audio.synthesize',
+    );
+  } catch (err) {
+    if (err instanceof AppError && err.code === 'ROUTE_NOT_CONFIGURED') {
+      voiceRouteMissingUntil.set(input.tenantId, Date.now() + 15_000);
+      throw new AppError(
+        'ROUTE_NOT_CONFIGURED',
+        '尚未配置语音合成（TTS）服务路由；请在「设置 -> 模型与能力」中绑定语音模型或启用语音插件后再试。',
+        { retryable: false },
+      );
+    }
+    throw err;
   }
 
   const res = await callCapability<{ audioBase64: string; mimeType: string; model: string }>(

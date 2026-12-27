@@ -21,7 +21,10 @@ import { applyPreferenceProposalInTx } from './preference-service.js';
 import { applyMemoryCorrectionInTx } from './memory-correction-service.js';
 import {
   classifyMemoryOverlap,
+  detectSubjectRole,
+  encodeAttributionTags,
   inferSemanticKind,
+  type SubjectRole,
 } from './memory-quality-service.js';
 
 const PROPOSAL_COLUMNS = `id, tenant_id, agent_id, user_id, target_type, operation,
@@ -434,12 +437,17 @@ export async function createMemoryCandidate(
   const id = newId();
   const initialEvidenceCount = Math.max(evidenceIncoming.length, evidenceIncoming.length > 0 ? 1 : 0);
   const derivedFrom = Array.isArray(input.derivedFrom) ? input.derivedFrom : [];
+  const inAny = input as Record<string, unknown>;
+  const spkRole = (inAny.speakerRole as SubjectRole | undefined) ?? (provenanceType === 'agent_experience' ? 'agent' : 'owner');
+  const subjRole = (inAny.subjectRole as SubjectRole | undefined) ?? detectSubjectRole(rawContent, spkRole);
+  const actRole = (inAny.actorRole as SubjectRole | undefined) ?? subjRole;
+  const attributionTags = encodeAttributionTags({ subjectRole: subjRole, speakerRole: spkRole, actorRole: actRole });
   await client.query(
     `INSERT INTO memory_records(
        id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
-       provenance_type, provenance_source, epistemic_status, source_refs, evidence_refs, derived_from,
+       provenance_type, provenance_source, provenance_processing, epistemic_status, source_refs, evidence_refs, derived_from,
        confidence, importance, dedupe_key, visibility_scope, group_id, semantic_kind, evidence_count
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14::jsonb,$15,$16,$17,$18,$19,$20,$21)`,
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$22::jsonb,$11,$12::jsonb,$13::jsonb,$14::jsonb,$15,$16,$17,$18,$19,$20,$21)`,
     [
       id,
       input.tenantId,
@@ -462,6 +470,7 @@ export async function createMemoryCandidate(
       groupId,
       semanticKind,
       initialEvidenceCount,
+      JSON.stringify(attributionTags),
     ],
   );
 

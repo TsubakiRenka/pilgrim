@@ -8,6 +8,7 @@
  * utility or visual system here.
  */
 .pui {
+  font-family: system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
   --bg-rgb: 244 245 248;
   --surface-rgb: 255 255 255;
   --text-rgb: 32 41 56;
@@ -118,6 +119,45 @@
   flex: 1;
   height: auto;
   min-height: 0;
+}
+
+/* UI_STANDARD_v1.3 §3.1 & §4.1: 中文排版、响应式功能卡片与对话密度 */
+.pui .feature-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 16px;
+}
+.pui .feature-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+  padding: 16px;
+}
+.pui .feature-title {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.pui .feature-description {
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.pui .chat-body {
+  font-size: 15px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.pui .chat-body p {
+  margin: 0 0 4px;
+}
+.pui .chat-body > :first-child {
+  margin-top: 0;
+}
+.pui .chat-body > :last-child {
+  margin-bottom: 0;
 }
 .pui .sidebar .logo-top .logo {
   display: flex;
@@ -1643,3 +1683,223 @@
 .pui .small-json { min-height: 84px; }
 .pui .tall-json { min-height: 128px; }
 .pui .dark-pre { background: #162033; color: #e8eefb; border-color: transparent; }
+
+.pui .private-tool-data { overflow-wrap: anywhere; white-space: pre-wrap; min-width: 0; }
+.pui .dock .private-tool-data[role="status"] { max-height: 36dvh; overflow: auto; }
+
+/* H — the application shell uses the same component tokens in both themes. */
+.pui {
+  --bg-rgb: 245 247 252;
+  --text-rgb: 29 42 69;
+  --muted-rgb: 80 99 130;
+  --line-rgb: 212 223 240;
+  --accent-rgb: 45 85 177;
+  --soft-rgb: 229 238 255;
+  --brand-rgb: 48 87 178;
+  --blue: rgb(var(--brand-rgb));
+  --bg: rgb(var(--bg-rgb));
+  --surface: rgb(var(--surface-rgb));
+  --text: rgb(var(--text-rgb));
+  --muted: rgb(var(--muted-rgb));
+  --line: rgb(var(--line-rgb));
+  --accent: rgb(var(--accent-rgb));
+  --soft: rgb(var(--soft-rgb));
+  --sun: #f6b373;
+  --signal: #f05871;
+  --shadow: 0 4px 16px rgb(28 55 100 / .045);
+  --r: 11px;
+}
+.pui[data-theme='dark'] {
+  --bg-rgb: 16 22 37;
+  --surface-rgb: 25 35 55;
+  --text-rgb: 232 240 255;
+  --muted-rgb: 169 189 222;
+  --line-rgb: 55 73 105;
+  --accent-rgb: 159 196 255;
+  --soft-rgb: 36 55 91;
+  --brand-rgb: 57 94 181;
+  --bg: rgb(var(--bg-rgb));
+  --surface: rgb(var(--surface-rgb));
+  --text: rgb(var(--text-rgb));
+  --muted: rgb(var(--muted-rgb));
+  --line: rgb(var(--line-rgb));
+  --accent: rgb(var(--accent-rgb));
+  --soft: rgb(var(--soft-rgb));
+  --sun: #ffcc93;
+  --signal: #f05871;
+}
+.pui .desk .brandmark {border-radius: 12px; width: 34px; height: 34px;}
+.pui .desk .logo-top .logo {padding-inline: 4px; gap: 9px;}
+.pui .desk .logo strong {white-space: nowrap; font-size: 21px; letter-spacing: -.7px;}
+.pui .sidebar .logo-top button.collapse {padding: 0; width: 36px; min-height: 38px; justify-content: center;}
+.pui .sidebar .lower .theme .label {background: transparent; padding: 0; color: inherit;}
+.pui .desk .sidebar button.who {background: var(--bg); border-color: transparent; border-radius: 14px;}
+.pui .sidebar .who-avatar, .pui .chat-profile-btn .who-avatar, .pui .mobile-brand .face, .pui .msg-face {
+  background: var(--soft); color: var(--accent); border-radius: 40%;
+}
+.pui .sidebar nav a[aria-current="page"] {background: var(--soft); color: var(--accent);}
+.pui .desk .sidebar .bell b, .pui .desk .mobile .bell b {background: var(--blue); color: white;}
+.pui .desk .btn {border-radius: 11px; font-weight: 550; padding-inline: 16px;}
+.pui .desk .btn.primary {background: var(--blue); border-color: var(--blue); color: white;}
+.pui .desk .btn.secondary {background: var(--surface); color: var(--text);}
+.pui .desk .btn.secondary:hover {border-color: var(--accent); color: var(--accent);}
+.pui .page .page-head {align-items: center; padding-block: 4px 8px;}
+.pui .desk .page-head h1 {font-size: clamp(21px, 2.2vw, 26px); font-weight: 680; line-height: 1.4;}
+.pui .desk .page-head .muted {font-size: 14px; line-height: 1.7; margin-top: 5px; max-width: 60ch;}
+.pui .desk .page-head .eyebrow {letter-spacing: .09em; margin-bottom: 5px;}
+.pui .desk .page .panel {border-color: var(--hair); box-shadow: var(--shadow);}
+.pui .desk .section-title, .pui .desk .panel h2 {font-weight: 650;}
+.pui .desk .subnav a.active {border-color: var(--accent); color: var(--accent);}
+.pui .desk .tabs button[aria-selected='true'] {color: var(--accent); border-color: var(--accent);}
+.pui .desk dialog {border-radius: 20px; box-shadow: 0 16px 76px #12214630;}
+.pui .desk dialog::backdrop {background: rgb(16 27 51 / .38); backdrop-filter: blur(4px);}
+.pui :where(button,a,input,summary,textarea,select):focus-visible {outline: 2px solid var(--accent); outline-offset: 3px;}
+.pui .desk .chat-layout {background: var(--bg);}
+.pui .chat-layout .chatbar {background: var(--surface); min-height: 76px;}
+.pui .chat-layout .chatbar .chat-profile-btn {flex: 0 1 auto; min-width: 0; gap: 12px;}
+.pui .chat-layout .chatbar-title {display: grid; gap: 2px;}
+.pui .chat-layout .chatbar-title h1 {font-size: 17px; font-weight: 650; text-overflow: ellipsis; overflow: hidden; white-space: nowrap;}
+.pui .chat-layout .chatbar-actions {margin-left: auto;}
+.pui .chat-layout .chatbar-actions :is(button.tool,button.pill-btn) {
+  background: transparent; border: 0; display: inline-flex; align-items: center;
+  min-height: 44px; gap: 7px; justify-content: center; color: var(--muted); border-radius: 12px;
+}
+.pui .chat-layout .chatbar-actions button:hover, .pui .chat-layout .chatbar-actions button[aria-expanded="true"] {
+  background: var(--soft); color: var(--accent);
+}
+.pui .chat-layout .glyph, .pui .chatbar-actions button svg {width: 20px; height: 20px; flex-shrink: 0;}
+.pui .chat-layout .thread, .pui .chat-layout .dock {padding-inline: max(var(--pad), calc((100% - 940px)/2));}
+.pui .chat-layout .thread .msg-item > .msg {margin-top: 12px;}
+.pui .chat-layout .thread .msg-item.consecutive > .msg {margin-top: 6px;}
+.pui .chat-layout .msg .bubble {line-height: 1.56; box-shadow: var(--shadow);}
+.pui .chat-layout .msg .bubble.mine {background: var(--blue);}
+.pui .chat-layout .dock {padding-bottom: 18px;}
+.pui .chat-layout .compose {padding: 10px; border-radius: 22px; box-shadow: 0 6px 30px rgb(28 55 100 / .065);}
+.pui .chat-layout .compose:focus-within {border-color: var(--accent); box-shadow: 0 0 0 3px var(--soft);}
+.pui .chat-layout .drive {align-items: center;}
+.pui .chat-layout .drive button.tool {border: none; border-radius: 50%; color: var(--muted); background: transparent;}
+.pui .chat-layout .drive .picker > button.tool {background: var(--soft); color: var(--accent);}
+.pui .chat-layout .drive button.tool:hover {color: var(--accent); background: var(--wash);}
+.pui .chat-layout .drive textarea {min-width: 0; field-sizing: content; outline: none; font-size: 16px;}
+.pui .chat-layout .drive .send {background: var(--blue); width: 44px; height: 44px; flex: none;}
+.pui .chat-layout .dock .hint {color: var(--muted); margin-top: 10px;}
+.pui .welcome {
+  min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 18px 0 5vh; text-align: center; gap: 9px;
+}
+.pui .welcome .horizon {width: min(380px, 96%); max-height: 25vh; margin-bottom: 10px;}
+.pui .welcome h2 {font-weight: 650; font-size: clamp(20px, 2vw, 26px); letter-spacing: .03em;}
+.pui .welcome p {font-size: 15px; color: var(--muted);}
+.pui .welcome-actions {display: flex; gap: 12px; margin-top: 16px; flex-wrap: wrap; justify-content: center;}
+.pui .welcome-actions button {display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  border: 1px solid var(--line); background: var(--surface); font-size: 14px; border-radius: 24px; padding: 9px 16px; min-height: 44px;}
+.pui .welcome-actions .glyph {color: var(--accent); width: 17px;}
+.pui .welcome-actions button:hover {border-color: var(--accent);}
+.pui .plugin-hub .runtime-info {padding: 4px 16px; background: var(--surface);}
+.pui .plugin-hub .runtime-info summary {display: flex; gap: 12px; flex-wrap: wrap; align-items: center;}
+.pui .plugin-hub .runtime-info summary::after {content: '展开'; margin-left: auto; font-size: 13px; color: var(--accent);}
+.pui .plugin-hub .runtime-info[open] summary::after {content: '收起';}
+.pui .plugin-hub .runtime-info[open] {padding-bottom: 16px;}
+.pui .plugin-hub .plugin-filter {gap: 14px; align-items: center; margin: 2px 0 6px;}
+.pui .plugin-hub .plugin-filter .tabs {order: -1; margin-right: auto;}
+.pui .plugin-hub .plugin-filter .search-field {width: min(270px, 100%); flex: 0 1 270px;}
+.pui .plugin-hub .plugin-filter .search-input {padding-left: 38px;}
+.pui .plugin-hub .plugin-filter select {width: auto; min-width: 128px;}
+.pui .plugin-hub .plugin-card {border: 1px solid var(--hair); padding: 20px; border-radius: 16px; gap: 16px; box-shadow: var(--shadow);}
+.pui .plugin-hub .plugin-card-head {display: flex; align-items: center; flex-wrap: wrap; gap: 12px;}
+.pui .plugin-hub .plugin-card-head .row-main {flex: 1 1 150px;}
+.pui .plugin-hub .plugin-card-head .badge-row {display: grid; gap: 3px;}
+.pui .plugin-hub .plugin-card-head h3 {font-size: 16px; font-weight: 650;}
+.pui .plugin-hub .plugin-emblem {display:grid; place-items:center; width:46px; height:46px; border-radius:14px; background:var(--soft); color:var(--accent);}
+.pui .plugin-emblem .glyph {width: 24px; height: 24px;}
+.pui .plugin-emblem:is([data-provider="pilgrim-qzone"],[data-provider="bilibili"]) {color:var(--warn);background:color-mix(in srgb,var(--sun) 22%,var(--surface));}
+.pui .plugin-hub .plugin-card-footer {justify-content: flex-end; padding-top: 12px; border-top: 1px solid var(--hair);}
+.pui .plugin-hub .plugin-card-footer button:first-child:not(:only-child) {margin-right: auto; padding-inline: 0; color: var(--accent);}
+.pui .review-hub .review-counts {display: flex; align-items: center; flex-wrap: wrap; gap: 8px 22px; color: var(--muted); font-size: 13px;}
+.pui .review-counts strong {font-size: 15px; color: var(--accent);}
+.pui .review-hub .approval-sheet {border-top: 3px solid var(--accent);}
+.pui .review-hub .approval-sheet .inline-actions {justify-content: flex-end;}
+.pui .approval-sheet .bill-amount {font-size: 25px; font-weight: 650; font-variant-numeric: tabular-nums;}
+.pui .approval-sheet .private-tool-data {display: grid; grid-template-columns: repeat(auto-fit,minmax(min(175px,100%),1fr)); gap: 12px; background: var(--bg); border-radius: 12px; padding: 16px;}
+.pui .approval-sheet .private-tool-data > div {min-width:0;overflow-wrap:anywhere;}
+.pui .approval-sheet .private-tool-data strong {display: block; font-size: 13px; font-weight: 500; color: var(--muted);}
+.pui .approval-sheet details summary {cursor: pointer; font-size: 13px; color: var(--muted);}
+@media (min-width: 768px) and (max-width: 1040px) {
+  .pui .desk .logo strong {font-size: 18px;}
+  .pui .desk .logo-top .logo {padding:0;gap:6px;}
+}
+@media (max-width: 767px) {
+  .pui .desk .conversation-shell {position: relative;}
+  .pui .conversation-shell:has(.chatbar) .mobile {position: absolute; inset: 0 0 auto; height: 60px; z-index: 4; pointer-events: none; background: transparent; border: none; padding-inline: 6px;}
+  .pui .conversation-shell:has(.chatbar) .mobile :is(.mobile-brand,.bell) {pointer-events: auto; width: 44px; height: 44px; padding:0; justify-content:center; position:relative;}
+  .pui .conversation-shell:has(.chatbar) .mobile .mobile-copy, .pui .chat-layout .chat-profile-btn .who-avatar {display:none;}
+  .pui .conversation-shell .mobile .bell b {position:absolute;top:1px;right:1px;}
+  .pui .desk .chat-layout .chatbar {min-height:60px; padding: 6px 52px; gap:0;}
+  .pui .desk .chat-layout .chatbar-actions {gap:0; flex-wrap:nowrap; flex:none;}
+  .pui .chat-layout .chatbar-actions :is(button.tool,button.pill-btn) {width:44px; min-width:44px; padding:0;}
+  .pui .chat-layout .chatbar-actions .pill-btn span {display:none;}
+  .pui .chat-layout .chatbar-actions .speaking {position: absolute; right: 12px; top:100%; z-index:2;}
+  .pui .desk .chat-layout .chatbar-title h1 {font-size: 16px;}
+  .pui .chat-layout .dock {padding: 8px 10px 12px;}
+  .pui .chat-layout .keyboard-hint {display:none;}
+  .pui .chat-layout .compose {padding: 5px; border-radius: 24px;}
+  .pui .chat-layout .drive {gap:0;}
+  .pui .chat-layout .drive .picker > button.tool {background: transparent;}
+  .pui .desk .page-head > .grow {flex-basis: 100%;}
+  .pui .desk .plugin-hub .plugin-filter .tabs {flex-basis: 100%;}
+  .pui .desk .plugin-hub .plugin-filter .search-field {flex:1; min-width:130px;}
+  .pui .desk .plugin-hub .plugin-filter select {min-width:108px;}
+  .pui .plugin-hub .plugin-card {padding:16px;}
+  .pui .plugin-hub .plugin-card-head {gap:8px;}
+  .pui .approval-sheet .private-tool-data {grid-template-columns: repeat(2,minmax(0,1fr));}
+  .pui .approval-sheet .private-tool-data > div:only-child {grid-column:1/-1;}
+}
+.pui .day-picker {display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0;}
+.pui .day-picker .date-input {width:148px; min-width:0; flex:1 1 138px; min-height:44px;}
+.pui .day-picker button.btn {padding-inline:10px; white-space:nowrap;}
+.pui .memory-search > input {flex:1; min-width:140px;}
+.pui .memory-search .pills {display:flex; overflow-x:auto; scrollbar-width:thin; flex-wrap:nowrap; max-width:100%;}
+.pui .memory-search .pills button {flex:none; white-space:nowrap;}
+@media(max-width:767px) {
+  .pui .memory-search .pills {order:2; width:100%;}
+  .pui .day-picker {width:100%;}
+  .pui .day-picker button.btn {padding-inline:8px; font-size:14px;}
+  .pui .day-picker .date-input {flex-basis:120px; padding-inline:5px; max-width:200px;}
+}
+/* Keep the menu's touch target without reserving a second line of body text. */
+.pui .thread .msg .body {gap: 0;}
+.pui .thread .msg-tools {margin-top: 0; min-height: 24px;}
+.pui .thread .msg-tools > details {display: flex; align-items: center; height: 24px;}
+.pui .thread .msg-tools summary.more {min-height: 24px; height: 24px; position: relative;}
+.pui .thread .msg-tools summary.more::after {content:"";position:absolute;inset:-3px -4px -10px;}
+.pui .thread .msg-tools summary.more svg {width:17px; height:17px;}
+.pui .thread .msg-tools time {font-size: 12px; font-variant-numeric: tabular-nums;}
+@media (max-width: 767px) {
+  .pui .thread .msg-tools > details, .pui .thread .msg-tools summary.more {height: 30px;}
+  .pui .thread .msg-tools summary.more::after {inset: -4px -4px -10px;}
+}
+.pui .plugin-hub .muted-sm a.inline-link {text-decoration: underline; text-underline-offset: 3px;}
+
+/* Cool ink, ice blue and one vermilion alignment detail. */
+.pui .desk .brandmark {background:var(--blue);color:white;border-radius:9px 3px 9px 3px}
+.pui .desk .logo strong {font-weight:720;letter-spacing:-.055em}
+.pui .desk .sidebar {border-right:1px solid var(--hair)}
+.pui .desk .sidebar nav a {border-radius:7px;position:relative}
+.pui .desk .sidebar nav a[aria-current="page"]::before {
+  content:'';position:absolute;left:0;top:30%;width:3px;height:40%;background:var(--signal);transform:skewY(-30deg)
+}
+.pui .desk .page-head .eyebrow::before {content:"";display:inline-block;vertical-align:middle;width:10px;height:8px;margin-right:8px;background:linear-gradient(90deg,var(--accent) 47%,transparent 47% 69%,var(--signal) 69%);transform:skew(-21deg)}
+.pui .chat-layout .thread {background:linear-gradient(175deg,color-mix(in srgb,var(--soft) 38%,var(--bg)),var(--bg) 52%)}
+.pui .chat-layout .thread:has(.welcome) {background-image:radial-gradient(circle at center,var(--surface),transparent 70%),radial-gradient(var(--line) .75px,transparent .95px);background-size:auto,22px 22px}
+.pui .welcome .horizon {width:min(345px,100%);max-height:28dvh}
+.pui .welcome-actions button,.pui .desk .btn,.pui .plugin-hub .plugin-emblem {border-radius:8px}
+.pui .desk .plugin-card,.pui .chat-layout .compose {border-radius:14px}
+.pui .chat-layout .drive .send {border-radius:12px 5px 12px 5px}
+.pui .thread .msg .bubble {border-radius:4px 15px 15px 15px}
+.pui .thread .msg .bubble.mine {border-radius:15px 4px 15px 15px}
+.pui .expense-turn {margin-block:12px;display:grid;gap:10px}
+.pui .expense-turn small {color:var(--muted);font-size:12px;margin-left:46px}
+.pui .wb-connection {overflow-wrap:anywhere}
+.pui .wb-connection summary strong::before {content:"";display:inline-block;width:4px;height:12px;margin-right:10px;transform:skew(-16deg);background:var(--accent)}
+.pui .wb-connection input {display:block;width:min(100%,430px);margin-top:10px}
+.pui .wb-connection .stack-sm {font-size:14px;line-height:1.7}

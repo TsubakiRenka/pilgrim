@@ -128,10 +128,10 @@ export default function GrowthMoments() {
         {err && <State kind="error" text={err} retry={() => void load()} />}
         {deriveResult && Array.isArray(deriveResult.skipped) && deriveResult.skipped.length > 0 && (
           <details>
-            <summary>查看未归纳的候选与原因（{deriveResult.skipped.length} 条）</summary>
+            <summary>查看未收录的记录与原因（{deriveResult.skipped.length} 条）</summary>
             <ul className="muted">
               {(deriveResult.skipped as Array<{ title?: string; reason?: string }>).slice(0, 20).map((s, i) => (
-                <li key={i}>{s.title ?? '候选'}：{s.reason ?? '未通过筛选'}</li>
+                <li key={i}>{s.title ?? '未收录记录'}：{s.reason ?? '暂未构成重要成长变化'}</li>
               ))}
             </ul>
           </details>

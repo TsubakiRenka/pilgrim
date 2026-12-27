@@ -5,7 +5,11 @@ const preflightMock = vi.fn();
 const completeChatMock = vi.fn();
 const writeAuditMock = vi.fn();
 
-vi.mock('../../src/db/pool.js', () => ({ query: (...args: unknown[]) => queryMock(...args) }));
+vi.mock('../../src/db/pool.js', () => ({
+  query: (...args: unknown[]) => queryMock(...args),
+  withTransaction: (fn: (client: { query: (...a: unknown[]) => unknown }) => unknown) =>
+    fn({ query: (...args: unknown[]) => queryMock(...args) }),
+}));
 vi.mock('../../src/capabilities/gateway.js', () => ({
   preflightCapability: (...args: unknown[]) => preflightMock(...args),
   completeChat: (...args: unknown[]) => completeChatMock(...args),
@@ -52,7 +56,7 @@ describe('S3 · WP05 日记门禁（F004/005/006/026/027/028/059）与跨日补�
     });
     completeChatMock
       .mockResolvedValueOnce({ text: JSON.stringify({ content: '湖边拍晚霞', facts: [{ text: '湖边拍到了晚霞', refs: ['msg-1'] }], feelings: [], speculation: [] }) })
-      .mockResolvedValueOnce({ text: JSON.stringify({ content: '今天在湖边看到晚霞，心情特别平静。', facts: [{ text: '湖边拍到了晚霞', refs: ['msg-1'] }], feelings: ['平静'], speculation: [] }) });
+      .mockResolvedValueOnce({ text: JSON.stringify({ content: '听你说今天在湖边拍到了晚霞，我也替你感到平静开心。', facts: [{ text: '湖边拍到了晚霞', refs: ['msg-1'] }], feelings: ['平静'], speculation: [] }) });
 
     await generateGrowthDayDiary('t', 'a', 'u', '2026-12-24', 'Asia/Shanghai', { useModel: true, modelTier: 'L2' });
     expect(completeChatMock).toHaveBeenCalledTimes(2);

@@ -192,22 +192,37 @@ export default async function pluginRoutes(app: FastifyInstance): Promise<void> 
     const auth = req.auth!;
     requireOwner(req);
     const { id } = req.params as { id: string };
-    return upgradeInstance(auth.tenantId, id, zipBufferFromRequest(req), {
-      userId: auth.userId,
-      correlationId: req.correlationId ?? null,
-    });
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    const rawVer = q.expectedVersion ?? req.headers['if-match'];
+    const expectedVersion = rawVer !== undefined && rawVer !== '' && Number.isInteger(Number(rawVer)) ? Number(rawVer) : undefined;
+    return upgradeInstance(
+      auth.tenantId,
+      id,
+      zipBufferFromRequest(req),
+      {
+        userId: auth.userId,
+        correlationId: req.correlationId ?? null,
+      },
+      { expectedVersion },
+    );
   });
 
   app.post('/plugins/instances/:id/rollback', async (req) => {
     const auth = req.auth!;
     requireOwner(req);
     const { id } = req.params as { id: string };
-    const body = parse(pluginRollbackSchema, req.body ?? {});
+    const rawBody = (req.body ?? {}) as Record<string, unknown>;
+    const expectedVersion =
+      rawBody.expectedVersion !== undefined && Number.isInteger(Number(rawBody.expectedVersion))
+        ? Number(rawBody.expectedVersion)
+        : undefined;
+    const body = parse(pluginRollbackSchema, rawBody);
     return rollbackInstance(
       auth.tenantId,
       id,
       { userId: auth.userId, correlationId: req.correlationId ?? null },
       body.installationId,
+      expectedVersion,
     );
   });
 

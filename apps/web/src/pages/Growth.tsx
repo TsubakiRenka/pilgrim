@@ -114,6 +114,35 @@ function TimelinePanel() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kind]);
 
+  // E-09, E-11, E-12：合并同次行动的请求与终态结果，隐藏候选中间态，将失败/技术错误下沉至诊断折叠区。
+  const { meaningfulItems, diagnosticFailures } = (() => {
+    const merged: TimelineItem[] = [];
+    const failures: TimelineItem[] = [];
+    const byActionKey = new Map<string, number>();
+    for (const raw of items) {
+      if (raw.phase === 'candidate' || raw.phase === 'queued') continue;
+      if (raw.phase === 'failed') {
+        failures.push(raw);
+        continue;
+      }
+      const primaryRef = raw.refs?.[0] ? `${raw.kind}:${raw.refs[0].type}:${raw.refs[0].id}` : null;
+      if (primaryRef && byActionKey.has(primaryRef)) {
+        const idx = byActionKey.get(primaryRef)!;
+        const prev = merged[idx]!;
+        // 保留终态或更新时间更晚的一条，并合并摘要说明
+        const preferCurrent = raw.phase === 'completed' || raw.phase === 'executed' || prev.phase === 'proposed';
+        merged[idx] = {
+          ...(preferCurrent ? raw : prev),
+          summary: [prev.summary, raw.summary].filter((x, i, a) => Boolean(x) && a.indexOf(x) === i).join(' → '),
+        };
+      } else {
+        if (primaryRef) byActionKey.set(primaryRef, merged.length);
+        merged.push(raw);
+      }
+    }
+    return { meaningfulItems: merged, diagnosticFailures: failures };
+  })();
+
   return (
     <Card className="stack-sm">
       <div className="panel-head">
@@ -140,14 +169,14 @@ function TimelinePanel() {
       {error && <div className="notice red">{error}</div>}
       {loading && items.length === 0 ? (
         <Spinner />
-      ) : items.length > 0 ? (
+      ) : meaningfulItems.length > 0 ? (
         <ol className="rows">
-          {items.map((it) => (
+          {meaningfulItems.map((it) => (
             <li key={it.id} className="flex items-start gap-3 py-3 text-sm">
               <div className="mt-0.5 flex shrink-0 flex-wrap items-center gap-1">
-                <Badge tone="blue">{KIND_LABEL[it.kind] ?? it.kind}</Badge>
-                <Badge tone={it.phase === 'failed' ? 'red' : it.phase === 'skipped' ? 'gray' : 'green'}>
-                  {PHASE_LABEL[it.phase] ?? it.phase}
+                <Badge tone="blue">{KIND_LABEL[it.kind] ?? '成长记录'}</Badge>
+                <Badge tone={it.phase === 'skipped' ? 'gray' : 'green'}>
+                  {PHASE_LABEL[it.phase] ?? '已记录'}
                 </Badge>
               </div>
               <div className="min-w-0 flex-1">
@@ -157,10 +186,9 @@ function TimelinePanel() {
                   <span>{formatDate(it.occurredAt)}</span>
                   {it.refs?.length > 0 && (
                     <details className="text-xs">
-                      <summary className="cursor-pointer">查看记录详情</summary>
+                      <summary className="cursor-pointer">查看来源依据</summary>
                       <div className="sub-card muted-xs">
-                        {it.refs.slice(0, 3).map((r) => `${r.type} · ${r.id.slice(0, 8)}…`).join('、')}
-                        {it.resultCode ? ` · 结果 ${it.resultCode}` : ''}
+                        关联记录 {it.refs.length} 条
                       </div>
                     </details>
                   )}
@@ -170,7 +198,20 @@ function TimelinePanel() {
           ))}
         </ol>
       ) : (
-        <Empty text="暂无时间线记录" />
+        <Empty text="今天还没有可展示的成长变化记录" />
+      )}
+      {diagnosticFailures.length > 0 && (
+        <details className="sub-card muted-xs">
+          <summary className="cursor-pointer">运行诊断 · 未成功完成的后台尝试（{diagnosticFailures.length} 条）</summary>
+          <ul className="stack-xs mt-2">
+            {diagnosticFailures.slice(0, 10).map((f) => (
+              <li key={f.id}>
+                <span>{formatDate(f.occurredAt)} · {stripMessageProvenance(f.title ?? '后台任务')}</span>
+                {f.summary ? `：${f.summary}` : ''}
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
       {cursor && (
         <div>
@@ -590,7 +631,7 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
       <PageHeader
         eyebrow="她的世界"
         title="今天"
-        description="看看她今天真实经历的事、正在做的事，以及想对你说的话。"
+        description="看看她的近况，翻翻这一天的日记。"
       />
       <section data-testid="growth-today" className="space-y-4">
         <div className="panel panel-tight daybar">
@@ -600,7 +641,7 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
               {date === todayStr ? '今天' : '回看这一天'} · 按本地时间排列
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="day-picker">
             <Button variant="secondary" onClick={() => setDate((d) => shiftDate(d, -1))} aria-label="前一天">
               前一天
             </Button>
@@ -676,17 +717,17 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
                           {item.state === 'paused' ? '已暂停' : item.state === 'active' ? '进行中' : '待继续'}
                         </Badge>
                         {isOwner && item.state === 'active' && (
-                          <Button variant="secondary" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={activityBusy === `${item.id}:pause`} onClick={() => void activityAction(item.id, 'pause')}>
+                          <Button variant="secondary" className="small" loading={activityBusy === `${item.id}:pause`} onClick={() => void activityAction(item.id, 'pause')}>
                             暂停
                           </Button>
                         )}
                         {isOwner && item.state === 'paused' && (
-                          <Button variant="secondary" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={activityBusy === `${item.id}:resume`} onClick={() => void activityAction(item.id, 'resume')}>
+                          <Button variant="secondary" className="small" loading={activityBusy === `${item.id}:resume`} onClick={() => void activityAction(item.id, 'resume')}>
                             恢复
                           </Button>
                         )}
                         {isOwner && ['active', 'paused'].includes(item.state) && (
-                          <Button variant="danger" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={activityBusy === `${item.id}:cancel`} onClick={() => void activityAction(item.id, 'cancel')}>
+                          <Button variant="danger" className="small" loading={activityBusy === `${item.id}:cancel`} onClick={() => void activityAction(item.id, 'cancel')}>
                             取消
                           </Button>
                         )}
@@ -718,15 +759,23 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
                           <div className="muted-xs">
                             感知范围：字幕覆盖 {Math.round((item.perceptionSummary.subtitleCoverageRatio || 0) * 100)}%（{item.perceptionSummary.subtitleLines} 行）
                             {item.perceptionSummary.frameCount > 0 ? ` · 抽看 ${item.perceptionSummary.frameCount} 帧` : ' · 未抽看画面'}
-                            {' '}· 音频{item.perceptionSummary.audioStatus === 'disabled' ? '未启用' : item.perceptionSummary.audioStatus}
+                            {' '}· 音频{item.perceptionSummary.audioStatus === 'disabled' ? '未启用' : item.perceptionSummary.audioStatus === 'unavailable' ? '无可用音轨' : '已读取'}
                             {' '}· 完整观看：否
                           </div>
-                          <div className="muted-xs">
-                            调用 {Number(item.usage?.modelCalls ?? 0)} 次 / {Number(item.usage?.totalTokens ?? 0)} tokens
-                            {Number(item.usage?.unknownCostAttempts ?? 0) > 0 ? ` · ${Number(item.usage?.unknownCostAttempts)} 次费用未知` : item.usage?.knownCostUsd !== undefined ? ` · 已知费用 $${Number(item.usage.knownCostUsd).toFixed(4)}` : ''}
-                            {item.outcome?.experienceFormed ? ' · 已形成经历' : ''}
-                            {item.outcome?.reasonCode ? ` · ${humanizeOutcomeReason(item.outcome.reasonCode)}` : ''}
-                          </div>
+                          {(item.outcome?.experienceFormed || item.outcome?.reasonCode || (item as any).diagnostic?.recoveryAction) && (
+                            <div className="muted-xs">
+                              {item.outcome?.experienceFormed ? '已形成学习与探索记录' : ''}
+                              {item.outcome?.reasonCode ? `${item.outcome?.experienceFormed ? ' · ' : ''}${humanizeOutcomeReason(item.outcome.reasonCode)}` : ''}
+                              {(item as any).diagnostic?.recoveryAction ? ` · 建议：${(item as any).diagnostic.recoveryAction}` : ''}
+                            </div>
+                          )}
+                          <details className="muted-xs mt-1">
+                            <summary className="cursor-pointer">运行诊断与用量明细</summary>
+                            <div className="sub-card mt-1">
+                              模型调用 {Number(item.usage?.modelCalls ?? 0)} 次 · {Number(item.usage?.totalTokens ?? 0)} tokens
+                              {item.usage?.knownCostUsd !== undefined ? ` · 估算费用 $${Number(item.usage.knownCostUsd).toFixed(4)}` : ''}
+                            </div>
+                          </details>
                         </div>
                         <Badge tone={item.lifecycle === 'completed' ? 'green' : item.lifecycle === 'failed' || item.lifecycle === 'unsupported' ? 'amber' : item.lifecycle === 'cancelled' || item.lifecycle === 'superseded' ? 'gray' : 'blue'}>
                           {item.lifecycleLabel}
@@ -734,22 +783,22 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
                         {isOwner && item.canPause && (
-                          <Button variant="secondary" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={activityBusy === `${item.id}:pause`} onClick={() => void activityAction(item.id, 'pause')}>
+                          <Button variant="secondary" className="small" loading={activityBusy === `${item.id}:pause`} onClick={() => void activityAction(item.id, 'pause')}>
                             暂停
                           </Button>
                         )}
                         {isOwner && item.canResume && (
-                          <Button variant="secondary" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={activityBusy === `${item.id}:resume`} onClick={() => void activityAction(item.id, 'resume')}>
+                          <Button variant="secondary" className="small" loading={activityBusy === `${item.id}:resume`} onClick={() => void activityAction(item.id, 'resume')}>
                             恢复
                           </Button>
                         )}
                         {isOwner && item.canCancel && (
-                          <Button variant="danger" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={activityBusy === `${item.id}:cancel`} onClick={() => void activityAction(item.id, 'cancel')}>
+                          <Button variant="danger" className="small" loading={activityBusy === `${item.id}:cancel`} onClick={() => void activityAction(item.id, 'cancel')}>
                             取消
                           </Button>
                         )}
                         {isOwner && item.canRetry && item.pluginInstanceId && (
-                          <Button variant="secondary" className="min-h-[36px] px-2.5 py-1.5 text-xs" loading={activityBusy === `${item.id}:retry`} onClick={() => void retryBilibiliActivity(item)}>
+                          <Button variant="secondary" className="small" loading={activityBusy === `${item.id}:retry`} onClick={() => void retryBilibiliActivity(item)}>
                             重试此活动
                           </Button>
                         )}
@@ -861,6 +910,9 @@ function DiaryJournalPanel() {
   const [err, setErr] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [reasonById, setReasonById] = useState<Record<string, string>>({});
+  const [editingDiary, setEditingDiary] = useState<DiaryJournalItem | null>(null);
+  const [editDraft, setEditDraft] = useState('');
+  const [versionsForDate, setVersionsForDate] = useState<{ date: string; currentVersion: number; items: Array<{ id: string; version: number; content: string; editedByUser?: boolean; createdAt?: string | null }> } | null>(null);
   const q = useQuery({
     queryKey: ['diary-journals', 'all'],
     queryFn: () => api.get<{ items: DiaryJournalItem[] }>('/life/diary?limit=30&view=all'),
@@ -868,7 +920,78 @@ function DiaryJournalPanel() {
 
   const refresh = async () => {
     await qc.invalidateQueries({ queryKey: ['diary-journals'] });
+    await qc.invalidateQueries({ queryKey: ['growth-day'] });
     await qc.invalidateQueries({ queryKey: ['pending-center'] });
+  };
+
+  const saveDiaryCorrection = async () => {
+    if (!editingDiary || !editDraft.trim()) return;
+    setBusy(`${editingDiary.id}-edit`);
+    setErr(null);
+    setNotice(null);
+    try {
+      await api.patch('/growth/day/diary', {
+        date: editingDiary.localDate,
+        content: editDraft.trim(),
+        expectedVersion: editingDiary.version,
+        reason: '用户在日记页手动编辑纠正',
+      });
+      setEditingDiary(null);
+      setEditDraft('');
+      setNotice('已保存日记修改并生成新版本，原版本已保留在历史记录中。');
+      await refresh();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '保存日记修改失败');
+      await refresh().catch(() => undefined);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const deleteDiary = async (j: DiaryJournalItem) => {
+    if (!window.confirm(`确认移除 ${j.localDate} 的这篇日记展示吗？历史版本仍可追溯。`)) return;
+    setBusy(`${j.id}-delete`);
+    setErr(null);
+    setNotice(null);
+    try {
+      await api.del(`/growth/day/diary/${j.id}`);
+      setNotice(`已移除 ${j.localDate} 的日记展示。`);
+      await refresh();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '删除日记失败');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const openVersions = async (j: DiaryJournalItem) => {
+    setBusy(`${j.id}-versions`);
+    setErr(null);
+    try {
+      const res = await api.get<{ date: string; items: Array<{ id: string; version: number; content: string; editedByUser?: boolean; createdAt?: string | null }> }>(
+        `/growth/day/diary/versions?date=${encodeURIComponent(j.localDate)}`,
+      );
+      setVersionsForDate({ date: j.localDate, currentVersion: j.version, items: res.items ?? [] });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '读取历史版本失败');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const restoreVersion = async (date: string, targetVersion: number, expectedVersion: number) => {
+    setBusy(`restore-${date}-${targetVersion}`);
+    setErr(null);
+    try {
+      await api.post('/growth/day/diary/restore', { date, targetVersion, expectedVersion });
+      setVersionsForDate(null);
+      setNotice(`已恢复到版本 v${targetVersion}（作为新版本保存，不覆盖历史记录）。`);
+      await refresh();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : '恢复历史版本失败');
+    } finally {
+      setBusy(null);
+    }
   };
 
   const setVisibility = async (j: DiaryJournalItem, visibility: 'private' | 'shared') => {
@@ -958,9 +1081,67 @@ function DiaryJournalPanel() {
               ? j.content.split(/\n{2,}/).filter(Boolean).map((p, idx) => <p key={idx}>{p}</p>)
               : <span className="muted-sm">这一天安静留白，没有记下正文。</span>}
           </div>
+          {editingDiary?.id === j.id && (
+            <div className="sub-card stack-xs mt-2">
+              <textarea
+                aria-label={`编辑日记 ${j.localDate}`}
+                rows={4}
+                className="control"
+                value={editDraft}
+                onChange={(e) => setEditDraft(e.target.value)}
+              />
+              <div className="inline-actions">
+                <Button loading={busy === `${j.id}-edit`} disabled={!editDraft.trim()} onClick={() => void saveDiaryCorrection()}>保存更正</Button>
+                <Button variant="secondary" onClick={() => { setEditingDiary(null); setEditDraft(''); }}>取消</Button>
+              </div>
+            </div>
+          )}
           <details className="muted-xs pt-1">
-            <summary className="cursor-pointer">可见范围与发布设置（版本 v{j.version}）</summary>
+            <summary className="cursor-pointer">更多操作 · 编辑、历史版本、可见范围与发布</summary>
             <div className="stack-xs mt-2">
+              <div className="inline-actions">
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setEditingDiary(j);
+                    setEditDraft(j.content);
+                  }}
+                >
+                  编辑 / 纠正正文
+                </Button>
+                <Button variant="secondary" loading={busy === `${j.id}-versions`} onClick={() => void openVersions(j)}>
+                  历史版本（当前 v{j.version}）
+                </Button>
+                <Button variant="danger" loading={busy === `${j.id}-delete`} onClick={() => void deleteDiary(j)}>
+                  移除日记
+                </Button>
+              </div>
+              {versionsForDate?.date === j.localDate && (
+                <div className="sub-card stack-xs mt-1">
+                  <div className="strong">历史版本记录（{versionsForDate.items.length} 个版本）</div>
+                  {versionsForDate.items.map((ver) => (
+                    <div key={ver.id} className="panel-head">
+                      <div className="min-w-0 flex-1">
+                        <div>
+                          <b>v{ver.version}</b>
+                          {ver.editedByUser ? ' · 手动纠正' : ''}
+                          {ver.createdAt ? ` · ${formatDate(ver.createdAt)}` : ''}
+                        </div>
+                        <div className="muted-xs">{ver.content.slice(0, 120)}{ver.content.length > 120 ? '…' : ''}</div>
+                      </div>
+                      {ver.version !== j.version && (
+                        <Button
+                          variant="secondary"
+                          loading={busy === `restore-${j.localDate}-${ver.version}`}
+                          onClick={() => void restoreVersion(j.localDate, ver.version, j.version)}
+                        >
+                          恢复此版本
+                        </Button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
               <div className="muted-xs">修改可见范围会自动核对最新版本；公开发布需前往待确认中心二次批准。</div>
               <div className="inline-actions">
                 <Button variant={j.visibility === 'shared' ? 'primary' : 'secondary'} loading={busy === `${j.id}-shared`} disabled={j.visibility === 'public' || j.visibility === 'shared'} onClick={() => void setVisibility(j, 'shared')}>设为共享</Button>

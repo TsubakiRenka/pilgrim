@@ -465,7 +465,10 @@ export async function handleMemoryExtractJob(job: JobLike): Promise<void> {
             provenanceSource: assessment.provenanceSource,
             epistemicStatus: assessment.epistemicStatus,
             confidence: assessment.confidence,
-          });
+            subjectRole: assessment.subjectRole,
+            speakerRole: assessment.speakerRole,
+            actorRole: assessment.actorRole,
+          } as Parameters<typeof createMemoryCandidate>[1]);
           if (res) {
             if (res.action !== 'ignored_unverified_duplicate') acceptedCount += 1;
             if (res.conflicted) conflicted += 1;

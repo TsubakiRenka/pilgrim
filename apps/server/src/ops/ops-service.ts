@@ -55,7 +55,7 @@ export async function getHealthSummary(tenantId: string) {
     getStats(tenantId),
     query<{ n: number }>(
       `SELECT count(*)::int AS n FROM jobs
-       WHERE tenant_id=$1 AND status='failed' AND updated_at >= now() - interval '24 hours'`,
+       WHERE tenant_id=$1 AND status IN ('dead','failed') AND updated_at >= now() - interval '24 hours'`,
       [tenantId],
     ),
     query<{ n: number; cost: number }>(
@@ -65,7 +65,7 @@ export async function getHealthSummary(tenantId: string) {
     ),
     query<{ n: number }>(
       `SELECT count(*)::int AS n FROM outbox
-       WHERE tenant_id=$1 AND status='failed' AND created_at >= now() - interval '24 hours'`,
+       WHERE tenant_id=$1 AND status IN ('dead','failed') AND created_at >= now() - interval '24 hours'`,
       [tenantId],
     ),
   ]);
@@ -180,7 +180,8 @@ export async function requeueDeadLetter(
       await client.query(
         `UPDATE jobs SET status='pending', attempts=0, available_at=now(),
                 locked_by=NULL, locked_until=NULL, last_error_code=NULL,
-                last_error_detail=NULL, updated_at=now()
+                last_error_detail=NULL, terminated_reason=NULL, cancel_requested_at=NULL,
+                updated_at=now()
          WHERE id=$1 AND tenant_id=$2`,
         [jobId, tenantId],
       );

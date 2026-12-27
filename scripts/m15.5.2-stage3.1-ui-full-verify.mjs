@@ -180,7 +180,12 @@ try {
   async function capture(pg, route, key, filename) {
     const errs = []; const onErr = (e) => errs.push(String(e)); pg.on('pageerror', onErr);
     await pg.goto(`${WEB}${route}`, { waitUntil: 'domcontentloaded' });
-    await sleep(650);
+    // A fixed delay can capture an empty root during session hydration. Keep the
+    // minimum settling time and require visible content before measuring.
+    await Promise.all([
+      sleep(650),
+      pg.waitForFunction(() => !!(document.querySelector('main') || document.body)?.innerText.trim(), null, { timeout: 8000 }),
+    ]);
     const info = await pg.evaluate(() => {
       const main = document.querySelector('main') || document.body;
       const text = (main.innerText || '').trim();
@@ -203,7 +208,7 @@ try {
   }
 
   // 1) 全部正式路由 × 桌面/移动/典型宽度 × 深浅色
-  for (const theme of ['light', 'dark']) {
+  await Promise.all(['light', 'dark'].map(async (theme) => {
     const { ctx, pg } = await newAuthedContext(theme);
     for (const vp of VIEWPORTS) {
       const want = theme === 'light' ? vp.light : vp.dark;
@@ -214,7 +219,7 @@ try {
       }
     }
     await ctx.close();
-  }
+  }));
   const mainAudit = routeAudit.filter((r) => r.route !== '/login' && r.route !== '/setup');
   // F047：任何 seed 步骤失败一律硬失败，严禁静默吞错。
   const seedFailed = seedLog.filter((s) => !s.ok);
@@ -270,6 +275,7 @@ try {
     states.emptyMedia = await pg.evaluate(() => ({ text: (document.querySelector('main')?.innerText || '').slice(0, 300), buttons: document.querySelectorAll('main button').length }));
     // QQ/B站插件卡片普通用户描述与真实几何对齐校验（F001/F049：同行卡片等高、按钮贴底对齐、状态徽章不折行）
     await pg.goto(`${WEB}/plugins`, { waitUntil: 'domcontentloaded' }); await sleep(900);
+    await pg.locator('main .item-card').filter({ hasText: 'B站插件' }).first().waitFor({ state: 'visible', timeout: 10000 });
     states.pluginCopy = await pg.evaluate(() => {
       const cards = [...document.querySelectorAll('main [data-testid="plugin-store-card"]')];
       const fallbackCards = cards.length ? cards : [...document.querySelectorAll('main .item-card')];
@@ -310,6 +316,8 @@ try {
     });
     // 禁用态：打开 B站插件详情，检查未实现/未验证能力处于真实禁用且明确标注
     await pg.goto(`${WEB}/plugins?plugin=bilibili&tab=overview`, { waitUntil: 'domcontentloaded' }); await sleep(1100);
+    // The detail route loads capabilities asynchronously after the catalog.
+    await pg.locator('[role="dialog"] details summary').first().waitFor({ state: 'visible', timeout: 10000 });
     states.disabled = await pg.evaluate(() => {
       const dis = [...document.querySelectorAll('input:disabled, select:disabled, textarea:disabled, button:disabled')];
       const text = document.querySelector('main')?.innerText || document.body.innerText || '';

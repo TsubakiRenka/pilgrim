@@ -8,6 +8,7 @@ import { appendEvent } from '../events/outbox.js';
 import { appendObservationCreatedEvent } from '../events/observation-events.js';
 import { enqueueJob } from '../jobs/queue.js';
 import { createProposal, createProposalInTx } from '../domain/proposal-service.js';
+import { encodeAttributionTags } from '../domain/memory-quality-service.js';
 
 export const MAX_EVENT_DEPTH = 4;
 export const ATTENTION_COOLDOWN_MS = 15 * 60 * 1000;
@@ -522,7 +523,12 @@ export async function recordReadonlyFetch(
         JSON.stringify(['fetched', 'parsed']),
       ],
     );
-    // K-02：探索经历作为一条 episodic memory 记录探索行为和结果。
+    // K-02：探索经历作为一条 episodic memory 记录探索行为和结果；显式标注主体归属为 agent 自主探索。
+    const autonomyAttribution = JSON.stringify([
+      'parsed',
+      'summarized',
+      ...encodeAttributionTags({ subjectRole: 'agent', speakerRole: 'agent', actorRole: 'agent' }),
+    ]);
     await client.query(
       `INSERT INTO memory_records(
          id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
@@ -530,7 +536,7 @@ export async function recordReadonlyFetch(
          visibility_scope, privacy_scope, provenance_source, provenance_processing, epistemic_status,
          semantic_kind
        ) VALUES ($1,$2,$3,$4,$4,'episodic','active',$5,'external_source',$6,$7,0.6,0.3,'ephemeral',
-                 'private','agent_local','external_web','["parsed","summarized"]'::jsonb,'extracted','agent_experience')`,
+                 'private','agent_local','external_web',$8::jsonb,'extracted','agent_experience')`,
       [
         memoryId,
         ctx.tenantId,
@@ -539,6 +545,7 @@ export async function recordReadonlyFetch(
         `探索记录：自主只读访问「${title ?? '网页'}」（来源 ${sourceId}）`,
         JSON.stringify([`source:${sourceId}`]),
         JSON.stringify([sourceId]),
+        autonomyAttribution,
       ],
     );
     await appendObservationCreatedEvent(client, {

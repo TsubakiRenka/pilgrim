@@ -1,3 +1,4 @@
+import { WorkbenchConnection } from '../components/WorkbenchConnection';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
@@ -35,6 +36,8 @@ import { useDeveloperMode } from '../lib/developer-mode';
 // 普通用户卡片只展示目标与边界；协议、网关、适配器等实现细节放在可展开的“高级说明”，
 // 原始 manifest 描述同时保留在开发者信息中，避免丢失能力声明或把未验证能力写成已可用。
 const PLUGIN_PRESENTATIONS: Record<string, { summary: string; advanced: string }> = {
+  'pilgrim-workspace': {summary:'在主人私聊中试用模拟账单和日程。',advanced:'使用插件本地数据，未连接真实工作台。卸载前请确认是否保留实例数据。'},
+  'pilgrim-qzone': {summary:'模拟查看动态、评论和发布，不会发送给真实好友。',advanced:'请先批准安装，在实例绑定中选择默认受控桥接，再逐项授权。旧版草稿不能执行。'},
   'qq-onebot': {
     summary: '连接 QQ 账号，让她在你授权的范围内接收并回复私聊、参与群聊。',
     advanced:
@@ -285,6 +288,7 @@ const KIND_LABEL: Record<string, string> = {
 
 function isApprovedInstallation(ins: PluginInstallation): boolean {
   if (ins.trustLevel === 'first_party' || ins.approved) return true;
+  if(!Array.isArray(ins.approvedPermissions?.capabilities)) return false;
   const approvedCaps = Array.isArray(ins.approvedPermissions?.capabilities)
     ? (ins.approvedPermissions.capabilities as string[])
     : [];
@@ -1127,7 +1131,7 @@ export default function Plugins() {
   const detailTabsFor = (p: ProductView) => {
     const base: Array<{ key: string; label: string }> = [{ key: 'overview', label: '常规与连接' }];
     base.push({ key: 'behavior', label: '功能与行为' });
-    if (p.requiredCapabilities.length > 0 || data.bindings.some((b) => p.instances.some((i) => i.id === b.pluginInstanceId))) {
+    if (p.requiredCapabilities.some(c=>c!=='op.qzone.bridge') || data.bindings.some((b) => b.capabilityKey!=='op.qzone.bridge' && p.instances.some((i) => i.id === b.pluginInstanceId))) {
       base.push({ key: 'model', label: '模型与能力' });
     }
     base.push({ key: 'permissions', label: '权限与隐私' });
@@ -1172,11 +1176,11 @@ export default function Plugins() {
   };
 
   return (
-    <div className="stack">
+    <div className="stack plugin-hub">
       <PageHeader
-        eyebrow="设置 · 插件中心"
+        eyebrow="设置"
         title="插件中心"
-        description="安装插件、连接账号并管理她可以使用的能力。"
+        description="连接账号，选择伙伴能使用的功能。"
         action={
           <>
             <label className="btn primary file-btn">
@@ -1204,7 +1208,8 @@ export default function Plugins() {
         </div>
       )}
 
-      <details className="sub-card">
+      <WorkbenchConnection />
+      <details className="sub-card runtime-info">
         <summary className="details-summary subtitle">
           <span className="inline-actions strong">
             <Icon name="shield" className="h-4 w-4" /> 运行环境
@@ -1262,12 +1267,7 @@ export default function Plugins() {
 
       {/* 插件产品目录 */}
       <section className="stack-sm" aria-label="插件目录">
-        <SectionHeader
-          icon="grid"
-          title="插件目录"
-          description="安装、连接账号并管理她可以使用的能力；测试设备单独标注，不混入普通推荐。"
-        />
-        <div className="inline-actions">
+        <div className="inline-actions plugin-filter">
           <div className="search-field">
             <Icon name="search" className="search-icon" />
             <Input
@@ -1284,6 +1284,7 @@ export default function Plugins() {
             <option value="model">模型能力</option>
             <option value="experience">体验与输出</option>
             <option value="testing">开发与测试</option>
+            <option value="other">其他</option>
           </Select>
           <Tabs
             ariaLabel="插件安装范围筛选"
@@ -1326,10 +1327,13 @@ export default function Plugins() {
               return (
                 <div key={p.pluginId} data-testid="plugin-store-card" className="feature-card item-card plugin-card stack-sm">
                   <div className="plugin-card-head">
+                    <span className="plugin-emblem" data-provider={p.pluginId}>
+                      <Icon name={p.pluginId==='pilgrim-workspace'?'book':p.pluginId==='pilgrim-qzone'?'image':p.pluginId==='bilibili'?'video':p.pluginId==='qq-onebot'?'chat':'plugin'} className="glyph"/>
+                    </span>
                     <div className="row-main min-w-0">
                       <div className="badge-row">
                         <h3 className="subtitle">{p.name}</h3>
-                        <Badge tone={CATEGORY_TONE[cat] ?? 'gray'}>{CATEGORY_LABEL[cat] ?? '其他'}</Badge>
+                        <span className="muted-xs">{CATEGORY_LABEL[cat] ?? '其他'} · v{p.version}</span>
                         {isTestingCategory(p) && <Badge tone="amber">测试/模拟</Badge>}
                       </div>
                       {developerMode && <div className="muted-xs mt-1 break-text">v{p.version} · {p.pluginId} · {sourceLabel(p)} · {p.author}</div>}
@@ -1340,6 +1344,7 @@ export default function Plugins() {
                   </div>
                   <p className="muted-sm plugin-card-summary">{pluginPresentation(p).summary}</p>
                   <div className="inline-actions plugin-card-footer" data-testid="plugin-card-actions">
+                    {p.instances.length>0 && <Button variant="ghost" onClick={()=>setDetail({pluginId:p.pluginId,tab:'permissions'})}>权限与隐私</Button>}
                     {primaryAction()}
                   </div>
                 </div>
@@ -1821,8 +1826,8 @@ export default function Plugins() {
                                 </option>
                               )}
                               <option value="deny">禁止使用</option>
-                              <option value="default">使用系统默认</option>
-                              <option value="fixed">指定路由</option>
+                              <option value="default">{cap==='op.qzone.bridge'?'默认模拟桥接':'使用系统默认'}</option>
+                              {cap!=='op.qzone.bridge'&&<option value="fixed">指定路由</option>}
                             </select>
                             {current.mode === 'fixed' && (
                               <select
@@ -1846,7 +1851,7 @@ export default function Plugins() {
                           )}
                           {current.mode === 'default' && (
                             <div className="muted-xs">
-                              使用系统默认：仅解析 is_default=true 且启用的通用默认路由；无合规默认时停止，不会任取第一条启用路由。
+                              {cap==='op.qzone.bridge'?'仅用于模拟联调，不连接真实 QQ。':'使用系统默认：仅解析 is_default=true 且启用的通用默认路由；无合规默认时停止，不会任取第一条启用路由。'}
                             </div>
                           )}
                           {current.mode === 'fixed' && (
@@ -1913,9 +1918,7 @@ export default function Plugins() {
 
       </details>
       ) : (
-        <InfoBanner tone="gray" className="mt-2">
-          高级维护与诊断信息已隐藏。普通页面只保留账号连接、群聊授权与权限审阅；需要维护诊断时，请到 <a className="font-medium underline" href="/audit">高级系统管理</a> 开启“开发者模式”（仅影响界面显示，不改变权限）。
-        </InfoBanner>
+        <p className="muted-sm">需要维护或诊断？前往 <a className="inline-link underline" href="/audit">高级系统管理</a> 开启开发者模式。</p>
       )}
       {detail && detailProduct && (() => {
         const p = detailProduct;
@@ -2005,25 +2008,57 @@ export default function Plugins() {
                               <div className="muted-xs">
                                 <span className="strong">{selectedInstance.displayName}</span>
                                 {' · '}
-                                {selectedInstance.enabled ? '已启用' : '已停用'}
-                                {statusError(selectedInstance) ? ` · ${statusError(selectedInstance)}` : ''}
+                                {selectedInstance.enabled
+                                  ? (statusError(selectedInstance) ? '已启用 · 运行异常待恢复' : selectedInstance.running ? '运行中' : '已启用 · 等待连接')
+                                  : '已停用'}
+                                {statusError(selectedInstance) ? `（${statusError(selectedInstance)}）` : ''}
                               </div>
-                              <Button
-                                variant={selectedInstance.enabled ? 'secondary' : 'primary'}
-                                loading={busy === `toggle-${selectedInstance.id}`}
-                                onClick={() => void toggleInstance(selectedInstance.id, selectedInstance.enabled, selectedInstance.version)}
-                              >
-                                {selectedInstance.enabled ? '停用' : '启用插件'}
-                              </Button>
+                              <div className="inline-actions">
+                                {selectedInstance.enabled && (statusError(selectedInstance) || !selectedInstance.running) && (
+                                  <Button
+                                    variant="secondary"
+                                    loading={busy === `restart-${selectedInstance.id}`}
+                                    onClick={async () => {
+                                      setBusy(`restart-${selectedInstance.id}`);
+                                      setError(null);
+                                      try {
+                                        await api.post(`/plugins/instances/${selectedInstance.id}/restart`, {});
+                                        setNotice('已触发插件恢复重启并重新检测健康状态。');
+                                        await refresh();
+                                      } catch (e) {
+                                        setError(e instanceof Error ? e.message : '插件恢复重启失败');
+                                        await refresh().catch(() => undefined);
+                                      } finally {
+                                        setBusy('');
+                                      }
+                                    }}
+                                  >
+                                    立即重试恢复
+                                  </Button>
+                                )}
+                                <Button
+                                  variant={selectedInstance.enabled ? 'secondary' : 'primary'}
+                                  loading={busy === `toggle-${selectedInstance.id}`}
+                                  onClick={() => void toggleInstance(selectedInstance.id, selectedInstance.enabled, selectedInstance.version)}
+                                >
+                                  {selectedInstance.enabled ? '停用' : '启用插件'}
+                                </Button>
+                              </div>
                             </div>
-                            {p.pluginId === 'qq-onebot' || p.pluginId === 'bilibili' ? (
-                              <PluginPermissionPanel instanceId={selectedInstance.id} pluginId={p.pluginId} />
-                            ) : null}
+                            {/* E-01：常用连接、账号与群聊设置优先置顶，细粒度权限矩阵置于其后并支持按对象折叠查看 */}
                             {p.pluginId === 'qq-onebot' ? (
                               <QqGroupPanel instance={selectedInstance} onSaved={refresh} />
                             ) : (
                               <BilibiliPanel instance={selectedInstance} onSaved={refresh} />
                             )}
+                            {p.pluginId === 'qq-onebot' || p.pluginId === 'bilibili' ? (
+                              <details className="sub-card" open>
+                                <summary className="details-summary subtitle">按对象管理权限与安全边界</summary>
+                                <div className="mt-2">
+                                  <PluginPermissionPanel instanceId={selectedInstance.id} pluginId={p.pluginId} />
+                                </div>
+                              </details>
+                            ) : null}
                           </div>
                         ) : (
                           <div className="sub-card muted-xs">请选择一个账号实例后继续；系统不会替你猜测要使用哪个账号。</div>
@@ -2056,9 +2091,15 @@ export default function Plugins() {
                               <span className="strong">{inst.displayName}</span>
                               <Badge tone={inst.enabled ? 'green' : 'gray'}>{inst.enabled ? '已启用' : '已停用'}</Badge>
                             </div>
+                            <span className="muted-sm">{inst.enabled?(inst.running?'进程运行中':'尚未运行，请检查沙箱和权限'):'停用中'}{inst.health?.status==='error'?' · 检查失败，请核对配置后再试':inst.health?.status==='degraded'?' · 部分能力不可用':''}</span>
                             <InstanceConfigEditor key={inst.id} instance={inst} schema={schema} onSaved={refresh} />
                             <div className="inline-actions">
-                              {!inst.enabled && <Button variant="secondary" onClick={() => { setDetail(null); setWizardProduct(p); }}>启用向导</Button>}
+                              <Button variant={inst.enabled?'secondary':'primary'} loading={busy==='toggle-'+inst.id}
+                                onClick={()=>void toggleInstance(inst.id,inst.enabled,inst.version)}>{inst.enabled?'停用':'启用插件'}</Button>
+                              <Button variant="secondary" disabled={!inst.enabled} loading={busy==='health-'+inst.id}
+                                onClick={()=>void run('health-'+inst.id,()=>api.post('/plugins/instances/'+inst.id+'/health',{}),'已检查插件，请查看当前状态。')}>检查状态</Button>
+                              <Button variant="ghost" onClick={()=>setDetail({pluginId:p.pluginId,tab:'permissions'})}>设置权限</Button>
+                              {!inst.enabled && <Button variant="ghost" onClick={() => { setDetail(null); setWizardProduct(p); }}>启用向导</Button>}
                               {developerMode && <Button variant="secondary" onClick={() => scrollToInstance(inst.id)}>高级维护</Button>}
                             </div>
                           </div>;
@@ -2077,17 +2118,17 @@ export default function Plugins() {
 
             {activeTab === 'behavior' && (
               <div className="stack-sm muted-sm">
-                <p>类型：{KIND_LABEL[p.kind] ?? p.kind}（{p.kind}）。{pluginPresentation(p).summary}</p>
+                <p>插件类型：{KIND_LABEL[p.kind] ?? '功能扩展'}。{pluginPresentation(p).summary}</p>
                 <div className="sub-card">
-                  <div className="subtitle">提供能力</div>
+                  <div className="subtitle">支持的功能范围</div>
                   <ul className="bullet-list mt-1">
-                    {p.kind === 'input_channel' && <li>输入渠道（{String(p.provides.channel ?? '未声明')}）</li>}
-                    {p.provides.actions?.length ? <li>动作：{p.provides.actions.join('、')}</li> : null}
-                    {p.provides.tools?.length ? <li>工具：{p.provides.tools.map((t) => t.name).join('、')}</li> : null}
-                    {!p.provides.actions?.length && !p.provides.tools?.length && p.kind !== 'input_channel' && <li>无声明动作/工具</li>}
+                    {p.kind === 'input_channel' && <li>消息连接渠道（{p.provides.channel === 'qq' ? 'QQ' : String(p.provides.channel ?? '外部消息')}）</li>}
+                    {p.provides.actions?.length ? <li>可执行操作：{p.provides.actions.length} 项（均受权限与待确认中心约束）</li> : null}
+                    {p.provides.tools?.length ? <li>辅助工具：{p.provides.tools.length} 项</li> : null}
+                    {!p.provides.actions?.length && !p.provides.tools?.length && p.kind !== 'input_channel' && <li>仅提供后台辅助能力</li>}
                   </ul>
-                  {(p.pluginId === 'qq-onebot' || p.pluginId === 'bilibili') && <p className="notice amber">真实 QQ OneBot 网关、B站账号读写、真实模型/TTS 与 24h 长时观察尚未在当前环境验证；本页可配置群授权、账号与独立开关，未验证能力不会显示为已通过，平台写入默认关闭并受逐稿审批限制。</p>}
-                  <Button variant="secondary" onClick={() => setDetail({ pluginId: p.pluginId, tab: 'overview' })}>编辑插件配置</Button>
+                  {(p.pluginId === 'qq-onebot' || p.pluginId === 'bilibili') && <p className="notice amber">对外发送与平台互动默认关闭，开启后仍受全局待确认中心与逐对象权限保护；暂未接入的平台能力会明确标注为未开放。</p>}
+                  <Button variant="secondary" onClick={() => setDetail({ pluginId: p.pluginId, tab: 'overview' })}>返回常用设置</Button>
                 </div>
                 {isTestingCategory(p) && (
                   <InfoBanner tone="amber">此为开发/测试或模拟插件，不代表真实设备、真实模型或真实平台能力已验证。</InfoBanner>
@@ -2098,17 +2139,26 @@ export default function Plugins() {
             {activeTab === 'model' && (
               <div className="stack-sm">
                 {p.requiredCapabilities.length === 0 && p.instances.length === 0 ? (
-                  <InfoBanner tone="gray">该插件未声明模型能力需求。</InfoBanner>
+                  <InfoBanner tone="gray">该插件无需单独调用模型能力。</InfoBanner>
                 ) : (
                   <>
                     <p className="muted-sm">
-                      插件默认继承系统默认路由，也可在实例维护中覆盖为禁止、默认或指定路由；禁止使用不会回退默认。
+                      插件默认继承「设置 → 模型与能力」中的主模型与次级模型；仅在确有需要时才在此单独指定或禁用。
                     </p>
-                    {p.requiredCapabilities.map((cap) => (
+                    {p.requiredCapabilities.map((cap) => {
+                      const capTitle =
+                        cap === 'llm.chat' ? '对话与文本理解模型'
+                        : cap === 'vision.understand' ? '图片与画面理解模型'
+                        : cap === 'audio.synthesize' ? '语音合成（TTS）'
+                        : cap === 'audio.transcribe' ? '语音识别（ASR）'
+                        : cap === 'text.embed' ? '语义向量（Embedding）'
+                        : '专用模型能力';
+                      return (
                       <div key={cap} className="item-card">
-                        <div className="mono strong">{cap}</div>
+                        <div className="strong">{capTitle}</div>
+                        {developerMode && <div className="mono muted-xs">{cap}</div>}
                         {p.instances.length === 0 ? (
-                          <div className="muted-xs mt-1">尚无实例，创建实例后可配置绑定。</div>
+                          <div className="muted-xs mt-1">尚无实例，准备配置后可调整模型继承方式。</div>
                         ) : (
                           p.instances.map((inst) => {
                             const b = data.bindings.find((x) => x.pluginInstanceId === inst.id && x.capabilityKey === cap);
@@ -2117,8 +2167,8 @@ export default function Plugins() {
                               : b.mode === 'deny'
                                 ? '禁止使用（不回退默认）'
                                 : b.mode === 'default'
-                                  ? '使用系统默认'
-                                  : '指定路由';
+                                  ? '继承全局默认模型'
+                                  : '使用指定次级模型';
                             return (
                               <div key={inst.id} className="sub-card mt-2">
                                 <div className="strong">{inst.displayName} · {status}</div>
@@ -2135,7 +2185,8 @@ export default function Plugins() {
                           })
                         )}
                       </div>
-                    ))}
+                      );
+                    })}
                     {p.instances.length > 0 && developerMode && (
                       <div className="inline-actions">
                         {p.instances.map((inst) => (
@@ -2156,6 +2207,20 @@ export default function Plugins() {
             {activeTab === 'permissions' && (
               <div className="stack-sm muted-sm">
                 <div className="sub-card">
+                  {!special && p.instances.map(i=><div className="stack-sm" key={i.id}>
+                    <strong>{i.displayName} · 主人私聊工具授权</strong>
+                    {p.pluginId==='pilgrim-qzone'&&p.requiredCapabilities.length===1&&p.requiredCapabilities[0]==='op.qzone.bridge'&&(()=>{
+                      const connected=data.bindings.some(b=>b.pluginInstanceId===i.id&&b.capabilityKey==='op.qzone.bridge'&&b.mode==='default');
+                      return <div className="panel-head">
+                        <p>{connected?'模拟桥接已开启，请逐项授权。':'模拟桥接已关闭。开启后仍需逐项授权。'}不会连接真实 QQ。</p>
+                        <Button variant="secondary" loading={busy==='bridge-'+i.id}
+                          onClick={()=>void run('bridge-'+i.id,()=>api.put('/plugins/instances/'+i.id+'/bindings',{
+                            bindings:[{capabilityKey:'op.qzone.bridge',mode:connected?'deny':'default'}]
+                          }),'已更新模拟桥接。')}>{connected?'关闭模拟桥接':'开启模拟桥接'}</Button>
+                      </div>;
+                    })()}
+                    <PluginPermissionPanel instanceId={i.id} pluginId={p.pluginId}/>
+                  </div>)}
                   <div>所需模型能力：{p.requiredCapabilities.length ? p.requiredCapabilities.join('、') : '无'}</div>
                   <div>模型能力权限：{Array.isArray(perms.capabilities) && perms.capabilities.length ? (perms.capabilities as string[]).join('、') : '无'}</div>
                   <div>网络：{perms.network ? '声明允许（仍受沙箱限制）' : '禁止'} · 存储：{String(perms.storage ?? 'plugin')}</div>

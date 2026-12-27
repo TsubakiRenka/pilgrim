@@ -3,6 +3,7 @@ import os from 'node:os';
 import { getPool, withTransaction } from '../db/pool.js';
 import { getConfig } from '../config.js';
 import { newId } from '../lib/ids.js';
+import { AppError } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
 import { enqueueJob, backoffMs } from './queue.js';
 import { reconcileStaleExecutingActions } from '../actions/gateway.js';
@@ -12,6 +13,8 @@ import { resumeDueGrowthActivities } from '../domain/growth-day-service.js';
 import { sweepMediaSessions } from '../media/media-session-service.js';
 import { isSleepMode } from '../settings/cognitive-policy-service.js';
 import { runWithJobContext } from './job-execution-context.js';
+
+const activeJobControllers = new Map<string, { controller: AbortController; workerId: string; leaseToken: string }>();
 
 export interface JobRow {
   id: string;
@@ -459,6 +462,7 @@ export async function processOneJob(workerId: string): Promise<boolean> {
 
   let leaseValid = true;
   const abortController = new AbortController();
+  activeJobControllers.set(job.id, { controller: abortController, workerId, leaseToken });
   const heartbeat = async (): Promise<boolean> => {
     const res = await pool
       .query(
@@ -526,7 +530,9 @@ export async function processOneJob(workerId: string): Promise<boolean> {
       ).catch(() => undefined);
       return true;
     }
-    const nonRetryable = err instanceof NonRetryableError;
+    const nonRetryable =
+      err instanceof NonRetryableError ||
+      (err instanceof AppError && err.retryable === false);
     const attempts = job.attempts; // 领取时已 +1
     const willRetry = !nonRetryable && attempts < maxAttempts;
     const code = errorCode(err);
@@ -582,6 +588,7 @@ export async function processOneJob(workerId: string): Promise<boolean> {
     logger.warn('job 执行失败', { jobId: job.id, type: job.job_type, attempts, willRetry, code });
   } finally {
     clearInterval(heartbeatTimer);
+    activeJobControllers.delete(job.id);
   }
   return true;
 }
@@ -694,8 +701,14 @@ function registerCoreHandlers(): void {
   });
 }
 
+export interface WorkerStopResult {
+  drained: boolean;
+  remainingTasks: number;
+  abortedJobs: number;
+}
+
 export interface WorkerHandle {
-  stop: () => Promise<void>;
+  stop: (opts?: { graceTimeoutMs?: number }) => Promise<WorkerStopResult>;
 }
 
 export async function startWorker(): Promise<WorkerHandle> {
@@ -704,15 +717,28 @@ export async function startWorker(): Promise<WorkerHandle> {
   registerCoreHandlers();
 
   let stopped = false;
+  let loopRunning = false;
+  let schedulerRunning = false;
   let loopTimer: NodeJS.Timeout | null = null;
+  const inFlightTasks = new Set<Promise<void>>();
+
+  const trackTask = (fn: () => Promise<void>): Promise<void> => {
+    const p = fn().finally(() => {
+      inFlightTasks.delete(p);
+    });
+    inFlightTasks.add(p);
+    return p;
+  };
 
   const loop = async () => {
-    if (stopped) return;
+    if (stopped || loopRunning) return;
+    loopRunning = true;
     let processed = 0;
     try {
       await dispatchOutbox(workerId);
       // 每轮最多处理 10 个 job，避免长时间独占；若满载说明仍有积压，短间隔续跑以快速追平。
       for (let i = 0; i < 10; i++) {
+        if (stopped) break;
         const got = await processOneJob(workerId);
         if (!got) break;
         processed += 1;
@@ -720,27 +746,82 @@ export async function startWorker(): Promise<WorkerHandle> {
     } catch (err) {
       logger.error('worker 循环异常', { error: errorDetail(err) });
     } finally {
-      if (!stopped) loopTimer = setTimeout(loop, processed >= 10 ? 50 : 1000);
+      loopRunning = false;
+      if (!stopped) loopTimer = setTimeout(runLoop, processed >= 10 ? 50 : 1000);
     }
   };
 
-  const schedulerTimer = setInterval(() => {
-    void schedulerTick().catch((err) =>
-      logger.warn('scheduler 异常', { error: errorDetail(err) }),
-    );
-  }, cfg.SCHEDULER_TICK_SECONDS * 1000);
+  const runLoop = () => {
+    if (stopped || loopRunning) return;
+    void trackTask(loop);
+  };
 
-  void loop();
-  void schedulerTick().catch((err) =>
-    logger.warn('scheduler 首次执行异常', { error: errorDetail(err) }),
-  );
+  // R1-F01：防止 schedulerTick 并发重入，并将在途任务统一纳入 inFlightTasks 追踪。
+  const runScheduler = () => {
+    if (stopped || schedulerRunning) return;
+    schedulerRunning = true;
+    void trackTask(async () => {
+      try {
+        await schedulerTick();
+      } catch (err) {
+        logger.warn('scheduler 异常', { error: errorDetail(err) });
+      } finally {
+        schedulerRunning = false;
+      }
+    });
+  };
+
+  const schedulerTimer = setInterval(runScheduler, cfg.SCHEDULER_TICK_SECONDS * 1000);
+
+  runLoop();
+  runScheduler();
   logger.info('worker 已启动', { workerId });
 
   return {
-    stop: async () => {
+    // R1-F02：优雅停机等待全部在途任务完成；若超时则触发 activeJobControllers.abort 并缩短租约以便重启快速接管。
+    stop: async (opts?: { graceTimeoutMs?: number }): Promise<WorkerStopResult> => {
       stopped = true;
       if (loopTimer) clearTimeout(loopTimer);
       clearInterval(schedulerTimer);
+      const graceMs = Math.max(50, opts?.graceTimeoutMs ?? 15_000);
+      let timedOut = false;
+      if (inFlightTasks.size > 0) {
+        let timer: NodeJS.Timeout | null = null;
+        await Promise.race([
+          Promise.allSettled([...inFlightTasks]),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              resolve();
+            }, graceMs);
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+      }
+      let abortedJobs = 0;
+      if (timedOut && activeJobControllers.size > 0) {
+        const pool = getPool();
+        for (const [jobId, entry] of [...activeJobControllers.entries()]) {
+          if (entry.workerId !== workerId) continue;
+          abortedJobs += 1;
+          if (!entry.controller.signal.aborted) {
+            entry.controller.abort('worker_shutdown_timeout');
+          }
+          // 将尚未完成的租约到期时间收紧至当前时刻，使新容器启动时 sweepStaleRunningJobs 能立即安全接管，同时保留 lease_token 围栏防旧进程晚写。
+          await pool
+            .query(
+              `UPDATE jobs SET locked_until=now(), updated_at=now()
+               WHERE id=$1 AND locked_by=$2 AND status='running' AND lease_token=$3::uuid`,
+              [jobId, entry.workerId, entry.leaseToken],
+            )
+            .catch(() => undefined);
+        }
+      }
+      return {
+        drained: !timedOut && inFlightTasks.size === 0,
+        remainingTasks: inFlightTasks.size,
+        abortedJobs,
+      };
     },
   };
 }

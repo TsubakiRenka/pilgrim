@@ -13,8 +13,8 @@ export interface HostRpcRequest {
 
 export type HostRpcHandler = (req: HostRpcRequest) => Promise<unknown>;
 
-/** 串行等待位；支持超时移除，避免超时后仍被执行导致并发槽泄漏。 */
-type Waiter = { grant: () => void; cancelled: boolean };
+/** 串行等待位；支持超时移除与进程退出快速失败，避免超时或崩溃后永久挂起/槽位泄漏。 */
+type Waiter = { grant: () => void; abort?: (err: Error) => void; cancelled: boolean };
 
 export interface PluginProcessOptions {
   command: string;
@@ -90,7 +90,12 @@ export class PluginProcess {
       }
       this.pending.clear();
       this.inFlight = 0;
-      this.queue = [];
+      const queued = this.queue.splice(0, this.queue.length);
+      for (const w of queued) {
+        if (w.cancelled) continue;
+        w.cancelled = true;
+        w.abort?.(new AppError('PROVIDER_UNAVAILABLE', this.lastError, { retryable: true }));
+      }
       if (this.child === child) this.child = null;
     });
     child.on('error', (err) => {
@@ -171,6 +176,10 @@ export class PluginProcess {
           this.inFlight++;
           resolve();
         },
+        abort: (err: Error) => {
+          clearTimeout(timer);
+          reject(err);
+        },
       };
       const timer = setTimeout(() => {
         // 超时必须把等待者移出队列并标记 cancelled，否则后续 release 会唤醒一个已 reject 的 Promise 并永久占用槽位。
@@ -203,10 +212,12 @@ export class PluginProcess {
     params: Record<string, unknown> = {},
     timeoutMs = 60_000,
     context: Record<string, unknown> = {},
+    beforeSend?: () => Promise<void>,
   ): Promise<unknown> {
     if (!this.running) throw new AppError('PROVIDER_UNAVAILABLE', '插件实例未运行', { retryable: true });
     await this.acquire();
     try {
+      if (beforeSend) await beforeSend();
       if (!this.running) throw new AppError('PROVIDER_UNAVAILABLE', '插件实例未运行', { retryable: true });
       const id = newId();
       return await new Promise<unknown>((resolve, reject) => {

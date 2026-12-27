@@ -649,7 +649,7 @@ export function MessageBubble({
             </details>
             {createdAt && (
               <time dateTime={createdAt}>
-                {new Date(createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                {new Date(createdAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}
               </time>
             )}
             {feedbackDone && (

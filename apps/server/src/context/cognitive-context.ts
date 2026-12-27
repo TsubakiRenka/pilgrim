@@ -1624,6 +1624,7 @@ export async function buildUnifiedInterestReviewContext(params: {
           `SELECT id, content FROM memory_records
            WHERE tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL)
              AND deleted_at IS NULL AND status IN ('active','validated','conflicted')
+             AND (valid_until IS NULL OR valid_until > now())
              AND clarity <> 'forgotten' AND ${vis}
            ORDER BY updated_at DESC, id ASC LIMIT 8`,
           [params.tenantId, params.agentId, params.userId],
@@ -1765,6 +1766,7 @@ export async function buildUnifiedGoalPlanContext(params: {
           `SELECT id, content FROM memory_records
            WHERE tenant_id=$1 AND agent_id=$2 AND (user_id=$3 OR user_id IS NULL)
              AND deleted_at IS NULL AND status IN ('active','validated','conflicted')
+             AND (valid_until IS NULL OR valid_until > now())
              AND clarity <> 'forgotten' AND ${vis}
            ORDER BY updated_at DESC, id ASC LIMIT 5`,
           [params.tenantId, params.agentId, params.userId],
@@ -1930,6 +1932,7 @@ export async function buildUnifiedReflectionContext(params: {
            FROM memory_records
            WHERE tenant_id=$1 AND agent_id=$2 AND user_id=$3
              AND deleted_at IS NULL AND clarity <> 'forgotten'
+             AND (valid_until IS NULL OR valid_until > now())
              AND ${vis}
              AND (
                (status IN ('active','validated','conflicted')

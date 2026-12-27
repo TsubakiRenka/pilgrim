@@ -4,6 +4,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { AssistantOutputNormalizer } from '@pilgrim/contracts';
 import { api, postSse, uploadFormData, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
+import { Horizon } from '../components/Horizon';
+import { PrivatePicker, PrivateResult } from '../components/PrivateTools';
 import { Badge, Button, Spinner, Empty } from '../components/ui';
 import { Icon } from '../components/icons';
 import { MediaCapturePanel, type CapturedMedia } from '../components/MediaCapturePanel';
@@ -139,7 +141,7 @@ export default function Chat() {
     (targetAgent: string, value: string) => {
       if (!userId || !targetAgent) return;
       const key = `${userId}:${targetAgent}`;
-      writeChatDraft(userId, targetAgent, value);
+      writeChatDraft(userId, targetAgent, /^(?:(?:\/tool|调用工具|执行工具|用工具)\s|(?:请)?(?:帮我|给我|帮忙)?(?:记账|记一笔))/i.test(value.trim())?'':value);
       setDrafts((cur) => ({ ...cur, [key]: value }));
     },
     [userId],
@@ -150,7 +152,7 @@ export default function Chat() {
       if (!userId || !targetAgent || !value) return;
       const key = `${userId}:${targetAgent}`;
       if ((draftsRef.current[key] ?? '').trim().length > 0) return;
-      writeChatDraft(userId, targetAgent, value);
+      writeChatDraft(userId, targetAgent, /^(?:(?:\/tool|调用工具|执行工具|用工具)\s|(?:请)?(?:帮我|给我|帮忙)?(?:记账|记一笔))/i.test(value.trim())?'':value);
       setDrafts((cur) => {
         const current = cur[key] ?? '';
         if (current.trim().length > 0) return cur;
@@ -188,6 +190,10 @@ export default function Chat() {
   const [pendingUser, setPendingUser] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const messageBox=useRef<HTMLTextAreaElement>(null);
+  const [toolsOpen,setToolsOpen]=useState(false);
+  const [expense,setExpense]=useState<{scope:string; question:string; answer:string}|null>(null);
+  const [privateReply,setPrivateReply]=useState<{scope:string;item:Record<string,unknown>}|null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
   const [proposals, setProposals] = useState<ActionProposalNotice[]>([]);
   const [expressionEffect, setExpressionEffect] = useState<{ id: string; expression: string } | null>(null);
@@ -591,7 +597,7 @@ export default function Chat() {
     setSendError('未授予所需同意：没有上传或发送任何内容；草稿/待上传预览已保留，不影响文字聊天。');
   };
 
-  const stageFiles = (files: FileList | null) => {
+  const stageFiles = (files: FileList | File[] | null) => {
     const targetAgent = agentRef.current;
     const targetConv = convRef.current;
     if (!targetAgent || !targetConv || !files || files.length === 0) return;
@@ -751,6 +757,7 @@ export default function Chat() {
     if (options?.content === undefined) setDraft('');
     setSendError(null);
     setProposals([]);
+    setExpense(null);
     setPendingUser(content || (targetAttached.some((a) => a.kind === 'image') ? '发送了图片附件' : '发送了语音/文件附件'));
     setStreaming('');
     setBusy(true);
@@ -770,6 +777,13 @@ export default function Chat() {
           signal: controller.signal,
           onEvent: (event, data) => {
             if (!stillSame()) return;
+            if(event==='expense_reply'&&typeof data?.text==='string'){
+              setExpense({scope:scopeKey,question:content,answer:data.text});
+            }
+            if(event==='private_tool'&&data){
+              setPrivateReply({scope:draftKey,item:data});
+              void qc.invalidateQueries({queryKey:['pending-center']});
+            }
             if (event === 'delta' && data?.text) {
               const pieces = streamNormalizer.push(String(data.text));
               if (pieces.length) setStreaming((s) => s + pieces.join(''));
@@ -1015,7 +1029,7 @@ export default function Chat() {
       return;
     }
     if (nearBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, [displayItems, streaming, pendingUser, proposals]);
+  }, [displayItems, streaming, pendingUser, proposals, expense]);
 
   useEffect(() => {
     if (convQuery.dataUpdatedAt && !nearBottomRef.current && !locatedItems) setHasNewBelow(true);
@@ -1116,7 +1130,7 @@ export default function Chat() {
             className="tool"
             title="搜索历史消息"
           >
-            <span aria-hidden>⌕</span>
+            <Icon name="search" className="glyph" />
           </button>
           <button
             type="button"
@@ -1131,7 +1145,7 @@ export default function Chat() {
             }}
             className="pill-btn"
           >
-            <span aria-hidden>◉</span>
+            <Icon name="video" className="glyph" />
             <span className="hidden sm:inline">语音/视频</span>
           </button>
         </div>
@@ -1289,8 +1303,20 @@ export default function Chat() {
           <Spinner text="加载当前伙伴的历史消息…" />
         ) : convQuery.isError ? (
           <Empty text="对话加载失败，请刷新重试" />
-        ) : displayItems.length === 0 && !pendingUser && !streaming ? (
-          <Empty text="和你的伙伴开始第一句对话吧" />
+        ) : displayItems.length === 0 && !pendingUser && !streaming && expense?.scope!==draftKey+":"+conversationId ? (
+          <section className="welcome">
+            {!showStage && <Horizon />}
+            <h2>和{me?.agent?.name||'伙伴'}聊聊吧</h2>
+            <p>从今天的一件小事开始。</p>
+            <div className="welcome-actions">
+              <button type="button" onClick={()=>{if(!draft)setDraft('今天我想和你聊聊');messageBox.current?.focus();}}>
+                <Icon name="edit" className="glyph" />写下近况
+              </button>
+              {isOwner&&<button type="button" disabled={!conversationId} onClick={()=>setToolsOpen(true)}>
+                <Icon name="plugin" className="glyph" />私聊工具
+              </button>}
+            </div>
+          </section>
         ) : (
           <>
             {!locatedItems && (
@@ -1318,7 +1344,8 @@ export default function Chat() {
                     (m.meta?.synthetic === true || m.meta?.inputProvenance === 'system_context')
                   ),
               )
-              .map((m) => {
+              .map((m,index,items) => {
+                const same=items[index-1]?.role===m.role;
                 const inferred =
                   m.meta?.inputKind === 'transcript' ||
                   !!m.meta?.transcriptionOf ||
@@ -1329,7 +1356,7 @@ export default function Chat() {
                     id={`msg-${m.id}`}
                     data-message-id={m.id}
                     data-synthetic={m.meta?.synthetic === true ? 'true' : undefined}
-                    className={'msg-item' + (m.id === locatedTargetId ? ' msg-target' : '')}
+                    className={'msg-item' + (same?' consecutive':'') + (m.id === locatedTargetId ? ' msg-target' : '')}
                   >
                     {inferred && (
                       <div data-testid="message-source-label" className="msg-source-label">
@@ -1362,6 +1389,13 @@ export default function Chat() {
                   </div>
                 );
               })}
+            {!pendingUser && expense && expense.scope===draftKey+':'+conversationId && (
+              <section role="status" className="expense-turn">
+                <MessageBubble role="user" content={expense.question} />
+                <MessageBubble role="assistant" content={expense.answer} />
+                <small>私密回执 · 仅本次显示</small>
+              </section>
+            )}
             {pendingUser && <MessageBubble role="user" content={pendingUser} />}
             {streaming && <MessageBubble role="assistant" content={streaming} streaming />}
             {busy && !streaming && <div className="typing">伙伴正在思考…</div>}
@@ -1434,7 +1468,9 @@ export default function Chat() {
         </div>
       )}
 
+      {isOwner&&toolsOpen&&<PrivatePicker key={draftKey} scope={draftKey} onClose={()=>setToolsOpen(false)} run={content=>{setToolsOpen(false);void send({content});}}/>}
       <div className="dock">
+        {privateReply?.scope===draftKey&&<PrivateResult item={privateReply.item} onClose={()=>setPrivateReply(null)}/>}
         {sendError && (
           <div role="alert" className="notice red dock-alert">
             {sendError}
@@ -1660,10 +1696,11 @@ export default function Chat() {
                   setProfileOpen(false);
                 }}
               >
-                ＋
+                <Icon name="plus" className="glyph" />
               </button>
               {showAddMenu && (
                 <div role="menu" aria-label="添加内容" className="menu-pop">
+                  {isOwner&&<button type="button" role="menuitem" disabled={busy||!conversationId} onClick={()=>{setShowAddMenu(false);setToolsOpen(true);}}>私聊工具</button>}
                   <button
                     type="button"
                     role="menuitem"
@@ -1722,10 +1759,10 @@ export default function Chat() {
               }}
               className="tool"
             >
-              🎙
+              <Icon name="mic" className="glyph" />
             </button>
             <textarea
-              aria-label="输入消息"
+              ref={messageBox} aria-label="输入消息"
               rows={1}
               placeholder={
                 switching
@@ -1733,12 +1770,45 @@ export default function Chat() {
                   : conversationId
                     ? busy
                       ? '可以继续输入；Enter 或“打断并发送”会停止当前回复并发送新内容'
-                      : '输入消息；Enter 发送，Shift+Enter 换行'
+                      : '想说点什么…'
                     : '正在准备对话…'
               }
               value={draft}
               disabled={!conversationId || switching}
               onChange={(e) => setDraft(e.target.value)}
+              onPaste={(e) => {
+                const items = Array.from(e.clipboardData?.items ?? []);
+                const imageFiles: File[] = [];
+                for (const item of items) {
+                  if (item.kind === 'file' && item.type.startsWith('image/')) {
+                    const raw = item.getAsFile();
+                    if (raw) {
+                      const ext = (raw.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+                      const named =
+                        raw.name && raw.name !== 'image.png'
+                          ? raw
+                          : new File([raw], `screenshot-${Date.now()}-${imageFiles.length + 1}.${ext}`, { type: raw.type });
+                      imageFiles.push(named);
+                    }
+                  }
+                }
+                if (imageFiles.length === 0 && e.clipboardData?.files?.length) {
+                  for (const raw of Array.from(e.clipboardData.files)) {
+                    if (raw.type.startsWith('image/')) {
+                      const ext = (raw.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+                      const named =
+                        raw.name && raw.name !== 'image.png'
+                          ? raw
+                          : new File([raw], `screenshot-${Date.now()}-${imageFiles.length + 1}.${ext}`, { type: raw.type });
+                      imageFiles.push(named);
+                    }
+                  }
+                }
+                if (imageFiles.length > 0) {
+                  e.preventDefault();
+                  stageFiles(imageFiles);
+                }
+              }}
               onKeyDown={(e) => {
                 if (e.key !== 'Enter' || e.shiftKey) return;
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -1797,10 +1867,10 @@ export default function Chat() {
             )}
           </div>
         </div>
-        <div className="hint">
+        <div className={uploading||attached.length||pendingUploads.length?"hint":"hint keyboard-hint"}>
           {uploading
             ? '附件上传中，完成后会加入当前伙伴的待发送附件…'
-            : attached.length > 0 ? `发送后才会随消息提交 · ${attached.length} / 4` : pendingUploads.length > 0 ? '确认上传后才会把附件加入待发送列表' : '可粘贴截图或拖入文件　·　Shift + Enter 换行'}
+            : attached.length > 0 ? `发送后才会随消息提交 · ${attached.length} / 4` : pendingUploads.length > 0 ? '确认上传后才会把附件加入待发送列表' : '粘贴或拖入附件　·　Enter 发送　·　Shift + Enter 换行'}
         </div>
       </div>
     </div>

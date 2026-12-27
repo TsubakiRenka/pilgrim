@@ -35,6 +35,7 @@ export interface GroupSetting {
   proactiveMaxPerDay: number;
   proactiveCooldownSeconds: number;
   dailyTokenBudget: number | null;
+  disabledTopics: string[];
   version: number;
   updatedAt: string;
 }
@@ -48,7 +49,32 @@ interface GroupSettingRow {
   version: number; updated_at: string | Date;
 }
 
-function mapSetting(r: GroupSettingRow): GroupSetting {
+function normalizeDisabledTopics(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(
+      raw
+        .map((t) => String(t ?? '').trim())
+        .filter((t) => t.length > 0 && t.length <= 64),
+    ),
+  ).slice(0, 50);
+}
+
+async function loadGroupDisabledTopicsMap(tenantId: string, pluginInstanceId: string): Promise<Record<string, string[]>> {
+  const r = await query<{ config: Record<string, unknown> }>(
+    `SELECT config FROM plugin_instances WHERE tenant_id=$1 AND id=$2`,
+    [tenantId, pluginInstanceId],
+  ).catch(() => ({ rows: [] as Array<{ config: Record<string, unknown> }> }));
+  const raw = r.rows[0]?.config?.groupDisabledTopics;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [gid, list] of Object.entries(raw as Record<string, unknown>)) {
+    out[gid] = normalizeDisabledTopics(list);
+  }
+  return out;
+}
+
+function mapSetting(r: GroupSettingRow, disabledTopics: string[] = []): GroupSetting {
   return {
     id: r.id,
     groupId: r.group_id,
@@ -65,31 +91,38 @@ function mapSetting(r: GroupSettingRow): GroupSetting {
     proactiveMaxPerDay: Number(r.proactive_max_per_day ?? 10),
     proactiveCooldownSeconds: Number(r.proactive_cooldown_seconds ?? 0),
     dailyTokenBudget: r.daily_token_budget === null || r.daily_token_budget === undefined ? null : Number(r.daily_token_budget),
+    disabledTopics,
     version: Number(r.version),
     updatedAt: new Date(r.updated_at).toISOString(),
   };
 }
 
 export async function listQqGroupSettings(tenantId: string, pluginInstanceId: string): Promise<GroupSetting[]> {
-  const res = await query<GroupSettingRow>(
-    `SELECT id, group_id, display_name, enabled, mode, allow_natural_continuation, allow_proactive_topic,
-            allow_voice, allow_text, allow_image, allow_audio, proactive_max_per_hour, proactive_max_per_day,
-            proactive_cooldown_seconds, daily_token_budget, version, updated_at
-     FROM social_group_settings WHERE tenant_id=$1 AND plugin_instance_id=$2 ORDER BY updated_at DESC`,
-    [tenantId, pluginInstanceId],
-  );
-  return res.rows.map(mapSetting);
+  const [res, disabledMap] = await Promise.all([
+    query<GroupSettingRow>(
+      `SELECT id, group_id, display_name, enabled, mode, allow_natural_continuation, allow_proactive_topic,
+              allow_voice, allow_text, allow_image, allow_audio, proactive_max_per_hour, proactive_max_per_day,
+              proactive_cooldown_seconds, daily_token_budget, version, updated_at
+       FROM social_group_settings WHERE tenant_id=$1 AND plugin_instance_id=$2 ORDER BY updated_at DESC`,
+      [tenantId, pluginInstanceId],
+    ),
+    loadGroupDisabledTopicsMap(tenantId, pluginInstanceId),
+  ]);
+  return res.rows.map((r) => mapSetting(r, disabledMap[r.group_id] ?? []));
 }
 
 export async function getQqGroupSetting(tenantId: string, pluginInstanceId: string, groupId: string): Promise<GroupSetting | null> {
-  const res = await query<GroupSettingRow>(
-    `SELECT id, group_id, display_name, enabled, mode, allow_natural_continuation, allow_proactive_topic,
-            allow_voice, allow_text, allow_image, allow_audio, proactive_max_per_hour, proactive_max_per_day,
-            proactive_cooldown_seconds, daily_token_budget, version, updated_at
-     FROM social_group_settings WHERE tenant_id=$1 AND plugin_instance_id=$2 AND group_id=$3`,
-    [tenantId, pluginInstanceId, groupId],
-  );
-  return res.rows[0] ? mapSetting(res.rows[0]) : null;
+  const [res, disabledMap] = await Promise.all([
+    query<GroupSettingRow>(
+      `SELECT id, group_id, display_name, enabled, mode, allow_natural_continuation, allow_proactive_topic,
+              allow_voice, allow_text, allow_image, allow_audio, proactive_max_per_hour, proactive_max_per_day,
+              proactive_cooldown_seconds, daily_token_budget, version, updated_at
+       FROM social_group_settings WHERE tenant_id=$1 AND plugin_instance_id=$2 AND group_id=$3`,
+      [tenantId, pluginInstanceId, groupId],
+    ),
+    loadGroupDisabledTopicsMap(tenantId, pluginInstanceId),
+  ]);
+  return res.rows[0] ? mapSetting(res.rows[0], disabledMap[groupId] ?? []) : null;
 }
 
 export async function upsertQqGroupSetting(
@@ -110,6 +143,7 @@ export async function upsertQqGroupSetting(
     proactiveMaxPerDay?: number;
     proactiveCooldownSeconds?: number;
     dailyTokenBudget?: number | null;
+    disabledTopics?: string[];
     expectedVersion?: number;
   },
   actor: { userId: string; correlationId?: string | null },
@@ -181,13 +215,30 @@ export async function upsertQqGroupSetting(
     ],
   );
   if (!res.rows[0]) throw AppError.conflict('VERSION_CONFLICT', '群设置版本冲突');
+  const nextDisabledTopics =
+    input.disabledTopics !== undefined
+      ? normalizeDisabledTopics(input.disabledTopics)
+      : (existingSetting?.disabledTopics ?? []);
+  if (input.disabledTopics !== undefined) {
+    await query(
+      `UPDATE plugin_instances
+       SET config = jsonb_set(
+         COALESCE(config, '{}'::jsonb),
+         '{groupDisabledTopics}',
+         COALESCE(config->'groupDisabledTopics', '{}'::jsonb) || jsonb_build_object($3::text, $4::jsonb),
+         true
+       ), updated_at=now()
+       WHERE tenant_id=$1 AND id=$2`,
+      [tenantId, pluginInstanceId, cleanGroup, JSON.stringify(nextDisabledTopics)],
+    ).catch(() => undefined);
+  }
   await writeAudit(getPool(), {
     tenantId, actorType: 'user', actorId: actor.userId, action: 'qq.group_setting.upsert',
     targetType: 'social_group_setting', targetId: res.rows[0].id, outcome: 'success',
     correlationId: actor.correlationId ?? null,
-    metadata: { pluginInstanceId, groupId: cleanGroup, mode, enabled, allowText, allowImage, allowAudio, proactiveMaxPerHour, proactiveMaxPerDay, proactiveCooldownSeconds, dailyTokenBudget },
+    metadata: { pluginInstanceId, groupId: cleanGroup, mode, enabled, allowText, allowImage, allowAudio, proactiveMaxPerHour, proactiveMaxPerDay, proactiveCooldownSeconds, dailyTokenBudget, disabledTopics: nextDisabledTopics },
   });
-  return mapSetting(res.rows[0]);
+  return mapSetting(res.rows[0], nextDisabledTopics);
 }
 
 export async function listQqBlocks(tenantId: string, pluginInstanceId: string) {
@@ -592,7 +643,16 @@ export async function ingestQqGroupEnvelope(
   const terms = Array.isArray(instanceConfig.interestTerms)
     ? instanceConfig.interestTerms.map(String).filter((t) => t.trim().length > 0)
     : [];
-  const matchedTerm = terms.find((t) => text.includes(t)) ?? null;
+  const rawGroupDisabledMap =
+    instanceConfig.groupDisabledTopics && typeof instanceConfig.groupDisabledTopics === 'object' && !Array.isArray(instanceConfig.groupDisabledTopics)
+      ? (instanceConfig.groupDisabledTopics as Record<string, unknown>)
+      : {};
+  const disabledTopicsForGroup = Array.from(
+    new Set([...(setting.disabledTopics ?? []), ...normalizeDisabledTopics(rawGroupDisabledMap[groupId])]),
+  );
+  const lowerText = text.toLowerCase();
+  const matchedDisabledTopic = disabledTopicsForGroup.find((dt) => lowerText.includes(dt.toLowerCase())) ?? null;
+  const matchedTerm = matchedDisabledTopic ? null : (terms.find((t) => text.includes(t)) ?? null);
   const occurredAt = envelope.receivedAt && !Number.isNaN(new Date(envelope.receivedAt).getTime())
     ? new Date(envelope.receivedAt).toISOString()
     : new Date().toISOString();
@@ -644,6 +704,10 @@ export async function ingestQqGroupEnvelope(
     if (contentNotAllowed) {
       candidateAction = 'observe';
       candidateReason = 'content_not_allowed';
+    } else if (matchedDisabledTopic) {
+      // D-05：命中该群禁用话题时保持旁听沉默，不触发插话或回复。
+      candidateAction = 'observe';
+      candidateReason = 'disabled_topic';
     } else if (mode === 'listen') {
       candidateAction = 'observe';
       candidateReason = 'listen_only';
@@ -661,10 +725,11 @@ export async function ingestQqGroupEnvelope(
       candidateReason = 'addressed_to_other';
     } else if (classification.addressKind === 'unknown') {
       candidateReason = classification.reasons.join(',') || 'unknown_addressing';
-    } else if (classification.addressKind === 'continuation') {
+    } else if (classification.addressKind === 'continuation' && setting.allowNaturalContinuation) {
       candidateAction = 'reply';
       candidateReason = 'continuation_same_topic';
-    } else if (classification.addressKind === 'ambient' && interestSignal) {
+    } else if (classification.addressKind === 'ambient' && interestSignal && mode === 'active' && setting.allowProactiveTopic) {
+      // D-04：仅 active（积极/主动参与）模式且显式开启 allowProactiveTopic 时才允许按兴趣/话题主动插话；natural 模式不主动插话。
       candidateAction = 'reply';
       candidateReason = 'interest_match';
     } else {
