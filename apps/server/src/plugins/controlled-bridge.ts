@@ -1,6 +1,5 @@
-import { safeFetch } from '../lib/safe-http.js';
-import { buildLocalNetworkPolicy } from '../policy/local-network.js';
-import { isIPv4 } from 'node:net';
+import { postSimulation, routeFor } from '../connections/qzone-simulator.js';
+export { routeFor };
 import { AppError } from '../lib/errors.js';
 import { stableStringify } from '../lib/crypto.js';
 import { claimBridge, operationDigest, type Data, type Operation, type Receipt } from './private-ledger.js';
@@ -19,37 +18,6 @@ const bad = (write: boolean, code: string): Receipt => ({
 });
 const object = (v: unknown): v is Data => !!v && typeof v === 'object' && !Array.isArray(v);
 const ok = (outputSummary: Data): Receipt => ({ status: 'succeeded', outputSummary, errorCode: null });
-
-// Each endpoint is a literal HTTPS adapter address, fixed per installation and action.
-// Only isolated test adapters are supported. No live QQ transport or credentials.
-export function routeFor(op: Pick<Operation, 'tenantId' | 'installationId' | 'instanceId' | 'action'>) {
-  const routes: unknown = JSON.parse(process.env.PILGRIM_Q_SIMULATORS || '[]');
-  if (!Array.isArray(routes)) throw denied();
-  const matches = routes.filter(
-    (r) =>
-      r.tenantId === op.tenantId &&
-      r.instanceId === op.instanceId &&
-      r.installationId === op.installationId &&
-      r.action === op.action,
-  );
-  if (!matches.length) return null;
-  if (matches.length !== 1) throw denied();
-  const r = matches[0];
-  const u = new URL(r.url);
-  if (
-    u.protocol !== 'https:' ||
-    u.username ||
-    u.password ||
-    u.search ||
-    u.hash ||
-    !isIPv4(u.hostname) ||
-    !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(u.hostname) ||
-    !/^PILGRIM_Q_TEST_TOKEN_[A-Z0-9_]+$/.test(r.tokenEnv) ||
-    !process.env[r.tokenEnv]
-  )
-    throw denied();
-  return { url: u.href, tokenEnv: String(r.tokenEnv) };
-}
 
 function readArgs(op: PrivateCall, config: Data) {
   const comments = op.action === 'qzone.comments.list';
@@ -150,25 +118,7 @@ export async function qzoneAdapter(op: PrivateCall, raw: unknown, config: Data):
       });
   } else {
     try {
-      const res = await safeFetch(route.url, {
-        method: 'POST',
-        allowAuthorization: true,
-        maxBytes: 262144,
-        maxRedirects: 0,
-        timeoutMs: deadlineMs,
-        localNetworkPolicy: buildLocalNetworkPolicy(route.url, { allowedPaths: [new URL(route.url).pathname] }),
-        signal: AbortSignal.timeout(deadlineMs),
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env[route.tokenEnv] },
-        body: JSON.stringify({
-          schemaVersion: '1',
-          operation,
-          operationId,
-          input,
-          deadlineMs,
-          simulationOnly: true,
-          ...(write ? { operationDigest: op.digest } : {}),
-        }),
-      });
+      const res = await postSimulation(op, route, { operation, operationId, input, write, deadlineMs });
       if (!res.ok || !res.body) {
         await res.body?.cancel();
         return bad(write, res.status === 429 ? 'UPSTREAM_RATE_LIMITED' : 'UPSTREAM_UNAVAILABLE');

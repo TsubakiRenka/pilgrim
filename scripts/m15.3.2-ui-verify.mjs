@@ -376,7 +376,7 @@ async function main() {
     };
     const schemaInsId = await installZipPlugin(schemaManifest, 'm1532-schema.zip');
     const schemaKey = `m1532-schema-${suffix}`;
-    const schemaInstId = await createPluginInstance(schemaInsId, schemaKey, 'M1532 Schema 实例', {});
+    const schemaInstId = await createPluginInstance(schemaInsId, schemaKey, 'M1532 Schema 实例', { mode: 'safe' });
     await page.goto(`${webBase}/plugins`, { waitUntil: 'domcontentloaded' });
     const schemaCard = page.locator('section[aria-label="插件目录"] .feature-card').filter({ hasText: 'M1532 Schema 插件' }).first();
     await schemaCard.waitFor({ timeout: 12000 });
@@ -405,7 +405,7 @@ async function main() {
     await configEditor.getByRole('button', { name: '保存配置' }).click();
     await configEditor.getByText('重试次数 不能大于 5', { exact: false }).waitFor({ timeout: 5000 });
     const afterBadNumber = (await db.query(`SELECT config FROM plugin_instances WHERE id=$1`, [schemaInstId])).rows[0]?.config ?? {};
-    check('M15.3.2 Schema：整数越界明确报错且不会静默保存', Object.keys(afterBadNumber).length === 0, JSON.stringify(afterBadNumber));
+    check('M15.3.2 Schema：整数越界明确报错且不会静默保存', Object.keys(afterBadNumber).length === 1 && afterBadNumber.mode === 'safe', JSON.stringify(afterBadNumber));
 
     // 非法 JSON 对象：明确报错且不覆盖已保存配置
     await modeSelect.selectOption('fast');

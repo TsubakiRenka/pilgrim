@@ -541,7 +541,7 @@ try {
   });
 
   await verify('FIX059-group-rate-and-budget', '逐群主动频率/冷却/每日 Token 预算在入队与模型调用前生效；入站点名不被误伤', async () => {
-    await qqGroupMod.upsertQqGroupSetting(T, qqInst, '88010', { mode: 'natural', proactiveMaxPerHour: 1, proactiveMaxPerDay: 5, proactiveCooldownSeconds: 0 }, { userId: U });
+    await qqGroupMod.upsertQqGroupSetting(T, qqInst, '88010', { mode: 'active', allowProactiveTopic: true, proactiveMaxPerHour: 1, proactiveMaxPerDay: 5, proactiveCooldownSeconds: 0 }, { userId: U });
     await q(
       `INSERT INTO social_delivery_receipts(id,tenant_id,plugin_instance_id,agent_id,idempotency_key,account_ref,external_conversation_id,external_message_id,status,updated_at)
        VALUES ($1,$2,$3,$4,'rate-seed-1','99999','group:88010','seed-msg','sent',now() - interval '10 minutes')`, [randomUUID(), T, qqInst, A],
@@ -555,7 +555,7 @@ try {
     assert.equal(blocked.status, 'silent');
     assert.equal(blocked.modelCalls, 0);
 
-    await qqGroupMod.upsertQqGroupSetting(T, qqInst, '88011', { mode: 'natural', proactiveMaxPerHour: 10, proactiveMaxPerDay: 20, proactiveCooldownSeconds: 3600 }, { userId: U });
+    await qqGroupMod.upsertQqGroupSetting(T, qqInst, '88011', { mode: 'active', allowProactiveTopic: true, proactiveMaxPerHour: 10, proactiveMaxPerDay: 20, proactiveCooldownSeconds: 3600 }, { userId: U });
     await q(
       `INSERT INTO social_delivery_receipts(id,tenant_id,plugin_instance_id,agent_id,idempotency_key,account_ref,external_conversation_id,external_message_id,status,updated_at)
        VALUES ($1,$2,$3,$4,'cool-seed-1','99999','group:88011','seed-msg','sent',now())`, [randomUUID(), T, qqInst, A],
@@ -565,7 +565,7 @@ try {
     assert.equal(cooled.enqueued, false);
     assert.equal(coolEv.decision.reason, 'group_cooldown_limit');
 
-    await qqGroupMod.upsertQqGroupSetting(T, qqInst, '88012', { mode: 'natural', proactiveMaxPerHour: 10, proactiveMaxPerDay: 20, dailyTokenBudget: 100 }, { userId: U });
+    await qqGroupMod.upsertQqGroupSetting(T, qqInst, '88012', { mode: 'active', allowProactiveTopic: true, proactiveMaxPerHour: 10, proactiveMaxPerDay: 20, dailyTokenBudget: 100 }, { userId: U });
     // FIX-059 第三阶段：预算按群独立归属（usage_records.social_group_id），同时验证其他群与实例级历史用量不会误伤本群。
     await q(
       `INSERT INTO usage_records(id,tenant_id,plugin_instance_id,agent_id,total_tokens,created_at,social_group_id)

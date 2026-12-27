@@ -1,8 +1,9 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pluginManifestSchema } from '@pilgrim/contracts';
+import { postSimulation } from '../../src/connections/qzone-simulator.js';
 import { PluginProcess } from '../../src/plugins/host.js';
 import { buildSandboxCommand } from '../../src/plugins/sandbox.js';
 import { checkArgs, selectTools } from '../../src/plugins/private-tools.js';
@@ -73,15 +74,14 @@ test('bridge strictly binds operation, media order, audience, id and deadline', 
   expect(() => checkEnvelope({ ...call(), write: false, action: 'qzone.feed.list' }, msg, {})).toThrow();
 });
 test('never use a plugin-provided endpoint or fallback to public networks', () => {
-  const before = process.env.PILGRIM_Q_SIMULATORS;
+  vi.stubEnv('PILGRIM_Q_TEST_TOKEN_A', 'fixture-only');
   try {
     for (const url of ['http://192.168.1.5/', 'https://example.com/', 'https://169.254.169.254/']) {
-      process.env.PILGRIM_Q_SIMULATORS = JSON.stringify([{ ...call(), url, tokenEnv: 'PILGRIM_Q_TEST_TOKEN_A' }]);
+      vi.stubEnv('PILGRIM_Q_SIMULATORS', JSON.stringify([{ ...call(), url, tokenEnv: 'PILGRIM_Q_TEST_TOKEN_A' }]));
       expect(() => routeFor(call())).toThrow();
     }
   } finally {
-    if (before === undefined) delete process.env.PILGRIM_Q_SIMULATORS;
-    else process.env.PILGRIM_Q_SIMULATORS = before;
+    vi.unstubAllEnvs();
   }
 });
 test('template speaks host actionKind and rejects ambiguous names', async () => {
@@ -115,4 +115,23 @@ test('sandbox cwd, mounts and no network', () => {
   });
   expect(cmd.args.join(' ')).toContain('--workdir /plugin --network none');
   expect(cmd.args).toEqual(expect.arrayContaining(['/src:/plugin:ro', '/db:/data:rw', '--pull=never']));
+});
+
+test('host refuses simulator route changes between approval and transport', async () => {
+  const op = call();
+  const tokenEnv = 'PILGRIM_Q_TEST_TOKEN_A';
+  const fixture = { ...op, url: 'https://192.168.1.5/simulator', tokenEnv };
+  vi.stubEnv(tokenEnv, 'fixture-only');
+  try {
+    vi.stubEnv('PILGRIM_Q_SIMULATORS', JSON.stringify([fixture]));
+    const binding = routeFor(op)!;
+    expect(binding).toEqual({ url: fixture.url, tokenEnv });
+    expect(routeFor({ ...op, tenantId: 'other' })).toBeNull();
+    vi.stubEnv('PILGRIM_Q_SIMULATORS', '[]');
+    await expect(postSimulation(op, binding, {
+      operation: op.action, operationId: op.id, input: args, write: true, deadlineMs: 500,
+    })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
