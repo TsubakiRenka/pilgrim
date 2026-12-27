@@ -370,7 +370,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       if(!owner || !body.clientMessageId || cmd.matchedBy!=='explicit_command') throw AppError.validation('请用主人私聊发送完整工具命令和参数');
       const args={...cmd.args};
       if(body.mediaIds?.length) {
-        if(cmd.toolName!=='qzone.post.create'||args.mediaIds) throw AppError.validation('图片请仅通过本次附件选择');
+        if(!['qzone.post.create','live.qzone.publish'].includes(cmd.toolName)||args.mediaIds) throw AppError.validation('图片请仅通过本次附件选择');
         args.mediaIds=body.mediaIds;
       }
       const response=await invokePrivate(owner,cmd.toolName,args,'chat:'+body.clientMessageId);
@@ -1222,7 +1222,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
         try {
           // M15.5.2 FIX-011：模型提案中的插件动作走主体工具链；本地可逆动作须主人明确确认，模型不能直接触发。
           const desc = (await discoverSubjectTools(auth.tenantId, 'web', 'private',owner)).find((t) => t.name === p.toolName);
-          if(desc?.privateOnly||/^(workspace|qzone)\./.test(p.toolName)){
+          if(desc?.privateOnly||/^(workspace|qzone|live\.qzone)\./.test(p.toolName)){
             let valid=false;
             try { if(desc){ checkArgs(JSON.parse(desc.inputHint),p.arguments); valid=true; } } catch { /* never execute model suggestions */ }
             const notice={toolName:p.toolName,plugin:true,state:'not_executed',rejected:true,decision:'deny',

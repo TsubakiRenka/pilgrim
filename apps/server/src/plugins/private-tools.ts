@@ -1,3 +1,4 @@
+import { livePrefix,invokeSpace,dispatchSpace } from '../connections/qzone-service.js';
 import { query } from '../db/pool.js';
 import { newId, isUuid } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';
@@ -25,7 +26,7 @@ export function selectTools(instances: ToolCapableInstance[]) {
   for (const i of instances) {
     if (!i.enabled || i.manifest.kind !== 'tool' || i.trustLevel !== 'third_party') continue;
     for (const t of i.manifest.provides?.tools ?? []) {
-      if (builtin.has(t.name) || !/^[a-z][a-z0-9_.-]{1,119}$/.test(t.name)) continue;
+      if (t.name.startsWith(livePrefix) || builtin.has(t.name) || !/^[a-z][a-z0-9_.-]{1,119}$/.test(t.name)) continue;
       if (seen.has(t.name)) duplicates.add(t.name);
       seen.add(t.name);
       const declarations = i.manifest.capabilityDeclarations?.filter((c) => c.key === t.name) ?? [];
@@ -273,6 +274,7 @@ async function send(op: Operation, approved: boolean): Promise<Receipt> {
 }
 export async function dispatchApproved(op: Operation): Promise<Receipt> {
   try {
+    if(op.action.startsWith(livePrefix))return await dispatchSpace(op);
     return await send(op, true);
   } catch (e) {
     if (
@@ -286,6 +288,7 @@ export async function dispatchApproved(op: Operation): Promise<Receipt> {
   }
 }
 export async function invokePrivate(o: Owner, action: string, args: Data, requestKey: string) {
+  if(action.startsWith(livePrefix))return invokeSpace(o,action,args,requestKey);
   const { b } = await resolve(o, action, args);
   if (b.needsApproval) {
     const r = await reserve(o, b, args, requestKey);

@@ -7,6 +7,7 @@
  * - 主动私聊只生成待审批草稿，不伪造已发送；权限每次执行/重试重新查库。
  */
 import { createHash } from 'node:crypto';
+import { spaceConfig } from '../connections/qzone-http.js';
 import { query, withTransaction, getPool } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';
@@ -202,13 +203,14 @@ export async function upsertQqFriendPermission(
   if (!(await qqInstanceExists(tenantId, pluginInstanceId))) throw new AppError('PLUGIN_NOT_FOUND', 'QQ 插件实例不存在');
   const clean = externalUserId.trim();
   if (!clean || clean.length > 80) throw AppError.validation('QQ 好友标识非法');
-  const unsupportedTried: Array<[boolean | null | undefined, string]> = [
+  const spacePermissions: Array<[boolean | null | undefined, string]> = [
     [input.readQzone, 'qq.qzone.read'],
     [input.commentQzone, 'qq.qzone.comment'],
     [input.replyQzoneComment, 'qq.qzone.reply'],
   ];
-  for (const [flag, key] of unsupportedTried) {
-    if (flag === true) {
+  for (const [flag, key] of spacePermissions) {
+    const live = spaceConfig(pluginInstanceId);
+    if (flag === true && !(live && (key === 'qq.qzone.read' || live.writes))) {
       throw new AppError('POLICY_DENIED', `平台不支持或未验证能力 ${key}，不得通过配置开关伪装可用`, {
         details: { reasonCode: 'CAPABILITY_UNSUPPORTED', capabilityKey: key },
       });

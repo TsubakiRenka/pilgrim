@@ -1,8 +1,8 @@
 import { Link } from 'react-router-dom';
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { PluginSchemaForm, validateConfigAgainstSchema } from './PluginSchemaForm';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { api } from '../api/client';
+import { api, request, getActiveAgentId } from '../api/client';
 import { Button, Card, formatDate, Modal, Select } from './ui';
 import type { PendingRecord } from '../hooks/usePendingCenter';
 
@@ -18,7 +18,46 @@ const names: Record<string, string> = {
   'qzone.feed.list': '查看动态',
   'qzone.comments.list': '查看评论',
 };
+const live: Record<string, string> = {
+  'live.qzone.publish': '公开发布动态',
+  'live.qzone.like': '点赞',
+  'live.qzone.comment': '评论',
+  'live.qzone.reply': '回复评论',
+};
+function Photo({ id, index }: { id: string; index: number }) {
+  const [url, show] = useState('');
+  const agent = getActiveAgentId();
+  useEffect(() => {
+    let objectUrl = '',
+      active = true;
+    const controller = new AbortController();
+    void request<Response>('/media/' + encodeURIComponent(id), { raw: true, signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const blob = await res.blob();
+        if (!active || !['image/png', 'image/jpeg'].includes(blob.type)) return;
+        objectUrl = URL.createObjectURL(blob);
+        show(objectUrl);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [id, agent]);
+  return url ? (
+    <img alt={'待发布图片 ' + (index + 1)} src={url} width={220} />
+  ) : (
+    <span>第 {index + 1} 张图片尚未加载，请在核对后再确认。</span>
+  );
+}
 const fields: Record<string, string> = {
+  account: '发送账号',
+  author: '动态作者 QQ',
+  replyUin: '回复对象 QQ',
+  imageHashes: '图片校验值',
+  commentId: '评论编号',
   startDate: '起始日期',
   endDate: '截止日期',
   rangeStart: '查询起点',
@@ -87,6 +126,8 @@ export function PrivateResult({ item, onClose }: { item: PendingRecord; onClose:
   };
   const code = item.result?.errorCode;
   const reason: Record<string, string> = {
+    SPACE_PREFLIGHT_FAILED: '发送前检查未通过，请核对桥接登录、权限、目标及图片有效期。',
+    DISPATCH_UNCERTAIN: '未取得可靠回执，请到 QQ 空间核实后再操作。',
     CALENDAR_CONFLICT: '日程冲突，请核对时间后重新申请',
     VERSION_CONFLICT: '版本已变化，请重新查询',
     SELECTION_REQUIRED: '请指定一个日程后重新申请',
@@ -150,8 +191,8 @@ export function PrivateApprovals({ items }: { items: PendingRecord[] }) {
         <Card key={x.id} className="approval-sheet">
           <div className="stack-sm">
             <strong>
-              {names[x.action] ? '模拟 · ' : ''}
-              {names[x.action] ?? x.action}
+              {live[x.action] ? '真实 QQ 空间 · ' : names[x.action] ? '模拟 · ' : ''}
+              {live[x.action] ?? names[x.action] ?? x.action}
             </strong>
             <div className="muted-sm">仅主人私聊 · {formatDate(x.expiresAt)} 前有效</div>
             {x.action === 'workspace.bills.create' &&
@@ -161,7 +202,22 @@ export function PrivateApprovals({ items }: { items: PendingRecord[] }) {
                   {labels[x.args.direction]} ¥ {(x.args.amountMinor / 100).toFixed(2)}
                 </strong>
               )}
+            {live[x.action] && (
+              <p className="notice amber">
+                {x.action === 'live.qzone.publish'
+                  ? '正文和所选图片将公开发布。'
+                  : '确认后将使用下方 QQ 账号对外互动。'}
+                请核对账号和内容。
+              </p>
+            )}
             <Details data={x.args} />
+            {x.action === 'live.qzone.publish' && Array.isArray(x.args.mediaIds) && (
+              <div className="inline-actions">
+                {x.args.mediaIds.map((id: string, i: number) => (
+                  <Photo key={id} id={id} index={i} />
+                ))}
+              </div>
+            )}
             <details>
               <summary>核对实例和操作编号</summary>
               <div className="private-tool-data">
@@ -173,7 +229,7 @@ export function PrivateApprovals({ items }: { items: PendingRecord[] }) {
                 取消
               </Button>
               <Button disabled={busy} onClick={() => void decide(x, true)}>
-                确认本次操作
+                {live[x.action] ? '确认并' + live[x.action] : '确认本次操作'}
               </Button>
             </div>
           </div>

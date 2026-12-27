@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { api, ApiError } from '../api/client';
+import { QzonePanel } from './QzonePanel';
+import { api, ApiError, getActiveAgentId } from '../api/client';
 import { Button, Field, Panel, State, Status } from '../design/components';
 import { Facts } from '../design/kit';
 
@@ -125,9 +126,9 @@ const FRIEND_FLAGS: Array<{ key: FriendFlagKey; label: string; capability: strin
   { key: 'receivePrivate', label: '接收并理解私聊', capability: 'qq.private.receive' },
   { key: 'replyPrivate', label: '回复私聊', capability: 'qq.private.reply' },
   { key: 'initiatePrivate', label: '主动发起私聊', capability: 'qq.private.initiate' },
-  { key: 'readQzone', label: '阅读 QQ 空间动态', capability: 'qq.qzone.read', unsupported: true },
-  { key: 'commentQzone', label: '评论 QQ 空间动态', capability: 'qq.qzone.comment', unsupported: true },
-  { key: 'replyQzoneComment', label: '回复 QQ 空间评论', capability: 'qq.qzone.reply', unsupported: true },
+  { key: 'readQzone', label: '阅读 QQ 空间动态', capability: 'qq.qzone.read' },
+  { key: 'commentQzone', label: '评论 QQ 空间动态', capability: 'qq.qzone.comment' },
+  { key: 'replyQzoneComment', label: '回复 QQ 空间评论', capability: 'qq.qzone.reply' },
 ];
 
 const IMPL_LABEL: Record<string, string> = {
@@ -137,6 +138,7 @@ const IMPL_LABEL: Record<string, string> = {
   planned: '尚未实现',
 };
 const VERIFY_LABEL: Record<string, string> = {
+  verified_controlled: '仅隔离环境验证',
   verified: '真实环境已验证',
   unverified: '仅受控环境验证',
   unsupported: '平台不支持',
@@ -275,7 +277,7 @@ function FriendEditor({
       <div className="form-grid">
         {FRIEND_FLAGS.map((f) => {
           const eff = friend.effective.find((e) => e.key === f.capability);
-          const unsupported = f.unsupported || eff?.implementationStatus === 'unsupported';
+          const unsupported = f.unsupported || !eff || eff?.implementationStatus === 'unsupported';
           return (
             <div key={f.key} className="sub-card stack-xs">
               <div className="flex flex-wrap items-center gap-2">
@@ -504,7 +506,7 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
     setEditing(c.key);
     const cfg = c.policyConfig ?? {};
     setPolicyDraft({
-      mode: privateSimulation && !['deny','confirm',...(c.accessType==='read'?['allow_simulated']:[])].includes(c.policyMode??'')
+      mode: c.key.startsWith('qq.qzone.') ? c.policyMode ?? 'deny' : privateSimulation && !['deny','confirm',...(c.accessType==='read'?['allow_simulated']:[])].includes(c.policyMode??'')
         ? 'deny' : c.policyMode ?? 'confirm',
       maxPerHour: cfg.maxPerHour === undefined || cfg.maxPerHour === null ? '' : String(cfg.maxPerHour),
       maxPerDay: cfg.maxPerDay === undefined || cfg.maxPerDay === null ? '' : String(cfg.maxPerDay),
@@ -682,7 +684,7 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
             <div className="form-grid">
               <Field label="默认授权方式" hint={privateSimulation?'仅模拟。写入必须逐次确认。':'默认拒绝；可设为逐次确认或允许（仅对已实现能力）'}>
                 <select value={policyDraft.mode} onChange={(e) => setPolicyDraft((d) => ({ ...d, mode: e.target.value }))}>
-                  {Object.entries(MODE_LABEL).filter(([v])=>!privateSimulation || v==='deny'||v==='confirm'||(v==='allow_simulated'&&c.accessType==='read')).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                  {Object.entries(MODE_LABEL).filter(([v])=>c.key.startsWith('qq.qzone.') ? v==='deny'||v===(c.accessType==='read'?'allow':'confirm') : !privateSimulation || v==='deny'||v==='confirm'||(v==='allow_simulated'&&c.accessType==='read')).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                 </select>
               </Field>
               {!privateSimulation && <>
@@ -900,7 +902,12 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
 
           {qqSection === 'qzone' && (
             <div className="stack-sm">
-              <p className="muted-xs">真实 QQ 空间桥接当前保持未接入与禁用状态，仅如实展示阅读、点赞、评论与发布的权限边界，不提供无效开关。</p>
+              {qqQzoneCaps.some(c=>c.platformSupported) ?
+                <QzonePanel key={JSON.stringify([getActiveAgentId(),instanceId,friendObjects.map(f=>[f.externalUserId,f.version]),qqQzoneCaps.map(c=>c.policyVersion)])}
+                  friends={friendObjects} writes={qqQzoneCaps.some(c=>c.platformSupported&&c.accessType==='write')}
+                  publish={qqQzoneCaps.some(c=>c.key==='qq.qzone.publish'&&c.policyMode==='confirm')} /> :
+                <p className="muted-xs">QQ 空间保持未接入与禁用。请按 Q-R2 指南在服务端设置独立的桥接地址 PILGRIM_QZONE_ORIGIN、访问令牌 PILGRIM_QZONE_TOKEN 和实例编号 PILGRIM_QZONE_INSTANCE_ID。请勿填写 QQ 聊天网关地址。</p>}
+              <details><summary>查看 QQ 插件实例编号</summary><code>{instanceId}</code></details>
               {qqQzoneCaps.length === 0 ? <State kind="empty" text="暂无 QQ 空间能力项" /> : qqQzoneCaps.map(renderCapability)}
             </div>
           )}
