@@ -69,4 +69,4 @@
 - **不可仅做 SQL 回滚而继续运行新代码**：新代码查询/写入 `qq_friend_permissions` 和扩展列会失败。生产回滚应代码+迁移一起回退。
 - 回滚删除 `qq_friend_permissions` 属于删除权限配置，不删除聊天记录、外部事件、记忆或关系；但回滚前应导出备份以便重升级后恢复。
 - 历史 `growth_day_journal_publish_approvals` 的 `content_hash` 回滚后丢失；重升级后为 NULL，旧审批在审批时会触发版本/内容校验要求重新发起，不会错误放行。
-- 迁移测试覆盖：升级后表/列/默认值/CHECK 约束、重复执行幂等、回滚保留历史数据、回滚幂等、重升级。测试报告与命令见 `07-test-results-and-blockers.md`。
+- 迁移测试覆盖：升级后表/列/默认值/CHECK 约束、重复执行幂等、回滚保留历史数据、回滚幂等、重升级。测试报告与命令见 [历史测试记录](https://github.com/TsubakiRenka/pilgrim/blob/ce10fbf0b0e3e186d7700a90f60c45e0468040bca9c11d54bb0e1e93d047402b/docs/m15.5.2-plugin-permissions/07-test-results-and-blockers.md)。

@@ -1,5 +1,7 @@
 # Stage 3.1 最终收尾增量修复报告（2026-12-25）
 
+> 文中提到的交付清单、截图目录和阶段报告可在[清理前的历史版本](https://github.com/TsubakiRenka/pilgrim/tree/ce10fbf0b0e3e186d7700a90f60c45e0468040bca9c11d54bb0e1e93d047402b/docs/m15.5.2-stage3.1)中查阅。
+
 - 专项：M15.5.2 Stage 3.1 UI 全面集成收尾后的最终小型收尾。
 - 基线：`93b174b`（Stage 3.1 交付提交，实现提交 `acf0556`；不再大规模 UI 返工）。
 - 本次实现提交：`42ff520a935f7c6576e56121d179b003bec146f8ffc39f35a6791aaca3e9a41b`（本地分支 `feat/m15.5.2-stage3.1`；最终交付提交见 `DELIVERY.md`）。
