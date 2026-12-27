@@ -679,7 +679,7 @@ async function commitExperienceAndProposals(input: {
              normalized_claims, provenance_type, provenance_source, provenance_processing,
              source_refs, evidence_refs, confidence, importance,
              dedupe_key, visibility_scope, group_id, embedding_status, semantic_kind
-           ) VALUES ($1,$2,$3,$4,$4,'episodic','validated',$5,$6::jsonb,'external_source','bilibili',$12::jsonb,$7::jsonb,$8::jsonb,$9,$10,$11,'private',NULL,'pending','third_party_report')`,
+           ) VALUES ($1,$2,$3,$4,$4,'episodic','validated',$5,$6::jsonb,'external_source','external_web',$12::jsonb,$7::jsonb,$8::jsonb,$9,$10,$11,'private',NULL,'pending','third_party_report')`,
           [
             memoryId, row.tenant_id, row.agent_id, row.user_id, experienceText,
             JSON.stringify([{

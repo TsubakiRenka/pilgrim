@@ -394,7 +394,7 @@ try {
       await sleep(500);
     }
     const evidence = act ? (await q(`SELECT id, source_type, verification_state, track_id, language, source_version, request_id, subtitle_track_id, start_ms, end_ms, limitations, content_hash FROM bilibili_evidence WHERE tenant_id=$1 AND activity_id=$2 ORDER BY start_ms ASC`, [tenantId, act.id])).rows : [];
-    const memories = act ? (await q(`SELECT id, content, status, embedding_status, evidence_refs, source_refs, provenance_type FROM memory_records WHERE tenant_id=$1 AND dedupe_key=$2`, [tenantId, `bilibili-experience:${act.id}`])).rows : [];
+    const memories = act ? (await q(`SELECT id, content, status, embedding_status, evidence_refs, source_refs, provenance_type, provenance_source, epistemic_status, semantic_kind, normalized_claims FROM memory_records WHERE tenant_id=$1 AND dedupe_key=$2`, [tenantId, `bilibili-experience:${act.id}`])).rows : [];
     const observations = act ? (await q(`SELECT id, modality, observation_type, source_ref, content FROM observations WHERE tenant_id=$1 AND source_ref=$2`, [tenantId, `bilibili:activity:${act.id}`])).rows : [];
     const runs = (await q(`SELECT id, status, reason_code, lifecycle_state, model_calls, growth_activity_id, usage_summary FROM bilibili_autonomy_runs WHERE tenant_id=$1 ORDER BY created_at ASC`, [tenantId])).rows;
     const modelReqs = mock.requests;
@@ -404,7 +404,12 @@ try {
       actDone: Boolean(act) && act.state === 'completed' && act.lifecycle_state === 'completed',
       evOk: evidence.length === 3 && evidence.every((e) => e.verification_state === 'verified' && e.subtitle_track_id && e.track_id && e.request_id && e.content_hash),
       obsOk: observations.length === 1 && observations[0].modality === 'video' && observations[0].observation_type === 'bilibili_autonomous_understanding',
-      memOk: memories.length === 1 && memories[0].status === 'validated' && memories[0].provenance_type === 'agent_experience',
+      memOk: memories.length === 1 && memories[0].status === 'validated' && memories[0].provenance_type === 'external_source' &&
+        memories[0].provenance_source === 'external_web' && memories[0].epistemic_status === 'extracted' &&
+        memories[0].semantic_kind === 'third_party_report' &&
+        memories[0].source_refs?.includes(`bilibili:activity:${act.id}`) &&
+        memories[0].normalized_claims?.[0]?.attribution?.contentSourceRole === 'third_party' &&
+        memories[0].normalized_claims?.[0]?.attribution?.isFirsthandExperience === false,
       modelOk: subtitleSentToModel && modelReqs.filter((r) => r.flat.includes(MODEL_PROMPTS.l1)).length >= 1 && modelReqs.filter((r) => r.flat.includes(MODEL_PROMPTS.l2)).length === 1,
       perceptionOk: act?.progress?.outcome?.experienceFormed === true && act?.progress?.outcome?.fullWatch === false && act?.progress?.watchedClaim === false && act?.progress?.perception?.actual?.audio?.listened === false,
     };
