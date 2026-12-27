@@ -15,6 +15,7 @@ import { assertCurrentJobActive, withJobSignal, currentJobContext } from '../job
 import { appendEvent } from '../events/outbox.js';
 import { writeAudit } from '../lib/audit.js';
 import { completeChat, callCapability, preflightCapability } from '../capabilities/gateway.js';
+import { encodeAttributionTags } from './memory-quality-service.js';
 import { getAutonomyPolicy, type AutonomyPolicy } from '../settings/cognitive-policy-service.js';
 import { evaluatePluginPermission } from '../plugins/permission-service.js';
 import {
@@ -631,6 +632,13 @@ async function commitExperienceAndProposals(input: {
       model: understanding.model,
       fullWatch: false, trustedWatchedClaim: false,
       externalContentTrust: 'untrusted_data_only',
+      attribution: {
+        viewerRole: 'agent',
+        contentSourceRole: 'third_party',
+        knowledgeAuthorRole: 'agent',
+        interestHolderRole: 'agent',
+        isFirsthandExperience: false,
+      },
     };
     if (!existingObs.rows[0]) {
       await client.query(
@@ -668,15 +676,38 @@ async function commitExperienceAndProposals(input: {
         await client.query(
           `INSERT INTO memory_records(
              id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
-             normalized_claims, provenance_type, source_refs, evidence_refs, confidence, importance,
+             normalized_claims, provenance_type, provenance_source, provenance_processing,
+             source_refs, evidence_refs, confidence, importance,
              dedupe_key, visibility_scope, group_id, embedding_status, semantic_kind
-           ) VALUES ($1,$2,$3,$4,$4,'episodic','validated',$5,$6::jsonb,'agent_experience',$7::jsonb,$8::jsonb,$9,$10,$11,'private',NULL,'pending','agent_experience')`,
+           ) VALUES ($1,$2,$3,$4,$4,'episodic','validated',$5,$6::jsonb,'external_source','external_web',$12::jsonb,$7::jsonb,$8::jsonb,$9,$10,$11,'private',NULL,'pending','third_party_report')`,
           [
             memoryId, row.tenant_id, row.agent_id, row.user_id, experienceText,
-            JSON.stringify([{ type: 'bilibili_experience', activityId: row.id, evidenceIds: verifiedEvidenceIds, fullWatch: false, perceptionScope: (input.progressPatch.perception as Record<string, unknown> | undefined)?.actual ?? null }]),
+            JSON.stringify([{
+              type: 'bilibili_experience',
+              activityId: row.id,
+              evidenceIds: verifiedEvidenceIds,
+              fullWatch: false,
+              perceptionScope: (input.progressPatch.perception as Record<string, unknown> | undefined)?.actual ?? null,
+              attribution: {
+                viewerRole: 'agent',
+                contentSourceRole: 'third_party',
+                knowledgeAuthorRole: 'agent',
+                interestHolderRole: 'agent',
+                isFirsthandExperience: false,
+              },
+            }]),
             JSON.stringify([`bilibili:activity:${row.id}`, ...(understanding.trackId ? [`bilibili:track:${understanding.trackId}`] : [])]),
             JSON.stringify([observationId, ...verifiedEvidenceIds]),
             0.72, 0.58, dedupeKey,
+            JSON.stringify([
+              'parsed',
+              'summarized',
+              ...encodeAttributionTags({ subjectRole: 'third_party', speakerRole: 'third_party', actorRole: 'agent' }),
+              'viewer:agent',
+              'content_source:third_party',
+              'knowledge_author:agent',
+              'interest_holder:agent',
+            ]),
           ],
         );
         await appendEvent(client, {
@@ -1413,9 +1444,10 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
           status: subtitleLines.length && l1Ok.length ? 'understood' : subtitleLines.length ? 'fetched_not_understood' : 'unavailable',
           trackId: subtitleTrackMeta?.trackId ?? null, language: subtitleTrackMeta?.language ?? null,
           normalizedHash: subtitleTrackMeta?.normalizedHash ?? null, lines: subtitleLines.length,
-          coverageMs: Number(subtitleTrackMeta?.coverageMs ?? 0),
-          coverageRatio: Number(subtitleAcq.coverageRatio ?? 0),
-          truncated: subtitleAcq.truncated === true, errorCode: subtitleAcq.errorCode ?? null,
+          // D-09：字幕行数为 0 时必须强制 coverageMs=0, coverageRatio=0，绝不沿用旧轨道或缓存的 80% 覆盖率。
+          coverageMs: subtitleLines.length > 0 ? Number(subtitleTrackMeta?.coverageMs ?? 0) : 0,
+          coverageRatio: subtitleLines.length > 0 ? Number(subtitleAcq.coverageRatio ?? 0) : 0,
+          truncated: subtitleLines.length > 0 && subtitleAcq.truncated === true, errorCode: subtitleAcq.errorCode ?? null,
         },
         vision: {
           status: visionOk.length ? 'sampled_frames_understood' : framePlan.length ? 'sampled_but_not_understood' : 'degraded_or_disabled',
@@ -1441,8 +1473,8 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
         reflection: l2Parsed,
         usage: usageSnapshot(usage),
         mediaRef: mediaId ?? progress.mediaRef ?? null,
-        subtitleCoverageMs: Number(subtitleTrackMeta?.coverageMs ?? 0),
-        subtitleCoverageRatio: Number(subtitleAcq.coverageRatio ?? 0),
+        subtitleCoverageMs: subtitleLines.length > 0 ? Number(subtitleTrackMeta?.coverageMs ?? 0) : 0,
+        subtitleCoverageRatio: subtitleLines.length > 0 ? Number(subtitleAcq.coverageRatio ?? 0) : 0,
         analyzedFrameMs: visionOk.map((v) => Number(v.timestampMs)),
         plannedPerception: perception.planned,
         actualPerception: perception.actual,
@@ -1466,7 +1498,7 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
         l2Summary: String(l2Parsed.experienceSummary ?? l1Summary),
         uncertainties: mergedUncertainties,
         interestSignals: Array.isArray(l2Parsed.interestSignals) ? l2Parsed.interestSignals as Array<{ displayName: string; reason: string }> : [],
-        coverageRatio: Number(subtitleAcq.coverageRatio ?? 0),
+        coverageRatio: subtitleLines.length > 0 ? Number(subtitleAcq.coverageRatio ?? 0) : 0,
         frameCount: visionOk.length, model: typeof l2Parsed.model === 'string' ? l2Parsed.model : null,
         shouldShare: l2Parsed.shouldShare === true, shareReason: typeof l2Parsed.shareReason === 'string' ? l2Parsed.shareReason : null,
       },
@@ -1553,6 +1585,34 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
   }
 }
 
+/** C-09 & D-10：探索失败阶段与恢复指引分类（严禁因 modelCalls===0 误判为未登录）。 */
+export function classifyBilibiliFailureDiagnostic(
+  errorCode: string | null | undefined,
+  step: string | null | undefined,
+): {
+  failureStage: 'auth' | 'permission' | 'material' | 'model' | 'network' | 'budget' | 'none';
+  recoveryAction: string | null;
+} {
+  if (!errorCode) return { failureStage: 'none', recoveryAction: null };
+  const code = String(errorCode).toUpperCase();
+  if (/(LOGIN|COOKIE|SESSDATA|AUTH_EXPIRED|NOT_LOGGED_IN|QR_EXPIRED|UNAUTHORIZED)/.test(code)) {
+    return { failureStage: 'auth', recoveryAction: 'B站登录凭证已失效或未登录，请前往插件中心重新扫码或更新登录态。' };
+  }
+  if (/(PERMISSION|POLICY_DENIED|CONSENT_REQUIRED|PLUGIN_NOT_ALLOWED|DISABLED)/.test(code)) {
+    return { failureStage: 'permission', recoveryAction: '当前未授予 B站浏览或自主活动权限，请在插件权限页开启对应授权后重试。' };
+  }
+  if (/(BUDGET|QUOTA|RATE_LIMIT)/.test(code)) {
+    return { failureStage: 'budget', recoveryAction: '已触达活动或模型预算上限，可等待次日额度恢复或在策略设置中调整限额。' };
+  }
+  if (/(SUBTITLE|VIDEO_NOT_FOUND|MEDIA_FETCH|CID|BVID|UNSUPPORTED|NO_PERCEPTUAL)/.test(code) || step === 'acquiring') {
+    return { failureStage: 'material', recoveryAction: '未能获取该视频的有效字幕或画面素材，可更换有字幕的视频或开启轻量抽帧后重试。' };
+  }
+  if (/(ROUTE_NOT_CONFIGURED|MODEL|CAPABILITY|OUTPUT_INVALID|PARSE)/.test(code) || step === 'interpreting' || step === 'reflecting') {
+    return { failureStage: 'model', recoveryAction: '内容理解模型调用失败或未配置可用路由，请检查「设置 -> 模型与能力」后点击重试。' };
+  }
+  return { failureStage: 'network', recoveryAction: '网络或上游接口暂时不可达，请稍后点击重试同一活动。' };
+}
+
 /** 供 UI/诊断：读取最近活动生命周期、感知范围与经历结果（不泄露模型/凭据/第三方敏感正文）。 */
 export async function listRecentBilibiliActivities(tenantId: string, agentId: string, userId: string, limit = 20) {
   const res = await query<ActivityRow>(
@@ -1597,18 +1657,21 @@ export async function listRecentBilibiliActivities(tenantId: string, agentId: st
         paused: '已暂停', waiting_retry: '等待重试', failed: '探索失败', cancelled: '已取消',
         unsupported: '无法获取/暂不支持', superseded: '已被新记录替代',
       } as Record<string, string>)[lifecycle] ?? lifecycle,
-      perceptionSummary: {
-        plannedSubtitles: Boolean((perception.planned ?? {}).subtitles),
-        plannedVision: Boolean((perception.planned ?? {}).vision),
-        plannedAudio: false,
-        subtitleCoverageMs: Number(perception.actual?.subtitle?.coverageMs ?? p.subtitleCoverageMs ?? 0),
-        subtitleCoverageRatio: Number(perception.actual?.subtitle?.coverageRatio ?? p.subtitleCoverageRatio ?? 0),
-        subtitleLines: Number(perception.actual?.subtitle?.lines ?? 0),
-        frameCount: Number(perception.actual?.vision?.frameCount ?? (Array.isArray(p.analyzedFrameMs) ? p.analyzedFrameMs.length : 0)),
-        audioStatus: String(perception.actual?.audio?.status ?? 'disabled'),
-        fullWatch: false,
-        experienceFormed: Boolean(outcome.experienceFormed),
-      },
+      perceptionSummary: (() => {
+        const subLines = Number(perception.actual?.subtitle?.lines ?? 0);
+        return {
+          plannedSubtitles: Boolean((perception.planned ?? {}).subtitles),
+          plannedVision: Boolean((perception.planned ?? {}).vision),
+          plannedAudio: false,
+          subtitleCoverageMs: subLines > 0 ? Number(perception.actual?.subtitle?.coverageMs ?? p.subtitleCoverageMs ?? 0) : 0,
+          subtitleCoverageRatio: subLines > 0 ? Number(perception.actual?.subtitle?.coverageRatio ?? p.subtitleCoverageRatio ?? 0) : 0,
+          subtitleLines: subLines,
+          frameCount: Number(perception.actual?.vision?.frameCount ?? (Array.isArray(p.analyzedFrameMs) ? p.analyzedFrameMs.length : 0)),
+          audioStatus: String(perception.actual?.audio?.status ?? 'disabled'),
+          fullWatch: false,
+          experienceFormed: Boolean(outcome.experienceFormed),
+        };
+      })(),
       outcome: {
         kind: outcome.kind ?? null,
         experienceFormed: Boolean(outcome.experienceFormed),
@@ -1620,6 +1683,12 @@ export async function listRecentBilibiliActivities(tenantId: string, agentId: st
       },
       usage: p.usage ?? {},
       errorCode: r.state === 'failed' ? ((p.failureCode as string | undefined) ?? r.pause_reason ?? null) : (r.pause_reason ?? null),
+      diagnostic: classifyBilibiliFailureDiagnostic(
+        ['failed', 'unsupported', 'paused'].includes(lifecycle)
+          ? String(outcome.reasonCode ?? p.failureCode ?? r.pause_reason ?? '')
+          : null,
+        r.step,
+      ),
     };
   });
 }

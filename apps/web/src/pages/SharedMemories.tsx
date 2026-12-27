@@ -42,7 +42,7 @@ export function SharedExperiences() {
     initialPageParam: undefined as string | undefined,
     queryFn: ({ pageParam }) => {
       const p = new URLSearchParams();
-      p.set('types', 'proactive,relationship,contact_control,memory,action');
+      p.set('types', 'proactive,relationship,memory,action');
       p.set('limit', '40');
       if (pageParam) p.set('cursor', pageParam);
       return api.get<{ items: TimelineItem[]; nextCursor?: string | null }>(`/growth/timeline?${p.toString()}`);
@@ -50,11 +50,23 @@ export function SharedExperiences() {
     getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
   });
 
-  const items = (query.data?.pages.flatMap((page) => page.items ?? []) ?? []).slice().sort((a, b) => {
-    const tb = Date.parse(b.occurredAt);
-    const ta = Date.parse(a.occurredAt);
-    return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
-  });
+  // E-21：共同经历只展示确有双方参与且已完成的有效事件，过滤内部控制事件、失败/跳过尝试以及单方独立事实记忆。
+  const items = (query.data?.pages.flatMap((page) => page.items ?? []) ?? [])
+    .filter((item) => {
+      if (['failed', 'skipped', 'candidate', 'proposed'].includes(item.phase)) return false;
+      if (item.kind === 'contact_control') return false;
+      if (item.kind === 'memory') {
+        const text = `${item.title ?? ''} ${item.summary ?? ''}`;
+        return /(一起|共同|我们|双方|约定|共享|陪伴|选片|聊天|对话)/.test(text);
+      }
+      return true;
+    })
+    .slice()
+    .sort((a, b) => {
+      const tb = Date.parse(b.occurredAt);
+      const ta = Date.parse(a.occurredAt);
+      return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+    });
 
   return (
     <div className="stack">

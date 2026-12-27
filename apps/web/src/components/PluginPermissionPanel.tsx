@@ -107,6 +107,7 @@ interface GroupObject {
   proactiveMaxPerDay: number;
   proactiveCooldownSeconds: number;
   dailyTokenBudget: number | null;
+  disabledTopics?: string[];
   version: number;
   effective: Array<{ key: string; allowed: boolean; requiresApproval: boolean; reasonCode: string | null; source: string; implementationStatus: string; verificationStatus: string }>;
 }
@@ -333,6 +334,7 @@ function GroupRow({ instanceId, group, onSaved }: { instanceId: string; group: G
   const [maxDay, setMaxDay] = useState(String(group.proactiveMaxPerDay));
   const [cooldown, setCooldown] = useState(String(group.proactiveCooldownSeconds));
   const [budget, setBudget] = useState(group.dailyTokenBudget === null ? '' : String(group.dailyTokenBudget));
+  const [disabledTopicsText, setDisabledTopicsText] = useState((group.disabledTopics ?? []).join('，'));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -346,6 +348,7 @@ function GroupRow({ instanceId, group, onSaved }: { instanceId: string; group: G
     setMaxDay(String(group.proactiveMaxPerDay));
     setCooldown(String(group.proactiveCooldownSeconds));
     setBudget(group.dailyTokenBudget === null ? '' : String(group.dailyTokenBudget));
+    setDisabledTopicsText((group.disabledTopics ?? []).join('，'));
     setErr(null);
     setNotice(null);
   }, [group.version]);
@@ -374,6 +377,10 @@ function GroupRow({ instanceId, group, onSaved }: { instanceId: string; group: G
         proactiveMaxPerDay: toInt(maxDay, '每日主动发言上限'),
         proactiveCooldownSeconds: toInt(cooldown, '主动发言冷却秒数'),
         dailyTokenBudget: budget.trim() === '' ? null : toInt(budget, '群每日 Token 预算'),
+        disabledTopics: disabledTopicsText
+          .split(/[,，、\n]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
         expectedVersion: group.version,
       };
       await api.put(`/plugins/instances/${instanceId}/qq/groups/${encodeURIComponent(group.groupId)}`, body);
@@ -433,6 +440,9 @@ function GroupRow({ instanceId, group, onSaved }: { instanceId: string; group: G
         <Field label="每日 Token 预算" hint="留空=不限制；按本群独立累计">
           <input type="number" min={0} value={budget} disabled={busy} onChange={(e) => setBudget(e.target.value)} />
         </Field>
+        <Field label="禁用话题" hint="多个话题用逗号分隔；命中时该群保持沉默旁听">
+          <input value={disabledTopicsText} placeholder="例如：广告，剧透，吵架" disabled={busy} onChange={(e) => setDisabledTopicsText(e.target.value)} />
+        </Field>
       </div>
       <div className="inline-actions justify-end">
         <Button variant="primary" busy={busy} onClick={() => void save()}>保存并重读</Button>
@@ -453,6 +463,10 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
   const [editing, setEditing] = useState<string | null>(null);
   const [policyDraft, setPolicyDraft] = useState<{ mode: string; maxPerHour: string; maxPerDay: string; cooldownSeconds: string }>({ mode: 'confirm', maxPerHour: '', maxPerDay: '', cooldownSeconds: '' });
   const [newGroupId, setNewGroupId] = useState('');
+  const [qqSection, setQqSection] = useState<'owner' | 'friend' | 'group' | 'qzone'>('owner');
+  const [selectedFriendId, setSelectedFriendId] = useState<string>('');
+  const [selectedGroupId, setSelectedGroupId] = useState<string>('');
+  const [biliSection, setBiliSection] = useState<'account' | 'browse' | 'interact'>('browse');
 
   const load = async () => {
     setLoading(true);
@@ -482,6 +496,7 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
   const friendObjects = objects?.friends ?? [];
   const groupObjects = objects?.groups ?? [];
   const runtime = data?.runtime;
+  const privateSimulation = pluginId === 'pilgrim-workspace' || pluginId === 'pilgrim-qzone';
   const isQq = pluginId === 'qq-onebot';
   const isBili = pluginId === 'bilibili';
 
@@ -489,7 +504,8 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
     setEditing(c.key);
     const cfg = c.policyConfig ?? {};
     setPolicyDraft({
-      mode: c.policyMode ?? 'confirm',
+      mode: privateSimulation && !['deny','confirm',...(c.accessType==='read'?['allow_simulated']:[])].includes(c.policyMode??'')
+        ? 'deny' : c.policyMode ?? 'confirm',
       maxPerHour: cfg.maxPerHour === undefined || cfg.maxPerHour === null ? '' : String(cfg.maxPerHour),
       maxPerDay: cfg.maxPerDay === undefined || cfg.maxPerDay === null ? '' : String(cfg.maxPerDay),
       cooldownSeconds: cfg.cooldownSeconds === undefined || cfg.cooldownSeconds === null ? '' : String(cfg.cooldownSeconds),
@@ -522,7 +538,7 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
         subjectType: 'global',
         subjectRef: '*',
         mode: policyDraft.mode,
-        config,
+        ...(privateSimulation ? {} : {config}),
         expectedVersion: c.policyVersion,
       });
       setEditing(null);
@@ -664,11 +680,12 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
         {editing === c.key && !unsupported && (
           <div className="sub-card mt-2">
             <div className="form-grid">
-              <Field label="默认授权方式" hint="默认拒绝；可设为逐次确认或允许（仅对已实现能力）">
+              <Field label="默认授权方式" hint={privateSimulation?'仅模拟。写入必须逐次确认。':'默认拒绝；可设为逐次确认或允许（仅对已实现能力）'}>
                 <select value={policyDraft.mode} onChange={(e) => setPolicyDraft((d) => ({ ...d, mode: e.target.value }))}>
-                  {Object.entries(MODE_LABEL).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                  {Object.entries(MODE_LABEL).filter(([v])=>!privateSimulation || v==='deny'||v==='confirm'||(v==='allow_simulated'&&c.accessType==='read')).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                 </select>
               </Field>
+              {!privateSimulation && <>
               <Field label="每小时上限" hint="留空=不限">
                 <input type="number" min={0} max={1000} value={policyDraft.maxPerHour} onChange={(e) => setPolicyDraft((d) => ({ ...d, maxPerHour: e.target.value }))} />
               </Field>
@@ -678,6 +695,7 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
               <Field label="冷却（秒）" hint="留空=无冷却">
                 <input type="number" min={0} max={86400} value={policyDraft.cooldownSeconds} onChange={(e) => setPolicyDraft((d) => ({ ...d, cooldownSeconds: e.target.value }))} />
               </Field>
+              </>}
             </div>
             <div className="inline-actions mt-2">
               <Button variant="primary" busy={busy === `policy-${c.key}`} onClick={() => void savePolicy(c)}>保存策略</Button>
@@ -689,94 +707,261 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
     );
   };
 
+  const accountStatusLabel = (raw?: string | null): string => {
+    switch (String(raw ?? '').toLowerCase()) {
+      case 'logged_in':
+      case 'authenticated':
+        return '已登录';
+      case 'connected':
+      case 'online':
+      case 'ready':
+        return '已连接';
+      case 'not_logged_in':
+      case 'logged_out':
+        return '未登录';
+      case 'disconnected':
+      case 'offline':
+        return '未连接';
+      case 'expired':
+      case 'auth_expired':
+        return '授权已过期（需重新登录）';
+      case 'unconfigured':
+      case 'not_configured':
+        return '尚未配置';
+      default:
+        return raw && !/^[a-z_]+$/i.test(raw) ? raw : '待检测';
+    }
+  };
+
+  const supportedCaps = capabilities.filter((c) => c.implementationStatus !== 'unsupported');
+  const unsupportedCaps = capabilities.filter((c) => c.implementationStatus === 'unsupported');
+
+  const qqOwnerCaps = supportedCaps.filter((c) => c.key.includes('owner') || (!c.key.includes('friend') && !c.key.includes('group') && !c.key.includes('qzone')));
+  const qqFriendCaps = supportedCaps.filter((c) => c.key.includes('friend') || c.key.includes('private'));
+  const qqGroupCaps = supportedCaps.filter((c) => c.key.includes('group'));
+  const qqQzoneCaps = capabilities.filter((c) => c.key.includes('qzone'));
+
+  const biliAccountCaps = supportedCaps.filter((c) => c.key.includes('account') || c.key.includes('auth') || c.key.includes('login'));
+  const biliBrowseCaps = supportedCaps.filter((c) => c.accessType === 'read' && !biliAccountCaps.includes(c));
+  const biliInteractCaps = supportedCaps.filter((c) => c.accessType !== 'read' && !biliAccountCaps.includes(c));
+
+  const ownerFriends = friendObjects.filter((f) => f.relationship === 'owner');
+  const otherFriends = friendObjects.filter((f) => f.relationship !== 'owner');
+  const activeFriend = otherFriends.find((f) => f.externalUserId === selectedFriendId) ?? otherFriends[0] ?? null;
+  const activeGroup = groupObjects.find((g) => g.groupId === selectedGroupId) ?? groupObjects[0] ?? null;
+
   return (
     <div className="stack">
       <Panel className="stack">
         <div className="row">
           <div className="grow">
-            <h2>能力与权限</h2>
-            <p className="muted">控制伙伴在这个插件里能看什么、能做什么；未实现或平台不支持的能力会自动保持关闭。</p>
+            <h2>权限与对象范围</h2>
+            <p className="muted">按实际使用对象控制伙伴能看什么、能做什么；未接入或平台暂不支持的能力已自动收起并保持关闭。</p>
           </div>
           <Button busy={busy === 'refresh'} onClick={() => void load()}>刷新状态</Button>
         </div>
-        <Facts rows={[
+        {privateSimulation ? <p className="muted">仅限主人主动调用，所有写入逐次确认。当前未连接真实账号。</p> : <Facts rows={[
           ['插件状态', data.enabled ? '已启用' : '已停用'],
-          ['账号状态', runtime?.accountStatus ?? data.accountStatus ?? '未知'],
+          ['账号与连接', accountStatusLabel(runtime?.accountStatus ?? data.accountStatus)],
           ['自主行动模式', runtime?.actionPolicyMode === 'read_only' ? '仅查看（只读）' : runtime?.actionPolicyMode === 'low_risk_auto' ? '低风险可自主执行' : '对外操作逐次确认'],
           ['安静与休眠', `${runtime?.sleepMode ? '休眠中' : '正常'} · ${runtime?.quietHoursEnabled ? `安静时段 ${runtime.quietHoursStart}–${runtime.quietHoursEnd}` : '未设安静时段'}`],
-        ]} />
+        ]} />}
         <details className="muted-xs">
-          <summary className="cursor-pointer">高级状态信息（实例标识、审批与来源）</summary>
+          <summary className="cursor-pointer">高级诊断 · 实例标识、审批与策略明细</summary>
           <div className="mt-2">
             <Facts rows={[
               ['插件与实例', `${data.pluginId} · ${instanceId.slice(0, 8)}`],
               ['安装审批', data.runtime?.approved ?? data.installApproved ? '已批准' : '未批准'],
-              ['信任级别', data.trustLevel === 'first_party' ? '第一方插件' : '第三方插件'],
-              ['低风险自主清单', runtime?.lowRiskCapabilities?.length ? runtime.lowRiskCapabilities.join('、') : '空'],
+              ['信任级别', data.trustLevel === 'first_party' ? '第一方内置插件' : '第三方插件'],
+              ['低风险自主数量', runtime?.lowRiskCapabilities?.length ? `${runtime.lowRiskCapabilities.length} 项` : '无'],
             ]} />
           </div>
         </details>
-        { (notice || err) && (notice ? <div role="status" className="success-inline">{notice}</div> : <State kind="error" text={err ?? ''} retry={() => void load()} />)}
-      </Panel>
-
-      <Panel className="stack">
-        <h2>能力权限列表（{capabilities.length} 项）</h2>
-        {capabilities.length === 0 ? <State kind="empty" text="该实例尚未声明能力" /> : capabilities.map(renderCapability)}
+        {(notice || err) && (notice ? <div role="status" className="success-inline">{notice}</div> : <State kind="error" text={err ?? ''} retry={() => void load()} />)}
       </Panel>
 
       {isQq && (
-        <>
-          <Panel className="stack">
-            <div className="row">
-              <div className="grow">
-                <h2>QQ 逐好友权限（{friendObjects.length} 位）</h2>
-                <p className="muted">主人与第三方明确区分；三态：继承/显式允许/显式拒绝。局部允许不能突破全局禁止与隐私限制。</p>
-              </div>
+        <Panel className="stack">
+          <div className="toolbar-row">
+            <div role="tablist" aria-label="QQ 权限分组" className="pills">
+              {([
+                ['owner', '主人'],
+                ['friend', `普通好友（${otherFriends.length}）`],
+                ['group', `群聊（${groupObjects.length}）`],
+                ['qzone', 'QQ 空间'],
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="tab"
+                  aria-selected={qqSection === key}
+                  aria-pressed={qqSection === key}
+                  onClick={() => setQqSection(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {qqSection === 'friend' && (
               <Button busy={busy === 'sync-friends'} onClick={() => void syncFriends()}>同步好友列表</Button>
-            </div>
-            {friendObjects.length === 0 ? <State kind="empty" text="尚未同步好友。请先配置并连接 OneBot，再点击同步好友列表。" /> : friendObjects.map((f) => (
-              <FriendEditor key={`${f.externalUserId}-${f.version}`} instanceId={instanceId} friend={f} onSaved={load} />
-            ))}
-          </Panel>
+            )}
+          </div>
 
-          <Panel className="stack">
-            <div>
-              <h2>QQ 逐群参与策略（{groupObjects.length} 个群）</h2>
-              <p className="muted">每个群独立配置模式、文字/图片/语音感知、主动发言频率与每日 Token 预算；关闭群聊不将内容送入模型，仅观察不对外发言，仅回应提及不自主插话。</p>
+          {qqSection === 'owner' && (
+            <div className="stack-sm">
+              <p className="muted-xs">管理与你本人（主人账号）的私聊接收、回复和受控主动联系权限。</p>
+              {ownerFriends.map((f) => (
+                <FriendEditor key={`${f.externalUserId}-${f.version}`} instanceId={instanceId} friend={f} onSaved={load} />
+              ))}
+              {qqOwnerCaps.length > 0 && (
+                <details className="sub-card">
+                  <summary className="cursor-pointer strong">查看主人私聊默认策略（{qqOwnerCaps.length} 项）</summary>
+                  <div className="stack-xs mt-2">{qqOwnerCaps.map(renderCapability)}</div>
+                </details>
+              )}
             </div>
-            <div className="row">
-              <div className="grow">
-                <Field label="添加或重新配置群号" hint="新群默认仅观察（listen），不会自动对外发言">
-                  <input value={newGroupId} placeholder="输入 QQ 群号" onChange={(e) => setNewGroupId(e.target.value)} />
-                </Field>
+          )}
+
+          {qqSection === 'friend' && (
+            <div className="stack-sm">
+              <p className="muted-xs">主人与普通好友严格隔离；请先选择一位好友，再查看和调整该好友的有效权限。</p>
+              {otherFriends.length === 0 ? (
+                <State kind="empty" text="尚未同步到普通好友。连接 OneBot 后点击「同步好友列表」即可按人配置。" />
+              ) : (
+                <>
+                  <Field label="选择好友对象">
+                    <select
+                      aria-label="选择要配置权限的 QQ 好友"
+                      value={activeFriend?.externalUserId ?? ''}
+                      onChange={(e) => setSelectedFriendId(e.target.value)}
+                    >
+                      {otherFriends.map((f) => (
+                        <option key={f.externalUserId} value={f.externalUserId}>
+                          {f.displayName ? `${f.displayName}（${f.externalUserId}）` : f.externalUserId}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  {activeFriend && (
+                    <FriendEditor key={`${activeFriend.externalUserId}-${activeFriend.version}`} instanceId={instanceId} friend={activeFriend} onSaved={load} />
+                  )}
+                </>
+              )}
+              {qqFriendCaps.length > 0 && (
+                <details className="sub-card">
+                  <summary className="cursor-pointer muted-xs">全局好友默认策略（{qqFriendCaps.length} 项）</summary>
+                  <div className="stack-xs mt-2">{qqFriendCaps.map(renderCapability)}</div>
+                </details>
+              )}
+            </div>
+          )}
+
+          {qqSection === 'group' && (
+            <div className="stack-sm">
+              <p className="muted-xs">未授权的群默认不参与；请先选择或添加一个 QQ 群，再查看该群的参与模式、禁用话题与有效权限。</p>
+              <div className="row">
+                <div className="grow">
+                  <Field label="添加新群号" hint="新添加的群默认为「仅观察」，不会自动对外发言">
+                    <input value={newGroupId} placeholder="输入 QQ 群号" onChange={(e) => setNewGroupId(e.target.value)} />
+                  </Field>
+                </div>
+                <Button busy={busy === 'new-group'} disabled={!newGroupId.trim()} onClick={() => void addOrEditGroup()}>添加群配置</Button>
               </div>
-              <Button busy={busy === 'new-group'} disabled={!newGroupId.trim()} onClick={() => void addOrEditGroup()}>添加/校准群配置</Button>
+              {groupObjects.length === 0 ? (
+                <State kind="empty" text="尚未配置任何 QQ 群；未添加的群消息不会进入模型或私人记忆。" />
+              ) : (
+                <>
+                  <Field label="选择要管理的 QQ 群">
+                    <select
+                      aria-label="选择要管理的 QQ 群"
+                      value={activeGroup?.groupId ?? ''}
+                      onChange={(e) => setSelectedGroupId(e.target.value)}
+                    >
+                      {groupObjects.map((g) => (
+                        <option key={g.groupId} value={g.groupId}>
+                          {g.displayName ? `${g.displayName}（${g.groupId}）` : g.groupId} · {GROUP_MODE_LABEL[g.mode] ?? g.mode}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  {activeGroup && (
+                    <GroupRow key={`${activeGroup.groupId}-${activeGroup.version}`} instanceId={instanceId} group={activeGroup} onSaved={load} />
+                  )}
+                </>
+              )}
+              {qqGroupCaps.length > 0 && (
+                <details className="sub-card">
+                  <summary className="cursor-pointer muted-xs">群聊全局默认策略（{qqGroupCaps.length} 项）</summary>
+                  <div className="stack-xs mt-2">{qqGroupCaps.map(renderCapability)}</div>
+                </details>
+              )}
             </div>
-            {groupObjects.length === 0 ? <State kind="empty" text="尚未配置任何 QQ 群。关闭的群不会进入模型；添加后默认为仅观察模式。" /> : groupObjects.map((g) => (
-              <GroupRow key={`${g.groupId}-${g.version}`} instanceId={instanceId} group={g} onSaved={load} />
-            ))}
-          </Panel>
-        </>
+          )}
+
+          {qqSection === 'qzone' && (
+            <div className="stack-sm">
+              <p className="muted-xs">真实 QQ 空间桥接当前保持未接入与禁用状态，仅如实展示阅读、点赞、评论与发布的权限边界，不提供无效开关。</p>
+              {qqQzoneCaps.length === 0 ? <State kind="empty" text="暂无 QQ 空间能力项" /> : qqQzoneCaps.map(renderCapability)}
+            </div>
+          )}
+        </Panel>
       )}
 
       {isBili && (
         <Panel className="stack">
-          <h2>B站能力状态</h2>
-          <p className="muted">只读探索（浏览/搜索/推荐/热门/关注/动态/评论阅读）与外部写入（评论/回复/点赞/收藏/关注/投币/动态发布/私信）及资源消耗能力分开判定；未实现的私信、动态发布、投币等保持禁用。</p>
-          <div className="muted">
-            只读能力：{grouped.bili.filter((c) => c.accessType === 'read').length} 项 ·
-            外部写入：{grouped.bili.filter((c) => c.accessType === 'write').length} 项 ·
-            资源消耗：{grouped.bili.filter((c) => c.accessType === 'resource').length} 项 ·
-            当前有效：{grouped.bili.filter((c) => c.effectiveAllowed).length} 项
+          <div role="tablist" aria-label="B站权限分组" className="pills">
+            {([
+              ['account', `账号与登录（${biliAccountCaps.length}）`],
+              ['browse', `浏览与学习（${biliBrowseCaps.length}）`],
+              ['interact', `互动与发布（${biliInteractCaps.length}）`],
+            ] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={biliSection === key}
+                aria-pressed={biliSection === key}
+                onClick={() => setBiliSection(key)}
+              >
+                {label}
+              </button>
+            ))}
           </div>
+          {biliSection === 'account' && (
+            <div className="stack-sm">
+              <p className="muted-xs">管理 B站网页端扫码登录态与账号基础信息读取权限（不触发客户端 APK 下载）。</p>
+              {biliAccountCaps.length === 0 ? <div className="muted-xs">账号登录状态由上方 B站账号卡片统一管理（当前：{accountStatusLabel(runtime?.accountStatus ?? data.accountStatus)}）。</div> : biliAccountCaps.map(renderCapability)}
+            </div>
+          )}
+          {biliSection === 'browse' && (
+            <div className="stack-sm">
+              <p className="muted-xs">控制搜索、推荐浏览、字幕读取与抽帧理解等只读学习权限；观看内容仅作为外部资料，不会冒充她的亲身经历。</p>
+              {biliBrowseCaps.length === 0 ? <State kind="empty" text="暂无只读浏览能力项" /> : biliBrowseCaps.map(renderCapability)}
+            </div>
+          )}
+          {biliSection === 'interact' && (
+            <div className="stack-sm">
+              <p className="muted-xs">对外评论、回复等互动默认关闭且受待确认中心逐稿审批保护；私信、投币、动态发布等未接入能力保持禁用。</p>
+              {biliInteractCaps.length === 0 ? <div className="muted-xs">当前无已开放的直接外部互动项，未接入互动能力已收纳在下方折叠区。</div> : biliInteractCaps.map(renderCapability)}
+            </div>
+          )}
         </Panel>
       )}
 
-      {!isQq && !isBili && grouped.other.length > 0 && (
+      {!isQq && !isBili && (
         <Panel className="stack">
-          <h2>通用能力声明</h2>
-          <p className="muted">第三方插件按 Manifest 声明的能力类型、实现/验证状态与默认权限展示；插件不能自行声明免除核心权限检查。</p>
+          <h2>可用能力与权限（{supportedCaps.length} 项）</h2>
+          {supportedCaps.length === 0 ? <State kind="empty" text="该插件尚未声明可配置能力" /> : supportedCaps.map(renderCapability)}
         </Panel>
+      )}
+
+      {unsupportedCaps.length > 0 && (
+        <details className="sub-card muted-xs">
+          <summary className="cursor-pointer">暂未接入的能力（{unsupportedCaps.length} 项 · 自动保持关闭，不提供无效开关）</summary>
+          <div className="stack-xs mt-2">
+            {unsupportedCaps.map(renderCapability)}
+          </div>
+        </details>
       )}
     </div>
   );

@@ -1,0 +1,10 @@
+{
+  "name": "pilgrim-qzone",
+  "version": "0.1.3",
+  "private": true,
+  "type": "module",
+  "description": "Pilgrim Q branch: QQ空间工具插件（经宿主受控桥接，零第三方运行时依赖）",
+  "engines": {
+    "node": ">=18"
+  }
+}

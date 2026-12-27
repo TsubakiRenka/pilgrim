@@ -6,20 +6,73 @@
   "apiVersion": "1",
   "kind": "tool",
   "description": "无副作用本地工具：回显输入并做长度校验；声明动作名不等于可从聊天自动调用，实际分发由宿主权限决定。",
-  "entry": { "type": "process", "command": "node", "args": ["index.js"] },
-  "requires": { "capabilities": [] },
-  "permissions": { "capabilities": [], "network": false, "storage": "plugin", "maxConcurrentCalls": 1, "maxExecutionMs": 10000 },
-  "configSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+  "entry": {
+    "type": "process",
+    "command": "node",
+    "args": [
+      "index.js"
+    ]
+  },
+  "requires": {
+    "capabilities": []
+  },
+  "permissions": {
+    "capabilities": [],
+    "network": false,
+    "storage": "plugin",
+    "maxConcurrentCalls": 1,
+    "maxExecutionMs": 10000
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
   "provides": {
     "tools": [
       {
         "name": "local.note",
         "description": "无副作用地格式化一条文本笔记。",
-        "inputSchema": { "type": "object", "properties": { "text": { "type": "string", "maxLength": 2000 } }, "required": ["text"], "additionalProperties": false },
-        "outputSchema": { "type": "object", "properties": { "note": { "type": "string" } } },
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string",
+              "maxLength": 2000
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "note": {
+              "type": "string"
+            }
+          }
+        },
         "riskLevel": "read_only"
       }
     ]
   },
-  "limits": { "timeoutMs": 10000 }
+  "limits": {
+    "timeoutMs": 10000
+  },
+  "capabilityDeclarations": [
+    {
+      "key": "local.note",
+      "title": "本地笔记",
+      "description": "仅回显本次文本，不保存。",
+      "accessType": "read",
+      "implementationStatus": "implemented",
+      "verificationStatus": "verified_controlled",
+      "defaultPermission": "deny",
+      "supportsAutonomous": false,
+      "supportsObjectPermission": false,
+      "approvalRequirement": "policy"
+    }
+  ]
 }

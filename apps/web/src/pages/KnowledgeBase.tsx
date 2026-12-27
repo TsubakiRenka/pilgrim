@@ -51,11 +51,11 @@ const SOURCE_STATUS_LABEL: Record<string, string> = {
 };
 
 const KNOWLEDGE_STATUS_LABEL: Record<string, string> = {
-  candidate: '候选·未验证',
-  supported: '有支持证据（未验证）',
-  validated: '已验证事实',
-  conflicted: '冲突中',
-  superseded: '已被取代',
+  candidate: '初步记录',
+  supported: '有资料依据',
+  validated: '已确认',
+  conflicted: '说法有冲突',
+  superseded: '已更新',
   retracted: '已撤回',
   archived: '已归档',
 };
@@ -150,7 +150,7 @@ function SourcesTab({ readOnly = false }: { readOnly?: boolean }) {
           ? { kind, url: url.trim(), title: title.trim() || undefined, visibilityScope, retentionClass }
           : { kind, mediaId, title: title.trim() || undefined, visibilityScope, retentionClass };
       await api.post('/sources/collect', body);
-      setNotice('已提交只读采集任务（后台异步采集与抽取）。采集完成后会自动生成知识候选。');
+      setNotice('已开始读取资料，整理完成后会出现在「学到的内容」中。');
       setUrl('');
       setFile(null);
       setTitle('');
@@ -390,20 +390,23 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
           <div className="v">{stats.data?.stats.sources ?? 0}</div>
         </Card>
       </div>
-      <div className="notice amber">
-        注意：<b>supported ≠ 已验证事实</b>，仅表示存在支持证据；MVP 未开启自动验证，界面与 API 均不提供标记为 validated 的入口。冲突项会同时展示支持与反驳双方证据。
+      <div className="notice blue">
+        <div>每条内容都保留原始出处；「有资料依据」代表来自已阅读的材料，存在不同说法的记录会同时列出双方依据。</div>
+        <details className="muted-xs mt-1">
+          <summary className="cursor-pointer">了解可信程度规则</summary>
+          <div className="mt-1">「有资料依据」（supported ≠ 已验证事实）仅表示存在已阅读材料支持；为保证严谨，界面不提供“标记为已验证事实”按钮。</div>
+        </details>
       </div>
 
       <Card>
         <div className="form-grid">
-          <Field label="状态">
+          <Field label="可信程度">
             <Select value={status} onChange={(e) => setStatus(e.target.value)}>
               <option value="">全部</option>
-              <option value="candidate">候选·未验证</option>
-              <option value="supported">有支持证据（未验证）</option>
-              <option value="conflicted">冲突中</option>
-              <option value="validated">已验证事实</option>
-              <option value="superseded">已被取代</option>
+              <option value="supported">有资料依据</option>
+              <option value="validated">已确认</option>
+              <option value="conflicted">说法有冲突</option>
+              <option value="superseded">已更新</option>
               <option value="retracted">已撤回</option>
               <option value="archived">已归档</option>
             </Select>
@@ -411,12 +414,12 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
           <Field label="类型">
             <Select value={type} onChange={(e) => setType(e.target.value)}>
               <option value="">全部</option>
-              <option value="fact">事实 fact</option>
-              <option value="concept">概念 concept</option>
-              <option value="method">方法 method</option>
-              <option value="procedure">流程 procedure</option>
-              <option value="opinion">观点 opinion</option>
-              <option value="hypothesis">假设 hypothesis</option>
+              <option value="fact">客观事实</option>
+              <option value="concept">概念理解</option>
+              <option value="method">方法技巧</option>
+              <option value="procedure">操作步骤</option>
+              <option value="opinion">观点看法</option>
+              <option value="hypothesis">待验证想法</option>
             </Select>
           </Field>
           <Field label="可见域">
@@ -424,15 +427,15 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
               <option value="">全部</option>
               <option value="user">仅自己</option>
               <option value="agent">伙伴</option>
-              <option value="tenant">租户</option>
+              <option value="tenant">共享空间</option>
               <option value="public">公开</option>
             </Select>
           </Field>
-          <Field label="标签">
-            <Input value={tag} onChange={(e) => setTag(e.target.value)} placeholder="domain tag" />
+          <Field label="主题标签">
+            <Input value={tag} onChange={(e) => setTag(e.target.value)} placeholder="按主题查找" />
           </Field>
           <Field label="关键词">
-            <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜索陈述/摘要" />
+            <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜索学到的内容或摘要" />
           </Field>
         </div>
       </Card>
@@ -441,11 +444,11 @@ function KnowledgeTab({ readOnly = false }: { readOnly?: boolean }) {
         <Card>
           <div className="subtitle mb-2">知识列表</div>
           {list.isLoading ? (
-            <Spinner text="加载知识中..." />
+            <Spinner text="正在整理学到的内容…" />
           ) : list.isError ? (
             <ErrorText error={list.error} />
           ) : !list.data?.items?.length ? (
-            <Empty text="暂无知识项；请先在来源管理采集网页或文档" />
+            <Empty text="还没有记录下学到的新内容；可以从「资料来源」添加网页或文档。" />
           ) : (
             <div className="stack-sm">
               {list.data.items.map((k) => (

@@ -1,3 +1,6 @@
+import { connection, configure, recordExpense } from '../connections/workbench-expense.js';
+import { expenseIntent } from '../domain/expense-intent.js';
+import { invokePrivate,checkArgs } from '../plugins/private-tools.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { AssistantOutputNormalizer, createConversationSchema, normalizeAssistantOutput, sendMessageSchema } from '@pilgrim/contracts';
 import { parse } from './validate.js';
@@ -112,6 +115,14 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     if (!id) throw new AppError('PARTNER_REQUIRED', '请先创建并选择一个伙伴');
     return id;
   };
+
+  const expenseOwner = (req: FastifyRequest) => {
+    const auth = req.auth!;
+    if(auth.role !== 'owner') throw AppError.forbidden();
+    return {tenantId:auth.tenantId,userId:auth.userId,agentId:agentOf(req)};
+  };
+  app.get('/workbench/expense', async req => connection(expenseOwner(req)));
+  app.post('/workbench/expense', async req => configure(expenseOwner(req),req.body));
 
   // M6-5：导航红点用——最近一条主动消息（当前租户/Agent/用户）。
   app.get('/proactive/latest', async (req) => {
@@ -339,6 +350,36 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     const auth = req.auth!;
     const body = parse(sendMessageSchema, req.body);
     const agentId = agentOf(req);
+
+    const owner=auth.role==='owner'?{tenantId:auth.tenantId,userId:auth.userId,agentId}:undefined;
+    const entry = expenseIntent(body.content ?? '');
+    if (entry !== undefined) {
+      if (!owner || !body.clientMessageId?.trim()) throw AppError.forbidden('仅限主人 Web 私聊');
+      await getConversation(auth.tenantId,agentId,auth.userId,conversationId);
+      const text = !entry || body.mediaIds?.length
+        ? '这笔还没记。请一次只说一笔今天的支出，比如「记账 买菜15元」，不要附带图片。'
+        : await recordExpense(owner,entry,body.clientMessageId);
+      reply.hijack();
+      reply.raw.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store'});
+      reply.raw.end('event: expense_reply\ndata: '+JSON.stringify({text})+'\n\nevent: done\ndata: {"privateTool":true}\n\n');
+      return;
+    }
+    // Private commands never enter the conversation, embeddings, diary, or model context.
+    const cmd=matchDeterministicSubjectToolIntent(body.content??'', 'web','private');
+    if(cmd && !['web.fetch_readonly','communication.voice','expression.play','device.status'].includes(cmd.toolName)) {
+      if(!owner || !body.clientMessageId || cmd.matchedBy!=='explicit_command') throw AppError.validation('请用主人私聊发送完整工具命令和参数');
+      const args={...cmd.args};
+      if(body.mediaIds?.length) {
+        if(cmd.toolName!=='qzone.post.create'||args.mediaIds) throw AppError.validation('图片请仅通过本次附件选择');
+        args.mediaIds=body.mediaIds;
+      }
+      const response=await invokePrivate(owner,cmd.toolName,args,'chat:'+body.clientMessageId);
+      reply.hijack();
+      reply.raw.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store'});
+      reply.raw.end('event: private_tool\ndata: '+JSON.stringify(response)+'\n\nevent: done\ndata: {"privateTool":true}\n\n');
+      return;
+    }
+    if(!cmd && /^(?:\/tool|调用工具|执行工具|用工具)\s/i.test((body.content??'').trim())) throw AppError.validation('工具命令格式错误或超长');
 
     // 1) 外部依赖检查在写消息/写出 SSE 响应头之前完成，便于 CONSENT_REQUIRED 等走统一 JSON 错误体，
     //    且未授权失败时不会落库用户消息（前端可用同一 clientMessageId 重试）。
@@ -938,7 +979,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       }
       if (!controller.signal.aborted) {
         try {
-          const toolPrompt = await buildSubjectToolPrompt(auth.tenantId, 'web', 'private');
+          const toolPrompt = await buildSubjectToolPrompt(auth.tenantId, 'web', 'private',owner);
           if (toolPrompt) {
             // 保持既有首个 system 提示（人格/认知整合指令）位置不变，避免改变上游模型对主提示的识别。
             const toolMsg = { role: 'system', content: toolPrompt } as (typeof finalMessages)[number];
@@ -1180,7 +1221,16 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       for (const p of proposals) {
         try {
           // M15.5.2 FIX-011：模型提案中的插件动作走主体工具链；本地可逆动作须主人明确确认，模型不能直接触发。
-          const desc = (await discoverSubjectTools(auth.tenantId, 'web', 'private')).find((t) => t.name === p.toolName);
+          const desc = (await discoverSubjectTools(auth.tenantId, 'web', 'private',owner)).find((t) => t.name === p.toolName);
+          if(desc?.privateOnly||/^(workspace|qzone)\./.test(p.toolName)){
+            let valid=false;
+            try { if(desc){ checkArgs(JSON.parse(desc.inputHint),p.arguments); valid=true; } } catch { /* never execute model suggestions */ }
+            const notice={toolName:p.toolName,plugin:true,state:'not_executed',rejected:true,decision:'deny',
+              reasons:[valid?'请由主人在私聊中明确调用该工具。':'工具不可用或参数有误。']};
+            proposalsOut.push(notice);
+            send('tool_result',notice);
+            continue;
+          }
           if (desc && desc.plugin && desc.pluginInstanceId) {
             let result;
             let toolMessageId: string | null = null;

@@ -11,6 +11,7 @@ import {
 import { getConfig } from '../config.js';
 import { getPool, query, withTransaction } from '../db/pool.js';
 import { AppError } from '../lib/errors.js';
+import { assertJsonSchemaInput } from '../lib/json-schema.js';
 import { newId } from '../lib/ids.js';
 import { camelRows, camelRow } from '../lib/mapper.js';
 import { writeAudit } from '../lib/audit.js';
@@ -18,7 +19,7 @@ import { appendEvent } from '../events/outbox.js';
 import { callCapability } from '../capabilities/gateway.js';
 import { getCapabilityRouteRow } from '../capability-routes/route-service.js';
 import { extractZipSafely, readZipEntries } from './zip.js';
-import { assertPluginRunnable, buildSandboxCommand, getSandboxStatus } from './sandbox.js';
+import { verifySandbox, assertPluginRunnable, buildSandboxCommand, getSandboxStatus } from './sandbox.js';
 import { PluginProcess } from './host.js';
 import {
   effectiveStoredBinding,
@@ -63,9 +64,17 @@ type PluginInstallationListRow = {
 const runtimes = new Map<string, RuntimeEntry>();
 const failureCounts = new Map<string, number>();
 const instanceEpoch = new Map<string, number>();
-const restartTimers = new Map<string, NodeJS.Timeout>();
 const startingInstances = new Map<string, Promise<void>>();
 const reconcilingInstances = new Set<string>();
+export const MAX_PLUGIN_RECOVERY_ATTEMPTS = 8;
+
+function validatePluginConfigAgainstManifest(manifest: PluginManifest, config: Record<string, unknown> | undefined): void {
+  if (!config) return;
+  const schema = (manifest as { configSchema?: unknown }).configSchema;
+  if (schema && typeof schema === 'object' && !Array.isArray(schema) && Object.keys(schema as Record<string, unknown>).length > 0) {
+    assertJsonSchemaInput(schema, config, 'VALIDATION_ERROR');
+  }
+}
 
 export function pluginsRoot(): string {
   if (process.env.PLUGINS_DIR) return resolve(process.env.PLUGINS_DIR);
@@ -633,7 +642,13 @@ function manifestFromZipEntries(entries: Array<{ name: string; data: Buffer }>):
   } catch {
     throw new AppError('PLUGIN_INSTALL_INVALID', 'plugin.json 不是合法 JSON');
   }
-  return { manifest: parseManifest(raw), checksum: '' };
+  const manifest=parseManifest(raw);
+  if(manifest.kind==='tool' && manifest.entry.type==='process') {
+    const path=manifest.entry.args?.[0]??'dist/index.js';
+    if(!root||!entries.some(e=>e.name===path)||new Set(entries.map(e=>e.name)).size!==entries.length)
+      throw new AppError('PLUGIN_INSTALL_INVALID','工具压缩包需在根目录提供清单及对应入口，且路径不可重复');
+  }
+  return { manifest, checksum: '' };
 }
 
 /** 安装前预览：只读解析 zip，不落盘、不创建任何记录。 */
@@ -670,7 +685,7 @@ export async function previewPluginZip(tenantId: string, zipBuffer: Buffer) {
 
 /** 第三方 zip 安装：20MB 限、安全解压、manifest 校验；安装后待 owner 审批权限。 */
 export async function installPluginZip(tenantId: string, zipBuffer: Buffer, actor: { userId: string; correlationId?: string | null }) {
-  readZipEntries(zipBuffer); // 先做结构校验
+  manifestFromZipEntries(readZipEntries(zipBuffer)); // 解压前检查根清单及工具入口
   const id = newId();
   const dest = join(installationsRoot(), id);
   await mkdir(dest, { recursive: true });
@@ -799,7 +814,7 @@ function isApproved(installation: Record<string, unknown>, manifest: PluginManif
   const trust = installation.trust_level ?? installation.trustLevel;
   if (trust === 'first_party') return true;
   const ap = (installation.approved_permissions ?? installation.approvedPermissions) as Record<string, unknown> | null;
-  if (!ap || typeof ap !== 'object') return false;
+  if (!ap || typeof ap !== 'object' || !Array.isArray(ap.capabilities)) return false;
   const caps = Array.isArray(ap.capabilities) ? ap.capabilities.map(String) : [];
   return manifest.requires.capabilities.every((c) => caps.includes(c.key));
 }
@@ -865,6 +880,7 @@ export async function startInstance(tenantId: string, instanceId: string, opts: 
     throw new AppError('PLUGIN_INSTALL_INVALID', '插件权限尚未获所有者批准，不能启用');
   }
   const sandbox = assertPluginRunnable(manifest, trustLevel);
+  if(trustLevel==='third_party') await verifySandbox(sandbox.runtime!);
   const pluginDir = await resolvePluginDir(installation);
   const dataDir = instanceDataDir(tenantId, instanceId);
   const config = (instance.config ?? {}) as Record<string, unknown>;
@@ -1006,7 +1022,12 @@ export async function startInstance(tenantId: string, instanceId: string, opts: 
        WHERE id=$1 AND tenant_id=$2`,
       [instanceId, tenantId, JSON.stringify({ status: 'error', checkedAt: new Date().toISOString(), error: message }), message],
     ).catch(() => undefined);
-    throw new AppError('PLUGIN_INSTALL_INVALID', `插件实例启动失败：${message}`);
+    const isTransient =
+      err instanceof AppError
+        ? err.retryable === true
+        : true;
+    const code = err instanceof AppError ? err.code : 'PROVIDER_UNAVAILABLE';
+    throw new AppError(code, `插件实例启动失败：${message}`, { retryable: isTransient });
   }
   })();
   startingInstances.set(instanceId, pending);
@@ -1019,11 +1040,6 @@ export async function startInstance(tenantId: string, instanceId: string, opts: 
 
 export async function stopInstance(instanceId: string): Promise<void> {
   instanceEpoch.set(instanceId, (instanceEpoch.get(instanceId) ?? 0) + 1);
-  const timer = restartTimers.get(instanceId);
-  if (timer) {
-    clearTimeout(timer);
-    restartTimers.delete(instanceId);
-  }
   failureCounts.delete(instanceId);
   const entry = runtimes.get(instanceId);
   if (!entry) return;
@@ -1270,6 +1286,10 @@ export async function preflightInstanceEnable(tenantId: string, instanceId: stri
       suggestion: '在安装卡片中审阅并批准 manifest 声明的必要权限；批准后仍需显式启用。',
     });
   }
+  if (trustLevel==='third_party' && sandbox.thirdPartyRunnable) {
+    try { await verifySandbox(sandbox.runtime!); }
+    catch { reasons.push({code:'sandbox_unavailable', message:'无法使用插件隔离环境', suggestion:'检查容器运行时、服务权限和本地插件镜像。'}); }
+  }
   if (trustLevel === 'third_party' && !sandbox.thirdPartyRunnable) {
     reasons.push({
       code: 'sandbox_unconfigured',
@@ -1367,6 +1387,7 @@ export async function executePluginCapabilityCall(
   source: 'plugin' | 'background' = 'plugin',
   taskPurpose = '',
 ) {
+  if(capabilityKey==='op.qzone.bridge') throw AppError.forbidden('空间桥接仅限关联到主人请求的专用通道');
   const purpose = taskPurpose.trim();
   const row = await query<{ mode: string | null; route_id: string | null; task_purpose: string }>(
     `SELECT mode, route_id, task_purpose FROM plugin_route_bindings
@@ -1483,6 +1504,13 @@ async function handleHostRequest(
     if (method === 'capabilities.stream') {
       throw new AppError('POLICY_DENIED', '插件能力调用暂不支持流式通道');
     }
+    if (capabilityKey==='op.qzone.bridge' && manifest.id==='pilgrim-qzone' &&
+        hostContext.healthProbe===true && (params.input as Record<string,unknown>)?.operation==='qzone.health') {
+      const b=await query(`SELECT 1 FROM plugin_route_bindings WHERE tenant_id=$1 AND plugin_instance_id=$2
+        AND capability_key=$3 AND task_purpose='' AND mode='default'`,[tenantId,entry.instanceId,capabilityKey]);
+      return {output:b.rowCount?{status:'succeeded',outputSummary:{adapter:'simulation',simulated:true}}:
+        {status:'failed',errorCode:'BRIDGE_NOT_CONFIGURED',outputSummary:{}}};
+    }
     const actor = actorFromHostContext(hostContext);
     if (!actor) throw new AppError('POLICY_DENIED', '插件能力调用缺少可信用户/伙伴上下文');
     // F045：能力级全局/策略禁止检查（含精确能力 deny 与后台自主策略检查）。
@@ -1510,6 +1538,10 @@ async function handleHostRequest(
     ).then((r) => {
       if (!r.rows[0]) throw new AppError('POLICY_DENIED', '插件能力调用上下文不属于当前租户');
     });
+    if (capabilityKey==='op.qzone.bridge') {
+      const { handleQzone }=await import('./private-tools.js');
+      return {output:await handleQzone(entry.tenantId,entry.instanceId,entry.installationId,hostContext,params.input),meta:{source:'controlled'}};
+    }
     const res = await executePluginCapabilityCall(
       tenantId,
       entry.instanceId,
@@ -1653,7 +1685,11 @@ export async function executeWithInstance(
 ) {
   if (!runtimes.get(instanceId)?.proc.running) await startInstance(tenantId, instanceId);
   const entry = runtimes.get(instanceId);
-  if (!entry) throw new AppError('PLUGIN_NOT_FOUND', '插件实例未运行');
+  if (!entry || entry.tenantId!==tenantId) throw new AppError('PLUGIN_NOT_FOUND', '插件实例未运行');
+  if (entry.trustLevel==='third_party' && entry.manifest.kind==='tool') {
+    if (!params.actionKind || !entry.manifest.provides?.tools?.some(t=>t.name===params.actionKind) ||
+        entry.installationId!==params.context?.installationId || !params.context?.privateCall) throw AppError.forbidden();
+  }
   if (entry.manifest.kind !== 'output_executor' && entry.manifest.kind !== 'tool') {
     throw new AppError('PLUGIN_INSTALL_INVALID', '插件不是输出执行器或工具');
   }
@@ -1664,12 +1700,22 @@ export async function executeWithInstance(
     }
   }
   const timeoutMs = Math.min(entry.manifest.permissions.maxExecutionMs ?? 60_000, params.deadlineMs ?? 60_000);
+  const wire = {
+    ...params,
+    ...(params.context?.privateCall ? { operationId: params.invocationId, context: {} } : {}),
+    deadlineMs: timeoutMs,
+  };
+  const beforeSend = params.context?.privateCall ? async () => {
+    const { recheckPrivateDispatch } = await import('./private-tools.js');
+    wire.deadlineMs = Math.min(timeoutMs, await recheckPrivateDispatch(tenantId, instanceId, params));
+    if (runtimes.get(instanceId) !== entry) throw AppError.forbidden();
+  } : undefined;
   const raw = (await entry.proc.request(
-    'execute',
-    { ...params, deadlineMs: timeoutMs },
-    timeoutMs + 1000,
-    params.context ?? {},
+    'execute', wire, timeoutMs + 1000, params.context ?? {}, beforeSend,
   )) as Record<string, unknown>;
+  if (beforeSend && (!raw?.status || !raw.outputSummary || typeof raw.outputSummary !== 'object' || Array.isArray(raw.outputSummary))) {
+    throw new AppError('CAPABILITY_OUTPUT_INVALID', '未取得有效工具回执');
+  }
   const status = String(raw?.status ?? 'failed');
   if (!['succeeded', 'failed', 'unknown_external_outcome'].includes(status)) {
     throw new AppError('CAPABILITY_OUTPUT_INVALID', '插件返回了非法 ActionResult 状态');
@@ -1937,6 +1983,7 @@ export async function createInstance(
   if (scanSensitiveRuntimeConfig(input.config)) {
     throw AppError.validation('插件配置不允许包含密钥/令牌等敏感字段');
   }
+  validatePluginConfigAgainstManifest(manifest, input.config);
   if (Object.keys(input.platformBinding).length > 0) {
     if (installation.trust_level !== 'first_party' || manifest.kind !== 'input_channel') {
       throw AppError.validation('仅受信任渠道插件可设置 platformBinding');
@@ -2046,6 +2093,9 @@ export async function updateInstance(
   const manifest = parseManifest(installation.manifest);
   if (input.config && scanSensitiveRuntimeConfig(input.config)) {
     throw AppError.validation('插件配置不允许包含密钥/令牌等敏感字段');
+  }
+  if (input.config) {
+    validatePluginConfigAgainstManifest(manifest, input.config);
   }
   if (input.platformBinding) {
     if (Object.keys(input.platformBinding).length > 0 && (installation.trust_level !== 'first_party' || manifest.kind !== 'input_channel')) {
@@ -2285,7 +2335,7 @@ export async function trialRunInstance(
   }
   const startedAt = Date.now();
   try {
-    const raw = (await entry.proc.request('health', { sample: true, sideEffects: 'none' }, 5000)) as Record<string, unknown>;
+    const raw = (await entry.proc.request('health', { sample: true, sideEffects: 'none' }, 5000, {healthProbe:true})) as Record<string, unknown>;
     const statusText = String(raw?.status ?? 'ok');
     const health = {
       status: statusText === 'ok' || statusText === 'degraded' || statusText === 'error' ? statusText : 'degraded',
@@ -2346,23 +2396,30 @@ export async function trialRunInstance(
   }
 }
 
-/** 用新 zip 升级实例到新版本：先安装/定位目标版本，再事务切换；失败保留旧版本与旧安装引用。 */
+/** 用新 zip 升级实例到新版本：先安装/定位目标版本，再带乐观锁事务切换；保留用户 desired_enabled 启用意愿，不因暂时启动失败丢失启用意愿。 */
 export async function upgradeInstance(
   tenantId: string,
   instanceId: string,
   zipBuffer: Buffer,
   actor: { userId: string; correlationId?: string | null },
+  opts: { expectedVersion?: number } = {},
 ) {
   const current = await getInstance(tenantId, instanceId);
+  if (opts.expectedVersion !== undefined && Number(current.version) !== opts.expectedVersion) {
+    throw AppError.conflict('VERSION_CONFLICT', '插件实例已被并发修改，请刷新后重试升级');
+  }
+  const expectedVer = Number(current.version);
   const currentInstallation = await getInstallation(tenantId, String(current.installation_id));
-  readZipEntries(zipBuffer);
-  const { manifest } = manifestFromZipEntries(readZipEntries(zipBuffer));
+  const zipEntries = readZipEntries(zipBuffer);
+  const { manifest } = manifestFromZipEntries(zipEntries);
   if (manifest.id !== String(currentInstallation.plugin_id)) {
     throw AppError.validation('升级包插件 id 与当前实例安装的插件不一致');
   }
   if (manifest.version === String(currentInstallation.version)) {
     throw AppError.conflict('PLUGIN_ALREADY_EXISTS', '目标版本与当前实例版本相同，无需升级');
   }
+  const currentConfig = (current.config && typeof current.config === 'object' ? current.config : {}) as Record<string, unknown>;
+  validatePluginConfigAgainstManifest(manifest, currentConfig);
   let target = await query(
     `SELECT ${OWNER_COLUMNS} FROM plugin_installations
      WHERE tenant_id=$1 AND plugin_id=$2 AND version=$3 AND deleted_at IS NULL`,
@@ -2385,17 +2442,39 @@ export async function upgradeInstance(
   }
   if (!target) throw new AppError('PLUGIN_NOT_FOUND', '目标版本安装记录不可用');
   const targetManifest = parseManifest(target.manifest);
-  const wasEnabled = Boolean(current.enabled);
+  const requiresApproval = !isApproved(target, targetManifest);
+  const wasDesiredEnabled = Boolean(current.desired_enabled ?? current.enabled);
+  const preserveDesiredEnabled = wasDesiredEnabled && !requiresApproval;
   await stopInstance(instanceId);
   let updatedRow: Record<string, unknown>;
   try {
     updatedRow = await withTransaction(async (client) => {
       const updated = await client.query(
-        `UPDATE plugin_instances SET installation_id=$3, enabled=false, desired_enabled=false, desired_state_updated_at=now(), recovery_state='disabled', recovery_next_retry_at=NULL, health=$4::jsonb, version=version+1, updated_at=now()
-         WHERE id=$1 AND tenant_id=$2 RETURNING ${INSTANCE_COLUMNS}`,
-        [instanceId, tenantId, target!.id, JSON.stringify({ status: 'disabled', checkedAt: new Date().toISOString(), error: null, reason: 'version_switched' })],
+        `UPDATE plugin_instances
+         SET installation_id=$3,
+             enabled=$5,
+             desired_enabled=$5,
+             desired_state_updated_at=now(),
+             recovery_state=CASE WHEN $5 THEN 'pending' ELSE 'disabled' END,
+             recovery_attempts=0,
+             recovery_next_retry_at=NULL,
+             recovery_last_error=NULL,
+             health=$4::jsonb,
+             version=version+1,
+             updated_at=now()
+         WHERE id=$1 AND tenant_id=$2 AND version=$6 RETURNING ${INSTANCE_COLUMNS}`,
+        [
+          instanceId,
+          tenantId,
+          target!.id,
+          JSON.stringify({ status: preserveDesiredEnabled ? 'starting' : 'disabled', checkedAt: new Date().toISOString(), error: null, reason: 'version_switched' }),
+          preserveDesiredEnabled,
+          expectedVer,
+        ],
       );
-      if (!updated.rows[0]) throw new AppError('PLUGIN_NOT_FOUND', '插件实例不存在');
+      if (!updated.rows[0]) {
+        throw AppError.conflict('VERSION_CONFLICT', '插件实例已被并发修改，请刷新后重试升级');
+      }
       await writeAudit(client, {
         tenantId,
         actorType: 'user',
@@ -2421,10 +2500,51 @@ export async function upgradeInstance(
       return updated.rows[0] as Record<string, unknown>;
     });
   } catch (err) {
-    if (wasEnabled) await startInstance(tenantId, instanceId).catch(() => undefined);
+    if (wasDesiredEnabled) {
+      const live = await getInstance(tenantId, instanceId).catch(() => null);
+      if (live && live.enabled === true && live.desired_enabled !== false) {
+        await startInstance(tenantId, instanceId).catch(() => undefined);
+      }
+    }
     throw err;
   }
-  const requiresApproval = !isApproved(target, targetManifest);
+  if (preserveDesiredEnabled) {
+    try {
+      await startInstance(tenantId, instanceId);
+      const afterStart = await getInstance(tenantId, instanceId);
+      if (afterStart.enabled !== true || afterStart.desired_enabled !== true) {
+        // 并发停用优先于升级恢复：绝不重新启用用户主动关闭的插件。
+        await stopInstance(instanceId);
+        return {
+          ok: true,
+          instance: { ...camelRow(afterStart), running: false },
+          installation: camelRow(target),
+          requiresApproval: false,
+          note: '已切换到新版本；检测到插件已被主动停用，保持停用状态。',
+        };
+      }
+      await markPluginRecovered(tenantId, instanceId, false);
+      const refreshed = await getInstance(tenantId, instanceId);
+      return {
+        ok: true,
+        instance: { ...camelRow(refreshed), running: true },
+        installation: camelRow(target),
+        requiresApproval: false,
+        note: '已切换到新版本并自动恢复运行。',
+      };
+    } catch (err) {
+      // R1-F03：暂时启动失败只记录恢复状态与退避/失败原因，绝不抹除用户的 desired_enabled 启用意愿！
+      await recordPluginRecoveryFailure(tenantId, instanceId, err);
+      const refreshed = await getInstance(tenantId, instanceId);
+      return {
+        ok: true,
+        instance: { ...camelRow(refreshed), running: false },
+        installation: camelRow(target),
+        requiresApproval: false,
+        note: `已切换到新版本并保留启用状态，但当前启动失败（${(err as Error)?.message ?? '未知错误'}），已进入异常恢复队列。`,
+      };
+    }
+  }
   return {
     ok: true,
     instance: { ...camelRow(updatedRow), running: false },
@@ -2434,14 +2554,19 @@ export async function upgradeInstance(
   };
 }
 
-/** 回退实例到之前的已审批安装版本（默认上一个版本，也可指定）。 */
+/** 回退实例到之前的已审批安装版本（默认上一个版本，也可指定）；支持 expectedVersion 并发保护并保持启用状态。 */
 export async function rollbackInstance(
   tenantId: string,
   instanceId: string,
   actor: { userId: string; correlationId?: string | null },
   targetInstallationId?: string,
+  expectedVersion?: number,
 ) {
   const current = await getInstance(tenantId, instanceId);
+  if (expectedVersion !== undefined && Number(current.version) !== expectedVersion) {
+    throw AppError.conflict('VERSION_CONFLICT', '插件实例已被并发修改，请刷新后重试回退');
+  }
+  const lockVer = Number(current.version);
   const currentInstallation = await getInstallation(tenantId, String(current.installation_id));
   let target: Record<string, unknown> | undefined;
   if (targetInstallationId) {
@@ -2470,17 +2595,37 @@ export async function rollbackInstance(
   if (!isApproved(target, targetManifest)) {
     throw new AppError('PLUGIN_INSTALL_INVALID', '回退目标版本权限尚未批准，请先批准后再回退');
   }
-  const wasEnabled = Boolean(current.enabled);
+  const wasDesiredEnabled = Boolean(current.desired_enabled ?? current.enabled);
   await stopInstance(instanceId);
   let updatedRow: Record<string, unknown>;
   try {
     updatedRow = await withTransaction(async (client) => {
       const updated = await client.query(
-        `UPDATE plugin_instances SET installation_id=$3, enabled=false, desired_enabled=false, desired_state_updated_at=now(), recovery_state='disabled', recovery_next_retry_at=NULL, health=$4::jsonb, version=version+1, updated_at=now()
-         WHERE id=$1 AND tenant_id=$2 RETURNING ${INSTANCE_COLUMNS}`,
-        [instanceId, tenantId, target!.id, JSON.stringify({ status: 'disabled', checkedAt: new Date().toISOString(), error: null, reason: 'version_rolled_back' })],
+        `UPDATE plugin_instances
+         SET installation_id=$3,
+             enabled=$5,
+             desired_enabled=$5,
+             desired_state_updated_at=now(),
+             recovery_state=CASE WHEN $5 THEN 'pending' ELSE 'disabled' END,
+             recovery_attempts=0,
+             recovery_next_retry_at=NULL,
+             recovery_last_error=NULL,
+             health=$4::jsonb,
+             version=version+1,
+             updated_at=now()
+         WHERE id=$1 AND tenant_id=$2 AND version=$6 RETURNING ${INSTANCE_COLUMNS}`,
+        [
+          instanceId,
+          tenantId,
+          target!.id,
+          JSON.stringify({ status: wasDesiredEnabled ? 'starting' : 'disabled', checkedAt: new Date().toISOString(), error: null, reason: 'version_rolled_back' }),
+          wasDesiredEnabled,
+          lockVer,
+        ],
       );
-      if (!updated.rows[0]) throw new AppError('PLUGIN_NOT_FOUND', '插件实例不存在');
+      if (!updated.rows[0]) {
+        throw AppError.conflict('VERSION_CONFLICT', '插件实例已被并发修改，请刷新后重试回退');
+      }
       await writeAudit(client, {
         tenantId,
         actorType: 'user',
@@ -2506,8 +2651,45 @@ export async function rollbackInstance(
       return updated.rows[0] as Record<string, unknown>;
     });
   } catch (err) {
-    if (wasEnabled) await startInstance(tenantId, instanceId).catch(() => undefined);
+    if (wasDesiredEnabled) {
+      const live = await getInstance(tenantId, instanceId).catch(() => null);
+      if (live && live.enabled === true && live.desired_enabled !== false) {
+        await startInstance(tenantId, instanceId).catch(() => undefined);
+      }
+    }
     throw err;
+  }
+  if (wasDesiredEnabled) {
+    try {
+      await startInstance(tenantId, instanceId);
+      const afterStart = await getInstance(tenantId, instanceId);
+      if (afterStart.enabled !== true || afterStart.desired_enabled !== true) {
+        await stopInstance(instanceId);
+        return {
+          ok: true,
+          instance: { ...camelRow(afterStart), running: false },
+          installation: camelRow(target),
+          note: '已回退到目标版本；检测到插件已被主动停用，保持停用状态。',
+        };
+      }
+      await markPluginRecovered(tenantId, instanceId, false);
+      const refreshed = await getInstance(tenantId, instanceId);
+      return {
+        ok: true,
+        instance: { ...camelRow(refreshed), running: true },
+        installation: camelRow(target),
+        note: '已回退到目标版本并自动恢复运行。',
+      };
+    } catch (err) {
+      await recordPluginRecoveryFailure(tenantId, instanceId, err);
+      const refreshed = await getInstance(tenantId, instanceId);
+      return {
+        ok: true,
+        instance: { ...camelRow(refreshed), running: false },
+        installation: camelRow(target),
+        note: `已回退到目标版本并保留启用状态，但启动失败（${(err as Error)?.message ?? '未知错误'}）。`,
+      };
+    }
   }
   return {
     ok: true,
@@ -2594,6 +2776,7 @@ export async function setInstanceBindings(
     }
     seen.add(seenKey);
     const intent = normalizePluginBindingInput(trustLevel, b);
+    if(b.capabilityKey==='op.qzone.bridge' && (intent.mode==='fixed'||taskPurpose)) throw AppError.validation('空间桥接仅支持禁止或默认模拟通道');
     if (intent.mode === 'fixed') {
       const route = await getCapabilityRouteRow(tenantId, intent.routeId!);
       if (!route) throw new AppError('ROUTE_NOT_CONFIGURED', '绑定的路由不存在');
@@ -2634,7 +2817,11 @@ export async function setInstanceBindings(
   return { ok: true, bindings: nextRows };
 }
 
-/** 将恢复失败写入持久状态并计算指数退避（最大 5 分钟），不会改变 enabled/desired_enabled。 */
+/**
+ * D-18 & R1-F03：将恢复失败写入持久状态，保留 enabled/desired_enabled（用户启用意愿），
+ * 但区分不可重试错误与可重试退避，并限制最大自动退避次数（MAX_PLUGIN_RECOVERY_ATTEMPTS）；
+ * 超限或不可重试错误置为 recovery_state='failed'，停止后台无效重试并等待人工恢复/修正配置。
+ */
 async function recordPluginRecoveryFailure(tenantId: string, id: string, err: unknown, now = new Date()): Promise<void> {
   const message = err instanceof Error ? err.message.slice(0, 300) : '插件启动失败';
   const cur = await query<{ recovery_attempts: number; enabled: boolean; desired_enabled: boolean | null }>(
@@ -2644,6 +2831,37 @@ async function recordPluginRecoveryFailure(tenantId: string, id: string, err: un
   const row = cur.rows[0];
   if (!row || row.enabled !== true || row.desired_enabled === false) return;
   const attempts = Math.max(0, Number(row.recovery_attempts ?? 0)) + 1;
+  const nonRetryable =
+    err instanceof AppError &&
+    (err.retryable === false ||
+      ['VALIDATION_ERROR', 'PLUGIN_INSTALL_INVALID', 'POLICY_DENIED', 'CONSENT_REQUIRED', 'PLUGIN_NOT_ALLOWED'].includes(err.code));
+  const exhausted = nonRetryable || attempts >= MAX_PLUGIN_RECOVERY_ATTEMPTS;
+  if (exhausted) {
+    const reason = nonRetryable ? 'non_retryable' : 'max_attempts_exceeded';
+    const health = {
+      status: 'error',
+      checkedAt: now.toISOString(),
+      error: message,
+      recovery: 'failed',
+      reason,
+      attempts,
+      nextRetryAt: null,
+      manualRecoveryRequired: true,
+    };
+    await query(
+      `UPDATE plugin_instances SET health=$3::jsonb, recovery_state='failed', recovery_attempts=$4,
+         recovery_next_retry_at=NULL, recovery_last_error=$5, recovery_updated_at=now(), updated_at=now()
+       WHERE id=$1 AND tenant_id=$2`,
+      [id, tenantId, JSON.stringify(health), attempts, message],
+    ).catch(() => undefined);
+    await writeAudit(getPool(), {
+      tenantId, actorType: 'system', actorId: 'plugin.recovery',
+      action: 'plugin.instance.recovery_exhausted', targetType: 'plugin_instance', targetId: id,
+      outcome: 'failure', reasonCode: nonRetryable ? 'PLUGIN_NON_RETRYABLE' : 'PLUGIN_RECOVERY_CAP_REACHED',
+      metadata: { attempts, nonRetryable, error: message },
+    }).catch(() => undefined);
+    return;
+  }
   const backoffSec = Math.min(300, Math.pow(2, Math.min(attempts - 1, 8)));
   const nextRetry = new Date(now.getTime() + backoffSec * 1000);
   const health = { status: 'error', checkedAt: now.toISOString(), error: message, recovery: 'backoff', attempts, nextRetryAt: nextRetry.toISOString() };
@@ -2700,10 +2918,12 @@ export async function reconcilePluginInstance(
     const { rows } = await query<{
       id: string; enabled: boolean; desired_enabled: boolean | null; installation_id: string;
       recovery_attempts: number; recovery_next_retry_at: Date | null; recovery_state: string;
+      recovery_last_error: string | null;
       installation_deleted_at: Date | null;
     }>(
       `SELECT i.id, i.enabled, i.desired_enabled, i.installation_id,
               i.recovery_attempts, i.recovery_next_retry_at, i.recovery_state,
+              i.recovery_last_error,
               p.deleted_at AS installation_deleted_at
        FROM plugin_instances i LEFT JOIN plugin_installations p ON p.id=i.installation_id AND p.tenant_id=i.tenant_id
        WHERE i.id=$1 AND i.tenant_id=$2`,
@@ -2725,9 +2945,13 @@ export async function reconcilePluginInstance(
     }
     if (runtimes.get(id)?.proc.running) return { status: 'running' };
     if (row.installation_deleted_at) {
-      const err = new AppError('PLUGIN_INSTALL_INVALID', '安装版本已删除，无法恢复');
+      const err = new AppError('PLUGIN_INSTALL_INVALID', '安装版本已删除，无法恢复', { retryable: false });
       await recordPluginRecoveryFailure(tenantId, id, err, now);
       return { status: 'failed', error: err.message };
+    }
+    // D-18：已达最大退避次数或不可重试失败时保持 failed 等待人工恢复，除非显式传入 ignoreBackoff（人工重试）。
+    if (!opts.ignoreBackoff && row.recovery_state === 'failed') {
+      return { status: 'failed', error: row.recovery_last_error ?? '插件处于待人工恢复状态' };
     }
     const nextRetry = row.recovery_next_retry_at ? new Date(row.recovery_next_retry_at) : null;
     if (!opts.ignoreBackoff && nextRetry && nextRetry.getTime() > now.getTime()) {
@@ -2782,8 +3006,6 @@ export async function healthCheckInstance(tenantId: string, id: string) {
   const instance = await getInstance(tenantId, id);
   const epochAtStart = instanceEpoch.get(id) ?? 0;
   if (!instance.enabled || instance.desired_enabled === false) {
-    const timer = restartTimers.get(id);
-    if (timer) { clearTimeout(timer); restartTimers.delete(id); }
     await stopInstance(id).catch(() => undefined);
     const health = { status: 'disabled', checkedAt: new Date().toISOString(), error: null };
     await query(`UPDATE plugin_instances SET health=$3::jsonb, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [
@@ -2820,7 +3042,7 @@ export async function healthCheckInstance(tenantId: string, id: string) {
   }
   let health: Record<string, unknown>;
   try {
-    const res = (await entry.proc.request('health', {}, 5000)) as Record<string, unknown>;
+    const res = (await entry.proc.request('health', {}, 5000, {healthProbe:true})) as Record<string, unknown>;
     const s = String(res?.status ?? 'ok');
     health = {
       status: s === 'ok' || s === 'degraded' || s === 'error' ? s : 'degraded',
@@ -2838,9 +3060,21 @@ export async function healthCheckInstance(tenantId: string, id: string) {
       error: err instanceof Error ? err.message.slice(0, 300) : '健康检查失败',
     };
     if (count >= 2) {
-      // 连续失败：停止旧进程后由统一对账在退避窗口外重启；不会绕过 desired_enabled。
+      // 连续失败：停止旧进程后由统一对账在退避窗口外重启；若立即恢复成功，直接返回恢复后的健康态。
       await stopInstance(id);
-      await reconcilePluginInstance(tenantId, id).catch(() => undefined);
+      const reconciled = await reconcilePluginInstance(tenantId, id).catch(() => null);
+      if (reconciled && (reconciled.status === 'recovered' || reconciled.status === 'running')) {
+        const recoveredHealth = {
+          status: 'ok',
+          checkedAt: new Date().toISOString(),
+          error: null,
+          recovered: true,
+        };
+        await query(`UPDATE plugin_instances SET health=$3::jsonb, updated_at=now() WHERE id=$1 AND tenant_id=$2`, [
+          id, tenantId, JSON.stringify(recoveredHealth),
+        ]).catch(() => undefined);
+        return recoveredHealth;
+      }
     }
   }
   // R10：健康检查期间发生 stop/restart 时，旧检查结果不得覆盖新状态。
@@ -2853,9 +3087,15 @@ export async function healthCheckInstance(tenantId: string, id: string) {
 
 export async function restartInstance(tenantId: string, id: string) {
   await stopInstance(id);
+  // 人工重启：重置失败计数，允许从 failed 状态恢复。
+  await query(
+    `UPDATE plugin_instances SET recovery_attempts=0, recovery_next_retry_at=NULL, recovery_state='pending', updated_at=now()
+     WHERE id=$1 AND tenant_id=$2 AND enabled=true AND desired_enabled=true`,
+    [id, tenantId],
+  ).catch(() => undefined);
   try {
     await startInstance(tenantId, id);
-    await markPluginRecovered(tenantId, id, false);
+    await markPluginRecovered(tenantId, id, true);
   } catch (err) {
     await recordPluginRecoveryFailure(tenantId, id, err);
     throw err;

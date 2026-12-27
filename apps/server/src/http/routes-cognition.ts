@@ -26,6 +26,7 @@ import {
   mergeMemories,
 } from '../domain/memory-service.js';
 import { auditMemoryQualityHistory } from '../domain/memory-quality-service.js';
+import { updateMemoryCardEntry } from '../domain/memory-card-service.js';
 import {
   listGoals,
   createUserGoal,
@@ -146,6 +147,27 @@ export default async function cognitionRoutes(app: FastifyInstance): Promise<voi
     const a = req.auth!;
     const { id } = req.params as { id: string };
     return requestMemoryEmbedding(a.tenantId, agentOf(req), a.userId, id, req.correlationId);
+  });
+
+  // E-20：直接纠正记忆内容（带 expectedVersion 乐观锁，保留 superseded 旧记录与主体归属标签）
+  app.patch('/memories/:id', async (req) => {
+    const a = req.auth!;
+    const { id } = req.params as { id: string };
+    const body = parse(
+      z.object({
+        content: z.string().trim().min(1).max(4000),
+        expectedVersion: z.number().int().min(1),
+      }),
+      req.body ?? {},
+    );
+    return updateMemoryCardEntry(
+      a.tenantId,
+      agentOf(req),
+      a.userId,
+      id,
+      { content: body.content, expectedVersion: body.expectedVersion },
+      req.correlationId,
+    );
   });
 
   app.post('/memories/:id/:action', async (req) => {

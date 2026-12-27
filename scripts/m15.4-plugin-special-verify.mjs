@@ -150,11 +150,21 @@ results.replyValidationAndModes = true;
 
 // P0：非点名兴趣消息进入 10 秒批量窗口，不逐条入旧回复；主体决策后才会创建 social.reply。
 await qqMod.upsertQqGroupSetting(T, qqInst, '88003', { mode: 'natural', enabled: true, displayName: '批量窗口群' }, { userId: U });
+// D-04：仅有兴趣命中时，自然参与和未授权的主动参与都不得插话。
+const countGroupBatches = () => n(`SELECT count(*)::int n FROM jobs WHERE tenant_id=$1 AND job_type='social.batch' AND payload->>'groupId'='88003'`, [T]);
+for (const mode of ['natural', 'active']) {
+  if (mode === 'active') await qqMod.upsertQqGroupSetting(T, qqInst, '88003', { mode, allowProactiveTopic: false }, { userId: U });
+  const observed = await channelMod.ingestChannelEnvelope(T, qqInst, manifestQq, env({ externalConversationId: 'group:88003', externalMessageId: `observe-${mode}`, text: '今天聊摄影构图' }));
+  assert.equal(observed.accepted, true);
+  assert.equal(observed.enqueued, false);
+  assert.equal(await countGroupBatches(), 0);
+}
+await qqMod.upsertQqGroupSetting(T, qqInst, '88003', { mode: 'active', allowProactiveTopic: true }, { userId: U });
 const batchIngest = await channelMod.ingestChannelEnvelope(T, qqInst, manifestQq, env({ externalConversationId: 'group:88003', externalMessageId: 'batch-msg-1', text: '今天聊摄影构图' }));
 assert.equal(batchIngest.accepted, true);
-const batchJobs = await n(`SELECT count(*)::int n FROM jobs WHERE tenant_id=$1 AND job_type='social.batch'`, [T]);
+const batchJobs = await countGroupBatches();
 const batchReplyJobs = await n(`SELECT count(*)::int n FROM jobs WHERE tenant_id=$1 AND job_type='social.reply' AND payload->>'externalMessageId'='batch-msg-1'`, [T]);
-assert.ok(batchJobs >= 1, '非点名候选应进入 social.batch');
+assert.equal(batchJobs, 1, '非点名候选应进入 social.batch');
 assert.equal(batchReplyJobs, 0, '批量窗口前不得逐条入 social.reply');
 const pendingState = await q(`SELECT pending_items FROM social_group_states WHERE tenant_id=$1 AND plugin_instance_id=$2 AND group_id='88003'`, [T, qqInst]);
 assert.ok(Array.isArray(pendingState.rows[0]?.pending_items) && pendingState.rows[0].pending_items.length >= 1, '批量待处理事件应持久化');

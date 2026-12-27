@@ -143,12 +143,28 @@ try {
 
   // 1) QQ 插件权限面板（真实 API）
   await page.goto(`${WEB}/plugins?plugin=qq-onebot&tab=overview`, { waitUntil: 'domcontentloaded' });
-  await page.getByText('能力与权限', { exact: false }).first().waitFor({ timeout: 25000 });
-  await page.getByText('QQ 逐好友权限', { exact: false }).first().waitFor({ timeout: 15000 });
-  await page.getByText('小樱', { exact: false }).first().waitFor({ timeout: 15000 });
-  await page.getByText('摄影同好群', { exact: false }).first().waitFor({ timeout: 15000 });
-  const qqText = await page.locator('body').innerText();
-  check('UI-S3-01', '正式 Plugins 页渲染 QQ 真实逐好友权限、逐群策略与五维能力状态', /小樱/.test(qqText) && /摄影同好群/.test(qqText) && /有效权限/.test(qqText) && /未实现|未验证/.test(qqText), qqText.slice(0, 1200));
+  const modal = page.getByRole('dialog');
+  const qqTabs = modal.getByRole('tablist', { name: 'QQ 权限分组' });
+  await qqTabs.getByRole('tab', { name: /^普通好友/ }).click();
+  const friendSelect = modal.getByLabel('选择要配置权限的 QQ 好友');
+  await friendSelect.selectOption(friend);
+  const friendName = await friendSelect.locator('option:checked').innerText();
+  await modal.getByText('全局好友默认策略', { exact: false }).click();
+  const friendText = await modal.innerText();
+  await qqTabs.getByRole('tab', { name: 'QQ 空间' }).click();
+  const spaceText = await modal.innerText();
+  await qqTabs.getByRole('tab', { name: /^群聊/ }).click();
+  const groupSelect = modal.getByLabel('选择要管理的 QQ 群');
+  await groupSelect.selectOption('88012');
+  const groupName = await groupSelect.locator('option:checked').innerText();
+  await modal.getByText('群聊全局默认策略', { exact: false }).click();
+  const qqText = await modal.innerText();
+  check('UI-S3-01', 'QQ 好友及群权限来自实际配置，空间桥接保持禁用',
+    friendName.includes('小樱') && groupName.includes('摄影同好群') &&
+    friendText.includes('有效权限：') && qqText.includes('有效权限：') &&
+    spaceText.includes('未接入与禁用') &&
+    ['插件状态', '账号与连接', '自主行动模式', '安静与休眠'].every(label => qqText.includes(label)),
+    JSON.stringify({ friendName, groupName, friendText: friendText.slice(-600), groupText: qqText.slice(-600) }));
   await shot(page, '01-plugins-qq-permissions-desktop.png');
   // 移动端 + 深色
   await page.setViewportSize({ width: 390, height: 844 }); await page.emulateMedia({ colorScheme: 'dark' }); await page.waitForTimeout(400);
@@ -159,10 +175,14 @@ try {
 
   // 2) B站插件
   await page.goto(`${WEB}/plugins?plugin=bilibili&tab=overview`, { waitUntil: 'domcontentloaded' });
-  await page.getByText('能力与权限', { exact: false }).first().waitFor({ timeout: 25000 });
-  await page.getByText('B站能力状态', { exact: false }).first().waitFor({ timeout: 15000 });
-  const biliText = await page.locator('body').innerText();
-  check('UI-S3-03', '正式 Plugins 页渲染 B站探索/社交能力、有效权限与运行状态', /B站|bilibili/i.test(biliText) && /只读|写入|资源消耗/.test(biliText) && /未实现|未验证/.test(biliText), biliText.slice(0, 1200));
+  const biliTabs = modal.getByRole('tablist', { name: 'B站权限分组' });
+  await biliTabs.getByRole('tab', { name: /^浏览与学习/ }).click();
+  const biliText = await modal.innerText();
+  await biliTabs.getByRole('tab', { name: /^互动与发布/ }).click();
+  const socialText = await modal.innerText();
+  check('UI-S3-03', '正式 Plugins 页渲染 B站探索/社交能力、有效权限与运行状态',
+    biliText.includes('只读') && biliText.includes('有效权限：') && biliText.includes('插件状态') &&
+    socialText.includes('逐稿审批') && socialText.includes('未接入'), socialText.slice(-900));
   await shot(page, '03-plugins-bilibili-permissions-desktop.png');
 
   // 3) 成长瞬间

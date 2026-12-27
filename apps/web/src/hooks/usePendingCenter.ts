@@ -5,6 +5,7 @@ import { useAuth } from '../auth/auth';
 export type PendingRecord = Record<string, any>;
 
 export interface PendingCenterData {
+  privateTools: PendingRecord[];
   proposals: PendingRecord[];
   actions: PendingRecord[];
   drafts: PendingRecord[];
@@ -46,18 +47,21 @@ export function usePendingCenter(options: { refetchInterval?: number } = {}) {
     retry: false,
     refetchInterval: options.refetchInterval,
     queryFn: async () => {
-      const [p, a, d, j] = await Promise.allSettled([
+      const [p, a, d, j, tools] = await Promise.allSettled([
         api.get<{ items: PendingRecord[] }>('/proposals?state=proposed'),
         api.get<{ items: PendingRecord[] }>('/actions?state=proposed'),
         api.get<{ items: PendingRecord[] }>('/social/drafts'),
         api.get<{ items: PendingRecord[] }>('/life/publish-requests?status=pending'),
+        me?.user.role==='owner'&&me.agent?.id?api.get<{items:PendingRecord[]}>('/subject-tools/pending'):Promise.resolve({items:[]}),
       ]);
+      const privateTools=tools.status==='fulfilled'?itemsOf(tools.value):[];
       const errors: string[] = [];
+      if(tools.status==='rejected') errors.push('私聊工具');
       if (p.status === 'rejected') errors.push('成长提案');
       if (a.status === 'rejected') errors.push('操作请求');
       if (d.status === 'rejected') errors.push('社交草稿');
       if (j.status === 'rejected') errors.push('日记发布审批');
-      if (p.status === 'rejected' && a.status === 'rejected' && d.status === 'rejected' && j.status === 'rejected') {
+      if (p.status === 'rejected' && a.status === 'rejected' && d.status === 'rejected' && j.status === 'rejected' && !privateTools.length) {
         throw new Error(`未能读取待确认事项（${errors.join('、')}）`);
       }
       const proposals = p.status === 'fulfilled' ? itemsOf(p.value).filter((x) => pendingState(x) === 'proposed') : [];
@@ -66,10 +70,10 @@ export function usePendingCenter(options: { refetchInterval?: number } = {}) {
       const journalApprovals = j.status === 'fulfilled' ? itemsOf(j.value).filter((x) => pendingState(x) === 'pending') : [];
       const pendingDrafts = drafts.filter((x) => pendingState(x) === 'pending_confirmation');
       const total =
-        proposals.length +
+        privateTools.length + proposals.length +
         journalApprovals.length +
         (a.status === 'fulfilled' ? actions.length : pendingDrafts.length);
-      return { proposals, actions, drafts, journalApprovals, errors, partial: errors.length > 0, total };
+      return { privateTools, proposals, actions, drafts, journalApprovals, errors, partial: errors.length > 0, total };
     },
   });
   return query;

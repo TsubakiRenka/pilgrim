@@ -10,7 +10,7 @@ import { AppError } from '../lib/errors.js';
 import { appendEvent } from '../events/outbox.js';
 import { writeAudit } from '../lib/audit.js';
 import { dedupeKeyOf } from './memory-service.js';
-import { inferSemanticKind } from './memory-quality-service.js';
+import { detectSubjectRole, encodeAttributionTags, inferSemanticKind } from './memory-quality-service.js';
 import { DEFAULT_INVARIANTS, getPersonaCard } from './persona-service.js';
 import { requestDeletion, requestDeletionInTx } from '../privacy/deletion-service.js';
 
@@ -222,14 +222,30 @@ export async function createAgent(
       const memoryId = newId();
       const content = m.content.trim();
       if (!content) continue;
-      const initialKind = inferSemanticKind({ content, memoryType: memoryTypeForSection(m.section), provenanceType: 'user_assertion' });
+      // B-13：初始记忆逐条按内容分类，不把 about_user 一律硬编码为 preference（如“我是摄影师”归 semantic/objective_fact）。
+      const sectionType = memoryTypeForSection(m.section);
+      const initialKind = inferSemanticKind({ content, memoryType: sectionType, provenanceType: 'user_assertion' });
+      const resolvedMemoryType =
+        initialKind === 'objective_fact' || initialKind === 'unknown'
+          ? 'semantic'
+          : initialKind === 'user_preference' || initialKind === 'agent_preference'
+            ? 'preference'
+            : initialKind === 'mutual_agreement'
+              ? 'relationship'
+              : sectionType;
+      const initialSubject = detectSubjectRole(content, 'owner');
+      const attributionTags = encodeAttributionTags({
+        subjectRole: initialSubject === 'unknown' ? 'owner' : initialSubject,
+        speakerRole: 'owner',
+        actorRole: initialSubject === 'unknown' ? 'owner' : initialSubject,
+      });
       await client.query(
         `INSERT INTO memory_records(
            id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
-           provenance_type, provenance_source, epistemic_status, semantic_kind, evidence_count,
+           provenance_type, provenance_source, provenance_processing, epistemic_status, semantic_kind, evidence_count,
            source_refs, confidence, importance, dedupe_key,
            pinned, clarity, clarity_changed_at, last_seen_at, recall_count, card_section, visibility_scope
-         ) VALUES ($1,$2,$3,$4,$4,$5,'active',$6,'user_assertion','user_input','asserted',$10,0,
+         ) VALUES ($1,$2,$3,$4,$4,$5,'active',$6,'user_assertion','user_input',$11::jsonb,'asserted',$10,0,
                    '["memory_card:manual","memory_card:onboarding"]'::jsonb,
                    1,0.85,$7,$8,'vivid',now(),now(),0,$9,'private')
          ON CONFLICT DO NOTHING`,
@@ -238,12 +254,13 @@ export async function createAgent(
           tenantId,
           id,
           userId,
-          memoryTypeForSection(m.section),
+          resolvedMemoryType,
           content,
           dedupeKeyOf(content),
           m.pinned ?? true,
           m.section,
           initialKind,
+          JSON.stringify(attributionTags),
         ],
       );
     }

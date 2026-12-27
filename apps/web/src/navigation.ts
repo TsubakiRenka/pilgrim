@@ -59,7 +59,7 @@ export const ZONES: NavZone[] = [
     items: [
       { to: '/memories', label: '她的记忆', desc: '按日期、类型与关键词查找她记住的事' },
       { to: '/memories/experiences', label: '共同经历', desc: '按事件发生时间回看一起经历的事' },
-      { to: '/memories/album', label: '相册', desc: '你们保存下来的照片与图片' },
+      { to: '/memories/album', label: '相册', desc: '你们保存下来的照片与图片', hidden: true },
       { to: '/relationship', label: '关系与约定', desc: '当前关系、沟通约定、暂停联系与历史变化' },
     ],
   },

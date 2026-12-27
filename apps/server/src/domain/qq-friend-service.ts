@@ -485,12 +485,17 @@ export async function handleSocialPrivateReplyJob(
     return { sent: false, status, errorCode: code };
   };
 
-  const recent = await query<{ actor_ref: string; external_message_id: string | null; segments: unknown; occurred_at: string | Date }>(
-    `SELECT actor_ref, external_message_id, segments, occurred_at FROM social_inbound_events
-     WHERE tenant_id=$1 AND plugin_instance_id=$2 AND platform='qq' AND event_type='private_message'
-       AND conversation_ref=$3 AND actor_ref=$4
-       AND occurred_at > now() - interval '24 hours'
-     ORDER BY occurred_at ASC LIMIT 12`,
+  // D-01：先按 occurred_at DESC, received_at DESC, id DESC 取最近 12 条（确保第 13 条及后续最新触发消息必入上下文），再反转为时间正序。
+  const recent = await query<{ id?: string; actor_ref: string; external_message_id: string | null; segments: unknown; occurred_at: string | Date; received_at?: string | Date }>(
+    `SELECT actor_ref, external_message_id, segments, occurred_at FROM (
+       SELECT id, actor_ref, external_message_id, segments, occurred_at, received_at
+       FROM social_inbound_events
+       WHERE tenant_id=$1 AND plugin_instance_id=$2 AND platform='qq' AND event_type='private_message'
+         AND conversation_ref=$3 AND actor_ref=$4
+         AND occurred_at > now() - interval '24 hours'
+       ORDER BY occurred_at DESC, received_at DESC, id DESC LIMIT 12
+     ) sub
+     ORDER BY occurred_at ASC, received_at ASC, id ASC`,
     [tenantId, pluginInstanceId, conversationRef, externalUserId],
   );
   const lines = recent.rows.map((r) => {

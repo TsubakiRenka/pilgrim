@@ -1,3 +1,5 @@
+import { PrivateApprovals } from '../components/PrivateTools';
+import { getActiveAgentId } from '../api/client';
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -419,17 +421,18 @@ export default function Proposals() {
   );
 
   return (
-    <div className="stack">
+    <div className="stack review-hub">
       <PageHeader
-        eyebrow="待确认"
+        eyebrow="我的决定"
         title="待确认中心"
-        description="成长提案、操作请求与社交草稿都在这里由你决定。需要外发的内容会先展示最终文案；未获你确认前不会真实发送。"
+        description="请核对目标与完整内容。需要确认的操作会等你批准后再执行。"
         action={
-          <Button loading={genBusy} onClick={generateReflection}>
+          <Button variant="secondary" loading={genBusy} onClick={generateReflection}>
             生成反思
           </Button>
         }
       />
+
 
       {genMsg && (
         <div role="status" className="notice blue">
@@ -454,31 +457,20 @@ export default function Proposals() {
         </InfoBanner>
       )}
 
-      <div className="summary-grid">
-        <div className="summary-tile">
-          <div className="k">成长提案（待处理）</div>
-          <div className="v">{center.data ? center.data.proposals.length : center.isError ? '—' : '…'}</div>
-        </div>
-        <div className="summary-tile">
-          <div className="k">操作请求（待处理）</div>
-          <div className="v">{center.data ? center.data.actions.length : center.isError ? '—' : '…'}</div>
-        </div>
-        <div className="summary-tile">
-          <div className="k">社交草稿（需关注）</div>
-          <div className="v">{center.data ? pendingDraftCount : center.isError ? '—' : '…'}</div>
-        </div>
-        <div className="summary-tile">
-          <div className="k">统一铃铛计数</div>
-          <div className="v">{center.data ? center.data.total : center.isError ? '读取失败' : '…'}</div>
-          <div className="sub">提案 + 操作；读取失败不显示为 0</div>
-        </div>
+      <div className="review-counts">
+        <strong>待确认 {center.data?.partial?'部分可见':center.data?.total??'—'}</strong>
+        <span>私聊工具 {center.data?.privateTools.length??'—'}</span>
+        <span>成长提案 {center.data?.proposals.length??'—'}</span>
+        <span>操作请求 {center.data?.actions.length??'—'}</span>
+        <span>日记 {center.data?.journalApprovals.length??'—'}</span>
+        <span>需关注的草稿 {center.data?pendingDraftCount:'—'}</span>
       </div>
-
+      <PrivateApprovals key={getActiveAgentId()} items={center.data?.privateTools??[]} />
       <Card className="stack-sm">
         <SectionHeader
           icon="sliders"
-          title="筛选"
-          description="按来源、状态、风险或时间筛选，也可以查看已处理的历史记录。"
+          title="其他请求与历史"
+          description="筛选下方的提案、操作和草稿。"
           action={
             <Button variant="secondary" loading={center.isFetching} onClick={() => void center.refetch()}>
               刷新
@@ -575,7 +567,7 @@ export default function Proposals() {
         </section>
       ) : center.isLoading ? (
         <Spinner text="加载待确认事项…" />
-      ) : center.isError ? null : filtered.length === 0 ? (
+      ) : center.isError || (!filtered.length && center.data?.privateTools?.length) ? null : filtered.length === 0 ? (
         <Card>
           <Empty text="当前筛选下没有待确认事项；可尝试切换筛选条件或刷新。" />
         </Card>

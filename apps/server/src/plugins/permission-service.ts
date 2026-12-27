@@ -295,6 +295,7 @@ export function resolveCapabilityDefinition(inst: InstanceContext, capabilityKey
 
 function isApproved(inst: InstanceContext): boolean {
   if (inst.trustLevel === 'first_party') return true;
+  if (!Array.isArray(inst.approvedPermissions.capabilities)) return false;
   const caps = stringList(inst.approvedPermissions.capabilities);
   const requires = asRecord(inst.manifest.requires);
   const required = Array.isArray(requires.capabilities) ? requires.capabilities as Record<string, unknown>[] : [];
@@ -1152,6 +1153,7 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
     if (def.approvalRequirement === 'confirm_each_time' && !ctx.approvalConfirmed) requiresApproval = true;
   }
 
+  if (ctx.approvalConfirmed && inst.trustLevel==='third_party' && inst.manifest.kind==='tool' && mode==='interactive' && ctx.isOwner) requiresApproval=false;
   if (requiresApproval) {
     add('approval_required', false, def.key);
     return { allowed: false, requiresApproval: true, reasonCode: 'APPROVAL_REQUIRED', reason: `能力 ${def.key} 需要具体内容/对象/版本绑定的审批后才能执行`, capability: def, checks, effectiveSource, instanceStatus };

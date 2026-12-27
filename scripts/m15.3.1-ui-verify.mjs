@@ -322,17 +322,18 @@ async function main() {
   const modal = qqOpen.dialog;
   await page.waitForTimeout(300);
   const overviewText = await modal.innerText();
-  const visibleTabs = (await modal.getByRole('tab').allInnerTexts()).map((x) => x.trim());
+  const detailTabs = modal.getByRole('tablist', { name: '插件详情分组' });
+  const visibleTabs = (await detailTabs.getByRole('tab').allInnerTexts()).map((x) => x.trim());
   const allowedTabs = ['常规与连接', '功能与行为', '模型与能力', '权限与隐私', '开发者维护'];
   const tabsAllowed = visibleTabs.every((t) => allowedTabs.includes(t));
   const requiredTabsPresent = visibleTabs.includes('常规与连接') && visibleTabs.includes('权限与隐私');
   const noDeveloperLeak = !overviewText.includes('manifest 与安装记录') && !overviewText.includes('实例额度与用量') && !overviewText.includes('多版本升级/回退');
   const normalDetailOk = tabsAllowed && requiredTabsPresent && !visibleTabs.includes('高级维护') && !visibleTabs.includes('开发者维护') && noDeveloperLeak;
   for (const tab of visibleTabs.filter((x) => x !== '常规与连接')) {
-    await modal.getByRole('tab', { name: tab, exact: true }).click();
+    await detailTabs.getByRole('tab', { name: tab, exact: true }).click();
     await page.waitForTimeout(150);
     const t = await modal.innerText();
-    const expected = tab === '功能与行为' ? '提供能力' : tab === '权限与隐私' ? '所需模型能力' : tab === '模型与能力' ? '继承' : '';
+    const expected = tab === '功能与行为' ? '支持的功能范围' : tab === '权限与隐私' ? '所需模型能力' : tab === '模型与能力' ? '继承' : '';
     if (expected && !t.includes(expected)) {
       check(`QQ详情分组 ${tab} 内容缺失`, false, t.slice(0, 500));
     }
@@ -416,7 +417,8 @@ async function main() {
   const pendingText = await page.locator('body').innerText();
   check(
     'UI08 待确认中心聚合来源/风险/时间/状态筛选与权限申请待接入说明',
-    pendingText.includes('待确认中心') && pendingText.includes('权限与隐私') && pendingText.includes('待接入') && pendingText.includes('统一铃铛计数'),
+    pendingText.includes('待确认中心') && pendingText.includes('权限与隐私') && pendingText.includes('待接入') && pendingText.includes('私聊工具') &&
+      (await page.getByTestId('todo-bell').first().getAttribute('aria-label'))?.includes('待确认'),
     pendingText.slice(0, 700),
   );
   await shot(page, 'desktop-pending-center.png');
@@ -426,7 +428,8 @@ async function main() {
   const partialText = await page.locator('body').innerText();
   check(
     'UI08 部分来源读取失败时显示“部分来源读取失败”，铃铛不伪装为零待办',
-    partialText.includes('部分来源读取失败') && partialText.includes('不代表零待办'),
+    partialText.includes('部分来源读取失败') && partialText.includes('不代表零待办') &&
+      (await page.getByTestId('todo-bell').first().getAttribute('aria-label'))?.includes('部分来源读取失败'),
     partialText.slice(0, 700),
   );
   await page.unroute('**/api/actions?state=proposed');

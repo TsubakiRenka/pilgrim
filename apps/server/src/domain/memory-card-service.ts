@@ -19,6 +19,8 @@ import { recoverClarityOnRecall } from './memory-decay-service.js';
 import type { ContextAudience } from '../context/types.js';
 import { buildRecordVisibilitySql, validateAudience } from '../context/visibility.js';
 import {
+  detectSubjectRole,
+  encodeAttributionTags,
   inferSemanticKind,
   renderFirstPersonMemory,
   semanticKindLabel,
@@ -213,7 +215,10 @@ export async function listMemoryCard(
   if (!opts.includePending) {
     cond.push(`status IN ('active','validated','conflicted')`);
   }
-  if (!opts.includeForgotten) cond.push(`clarity <> 'forgotten'`);
+  if (!opts.includeForgotten) {
+    cond.push(`clarity <> 'forgotten'`);
+    cond.push(`(valid_until IS NULL OR valid_until > now())`);
+  }
   if (opts.section) {
     cond.push(`card_section = $${idx++}`);
     params.push(opts.section);
@@ -376,16 +381,22 @@ export async function createMemoryCardEntry(
     const id = newId();
     const sourceRefs = ['memory_card:manual', ...(idemRef ? [idemRef] : [])];
     const semanticKind = inferSemanticKind({ content: input.content, memoryType, provenanceType: 'user_assertion' });
+    const detectedSubj = detectSubjectRole(input.content, 'owner');
+    const attributionTags = encodeAttributionTags({
+      subjectRole: detectedSubj === 'unknown' ? 'owner' : detectedSubj,
+      speakerRole: 'owner',
+      actorRole: detectedSubj === 'unknown' ? 'owner' : detectedSubj,
+    });
     let inserted;
     try {
       inserted = await client.query<Record<string, unknown>>(
         `INSERT INTO memory_records(
            id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
-           provenance_type, provenance_source, epistemic_status, semantic_kind, evidence_count,
+           provenance_type, provenance_source, provenance_processing, epistemic_status, semantic_kind, evidence_count,
            source_refs, confidence, importance, dedupe_key,
            pinned, clarity, clarity_changed_at, last_seen_at, recall_count, card_section,
            visibility_scope, group_id
-         ) VALUES ($1,$2,$3,$4,$4,$5,'active',$6,'user_assertion','user_input','asserted',$12,0,
+         ) VALUES ($1,$2,$3,$4,$4,$5,'active',$6,'user_assertion','user_input',$13::jsonb,'asserted',$12,0,
                    $7::jsonb,1,$8,$9,$10,'vivid',now(),now(),0,$11,'private',NULL)
          RETURNING ${CARD_COLUMNS}`,
         [
@@ -401,6 +412,7 @@ export async function createMemoryCardEntry(
           pinned,
           section,
           semanticKind,
+          JSON.stringify(attributionTags),
         ],
       );
     } catch (err) {
@@ -498,16 +510,22 @@ export async function updateMemoryCardEntry(
       );
       const dedupeKey = newDedupeKey;
       const revisedKind = inferSemanticKind({ content: input.content!, memoryType: String(old.memory_type ?? 'semantic'), provenanceType: 'user_assertion' });
+      const revisedSubjectRole = detectSubjectRole(input.content!, 'owner');
+      const revisedAttribution = JSON.stringify(encodeAttributionTags({
+        subjectRole: revisedSubjectRole,
+        speakerRole: 'owner',
+        actorRole: revisedSubjectRole,
+      }));
       let inserted;
       try {
         inserted = await client.query<Record<string, unknown>>(
           `INSERT INTO memory_records(
              id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
-             provenance_type, provenance_source, epistemic_status, semantic_kind, evidence_count,
+             provenance_type, provenance_source, provenance_processing, epistemic_status, semantic_kind, evidence_count,
              source_refs, evidence_refs, relation_refs, confidence, importance,
              dedupe_key, pinned, clarity, clarity_changed_at, last_seen_at, recall_count,
              card_section, forgotten_at, visibility_scope, group_id
-           ) VALUES ($1,$2,$3,$4::uuid,COALESCE($14::uuid,$4::uuid),$5,'active',$6,'user_assertion','user_input','asserted',$15::text,
+           ) VALUES ($1,$2,$3,$4::uuid,COALESCE($14::uuid,$4::uuid),$5,'active',$6,'user_assertion','user_input',$19::jsonb,'asserted',$15::text,
                      COALESCE($16::int,0)+1,'["memory_card:manual"]'::jsonb,
                      $7::jsonb,$8::jsonb,1,$9,$10,$11,$12,now(),now(),0,$13,NULL,$17::text,$18::uuid)
            RETURNING ${CARD_COLUMNS}`,
@@ -530,6 +548,7 @@ export async function updateMemoryCardEntry(
             old.evidence_count ?? 0,
             String(old.visibility_scope ?? 'private'),
             old.group_id ?? null,
+            revisedAttribution,
           ],
         );
       } catch (err) {

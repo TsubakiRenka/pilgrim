@@ -7,6 +7,8 @@
  *  - 所有调用记录审计与 plugin_call_logs；失败不伪装成功；工具消息标记 technicalOnly/skipMemoryExtract/skipDiary。
  */
 import { query, withTransaction, getPool } from '../db/pool.js';
+import { discoverPrivate } from '../plugins/private-tools.js';
+import type { Owner } from '../plugins/private-ledger.js';
 import { newId } from '../lib/ids.js';
 import { writeAudit } from '../lib/audit.js';
 import {
@@ -20,6 +22,7 @@ export type SubjectToolChannel = 'web' | 'qq';
 export type SubjectToolVisibility = 'private' | 'group' | string;
 
 export interface SubjectToolDescriptor {
+  privateOnly?: boolean;
   name: string;
   label: string;
   description: string;
@@ -98,6 +101,7 @@ function pluginActionMap(instances: ToolCapableInstance[]): Map<string, ToolCapa
   for (const inst of instances) {
     const actions = inst.manifest.provides?.actions ?? [];
     for (const action of actions) {
+      if (inst.trustLevel!=='first_party' && inst.manifest.kind==='tool') continue;
       if (!map.has(action)) map.set(action, inst);
     }
   }
@@ -109,11 +113,12 @@ export async function discoverSubjectTools(
   tenantId: string,
   channel: SubjectToolChannel,
   visibilityScope: SubjectToolVisibility = 'private',
+  owner?: Owner,
 ): Promise<SubjectToolDescriptor[]> {
   const instances = await listToolCapableInstances(tenantId).catch(() => [] as ToolCapableInstance[]);
   const actions = pluginActionMap(instances);
   const names = ['web.fetch_readonly', 'communication.voice', 'expression.play', 'device.status'];
-  return names.map((name) => {
+  const builtins:SubjectToolDescriptor[]=names.map((name) => {
     const meta = LABELS[name] ?? { label: name, description: name, hint: '{}' };
     const inst = actions.get(name) ?? null;
     const channelAllowed = CHANNEL_ALLOWLIST[channel].includes(name) && !(channel === 'qq' && visibilityScope !== 'private');
@@ -148,6 +153,10 @@ export async function discoverSubjectTools(
       inputHint: meta.hint,
     };
   });
+  if (owner?.tenantId===tenantId && channel==='web' && visibilityScope==='private') {
+    builtins.push(...await discoverPrivate(owner,instances));
+  }
+  return builtins;
 }
 
 /** 供主体模型上下文使用的精简工具目录；只列出当前通道真实可用工具。 */
@@ -155,10 +164,11 @@ export async function buildSubjectToolPrompt(
   tenantId: string,
   channel: SubjectToolChannel,
   visibilityScope: SubjectToolVisibility = 'private',
+  owner?: Owner,
 ): Promise<string> {
-  const tools = (await discoverSubjectTools(tenantId, channel, visibilityScope)).filter((t) => t.available);
+  const tools = (await discoverSubjectTools(tenantId, channel, visibilityScope,owner)).filter((t) => t.available);
   if (tools.length === 0) return '';
-  const lines = tools.map((t) => `- ${t.name}：${t.description} 参数示例 ${t.inputHint}`);
+  const lines = tools.map((t) => t.privateOnly ? `- ${t.name}：只允许建议主人亲自输入 /tool 命令，禁止自动执行。字段 ${Object.keys(JSON.parse(t.inputHint).properties??{}).filter(k=>k!=='confirm'&&/^[a-zA-Z0-9_]+$/.test(k)).join(',')}` : `- ${t.name}：${t.description} 参数示例 ${t.inputHint}`);
   return [
     '【可用工具】以下工具由宿主策略与用户授权共同约束，仅在用户明确要求时使用。',
     ...lines,
@@ -184,7 +194,7 @@ export function matchDeterministicSubjectToolIntent(
   visibilityScope: SubjectToolVisibility = 'private',
 ): SubjectToolMatch | null {
   const text = rawText.trim();
-  if (!text || text.length > 4000) return null;
+  if (!text || text.length > (channel==='web' && text.startsWith('/tool ')?18000:4000)) return null;
   if (channel === 'qq' && visibilityScope !== 'private') return null;
 
   // 1) 显式命令：/tool <name> <json> 或 调用工具 <name> <json>（全部通道）

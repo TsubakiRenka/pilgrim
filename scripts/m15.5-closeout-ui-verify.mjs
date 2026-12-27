@@ -334,11 +334,13 @@ try {
   await page.reload({ waitUntil: 'domcontentloaded' });
   const biliCard = page.getByTestId('growth-bilibili-activities');
   await biliCard.waitFor({ timeout: 15000 });
-  const biliCardText = await biliCard.innerText();
+  const activity = biliCard.locator('li', { hasText: 'B站 UI 有限感知验证' });
+  await activity.getByText('运行诊断与用量明细', { exact: true }).click();
+  const biliCardText = await activity.innerText();
   check('UI-5b：成长页自主探索活动卡片展示有限感知范围/费用/经历状态并提供暂停入口',
     biliCardText.includes('B站 UI 有限感知验证') && biliCardText.includes('字幕覆盖 86%') && biliCardText.includes('未抽看画面') &&
-      biliCardText.includes('完整观看：否') && biliCardText.includes('已形成经历') && biliCardText.includes('已知费用 $0.0021') &&
-      await biliCard.locator('li', { hasText: 'B站 UI 有限感知验证' }).getByRole('button', { name: '暂停' }).isVisible(),
+      biliCardText.includes('完整观看：否') && biliCardText.includes('已形成学习与探索记录') && biliCardText.includes('估算费用 $0.0021') &&
+      await activity.getByRole('button', { name: '暂停' }).isVisible(),
     biliCardText.slice(0, 600));
   await shot(page, 'growth-bilibili-activities.png');
 

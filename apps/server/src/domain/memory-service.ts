@@ -8,7 +8,7 @@ import { appendEvent } from '../events/outbox.js';
 import { writeAudit } from '../lib/audit.js';
 import { sha256Hex } from '../lib/crypto.js';
 import { pageParams, slicePage } from '../lib/pagination.js';
-import { decorateMemoryRecord, inferSemanticKind } from './memory-quality-service.js';
+import { decorateMemoryRecord, detectSubjectRole, encodeAttributionTags, inferSemanticKind } from './memory-quality-service.js';
 
 export const MEMORY_COLUMNS = `id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
   normalized_claims, provenance_type, provenance_source, provenance_processing, epistemic_status,
@@ -80,6 +80,7 @@ export async function listMemories(
   }
   if (filter.view === 'confirmed') {
     conditions.push(`status IN ('active','validated','conflicted')`);
+    conditions.push(`(valid_until IS NULL OR valid_until > now())`);
   } else if (filter.view === 'candidate') {
     conditions.push(`status='candidate'`);
   } else if (filter.view === 'historical') {
@@ -280,14 +281,20 @@ export async function createUserMemory(
 
     const id = newId();
     const semanticKind = inferSemanticKind({ content: input.content, memoryType: input.memoryType, provenanceType: 'user_assertion' });
+    const detectedSubject = detectSubjectRole(input.content, 'owner');
+    const attributionTags = encodeAttributionTags({
+      subjectRole: detectedSubject === 'unknown' ? 'owner' : detectedSubject,
+      speakerRole: 'owner',
+      actorRole: detectedSubject === 'unknown' ? 'owner' : detectedSubject,
+    });
     const { rows } = await client.query(
       `INSERT INTO memory_records(
          id, tenant_id, agent_id, user_id, owner_user_id, memory_type, status, content,
-         provenance_type, provenance_source, epistemic_status, semantic_kind, evidence_count,
+         provenance_type, provenance_source, provenance_processing, epistemic_status, semantic_kind, evidence_count,
          confidence, importance, dedupe_key, visibility_scope
-       ) VALUES ($1,$2,$3,$4,$4,$5,'active',$6,'user_assertion','user_input','asserted',$10,0,$7,$8,$9,'private')
+       ) VALUES ($1,$2,$3,$4,$4,$5,'active',$6,'user_assertion','user_input',$11::jsonb,'asserted',$10,0,$7,$8,$9,'private')
        RETURNING ${MEMORY_COLUMNS}`,
-      [id, tenantId, agentId, userId, input.memoryType, input.content, input.confidence, input.importance, dedupeKey, semanticKind],
+      [id, tenantId, agentId, userId, input.memoryType, input.content, input.confidence, input.importance, dedupeKey, semanticKind, JSON.stringify(attributionTags)],
     );
     await appendEvent(client, {
       tenantId,

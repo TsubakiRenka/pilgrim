@@ -509,6 +509,7 @@ async function main() {
     await page.getByText('她的记忆', { exact: true }).first().waitFor({ timeout: 15000 });
     await page.getByRole('button', { name: '添加记忆', exact: true }).click();
     await page.getByLabel('记忆内容', { exact: true }).fill(memText);
+    await page.getByText('可选：手动指定分类', { exact: false }).click();
     await page.getByLabel('记忆类型', { exact: true }).selectOption('semantic');
     await page.getByRole('button', { name: '保存记忆', exact: true }).click();
     await page.getByText(memText, { exact: false }).first().waitFor({ timeout: 15000 });
@@ -586,7 +587,9 @@ async function main() {
     const expApi = await apiCall(apiBase, '/api/growth/timeline?types=proactive,relationship,contact_control,memory,action&limit=40', { cookie, csrf, agentId });
     check('M15.3.3 共同经历：读取真实时间线接口并按事件发生时间展示或显示真实空状态', expApi.res.ok && (expText.includes('还没有共同经历记录') || expText.includes('查看记录详情') || expText.includes('共同记录') || expText.includes('共同记忆')) && !expText.includes('mock'), expText.slice(0, 300));
 
-    await page.locator('nav[aria-label="内容区二级导航"] a').filter({ hasText: '相册' }).click();
+    // R1 收起相册导航，保留已有深链接和媒体库校验。
+    check('相册入口已从二级导航收起', (await page.locator('nav[aria-label="内容区二级导航"] a[href="/memories/album"]').count()) === 0);
+    await page.goto(`${webBase}/memories/album`, { waitUntil: 'domcontentloaded' });
     await page.waitForURL((u) => u.pathname === '/memories/album', { timeout: 10000 });
     await page.getByText('相册', { exact: true }).first().waitFor({ timeout: 10000 });
     await page.waitForFunction(() => {

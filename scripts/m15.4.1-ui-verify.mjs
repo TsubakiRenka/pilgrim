@@ -345,7 +345,15 @@ async function main() {
     await shot(page, 'desktop-plugins-list.png');
     const listText = await page.locator('body').innerText();
     check('M15.4.1 UI：普通插件页默认隐藏开发者维护区、manifest 与实例标识', !listText.includes('开发者模式 · 诊断与维护') && !listText.includes('manifest') && !listText.includes('installation'), listText.slice(0, 900));
-    check('M15.4.1 UI：插件卡片仅有一个详情入口', (await qqCard.getByRole('button').count()) === 1 && (await qqCard.getByRole('button', { name: '打开', exact: true }).count()) === 1, await qqCard.innerText());
+    const privacy = qqCard.getByRole('button', { name: '权限与隐私', exact: true });
+    check('M15.4.1 UI：卡片只显示一个打开按钮和一个权限快捷入口',
+      (await qqCard.getByRole('button').count()) === 2 && await privacy.count() === 1 &&
+      (await qqCard.getByRole('button', { name: '打开', exact: true }).count()) === 1, await qqCard.innerText());
+    await privacy.click();
+    const privacyDialog = page.getByRole('dialog');
+    await privacyDialog.getByRole('tablist', { name: '插件详情分组' }).getByRole('tab', { name: '权限与隐私', selected: true }).waitFor({ timeout: 8000 });
+    await privacyDialog.getByTestId('modal-close').click();
+    await privacyDialog.waitFor({ state: 'hidden' });
 
     await qqCard.getByRole('button', { name: '打开', exact: true }).click();
     await page.waitForURL((u) => u.searchParams.get('plugin') === 'qq-onebot', { timeout: 8000 });

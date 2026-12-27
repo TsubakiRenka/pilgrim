@@ -14,9 +14,13 @@ export const SEMANTIC_KINDS = [
   'mutual_agreement',
   'shared_experience',
   'agent_experience',
+  'user_experience',
+  'third_party_report',
   'unknown',
 ] as const;
 export type SemanticKind = (typeof SEMANTIC_KINDS)[number];
+
+export type SubjectRole = 'owner' | 'agent' | 'third_party' | 'joint' | 'unknown';
 
 export const SEMANTIC_KIND_LABELS: Record<SemanticKind, string> = {
   objective_fact: '客观事实',
@@ -28,6 +32,8 @@ export const SEMANTIC_KIND_LABELS: Record<SemanticKind, string> = {
   mutual_agreement: '双方明确约定',
   shared_experience: '实际发生的共同经历',
   agent_experience: '主体自身经历',
+  user_experience: '用户个人经历',
+  third_party_report: '第三方转述/听闻',
   unknown: '未分类（需人工确认）',
 };
 
@@ -69,10 +75,11 @@ const INFERENCE_LOVE_RE = /(喜欢我|爱上我|爱我|依赖我|在乎我|离�
 const EXPLICIT_SPEECH_RE = /(说|告诉|表示|明确|承认|表达|提到|问)/;
 const AGREEMENT_RE = /(约定|说好|说定了|商量好|一致同意|双方同意|以后一起|每周一起|每周日一起|一起去|互相承诺|承诺彼此)/;
 const SHARED_EXPERIENCE_RE = /(我们一起|我们俩|我和.*一起|我们去了|我们看过|我们吃过|共同经历|那天我们)/;
-const IDENTITY_FACT_RE = /(住在|来自|生日是|出生|职业是|工作在|就职于|名字叫|全名|年龄是|养了.*(猫|狗)|家里有)/;
+const IDENTITY_FACT_RE = /(住在|来自|生日是|出生|职业是|工作在|就职于|名字叫|全名|年龄是|养了.*(猫|狗)|家里有|我是.{0,8}(师|工程师|医生|老师|学生|程序员|设计师|作家|记者|律师|护士|厨师|司机|研究员|顾问|经理|导演|编辑|画家|演员|歌手))/;
 const STABLE_PREFERENCE_RE = /(喜欢|不喜欢|讨厌|爱吃|不爱吃|偏爱|偏好|习惯|过敏|忌口|口味|喜欢听|喜欢看|喜欢玩)/;
 const BEHAVIOR_RE = /(邀请|去了|来了|吃了|喝了|看了|买了|送了|见面|打电话|发消息|约我|约会|做了|参加了|报名了|准备了)/;
 const OBJECTIVE_FACT_RE = /(住在|生日|职业|工作|地址|电话|型号|价格|日期|时间|公司|学校|专业|身高|体重|年龄)/;
+const THIRD_PARTY_HEARSAY_RE = /(朋友|同事|家人|父母|老板|同学|室友|那个人|别人|有人|他|她).{0,6}(说|提到|告诉我|跟我说|听说|转述)|听说.{0,8}(他|她|朋友|同事|别人)/;
 const GREETING_ONLY_RE = /^(在吗|你好|嗨|hi|hello|早安|早上好|午安|晚安|谢谢|感谢|好的|好吧|嗯嗯?|哦|ok|okay|收到|知道了|哈哈+|嘿嘿+)[！!。.？?~～\s]*$/i;
 
 export function normalizeCompareText(text: string): string {
@@ -127,11 +134,64 @@ function hasSubstantiveNegation(text: string): boolean {
   return NEGATION_RE.test(String(text ?? '').replace(NON_NEGATION_IDIOM_RE, ''));
 }
 
-function detectSubjectRole(text: string): 'third_party' | 'agent' | 'user' | 'unknown' {
+const VALID_SUBJECT_ROLES = new Set<SubjectRole>(['owner', 'agent', 'third_party', 'joint', 'unknown']);
+
+function asSubjectRole(v: unknown): SubjectRole {
+  return typeof v === 'string' && VALID_SUBJECT_ROLES.has(v as SubjectRole) ? (v as SubjectRole) : 'unknown';
+}
+
+/** B-10/B-11：将主体/说话人/行动者编码至现有 provenance_processing JSONB 字段（零迁移兼容旧数据）。 */
+export function encodeAttributionTags(input: {
+  subjectRole?: SubjectRole;
+  speakerRole?: SubjectRole;
+  actorRole?: SubjectRole;
+  existing?: unknown;
+}): string[] {
+  const base = Array.isArray(input.existing)
+    ? input.existing.filter((x): x is string => typeof x === 'string' && !/^(subject|speaker|actor):/.test(x))
+    : [];
+  const subj = asSubjectRole(input.subjectRole);
+  const spk = asSubjectRole(input.speakerRole);
+  const act = asSubjectRole(input.actorRole);
+  return [...base, `subject:${subj}`, `speaker:${spk}`, `actor:${act}`];
+}
+
+/** B-10/B-11：从现有 provenance_processing JSONB 读取归属信息；旧记录无标签时默认 unknown（不默认归到 agent）。 */
+export function extractAttributionFromProcessing(processing: unknown): {
+  subjectRole: SubjectRole;
+  speakerRole: SubjectRole;
+  actorRole: SubjectRole;
+} {
+  let subjectRole: SubjectRole = 'unknown';
+  let speakerRole: SubjectRole = 'unknown';
+  let actorRole: SubjectRole = 'unknown';
+  if (Array.isArray(processing)) {
+    for (const item of processing) {
+      if (typeof item !== 'string') continue;
+      if (item.startsWith('subject:')) subjectRole = asSubjectRole(item.slice(8));
+      else if (item.startsWith('speaker:')) speakerRole = asSubjectRole(item.slice(8));
+      else if (item.startsWith('actor:')) actorRole = asSubjectRole(item.slice(6));
+    }
+  }
+  return { subjectRole, speakerRole, actorRole };
+}
+
+/**
+ * 第一人称消歧（B-10/B-11）：
+ * 必须先依据消息 role 确定 speakerRole，再结合句意识别实际 actor；
+ * 绝不能仅凭句子中的“我”盲目判定为主人或伙伴。
+ */
+export function detectSubjectRole(text: string, speakerRole?: SubjectRole): SubjectRole {
   const t = String(text ?? '').trim();
-  if (/^(他|她|朋友|同事|家人|父母|老板|同学|室友|那个人)/.test(t)) return 'third_party';
-  if (/^(助手|ai助手|伙伴|我方)/i.test(t)) return 'agent';
-  if (/^(用户|主人|我)/.test(t)) return 'user';
+  if (THIRD_PARTY_HEARSAY_RE.test(t) || /^(他|她|朋友|同事|家人|父母|老板|同学|室友|那个人)/.test(t)) return 'third_party';
+  if (/^(我们|我们俩|我和你|你和我|双方|彼此)/.test(t)) return 'joint';
+  if (/^(助手|ai助手|伙伴|彼方|我方)/i.test(t)) return 'agent';
+  if (/^(用户|主人)/.test(t)) return 'owner';
+  if (/^我/.test(t)) {
+    if (speakerRole === 'agent') return 'agent';
+    if (speakerRole === 'owner') return 'owner';
+    return 'unknown';
+  }
   return 'unknown';
 }
 
@@ -225,18 +285,45 @@ export function inferSemanticKind(input: {
   if (INFERENCE_MARKER_RE.test(content) || (INFERENCE_LOVE_RE.test(content) && !EXPLICIT_SPEECH_RE.test(content) && memoryType === 'relationship')) {
     return 'agent_inference';
   }
+  if (THIRD_PARTY_HEARSAY_RE.test(content)) return 'third_party_report';
   if (provenance === 'agent_experience') return memoryType === 'preference' ? 'agent_preference' : 'agent_experience';
   if (AGREEMENT_RE.test(content) && /(我们|一起|双方|彼此)/.test(content)) return 'mutual_agreement';
-  if (memoryType === 'diary' || SHARED_EXPERIENCE_RE.test(content)) return 'shared_experience';
+  if (SHARED_EXPERIENCE_RE.test(content)) return 'shared_experience';
+  if (IDENTITY_FACT_RE.test(content) || OBJECTIVE_FACT_RE.test(content)) return 'objective_fact';
+  if (STABLE_PREFERENCE_RE.test(content)) {
+    if (/(助手|ai|伙伴).*(喜欢|偏好|讨厌)/i.test(content)) return 'agent_preference';
+    return 'user_preference';
+  }
   if (memoryType === 'relationship') return 'user_statement';
   if (memoryType === 'preference') {
     if (/(助手|ai|伙伴).*(喜欢|偏好|讨厌)/i.test(content)) return 'agent_preference';
     return 'user_preference';
   }
   if (BEHAVIOR_RE.test(content)) return 'behavior_observation';
-  if (IDENTITY_FACT_RE.test(content) || OBJECTIVE_FACT_RE.test(content)) return 'objective_fact';
-  if (STABLE_PREFERENCE_RE.test(content)) return 'user_preference';
+  if (memoryType === 'diary' || memoryType === 'episodic') return 'user_experience';
+  if (memoryType === 'semantic') return 'unknown';
   return 'user_statement';
+}
+
+/** B-06：只读旧数据重分类预览（不写库、不覆盖/删除历史记忆）。 */
+export function previewMemoryReclassification(
+  records: Array<{ id: string; content: string; memoryType?: string | null; semanticKind?: string | null; provenanceType?: string | null }>,
+): Array<{ id: string; currentKind: string; suggestedKind: SemanticKind; subjectRole: SubjectRole; changed: boolean }> {
+  return records.map((r) => {
+    const currentKind = String(r.semanticKind ?? 'unknown');
+    const suggestedKind = inferSemanticKind({
+      content: r.content,
+      memoryType: r.memoryType,
+      provenanceType: r.provenanceType,
+    });
+    return {
+      id: r.id,
+      currentKind,
+      suggestedKind,
+      subjectRole: detectSubjectRole(r.content),
+      changed: currentKind !== suggestedKind,
+    };
+  });
 }
 
 export function classifyLongTermValue(input: {
@@ -283,6 +370,9 @@ export interface MemoryDraftAssessment {
   semanticKind: SemanticKind;
   longTermValue: LongTermValue;
   formal: boolean;
+  subjectRole: SubjectRole;
+  speakerRole: SubjectRole;
+  actorRole: SubjectRole;
   provenanceType: 'user_assertion' | 'direct_observation' | 'agent_inference';
   provenanceSource: 'user_input' | 'system_generated';
   epistemicStatus: 'asserted' | 'observed' | 'extracted' | 'inferred';
@@ -292,7 +382,7 @@ export interface MemoryDraftAssessment {
 /**
  * FIX-050：长期价值/玩笑/临时情绪/推断/单方面关系表达的质量闸门。
  * - 普通玩笑、临时情绪、问候不固化；
- * - 推断只以候选保存并显式标记不确定；
+ * - 推断、第三方转述只以候选保存并显式标记不确定；
  * - 只有有本轮引文支持、非转写推断、明确长期价值的客观陈述/偏好/双方约定才可直接成为正式记忆；
  * - 不依赖模型自报置信度做晋升；模型 confidence 仅取保守上限。
  */
@@ -302,20 +392,34 @@ export function assessMemoryDraft(input: {
   semanticKind?: unknown;
   longTermValue?: unknown;
   evidenceQuote?: string | null;
+  sourceText?: string | null;
+  speakerRole?: SubjectRole;
+  provenanceType?: string | null;
   quoteVerified?: boolean;
   explicitAgreement?: boolean;
   fromTranscriptionOrInference?: boolean;
 }): MemoryDraftAssessment {
   const content = String(input.content ?? '').trim();
   const memoryType = String(input.memoryType ?? 'semantic');
-  let semanticKind = inferSemanticKind({ content, memoryType, explicit: input.semanticKind });
+  let semanticKind = inferSemanticKind({ content, memoryType, provenanceType: input.provenanceType, explicit: input.semanticKind });
   const longTermValue = classifyLongTermValue({ content, memoryType, semanticKind, explicit: input.longTermValue });
+  const speakerRole: SubjectRole = input.speakerRole ?? (input.provenanceType === 'agent_experience' ? 'agent' : input.provenanceType === 'user_assertion' ? 'owner' : 'unknown');
+  const detectedSubject = detectSubjectRole(content, speakerRole);
+  const subjectRole: SubjectRole = semanticKind === 'third_party_report'
+    ? 'third_party'
+    : semanticKind === 'shared_experience' || semanticKind === 'mutual_agreement'
+      ? 'joint'
+      : detectedSubject;
+  const actorRole: SubjectRole = subjectRole;
   const base = {
     accept: false,
     reason: 'not_assessed',
     semanticKind,
     longTermValue,
     formal: false,
+    subjectRole,
+    speakerRole,
+    actorRole,
     provenanceType: 'agent_inference' as const,
     provenanceSource: 'system_generated' as const,
     epistemicStatus: 'extracted' as const,
@@ -323,10 +427,18 @@ export function assessMemoryDraft(input: {
   };
   if (!content || content.length < 3) return { ...base, reason: 'empty_or_too_short' };
   if (GREETING_ONLY_RE.test(content)) return { ...base, reason: 'greeting_or_acknowledgement' };
-  const quoteText = String(input.evidenceQuote ?? '').trim();
+  const quoteText = String(input.evidenceQuote ?? input.sourceText ?? '').trim();
   const joke = (HYPNOTIC_OR_JOKE_RE.test(content) && !SERIOUS_MARKER_RE.test(content))
     || (quoteText.length > 0 && HYPNOTIC_OR_JOKE_RE.test(quoteText) && !SERIOUS_MARKER_RE.test(quoteText));
   if (joke) return { ...base, semanticKind, longTermValue: 'temporary_chitchat', reason: 'joke_or_hypothetical_not_long_term' };
+  // B-07/B-10：第三方转述/听闻永不直接晋升正式事实，仅保留候选供参考。
+  if (semanticKind === 'third_party_report') {
+    return { ...base, accept: true, reason: 'third_party_hearsay_candidate_only', semanticKind, provenanceType: 'agent_inference', provenanceSource: 'system_generated', epistemicStatus: 'extracted', confidence: 0.35 };
+  }
+  // B-12：共同经历必须有双方参与依据（原文/引文含共同参与标记），否则禁止晋升为正式共同经历。
+  if (semanticKind === 'shared_experience' && quoteText.length > 0 && !SHARED_EXPERIENCE_RE.test(quoteText) && !/(一起|双方|我们俩|和你|跟我)/.test(quoteText)) {
+    return { ...base, accept: true, reason: 'shared_experience_requires_mutual_evidence', semanticKind: 'user_experience', subjectRole: 'owner', actorRole: 'owner', provenanceType: 'agent_inference', provenanceSource: 'system_generated', epistemicStatus: 'extracted', confidence: 0.35 };
+  }
   // F013：引文与草稿的否定极性必须一致（如原话“我不喜欢咖啡”而草稿提取为“用户喜欢咖啡”时禁止晋升为正式记忆）。
   const quotePolarityConflict = quoteText.length > 0 && (hasSubstantiveNegation(content) !== hasSubstantiveNegation(quoteText));
   const quoteValidated = input.quoteVerified === true && !quotePolarityConflict;
@@ -363,6 +475,9 @@ export function assessMemoryDraft(input: {
       semanticKind,
       longTermValue: semanticKind === 'mutual_agreement' ? 'relationship_agreement' : longTermValue,
       formal: true,
+      subjectRole,
+      speakerRole,
+      actorRole,
       provenanceType: semanticKind === 'behavior_observation' || semanticKind === 'shared_experience' ? 'direct_observation' : 'user_assertion',
       provenanceSource: 'user_input',
       epistemicStatus: epistemic,
@@ -641,6 +756,9 @@ export function decorateMemoryRecord<T extends Record<string, unknown>>(row: T):
   uncertainty: 'confirmed' | 'unconfirmed' | 'conflicted' | 'historical';
   statusLabel: string;
   isCandidate: boolean;
+  subjectRole: SubjectRole;
+  speakerRole: SubjectRole;
+  actorRole: SubjectRole;
 } {
   const content = String(row.content ?? '');
   const status = String(row.status ?? '');
@@ -649,6 +767,7 @@ export function decorateMemoryRecord<T extends Record<string, unknown>>(row: T):
     : isSemanticKind(row.semantic_kind)
       ? row.semantic_kind
       : inferSemanticKind({ content, memoryType: row.memoryType as string | undefined, provenanceType: row.provenanceType as string | undefined });
+  const attribution = extractAttributionFromProcessing(row.provenanceProcessing ?? row.provenance_processing);
   return {
     ...row,
     semanticKind: kind,
@@ -657,5 +776,8 @@ export function decorateMemoryRecord<T extends Record<string, unknown>>(row: T):
     uncertainty: memoryUncertainty(status),
     statusLabel: memoryStatusLabel(status),
     isCandidate: status === 'candidate',
+    subjectRole: attribution.subjectRole,
+    speakerRole: attribution.speakerRole,
+    actorRole: attribution.actorRole,
   };
 }

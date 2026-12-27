@@ -159,6 +159,9 @@ export function resolvePluginBindingRoute(
   mode: PluginBindingEffectiveMode,
   routeId: string | null,
 ): ResolvedPluginBinding {
+  if (capabilityKey==='op.qzone.bridge' && mode==='default') {
+    return {mode,routeId:null,available:true,resolvedRoute:null,reason:null};
+  }
   if (mode === 'deny') {
     return { mode, routeId: null, available: false, reason: 'denied_by_owner', resolvedRoute: null };
   }

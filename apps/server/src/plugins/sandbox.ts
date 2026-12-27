@@ -46,6 +46,8 @@ export function buildSandboxCommand(params: {
       'run',
       '--rm',
       '-i',
+      '--pull=never',
+      '--workdir', '/plugin',
       '--network',
       'none',
       '--read-only',
@@ -99,4 +101,17 @@ export function assertPluginRunnable(manifest: PluginManifest, trustLevel: 'firs
     throw err;
   }
   return status;
+}
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { AppError } from '../lib/errors.js';
+export async function verifySandbox(runtime:string) {
+  try {
+    if (!/(^|[/\\])(docker|podman)(\.exe)?$/i.test(runtime)) throw new Error();
+    await promisify(execFile)(runtime,['image','inspect',SANDBOX_IMAGE],{
+      timeout:4000,maxBuffer:512*1024,env:{PATH:process.env.PATH}
+    });
+  } catch {
+    throw new AppError('PLUGIN_INSTALL_INVALID','容器沙箱不可用，请检查 Docker / Podman 服务及本地镜像 '+SANDBOX_IMAGE);
+  }
 }

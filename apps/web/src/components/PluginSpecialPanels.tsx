@@ -16,8 +16,8 @@ interface PluginInstanceLike {
 const MODE_OPTIONS: Array<{ value: string; label: string; hint: string }> = [
   { value: 'close', label: '关闭', hint: '不接收也不回复群消息' },
   { value: 'mention', label: '仅被提及时回复', hint: '只处理真实 @ 或引用她的消息，仍受权限约束' },
-  { value: 'natural', label: '自然参与', hint: '平时旁听，遇到感兴趣的话题可以插话' },
-  { value: 'active', label: '积极参与', hint: '更主动地参与群聊' },
+  { value: 'natural', label: '自然参与', hint: '根据上下文与延续话题选择性参与，不主动强插新话题' },
+  { value: 'active', label: '积极参与', hint: '在频率与预算限额内，允许按兴趣话题主动参与（禁用话题保持沉默）' },
   { value: 'listen', label: '仅旁听', hint: '允许观察，不主动发言' },
 ];
 
@@ -120,10 +120,12 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
 
   useEffect(() => {
     if (!overview) return;
-    const binding = overview.bindings.find((b) => b.plugin_instance_id === instanceId && b.enabled);
+    const bindingList = Array.isArray(overview.bindings) ? overview.bindings : [];
+    const identityList = Array.isArray(overview.identities) ? overview.identities : [];
+    const binding = bindingList.find((b) => b.plugin_instance_id === instanceId && b.enabled);
     const nextAgent = binding?.agent_id ?? (agents.length === 1 ? agents[0]!.id : '');
     setCompanionId((prev) => prev || nextAgent);
-    const boundOwner = overview.identities.find((i) => i.plugin_instance_id === instanceId);
+    const boundOwner = identityList.find((i) => i.plugin_instance_id === instanceId);
     setOwnerQq((prev) => prev || boundOwner?.external_user_id || '');
   }, [overview, agents, instanceId]);
 

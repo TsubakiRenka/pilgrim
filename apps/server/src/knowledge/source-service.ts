@@ -15,6 +15,7 @@ import {
 import { readOwnedMedia } from '../media/media-service.js';
 import { readZipEntries } from '../plugins/zip.js';
 import { canonicalizeUrl, sha256Hex } from './validation.js';
+import { encodeAttributionTags } from '../domain/memory-quality-service.js';
 import type { CollectSourceRequest } from '@pilgrim/contracts';
 
 const MAX_SOURCE_TEXT_BYTES = 2 * 1024 * 1024;
@@ -547,14 +548,19 @@ export async function collectSourceForJob(
         ],
       );
 
-      // 探索经历（episodic），不是 semantic memory；source_refs 指向来源，便于删除传播。
+      // 探索经历（episodic），不是 semantic memory；外部来源无法确认单一行动主体时回退 unknown。
+      const sourceAttribution = JSON.stringify([
+        'parsed',
+        'summarized',
+        ...encodeAttributionTags({ subjectRole: 'unknown', speakerRole: 'unknown', actorRole: 'unknown' }),
+      ]);
       await client.query(
         `INSERT INTO memory_records(
            id, tenant_id, agent_id, user_id, memory_type, status, content, normalized_claims,
            provenance_type, source_refs, evidence_refs, derived_from, relation_refs, confidence,
            importance, retention_class, privacy_scope, created_at, updated_at,
            provenance_source, provenance_processing, epistemic_status, visibility_scope, owner_user_id, semantic_kind
-         ) VALUES ($1,$2,$3,$4,'episodic','active',$5,'[]'::jsonb,'external_source',$6,$7,'[]'::jsonb,'[]'::jsonb,0.6,0.4,$8,$9,now(),now(),$10,'["parsed","summarized"]'::jsonb,'extracted',$11,$4,'agent_experience')`,
+         ) VALUES ($1,$2,$3,$4,'episodic','active',$5,'[]'::jsonb,'external_source',$6,$7,'[]'::jsonb,'[]'::jsonb,0.6,0.4,$8,$9,now(),now(),$10,$12::jsonb,'extracted',$11,$4,'unknown')`,
         [
           memoryId,
           tenantId,
@@ -567,6 +573,7 @@ export async function collectSourceForJob(
           privacyScope,
           sourceProc,
           visScope,
+          sourceAttribution,
         ],
       );
 

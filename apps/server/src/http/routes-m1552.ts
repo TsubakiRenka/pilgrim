@@ -2,7 +2,10 @@
  * M15.5.2 第一阶段新增 API 契约路由（无正式 UI；供 ChatGPT 制作正式前端接入）。
  * 所有写操作要求 owner；所有跨租户/跨用户访问由服务层绑定 tenantId + agentId + userId。
  */
-import type { FastifyInstance } from 'fastify';
+import { pending, receipt, decide } from '../plugins/private-ledger.js';
+import { dispatchApproved, invokePrivate } from '../plugins/private-tools.js';
+import { isUuid } from '../lib/ids.js';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
 import { AppError } from '../lib/errors.js';
 import { query } from '../db/pool.js';
@@ -326,12 +329,28 @@ export default async function m1552Routes(app: FastifyInstance): Promise<void> {
   });
 
   /* ---------------- FIX-011 主体工具发现/调用 ---------------- */
+  const ownerOf=(req:FastifyRequest)=>{
+    requireOwner(req);
+    return {tenantId:req.auth!.tenantId,userId:req.auth!.userId,agentId:agentOf(req)};
+  };
+  app.get('/subject-tools/pending',async(req)=>({items:await pending(ownerOf(req))}));
+  app.get('/subject-tools/operations/:id',async(req)=>{
+    const id=asRecord(req.params).id;
+    if(!isUuid(id)) throw AppError.validation();
+    return receipt(ownerOf(req),id);
+  });
+  app.post('/subject-tools/operations/:id/decision',async(req)=>{
+    const {digest,approve}=asRecord(req.body),id=asRecord(req.params).id;
+    if(!isUuid(id)||typeof digest!=='string'||typeof approve!=='boolean') throw AppError.validation();
+    return decide(ownerOf(req),id,digest,approve,dispatchApproved);
+  });
+
   app.get('/subject-tools', async (req) => {
     const a = req.auth!;
     const q = asRecord(req.query);
     const channel: SubjectToolChannel = q.channel === 'qq' ? 'qq' : 'web';
     const visibility = typeof q.visibilityScope === 'string' ? q.visibilityScope : 'private';
-    return { items: await discoverSubjectTools(a.tenantId, channel, visibility) };
+    return { items: await discoverSubjectTools(a.tenantId, channel, visibility,a.role==='owner'&&a.agentId?ownerOf(req):undefined) };
   });
 
   app.post('/subject-tools/invoke', async (req) => {
@@ -344,6 +363,12 @@ export default async function m1552Routes(app: FastifyInstance): Promise<void> {
     const args = asRecord(body.args);
     const channel: SubjectToolChannel = body.channel === 'qq' ? 'qq' : 'web';
     const visibilityScope = typeof body.visibilityScope === 'string' ? body.visibilityScope : 'private';
+    if(!['web.fetch_readonly','communication.voice','expression.play','device.status'].includes(toolName)) {
+      if((body.channel??'web')!=='web'||visibilityScope!=='private'||(body.args!==undefined&&body.args!==args)) throw AppError.forbidden();
+      const key=req.headers['idempotency-key'];
+      if(typeof key!=='string'||!key.trim()||key.length>160) throw AppError.validation('私有工具需要稳定的 Idempotency-Key');
+      return {result:await invokePrivate(ownerOf(req),toolName,args,'api:'+key),toolMessageId:null};
+    }
     const convRow = await ensureCanonicalConversation(a.tenantId, agentId, a.userId);
     const conversationId = typeof (convRow as { id?: unknown }).id === 'string' ? String((convRow as { id?: string }).id) : '';
     if (!conversationId) throw AppError.validation('无法解析规范会话');

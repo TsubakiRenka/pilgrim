@@ -1,11 +1,14 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
 import { AppError } from '../lib/errors.js';
 import {
+  correctGrowthDayDiary,
   createGrowthActivity,
   generateGrowthDayDiary,
   getGrowthDay,
+  listGrowthDiaryVersions,
+  restoreGrowthDiaryVersion,
   resumeDueGrowthActivities,
   setGrowthDiaryPaused,
   transitionGrowthActivity,
@@ -113,7 +116,77 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
     return generateGrowthDayDiary(a.tenantId, agentId, a.userId, date, timeZone, {
       useModel: body.useModel !== false,
       force: body.force === true,
+      overwriteUserEdit: body.overwriteUserEdit === true,
       ...(modelTier ? { modelTier } : {}),
+    });
+  });
+
+  // C-18：预览再生成（只读生成预览，不覆盖当前正式版本，需用户确认后再调用 /growth/day/diary 写入）
+  app.post('/growth/day/diary/preview', async (req) => {
+    const a = req.auth!;
+    const agentId = agentOf(req);
+    const body = asRecord(req.body);
+    const timeZone = typeof body.timeZone === 'string' && body.timeZone.trim() ? body.timeZone.trim() : 'Asia/Shanghai';
+    const date =
+      typeof body.date === 'string' && body.date.trim()
+        ? body.date.trim()
+        : new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    return generateGrowthDayDiary(a.tenantId, agentId, a.userId, date, timeZone, {
+      useModel: true,
+      force: true,
+      previewOnly: true,
+    });
+  });
+
+  // C-18：查询某日全部历史日记版本
+  app.get('/growth/day/diary/versions', async (req) => {
+    const a = req.auth!;
+    const agentId = agentOf(req);
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    const timeZone = typeof q.timeZone === 'string' && q.timeZone.trim() ? q.timeZone.trim() : 'Asia/Shanghai';
+    const date =
+      typeof q.date === 'string' && q.date.trim()
+        ? q.date.trim()
+        : new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    return listGrowthDiaryVersions(a.tenantId, agentId, a.userId, date);
+  });
+
+  // C-18 & E-15：用户编辑/纠正某日日记（带 expectedVersion 乐观锁，保留旧版行）
+  const handleDiaryCorrect = async (req: FastifyRequest) => {
+    const a = req.auth!;
+    const agentId = agentOf(req);
+    const body = asRecord(req.body);
+    const timeZone = typeof body.timeZone === 'string' && body.timeZone.trim() ? body.timeZone.trim() : 'Asia/Shanghai';
+    const date = typeof body.date === 'string' && body.date.trim() ? body.date.trim() : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw AppError.validation('请提供有效的日记日期（YYYY-MM-DD）');
+    if (typeof body.expectedVersion !== 'number' || !Number.isInteger(body.expectedVersion)) {
+      throw AppError.validation('缺少有效的 expectedVersion 版本号');
+    }
+    return correctGrowthDayDiary(a.tenantId, agentId, a.userId, date, {
+      content: String(body.content ?? ''),
+      expectedVersion: body.expectedVersion,
+      reason: typeof body.reason === 'string' ? body.reason : null,
+      timeZone,
+    });
+  };
+  app.patch('/growth/day/diary', handleDiaryCorrect);
+  app.post('/growth/day/diary/correct', handleDiaryCorrect);
+
+  // C-18：恢复某日日记到指定历史版本
+  app.post('/growth/day/diary/restore', async (req) => {
+    const a = req.auth!;
+    const agentId = agentOf(req);
+    const body = asRecord(req.body);
+    const timeZone = typeof body.timeZone === 'string' && body.timeZone.trim() ? body.timeZone.trim() : 'Asia/Shanghai';
+    const date = typeof body.date === 'string' && body.date.trim() ? body.date.trim() : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw AppError.validation('请提供有效的日记日期（YYYY-MM-DD）');
+    if (typeof body.targetVersion !== 'number' || typeof body.expectedVersion !== 'number') {
+      throw AppError.validation('请提供有效的 targetVersion 与 expectedVersion');
+    }
+    return restoreGrowthDiaryVersion(a.tenantId, agentId, a.userId, date, {
+      targetVersion: body.targetVersion,
+      expectedVersion: body.expectedVersion,
+      timeZone,
     });
   });
 
@@ -393,6 +466,7 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
       proactiveMaxPerDay: typeof body.proactiveMaxPerDay === 'number' ? body.proactiveMaxPerDay : undefined,
       proactiveCooldownSeconds: typeof body.proactiveCooldownSeconds === 'number' ? body.proactiveCooldownSeconds : undefined,
       dailyTokenBudget: body.dailyTokenBudget === null ? null : (typeof body.dailyTokenBudget === 'number' ? body.dailyTokenBudget : undefined),
+      disabledTopics: Array.isArray(body.disabledTopics) ? body.disabledTopics.map(String) : undefined,
       expectedVersion: typeof body.expectedVersion === 'number' ? body.expectedVersion : undefined,
     }, { userId: a.userId, correlationId: req.correlationId ?? null });
   });

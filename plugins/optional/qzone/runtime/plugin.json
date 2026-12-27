@@ -1,0 +1,324 @@
+{
+  "manifestVersion": 1,
+  "id": "pilgrim-qzone",
+  "name": "QQ空间（模拟联调）",
+  "version": "0.1.3",
+  "apiVersion": "1",
+  "kind": "tool",
+  "description": "QQ空间只读查询与写操作预览/确认工具：动态列表、评论列表、点赞、发评论、发说说。真实访问经宿主受控桥接能力 op.qzone.bridge 转发至独立部署的 onebot-qzone 适配服务；本包不包含账号、Cookie、服务进程或第三方前端脚本。当前版本仅完成本地模拟适配器与协议自测，仅支持受控模拟，禁止真实写入，真实发布需经 H 分支审批/幂等联调。",
+  "author": "Q branch (independent development against pilgrim Plugin SDK v1.0)",
+  "entry": {
+    "type": "process",
+    "command": "node",
+    "args": ["index.js"]
+  },
+  "uiSchema": {
+    "category": "communication",
+    "recommended": false
+  },
+  "requires": {
+    "capabilities": [
+      { "key": "op.qzone.bridge", "schemaVersion": "1" }
+    ]
+  },
+  "permissions": {
+    "capabilities": ["op.qzone.bridge"],
+    "network": false,
+    "storage": "plugin",
+    "maxConcurrentCalls": 1,
+    "maxExecutionMs": 30000
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "defaultFeedLimit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20,
+        "default": 5,
+        "title": "动态列表默认条数",
+        "description": "未显式传 limit 时使用；最大 20。",
+        "x-group": "读取偏好"
+      },
+      "defaultCommentLimit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 50,
+        "default": 20,
+        "title": "评论列表默认条数",
+        "description": "未显式传 limit 时使用；最大 50。",
+        "x-group": "读取偏好"
+      },
+      "bridgeTimeoutMs": {
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 25000,
+        "default": 12000,
+        "title": "桥接调用超时（毫秒）",
+        "description": "技术细节：单次宿主桥接调用的等待上限；写操作超时后返回 unknown_external_outcome，不自动重复提交。",
+        "x-group": "高级",
+        "x-advanced": true
+      }
+    },
+    "additionalProperties": false
+  },
+  "capabilityDeclarations": [
+    {
+      "key": "qzone.feed.list",
+      "title": "查看空间动态",
+      "description": "分页读取已授权范围内的好友/本人空间动态摘要（动态ID、作者、摘要、时间、下一页游标）；默认 5 条、最多 20 条，跨页去重。仅经宿主对象授权与 op.qzone.bridge 桥接访问。",
+      "accessType": "read",
+      "implementationStatus": "partial",
+      "verificationStatus": "verified_controlled",
+      "supportsObjectPermission": false,
+      "supportsAutonomous": false,
+      "approvalRequirement": "policy",
+      "defaultPermission": "deny"
+    },
+    {
+      "key": "qzone.comments.list",
+      "title": "查看动态评论",
+      "description": "读取指定动态的评论摘要（评论ID、作者、摘要、父评论）。仅允许已通过宿主对象授权的 postId；上游对老动态可能不内嵌评论，此时明确返回 availability=not_embedded 而非伪造空列表。",
+      "accessType": "read",
+      "implementationStatus": "partial",
+      "verificationStatus": "verified_controlled",
+      "supportsObjectPermission": true,
+      "supportsAutonomous": false,
+      "approvalRequirement": "policy",
+      "defaultPermission": "deny"
+    },
+    {
+      "key": "qzone.post.like",
+      "title": "点赞空间动态",
+      "description": "先查询当前点赞状态：已赞则不重复切换；状态无法确认时停止写入并返回 LIKE_STATE_UNKNOWN。确认执行时按 operationId 幂等提交，避免并发/重试导致重复点赞或取消。",
+      "accessType": "write",
+      "implementationStatus": "partial",
+      "verificationStatus": "verified_controlled",
+      "supportsObjectPermission": true,
+      "supportsAutonomous": false,
+      "approvalRequirement": "confirm_each_time",
+      "defaultPermission": "deny"
+    },
+    {
+      "key": "qzone.comment.create",
+      "title": "发表空间评论/回复",
+      "description": "对指定动态发表评论或回复（可选 parentId）。首次调用仅返回目标与原文预览且零外发；显式确认并通过宿主逐次审批后，按 operationId 幂等提交。首版不支持删除评论。",
+      "accessType": "write",
+      "implementationStatus": "partial",
+      "verificationStatus": "verified_controlled",
+      "supportsObjectPermission": true,
+      "supportsAutonomous": false,
+      "approvalRequirement": "confirm_each_time",
+      "defaultPermission": "deny"
+    },
+    {
+      "key": "qzone.post.create",
+      "title": "发表空间说说",
+      "description": "发表文本/图片说说，必须显式提供可见范围 audience；缺失可见范围直接阻止。图片只接受本次调用授权的宿主 mediaIds，不接受模型提供的 URL/Cookie；friends_only 在桥接未保证可见性语义时阻止。首次调用仅预览，确认并通过宿主审批后按 operationId 幂等发布。通知、自主发说说默认关闭且不提供自主开关。",
+      "accessType": "write",
+      "implementationStatus": "partial",
+      "verificationStatus": "verified_controlled",
+      "supportsObjectPermission": false,
+      "supportsAutonomous": false,
+      "approvalRequirement": "confirm_each_time",
+      "defaultPermission": "deny"
+    }
+  ],
+  "provides": {
+    "tools": [
+      {
+        "name": "qzone.feed.list",
+        "description": "分页查看 QQ 空间动态摘要；默认 5 条、最多 20 条，返回下一页游标并去重。游标绑定作用域且上限 2048 字符：优先保留上游分页位置，去重窗口仅保留最近至多 200 个 ID（受 token 容量约束，超出窗口的旧 ID 可能重现）；上游 hasMore=true 但无有效可编码位置时返回 PAGINATION_INCOMPLETE。",
+        "riskLevel": "read_only",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "cursor": { "type": "string", "maxLength": 2048, "description": "上一页返回的不透明游标；首页省略。" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 }
+          },
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "feedId": { "type": "string" },
+                  "authorUin": { "type": ["string", "null"] },
+                  "authorName": { "type": ["string", "null"] },
+                  "summary": { "type": "string" },
+                  "publishedAt": { "type": ["string", "null"] }
+                },
+                "required": ["feedId", "summary"]
+              }
+            },
+            "nextCursor": { "type": ["string", "null"] },
+            "hasMore": { "type": "boolean" },
+            "adapter": { "type": "string" },
+            "readCalls": { "type": "integer" },
+            "writeCalls": { "type": "integer" }
+          },
+          "required": ["items", "hasMore"]
+        }
+      },
+      {
+        "name": "qzone.comments.list",
+        "description": "查看指定动态的评论摘要；仅用于已授权对象。游标绑定作用域（动作+动态 ID）且上限 2048 字符：优先保留上游分页位置，去重窗口仅保留最近至多 200 个 ID（受 token 容量约束，超出窗口的旧 ID 可能重现）；上游 hasMore=true 但无有效可编码位置时返回 PAGINATION_INCOMPLETE。",
+        "riskLevel": "read_only",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "postId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "cursor": { "type": "string", "maxLength": 2048 },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+          },
+          "required": ["postId"],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "postId": { "type": "string" },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "commentId": { "type": "string" },
+                  "authorUin": { "type": ["string", "null"] },
+                  "authorName": { "type": ["string", "null"] },
+                  "summary": { "type": "string" },
+                  "parentId": { "type": ["string", "null"] },
+                  "publishedAt": { "type": ["string", "null"] }
+                },
+                "required": ["commentId", "summary"]
+              }
+            },
+            "nextCursor": { "type": ["string", "null"] },
+            "hasMore": { "type": "boolean" },
+            "availability": { "type": "string", "enum": ["embedded", "partial", "not_embedded", "unknown"] },
+            "adapter": { "type": "string" },
+            "readCalls": { "type": "integer" },
+            "writeCalls": { "type": "integer" }
+          },
+          "required": ["postId", "items", "availability"]
+        }
+      },
+      {
+        "name": "qzone.post.like",
+        "description": "点赞指定动态；先查点赞状态，已赞不重复切换，状态未知不写入。confirm 仅表示请求进入确认执行流程，不代表宿主授权；confirm=false（默认）仅返回当前状态与操作预览。真实写入必须由宿主提供稳定 operationId，并由宿主逐次校验审批记录与完整业务参数摘要。",
+        "riskLevel": "external_reversible",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "postId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "confirm": { "type": "boolean", "default": false, "description": "仅表示是否让请求进入确认执行流程；不代表宿主审批或授权。真实写入须宿主逐次审批。" }
+          },
+          "required": ["postId"],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "postId": { "type": "string" },
+            "liked": { "type": ["boolean", "null"] },
+            "changed": { "type": "boolean" },
+            "requiresConfirmation": { "type": "boolean" },
+            "preview": { "type": ["object", "null"] },
+            "replayed": { "type": "boolean" },
+            "operationId": { "type": ["string", "null"] },
+            "operationDigest": { "type": "string" },
+            "requiresHostApproval": { "type": "boolean" },
+            "confirmationNotice": { "type": "string" },
+            "hostOperationIdBound": { "type": "boolean" },
+            "readCalls": { "type": "integer" },
+            "writeCalls": { "type": "integer" }
+          },
+          "required": ["postId"]
+        }
+      },
+      {
+        "name": "qzone.comment.create",
+        "description": "对指定动态发表评论或回复；confirm 仅表示请求进入确认执行流程，不代表宿主授权；confirm=false（默认）仅预览目标与完整原文，零外发；确认后按 operationId + 完整业务参数摘要幂等提交。真实写入必须由宿主提供稳定 operationId，并由宿主逐次校验审批记录与完整业务参数摘要。",
+        "riskLevel": "external_irreversible",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "postId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "parentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "text": { "type": "string", "minLength": 1, "maxLength": 500 },
+            "confirm": { "type": "boolean", "default": false, "description": "仅表示是否让请求进入确认执行流程；不代表宿主审批或授权。真实写入须宿主逐次审批。" }
+          },
+          "required": ["postId", "text"],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "postId": { "type": "string" },
+            "parentId": { "type": ["string", "null"] },
+            "commentId": { "type": ["string", "null"] },
+            "idExtracted": { "type": "boolean" },
+            "requiresConfirmation": { "type": "boolean" },
+            "preview": { "type": ["object", "null"] },
+            "replayed": { "type": "boolean" },
+            "operationId": { "type": ["string", "null"] },
+            "operationDigest": { "type": "string" },
+            "requiresHostApproval": { "type": "boolean" },
+            "confirmationNotice": { "type": "string" },
+            "hostOperationIdBound": { "type": "boolean" },
+            "readCalls": { "type": "integer" },
+            "writeCalls": { "type": "integer" }
+          },
+          "required": ["postId"]
+        }
+      },
+      {
+        "name": "qzone.post.create",
+        "description": "发表说说；必须指定 audience，public/friends_only/private 逐项要求桥接能力明确保障，未明确支持即阻止且不得静默降级；图片仅接受本次授权 mediaIds。confirm 仅表示请求进入确认执行流程，不代表宿主授权；confirm=false（默认）仅预览完整正文/图片/可见范围，零外发；确认后按 operationId + 完整业务参数摘要幂等发布。真实写入必须由宿主提供稳定 operationId，并由宿主逐次校验审批记录与完整业务参数摘要。",
+        "riskLevel": "external_irreversible",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "text": { "type": "string", "maxLength": 5000 },
+            "mediaIds": {
+              "type": "array",
+              "maxItems": 5,
+              "items": { "type": "string", "minLength": 8, "maxLength": 128 }
+            },
+            "audience": { "type": "string", "enum": ["public", "friends_only", "private"] },
+            "confirm": { "type": "boolean", "default": false, "description": "仅表示是否让请求进入确认执行流程；不代表宿主审批或授权。真实写入须宿主逐次审批。" }
+          },
+          "required": ["audience"],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "feedId": { "type": ["string", "null"] },
+            "audience": { "type": "string" },
+            "mediaCount": { "type": "integer" },
+            "requiresConfirmation": { "type": "boolean" },
+            "preview": { "type": ["object", "null"] },
+            "replayed": { "type": "boolean" },
+            "operationId": { "type": ["string", "null"] },
+            "operationDigest": { "type": "string" },
+            "requiresHostApproval": { "type": "boolean" },
+            "confirmationNotice": { "type": "string" },
+            "hostOperationIdBound": { "type": "boolean" },
+            "readCalls": { "type": "integer" },
+            "writeCalls": { "type": "integer" }
+          },
+          "required": ["audience"]
+        }
+      }
+    ]
+  },
+  "limits": {
+    "timeoutMs": 30000,
+    "maxInputBytes": 1048576
+  }
+}

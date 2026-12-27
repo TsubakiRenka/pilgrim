@@ -305,7 +305,12 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         <aside className="sidebar">
           <div className="logo-top row">
             <Link to="/chat" title="pilgrim 首页" className="logo">
-              <span className="brandmark" aria-hidden>P</span>
+              <span className="brandmark" aria-hidden>
+                <svg viewBox="0 0 36 36" width="34" height="34" fill="none">
+                  <path d="M8 27 15 8h9l5 5-3 9H15l2-5h5l1-4h-5l-5 14Z" fill="currentColor"/>
+                  <path d="M19 25h8l-1.5 4h-8z" fill="#ff7584"/>
+                </svg>
+              </span>
               <strong>pilgrim</strong>
               <span className="sr-only"> pilgrim 首页</span>
             </Link>
@@ -332,7 +337,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
               {avatar}
               <span className="who-copy grow">
                 <b>{me?.agent?.name ?? '尚未创建伙伴'}</b>
-                <small>{me?.agent?.tagline || 'pilgrim · 本地优先陪伴'}</small>
+                <small>{me?.agent?.tagline || '切换伙伴'}</small>
               </span>
               <Icon name="chevron-down" className="glyph" />
               <span className="sr-only">切换伙伴 {me?.agent?.name ?? '尚未创建伙伴'}</span>
@@ -367,7 +372,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
               title={theme === 'dark' ? '浅色模式' : '深色模式'}
               onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
             >
-              <Icon name="settings" className="glyph" />
+              <Icon name={theme==='dark'?'sun':'moon'} className="glyph" />
               <span className="label">{theme === 'dark' ? '浅色模式' : '深色模式'}</span>
             </button>
             <Link to="/system" title="账户与设置" className="user">
@@ -384,7 +389,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           </div>
         </aside>
 
-        <main>
+        <main className={isChat?'conversation-shell':undefined}>
           <header className="mobile">
             <button
               type="button"
@@ -392,7 +397,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
               aria-haspopup="dialog"
               aria-expanded={menuOpen}
               onClick={() => setMenuOpen(true)}
-              className="mobile-brand"
+              className="mobile-brand" aria-label={`切换伙伴 · ${me?.agent?.name??"尚未创建伙伴"}`}
             >
               {me?.agent?.avatarUrl ? (
                 <img src={me.agent.avatarUrl} alt="" className="who-avatar" />
@@ -421,6 +426,8 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                     <NavLink
                       key={item.to}
                       to={item.to}
+                      end
+                      className={() => (isActive ? 'active' : undefined)}
                       aria-current={isActive ? 'page' : undefined}
                       title={item.desc}
                     >
@@ -451,6 +458,8 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                     <NavLink
                       key={item.to}
                       to={item.to}
+                      end
+                      className={() => (isActive ? 'active' : undefined)}
                       aria-current={isActive ? 'page' : undefined}
                       title={item.desc}
                     >

@@ -55,12 +55,18 @@ gosu postgres pg_ctl -D "$PGDATA" \
   -o "-c listen_addresses=127.0.0.1 -c port=5432 -c shared_buffers=${PG_SHARED_BUFFERS} -c max_connections=${PG_MAX_CONNECTIONS} -c unix_socket_directories=/var/run/postgresql" \
   -w start
 
+PG_READY=0
 for i in $(seq 1 30); do
   if gosu postgres pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then
+    PG_READY=1
     break
   fi
   sleep 1
 done
+if [[ "$PG_READY" -ne 1 ]]; then
+  echo "[pilgrim] 错误：内嵌 PostgreSQL 在 30 秒内未能就绪，终止启动" >&2
+  exit 1
+fi
 
 # 3) 幂等创建/同步应用账号、数据库与 pgvector 扩展（通过环境变量传参，不将密码写入命令日志）。
 gosu postgres psql -v ON_ERROR_STOP=1 --dbname postgres \
