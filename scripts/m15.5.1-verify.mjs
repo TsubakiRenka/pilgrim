@@ -463,7 +463,7 @@ try {
     }
 
     // ---------- A15/A16: embedding 可观测、可重放、不复活删除记忆 ----------
-    // 配置 embedding 路由到受控模型后，重放 embedding 应 ready，向量数=1；再次重放幂等不重复。
+    // 配置 embedding 路由到受控模型后，重放 embedding 应 ready，目标模型的向量数=1；再次重放幂等不重复。
     const routesBefore = (await q(`SELECT id, capability_key, primary_model, enabled, is_default, version FROM capability_routes WHERE tenant_id=$1 AND capability_key='embedding'`, [tenantId])).rows;
     const embedConn = await api('POST', '/connections', {
       connectionKey: `m1551-embed-${Date.now()}`, displayName: 'M15.5.1 本地嵌入', kind: 'model_api', adapter: 'openai_compatible',
@@ -484,28 +484,51 @@ try {
     // 重新驱动已有经历记忆的嵌入（通过受控重放 API 或重新入队同幂等任务）
     let memId = memories[0].id;
     assert(memId, '缺少用于 embedding 验证的经历记忆');
-    const waitEmbedSettled = async (targetMemId, maxWaitMs = 15000) => {
+    // 自动嵌入和手动重放共享 embedding_status。按本次请求的事件等到对应任务提交，
+    // 防止旧路由的 ready 提前结束等待。blocked 也是处理器正常返回的任务结果。
+    const waitEmbedSettled = async (targetMemId, replay, maxWaitMs = 15000) => {
+      const correlationId = replay.res.headers.get('x-correlation-id');
+      assert(correlationId, '嵌入重放缺少关联 ID');
       const deadline = Date.now() + maxWaitMs;
-      let stateRow = null;
+      let stateRow;
       while (Date.now() < deadline) {
-        stateRow = (await q(`SELECT embedding_status, embedding_error FROM memory_records WHERE id=$1`, [targetMemId])).rows[0];
-        if (stateRow && stateRow.embedding_status !== 'pending') return stateRow;
+        stateRow = (await q(
+          `SELECT j.status AS job_status, m.embedding_status, m.embedding_error
+           FROM events e
+           JOIN jobs j ON j.tenant_id=e.tenant_id AND j.aggregate_id=e.aggregate_id
+             AND j.job_type='memory.embed' AND j.idempotency_key='embed:replay:' || e.event_id::text
+           JOIN memory_records m ON m.tenant_id=e.tenant_id AND m.id=e.aggregate_id
+           WHERE e.tenant_id=$1 AND e.aggregate_id=$2 AND e.correlation_id=$3
+             AND e.event_type='memory.validated' AND e.payload->>'replay'='true'`,
+          [tenantId, targetMemId, correlationId],
+        )).rows[0];
+        if (stateRow?.job_status === 'succeeded') return stateRow;
+        if (['dead', 'cancelled', 'expired'].includes(stateRow?.job_status)) break;
         await sleep(250);
       }
-      return stateRow;
+      assert.fail(`嵌入重放未完成 ${correlationId}: ${JSON.stringify(stateRow)}`);
     };
+    // 唯一键为 (memory_id, model)，原路由的向量可以共存。保留全量检查并核对目标行的身份。
+    const readVectors = async () => (await q(
+      `SELECT id, model, provider_id FROM memory_embeddings
+       WHERE tenant_id=$1 AND memory_id=$2 ORDER BY model, id`, [tenantId, memId],
+    )).rows;
     const replay1 = await api('POST', `/memories/${memId}/embed`, {});
     assert(replay1.ok, `嵌入重放 API 失败 ${JSON.stringify(replay1.data)}`);
-    const memAfterEmbed = await waitEmbedSettled(memId, 15000);
-    const embRows1 = (await q(`SELECT count(*)::int AS n FROM memory_embeddings WHERE tenant_id=$1 AND memory_id=$2`, [tenantId, memId])).rows[0].n;
+    const memAfterEmbed = await waitEmbedSettled(memId, replay1);
+    const vectors1 = await readVectors();
     check('A15', '受控嵌入路由可用时 memory.embed 完成 ready 并记录向量，重放/幂等不重复',
-      embRows1 >= 1 && memAfterEmbed?.embedding_status === 'ready' && !memAfterEmbed?.embedding_error,
-      JSON.stringify({ routesBefore, replay1: { status: replay1.status, data: replay1.data }, embRows1, memAfterEmbed, embedReqs: mock.requests.filter((r) => r.url.includes('/embeddings')).length }));
+      vectors1.filter((v) => v.model === 'mock-embed-1536').length === 1 &&
+        memAfterEmbed.embedding_status === 'ready' && !memAfterEmbed.embedding_error,
+      JSON.stringify({ routesBefore, vectors1, memAfterEmbed, embedReqs: mock.requests.filter((r) => r.url.includes('/embeddings')).length }));
     const replay2 = await api('POST', `/memories/${memId}/embed`, {});
     assert(replay2.ok, `第二次嵌入重放 API 失败 ${JSON.stringify(replay2.data)}`);
-    await waitEmbedSettled(memId, 15000);
-    const embRows2 = (await q(`SELECT count(*)::int AS n FROM memory_embeddings WHERE tenant_id=$1 AND memory_id=$2`, [tenantId, memId])).rows[0].n;
-    check('A15b', '重复 embedding 重放幂等：向量记录不重复增长', embRows2 === embRows1, JSON.stringify({ embRows1, embRows2 }));
+    const memAfterReplay = await waitEmbedSettled(memId, replay2);
+    const vectors2 = await readVectors();
+    check('A15b', '重复 embedding 重放幂等：向量记录不重复增长',
+      memAfterReplay.embedding_status === 'ready' && !memAfterReplay.embedding_error &&
+        JSON.stringify(vectors2) === JSON.stringify(vectors1),
+      JSON.stringify({ vectors1, vectors2, memAfterReplay }));
 
     // 缺少路由：禁用 embedding 路由，新建一条待嵌入记忆，应明确 blocked 且不伪造 ready/向量。
     await q(`UPDATE capability_routes SET enabled=false, is_default=false, version=version+1 WHERE tenant_id=$1 AND capability_key='embedding'`, [tenantId]);
@@ -514,7 +537,7 @@ try {
     const blockedId = memBlocked.data.id ?? memBlocked.data.memory?.id;
     const blockReplay = await api('POST', `/memories/${blockedId}/embed`, {});
     assert(blockReplay.ok, `缺少路由时嵌入重放失败 ${JSON.stringify(blockReplay.data)}`);
-    const blockedState = await waitEmbedSettled(blockedId, 15000);
+    const blockedState = await waitEmbedSettled(blockedId, blockReplay);
     const blockedVec = (await q(`SELECT count(*)::int AS n FROM memory_embeddings WHERE tenant_id=$1 AND memory_id=$2`, [tenantId, blockedId])).rows[0].n;
     check('A16a', '缺少 embedding 路由时 memory.embed 明确 blocked/failed 且不伪造向量正常',
       ['blocked', 'failed'].includes(String(blockedState?.embedding_status)) && Boolean(blockedState?.embedding_error) && blockedVec === 0,
