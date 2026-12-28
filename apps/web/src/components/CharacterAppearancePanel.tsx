@@ -99,7 +99,9 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
   const [speaking, setSpeaking] = useState(false);
   const [reduceMotion, setReduceMotion] = useState(false);
   const [replay, setReplay] = useState(0);
-  const [online, setOnline] = useState(() => onlineCoreEnabled(me?.user.id ?? ''));
+  const userId = me?.user.id ?? '';
+  const [choice, setChoice] = useState<{userId: string; enabled: boolean} | null>(null);
+  const online = choice?.userId === userId ? choice.enabled : onlineCoreEnabled(userId);
   const [progress, setProgress] = useState<number | null>(null);
   const [audition, setAudition] = useState('');
   const upload = useRef<AbortController | null>(null);
@@ -110,12 +112,13 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
   const [selectedPackId, setSelectedPackId] = useState('');
 
   const packs = useQuery({
-    queryKey: ['character-packs'],
+    queryKey: ['character-packs', userId],
     enabled: isOwner,
     queryFn: () => api.get<{ items: any[] }>('/characters/packs'),
   });
   const appearance = useQuery({
-    queryKey: ['character-appearance', agentId],
+    queryKey: ['character-appearance', agentId, userId],
+    enabled: !!userId,
     queryFn: () => api.get<{ appearance: Appearance | null }>(`/characters/agents/${agentId}/appearance`),
   });
   const current = appearance.data?.appearance ?? null;
@@ -214,7 +217,7 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
   const shown = trial ?? current;
   const options = EXPRESSIONS.filter((key, index) =>
     shown?.renderer === 'live2d' || index < 8 || !!shown?.manifest.expressions?.[key]);
-  if (appearance.isLoading) return <Spinner />;
+  if (!userId || appearance.isLoading) return <Spinner />;
   return (
     <div className="character-panel stack">
       <ErrorText error={error ?? appearance.error ?? packs.error} />
@@ -254,8 +257,8 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
         {shown?.renderer === 'live2d' && <label className="check-row small">
           <input type="checkbox" checked={online} onChange={e => {
             try {
-              localStorage.setItem('pilgrim.live2d.online.' + me!.user.id, e.target.checked ? 'yes' : 'no');
-              setOnline(e.target.checked);
+              localStorage.setItem('pilgrim.live2d.online.' + userId, e.target.checked ? 'yes' : 'no');
+              setChoice({userId, enabled: e.target.checked});
             } catch { setError(Error('浏览器未允许保存偏好')); }
           }} />
           缺少本地运行库时，允许本浏览器从 Live2D 官网加载指定版本的 Core。关闭后刷新生效。
