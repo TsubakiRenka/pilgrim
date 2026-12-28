@@ -56,7 +56,7 @@ const STATIC_MIME: Record<string, string> = {
 
 const API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const WEB_CSP =
-  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha384-zdXMlh3g5yL8ulftKAG37hNjaUKxKM5sulBPaRauSzMNO8sf8HWIVjUAV60vt7MW'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 function resolveWebDistDir(): string | null {
   const configured = process.env.WEB_DIST_DIR?.trim();
@@ -187,7 +187,7 @@ export async function buildApp() {
       }
       if (!isStaticFile) {
         // 明确请求 /assets/* 但文件不存在时返回 404，避免把缺失 JS/CSS 误返回为 index.html。
-        if (rel.startsWith('assets/')) {
+        if (rel.startsWith('assets/') || rel.startsWith('live2d/')) {
           reply.status(404).type('text/plain; charset=utf-8').send('Not Found');
           return;
         }

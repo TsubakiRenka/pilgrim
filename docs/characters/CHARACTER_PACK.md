@@ -1,5 +1,7 @@
 # 角色形象包格式 v1（character.json）
 
+Live2D 可直接上传带日常立绘的运行目录 ZIP，见 [动态模型交付与试播](LIVE2D.md)。以下为手写清单格式。
+
 形象包是**纯资源 ZIP**，与插件安装/聊天媒体上传分离；根目录 `character.json`。禁止任何脚本/可执行文件/符号链接/远程资源/密钥/私人数据。真实验证器：`node scripts/validate-character-pack.mjs <pack.zip> [--json]`。
 
 ## 字段表
@@ -14,7 +16,7 @@
 | `base` | 是 | 基础立绘，包内 PNG/WebP 路径，须与 `canvas` 尺寸一致 |
 | `canvas` | 是 | `{width,height,anchorX,anchorY}`；锚点以左上为原点 0–1；width/height 1–4096 |
 | `preview` / `avatar` | 否 | 预览图/缩略图，不强制与 canvas 同尺寸 |
-| `expressions` | 否 | 8 语义键：`calm/happy/smile/thinking/surprised/sad/apologetic/excited` → 图片路径；缺项回退 |
+| `expressions` | 否 | 原有 8 个及 [新增 7 个](LIVE2D.md) 语义键。原有键为 `calm/happy/smile/thinking/surprised/sad/apologetic/excited` → 图片路径；缺项回退 |
 | `speaking.active` | 否 | 说话差分；缺省用状态标识，不强制变开心 |
 | `fallback` | 否 | 默认表情键，缺图时显式回退顺序：映射→fallback→base→旧头像 |
 | `license` | 否 | 授权说明文本路径；建议必填 |
@@ -22,12 +24,12 @@
 | `voiceFile` | 否 | 语音 JSON：只允许 `voiceAlias/rate/pitch/volume/language`，不能上传声音或密钥 |
 | `voiceAlias` | 否 | 音色别名；用户显式选择本地已授权音色后生效 |
 | `model` | 动态包必填 | 指向包内的 `.model3.json`，模型引用相对于该清单所在目录 |
-| `live2d.expressions` / `live2d.motions` | 否 | 八个语义键映射到模型表情名或动作组名，动作组默认取第一项 |
+| `live2d.expressions` / `live2d.motions` | 否 | 语义键映射到模型表情名或动作组名，动作组默认取第一项 |
 | `motions` | 否 | 保留旧清单字段，动态包请使用上面的动作映射 |
 
 ## 限制
 
-- ZIP 与解压资源分别不超过 20 MiB，最多 128 项，每项不超过 5 MiB。接受 PNG、WebP、JSON、TXT、MD 和动态模型清单引用的 MOC3。单图最大边 4096，最多 16MP。
+- 形象包取消固定 ZIP、总解压和素材文件字节限制，最多 2048 项。接受 PNG、WebP、JSON、TXT、MD 和动态模型清单引用的 MOC3。单图最大边 4096。
 - 图片按真实内容解码签名字节与尺寸，扩展名不符/损坏直接拒绝。
 - 差分画布必须保持一致，避免切换表情人物跳动。
 - 缺可选差分只给警告并降级；缺必填素材/越界路径/脚本/凭据拒绝导入且保留旧绑定。

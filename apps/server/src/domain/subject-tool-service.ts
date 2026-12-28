@@ -6,6 +6,7 @@
  *  - QQ 私聊：仅允许 web.fetch_readonly 与显式 /tool 命令，群聊/非私有可见域一律拒绝；
  *  - 所有调用记录审计与 plugin_call_logs；失败不伪装成功；工具消息标记 technicalOnly/skipMemoryExtract/skipDiary。
  */
+import { CHARACTER_EXPRESSIONS } from '@pilgrim/contracts';
 import { query, withTransaction, getPool } from '../db/pool.js';
 import { discoverPrivate } from '../plugins/private-tools.js';
 import type { Owner } from '../plugins/private-ledger.js';
@@ -76,7 +77,7 @@ const LABELS: Record<string, { label: string; description: string; hint: string 
   'expression.play': {
     label: '展示表情',
     description: '在 Web 界面展示伙伴表情/状态（本地可逆，不控制真实设备）。',
-    hint: '{"expression":"happy|smile|sad|thinking|surprised|apologetic|calm|excited"}',
+    hint: JSON.stringify({ expression: CHARACTER_EXPRESSIONS.join('|') }),
   },
   'device.status': {
     label: '设备状态（模拟插件）',
@@ -94,6 +95,15 @@ const EXPRESSION_MAP: Record<string, string> = {
   道歉: 'apologetic',
   平静: 'calm',
   兴奋: 'excited',
+  害羞: 'shy',
+  卖萌: 'cute',
+  无语: 'annoyed',
+  黑脸: 'angry',
+  困倦: 'sleepy',
+  好奇: 'curious',
+  得意: 'smug',
+  日常: 'calm',
+  生气: 'angry',
 };
 
 function pluginActionMap(instances: ToolCapableInstance[]): Map<string, ToolCapableInstance> {
@@ -233,7 +243,7 @@ export function matchDeterministicSubjectToolIntent(
   }
 
   // 4) 表情（仅 Web）
-  const expr = text.match(/^(?:播放表情|展示表情|做个表情|来一个?表情)[:：\s]*(开心|微笑|难过|思考|惊讶|道歉|平静|兴奋)?[。.!！]?$/u);
+  const expr = text.match(/^(?:播放表情|展示表情|做个表情|来一个?表情)[:：\s]*(开心|微笑|难过|思考|惊讶|道歉|平静|兴奋|日常|生气|害羞|卖萌|无语|黑脸|困倦|好奇|得意)?[。.!！]?$/u);
   if (expr) {
     const key = expr[1] ?? '微笑';
     return {
@@ -264,7 +274,7 @@ function sanitizeArgs(toolName: string, raw: Record<string, unknown>): { ok: tru
     return { ok: true, args: { text } };
   }
   if (toolName === 'expression.play') {
-    const allowed = ['happy', 'smile', 'sad', 'thinking', 'surprised', 'apologetic', 'calm', 'excited'];
+    const allowed: readonly string[] = CHARACTER_EXPRESSIONS;
     const expression = typeof raw.expression === 'string' ? raw.expression : '';
     if (!allowed.includes(expression)) return { ok: false, message: `expression 必须是 ${allowed.join('/')} 之一` };
     return { ok: true, args: { expression } };

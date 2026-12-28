@@ -80,3 +80,27 @@ export function live2dAssets(
     if (id && !refs.Motions?.[id]?.length) throw Error('模型中没有动作组：' + id);
   return [...paths];
 }
+
+// Semantic keys are stable across models. Explicit pack aliases take precedence.
+type Emotion = NonNullable<CharacterPackManifest['fallback']>;
+const poses: Partial<Record<Emotion, string[]>> = {
+  calm: ['Neutral', '日常'], smile: ['Happy'], excited: ['Happy'],
+  thinking: ['Curious'], apologetic: ['Sad'], angry: ['Dark', 'BlackFace'],
+};
+const gestures: Partial<Record<Emotion, string[]>> = {
+  happy: ['Nod'], excited: ['Lift', 'Nod'], thinking: ['Thinking', 'Ponder'],
+  surprised: ['Startle'], apologetic: ['Bow'], shy: ['Embarrassed', 'LookAway'],
+  cute: ['Wink', 'HeadTilt'], annoyed: ['Sigh'], angry: ['LookDown', 'ShakeHead'],
+  sleepy: ['Sleepy'], curious: ['HeadTilt'], smug: ['LookAway'],
+};
+
+export function live2dCue(pack: CharacterPackManifest, emotion: Emotion,
+  expressions: string[], motions: Record<string, number>) {
+  const match = (values: string[], candidates: string[]) =>
+    candidates.map(c => values.find(v => v.toLowerCase() === c.toLowerCase())).find(Boolean);
+  const expression = pack.live2d?.expressions?.[emotion] ??
+    match(expressions, [emotion, ...(poses[emotion] ?? [])]);
+  const group = pack.live2d?.motions?.[emotion] ??
+    match(Object.keys(motions).filter(g => motions[g] > 0), gestures[emotion] ?? []);
+  return { expression, group };
+}

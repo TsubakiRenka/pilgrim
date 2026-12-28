@@ -47,7 +47,7 @@ describe('M15.6 appearance', () => {
       ['ignored.json', Buffer.from('{}')],
     ]);
   }
-  it('validates explicit ZIP directories consistently in CLI and Web imports', () => {
+  it('validates explicit ZIP directories consistently in CLI and Web imports', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'm156-model-'));
     try {
       const path = join(dir, 'model.zip');
@@ -58,7 +58,7 @@ describe('M15.6 appearance', () => {
       files.set('demo/img/tex.png', png);
       files.set('demo/', Buffer.alloc(0));
       files.set('demo/img/', Buffer.alloc(0));
-      function verify(ok: boolean) {
+      async function verify(ok: boolean) {
         const zip = writeZip([...files].map(([name, data]) => ({ name, data: Buffer.from(data) })));
         writeFileSync(path, zip);
         const result = spawnSync(process.execPath, ['scripts/validate-character-pack.mjs', path, '--json'], {
@@ -66,14 +66,14 @@ describe('M15.6 appearance', () => {
         });
         expect(result.status === 0, result.stderr).toBe(ok);
         expect(JSON.parse(result.stdout).ok).toBe(ok);
-        expect(validateCharacterPackZip(zip).ok).toBe(ok);
+        expect((await validateCharacterPackZip(zip)).ok).toBe(ok);
       }
-      verify(true);
+      await verify(true);
       files.set('demo/../', Buffer.alloc(0));
-      verify(false);
+      await verify(false);
       files.delete('demo/../');
       files.delete('demo/img/tex.png');
-      verify(false);
+      await verify(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

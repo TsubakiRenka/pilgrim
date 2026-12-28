@@ -49,6 +49,8 @@ interface DetailDto {
 }
 
 interface VoiceStateMeta {
+  audio?: HTMLAudioElement;
+  text?: string;
   sessionId: string;
   turnId: string;
   epoch: number;
@@ -429,7 +431,7 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
         return;
       }
       if (cur.ttsStatus !== 'playing') updateLastReply({ ...cur, ttsStatus: 'playing', ttsError: null });
-      notifyVoice(true, meta);
+      notifyVoice(true, { ...meta, audio, text: cur.text });
     };
     const onEnded = () => {
       if (token !== voiceTokenRef.current) return;
@@ -439,6 +441,9 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
       if (token !== voiceTokenRef.current) return;
       stopVoice('failed', '语音播放失败');
     };
+    const onPause = () => { if (token === voiceTokenRef.current) notifyVoice(false); };
+    audio.addEventListener('pause', onPause);
+    audio.addEventListener('waiting', onPause);
     audio.addEventListener('playing', onPlaying);
     audio.addEventListener('ended', onEnded);
     audio.addEventListener('error', onError);
@@ -452,6 +457,8 @@ export function MediaSessionPanel({ conversationId, onVoiceChange }: Props) {
       stopVoice('failed', '浏览器无法播放语音，可点击重试');
     });
     return () => {
+      audio.removeEventListener('pause', onPause);
+      audio.removeEventListener('waiting', onPause);
       audio.removeEventListener('playing', onPlaying);
       audio.removeEventListener('ended', onEnded);
       audio.removeEventListener('error', onError);

@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, useMemo } from 'react';
 import { Live2DStage } from '../characters/Live2DStage';
 import type { CharacterPackManifest } from '@pilgrim/contracts';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, uploadFormData } from '../api/client';
+import { uploadCharacter } from '../characters/upload';
+import { onlineCoreEnabled } from '../characters/core';
+import { api, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { Button, Card, ErrorText, Spinner } from './ui';
 import {
@@ -34,6 +36,7 @@ export function CharacterStage({
   hidden = false,
   scale = 1,
   reduceMotion = false,
+  controls, audio, replay, online,
 }: {
   appearance: Appearance | null;
   avatarUrl?: string | null;
@@ -43,6 +46,7 @@ export function CharacterStage({
   hidden?: boolean;
   scale?: number;
   reduceMotion?: boolean;
+  controls?: boolean; audio?: HTMLAudioElement; replay?: number; online?: boolean;
 }) {
   const [failed, setFailed] = useState<string[]>([]);
   const [systemReduced, setSystemReduced] = useState(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -72,10 +76,10 @@ export function CharacterStage({
   const animated = appearance.renderer === 'live2d' && !reduceMotion;
   return (
     <div data-testid="character-stage" data-expression={expression} data-speaking={speaking}
-      data-resolved-via={resolved.via} data-renderer={appearance.renderer} data-mouth-sync="false"
+      data-resolved-via={resolved.via} data-renderer={appearance.renderer} data-mouth-sync={animated && speaking && !!audio ? "activity" : "false"}
       className="character-stage">
       {animated ? <Live2DStage key={appearance.packId} source={appearance} name={name}
-        scale={scale} speaking={speaking} expression={expression} poster={poster} /> : poster}
+        scale={scale} speaking={speaking} expression={expression} poster={poster} controls={controls} audio={audio} online={online} replay={replay} /> : poster}
       <div className="muted-xs" data-testid="character-state">
         {speaking ? '正在说话 · ' : ''}{EXPRESSION_LABEL[expression]}
         {reduceMotion && ' · 已减少动态效果'}
@@ -94,6 +98,12 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
   const [expression, setExpression] = useState<CharacterExpression>('calm');
   const [speaking, setSpeaking] = useState(false);
   const [reduceMotion, setReduceMotion] = useState(false);
+  const [replay, setReplay] = useState(0);
+  const [online, setOnline] = useState(() => onlineCoreEnabled(me?.user.id ?? ''));
+  const [progress, setProgress] = useState<number | null>(null);
+  const [audition, setAudition] = useState('');
+  const upload = useRef<AbortController | null>(null);
+  useEffect(() => () => { upload.current?.abort(); }, []);
   const [previewManifest, setPreviewManifest] = useState<any>(null);
   const [previewError, setPreviewError] = useState<any>(null);
   const [previewFile, setPreviewFile] = useState<File | null>(null);
@@ -113,39 +123,44 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
     if (current?.packId && !selectedPackId) setSelectedPackId(current.packId);
   }, [current?.packId, selectedPackId]);
 
-  const preview = async () => {
+  const trial = useMemo<Appearance | null>(() => {
+    const pack = packs.data?.items.find(p => p.id === audition);
+    if (!pack) return null;
+    const assets = Object.fromEntries(pack.assetPaths.map((path: string) => [path, {
+      mime: /\.png$/i.test(path) ? 'image/png' : /\.webp$/i.test(path) ? 'image/webp' :
+        /\.json$/i.test(path) ? 'application/json' : 'application/octet-stream',
+      url: '/api/characters/packs/' + pack.id + '/assets/' + path.split('/').map(encodeURIComponent).join('/'),
+    }]));
+    return { ...pack, packId: pack.id, assets };
+  }, [packs.data, audition]);
+  const submit = async (mode: 'preview' | 'import') => {
+    if (!previewFile || upload.current) return;
     setError(null);
     setPreviewError(null);
     setPreviewManifest(null);
     setMsg('');
-    if (!previewFile) {
-      setError(new Error('请选择形象包 ZIP'));
-      return;
-    }
+    const controller = new AbortController();
+    upload.current = controller;
+    setProgress(0);
     try {
-      const form = new FormData();
-      form.append('file', previewFile);
-      const res = await uploadFormData<{ ok: boolean; manifest: any; errors: any[]; warnings: any[] }>('/characters/packs/preview', form);
-      if (!res.ok) setPreviewError(res);
-      else {
-        setPreviewManifest(res.manifest);
+      const res = await uploadCharacter<{ok?: boolean; id: string; manifest: CharacterPackManifest;
+        warnings?: {reason: string}[]}>(previewFile, mode, controller.signal, setProgress);
+      if (res.ok === false) setPreviewError(res);
+      else if (mode === 'preview') {
+        setPreviewManifest(res);
         setMsg(`预览通过：${res.manifest.name} v${res.manifest.version}（不改变当前绑定）`);
+      } else {
+        setSelectedPackId(res.id);
+        setMsg('形象包已导入（尚未应用到伙伴）');
+        await qc.invalidateQueries({ queryKey: ['character-packs'] });
+        setAudition(res.manifest.renderer === 'live2d' ? res.id : '');
       }
     } catch (e) {
+      if (e instanceof ApiError && e.details) setPreviewError(e.details);
       setError(e);
-    }
-  };
-  const importPack = async () => {
-    setError(null);
-    if (!previewFile) return;
-    try {
-      const form = new FormData();
-      form.append('file', previewFile);
-      await uploadFormData('/characters/packs/import', form);
-      setMsg('形象包已导入（尚未应用到伙伴）');
-      await qc.invalidateQueries({ queryKey: ['character-packs'] });
-    } catch (e) {
-      setError(e);
+    } finally {
+      upload.current = null;
+      setProgress(null);
     }
   };
   const bind = async () => {
@@ -153,6 +168,7 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
     if (!selectedPackId) return;
     try {
       await api.put(`/characters/agents/${agentId}/appearance`, { packId: selectedPackId, visible: true });
+      setAudition('');
       setMsg('已应用到当前伙伴；对话、人格版本、记忆与关系不变');
       await qc.invalidateQueries({ queryKey: ['character-appearance', agentId] });
       await qc.invalidateQueries({ queryKey: ['character-packs'] });
@@ -164,6 +180,8 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
     setError(null);
     try {
       await api.del(`/characters/agents/${agentId}/appearance`);
+      setAudition('');
+      setSelectedPackId('');
       setMsg('已恢复默认头像');
       await qc.invalidateQueries({ queryKey: ['character-appearance', agentId] });
       await qc.invalidateQueries({ queryKey: ['character-packs'] });
@@ -172,9 +190,12 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
     }
   };
   const removePack = async (id: string) => {
+    if (!window.confirm('确定卸载这个形象包吗？')) return;
     setError(null);
     try {
       await api.del(`/characters/packs/${id}`);
+      if (selectedPackId === id) setSelectedPackId('');
+      if (audition === id) setAudition('');
       await qc.invalidateQueries({ queryKey: ['character-packs'] });
     } catch (e) {
       setError(e);
@@ -190,16 +211,19 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
     }
   };
 
+  const shown = trial ?? current;
+  const options = EXPRESSIONS.filter((key, index) =>
+    shown?.renderer === 'live2d' || index < 8 || !!shown?.manifest.expressions?.[key]);
   if (appearance.isLoading) return <Spinner />;
   return (
     <div className="character-panel stack">
-      <ErrorText error={error} />
+      <ErrorText error={error ?? appearance.error ?? packs.error} />
       {msg && <div className="notice green">{msg}</div>}
       <Card className="stack-sm">
         <div className="panel-head">
           <div className="subtitle">形象与声音（仅外观，不改人格/记忆/关系/目标）</div>
           <div className="expression-row">
-            {EXPRESSIONS.map((e) => (
+            {options.map((e) => (
               <button
                 key={e}
                 type="button"
@@ -207,6 +231,7 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
                 aria-pressed={expression === e}
                 onClick={() => {
                   setExpression(e);
+                  setReplay(v => v + 1);
                   setSpeaking(false);
                 }}
                 className={`expression-pill ${expression === e ? 'active' : ''}`}
@@ -222,13 +247,27 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
             </label>
           </div>
         </div>
+        {trial && <div className="inline-actions" role="status">
+          试播中 · {trial.name}（尚未应用）
+          <Button variant="secondary" onClick={() => setAudition('')}>结束试播</Button>
+        </div>}
+        {shown?.renderer === 'live2d' && <label className="check-row small">
+          <input type="checkbox" checked={online} onChange={e => {
+            try {
+              localStorage.setItem('pilgrim.live2d.online.' + me!.user.id, e.target.checked ? 'yes' : 'no');
+              setOnline(e.target.checked);
+            } catch { setError(Error('浏览器未允许保存偏好')); }
+          }} />
+          缺少本地运行库时，允许本浏览器从 Live2D 官网加载指定版本的 Core。关闭后刷新生效。
+        </label>}
         <CharacterStage
-          appearance={current}
+          appearance={trial ?? current}
+          controls online={online} replay={replay}
           avatarUrl={avatarUrl}
           name={name}
           expression={expression}
           speaking={speaking}
-          hidden={Boolean(current?.display?.hidden)}
+          hidden={!trial && Boolean(current?.display?.hidden)}
           scale={Number(current?.display?.scale ?? 1)}
           reduceMotion={reduceMotion}
         />
@@ -248,21 +287,26 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
       {isOwner && (
         <Card className="stack-sm">
           <div className="subtitle">所有者管理：导入与预览形象包</div>
-          <p className="muted-xs">支持静态立绘、表情差分和 Live2D。动态模型需在服务器单独配置 Cubism Core，缺少时显示基础立绘。</p>
+          <p className="muted-xs">Live2D 运行目录放入一张 poster.png 或 poster.webp，连同模型和依赖压成 ZIP 即可。支持原有形象包。可直接导入试播，点击应用后才会切换形象。</p>
           <input
-            type="file"
+            type="file" disabled={progress !== null} aria-label="选择形象包 ZIP"
             accept=".zip,application/zip"
             data-testid="character-pack-file"
             onChange={(e) => {
-              setPreviewFile(e.target.files?.[0] ?? null);
+              setMsg(''); setError(null); setPreviewFile(e.target.files?.[0] ?? null);
               setPreviewManifest(null);
               setPreviewError(null);
             }}
           />
           <div className="inline-actions">
-            <Button variant="secondary" onClick={preview}>预览</Button>
-            <Button onClick={importPack}>导入（不自动绑定）</Button>
+            <Button variant="secondary" disabled={!previewFile || progress !== null} onClick={() => submit('preview')}>预览</Button>
+            <Button disabled={!previewFile || progress !== null} onClick={() => submit('import')}>导入（不自动绑定）</Button>
           </div>
+          {progress !== null && <div className="inline-actions" role="status">
+            <progress value={progress} max={100} aria-label="上传进度" />
+            {progress < 100 ? '上传中 ' + progress + '%' : '正在校验并处理资源…'}
+            {progress < 100 && <Button variant="secondary" onClick={() => upload.current?.abort()}>取消上传</Button>}
+          </div>}
           {previewError?.errors?.length > 0 && (
             <div className="notice red" data-testid="character-pack-errors">
               {previewError.errors.map((e: any, i: number) => (
@@ -271,19 +315,22 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
             </div>
           )}
           {previewManifest && (
-            <pre className="code max-h-40">{JSON.stringify(previewManifest, null, 2)}</pre>
+            <details><summary>查看清单与提示（{previewManifest.warnings?.length ?? 0}）</summary>
+              <pre className="code max-h-40">{JSON.stringify(previewManifest, null, 2)}</pre>
+            </details>
           )}
           <div className="stack-xs">
             {(packs.data?.items ?? []).map((p) => (
               <label key={p.id} className="pack-row">
                 <span>
-                  <input type="radio" name="pack" checked={selectedPackId === p.id} onChange={() => setSelectedPackId(p.id)} /> {p.name} v{p.version}（{p.renderer === 'live2d' ? 'Live2D' : p.renderer === 'sprite' ? '表情差分' : '静态立绘'}，引用 {p.referenceCount}）
+                  <input type="radio" name="pack" checked={selectedPackId === p.id} onChange={() => {setSelectedPackId(p.id); setAudition('');}} /> {p.name} v{p.version}（{p.renderer === 'live2d' ? 'Live2D' : p.renderer === 'sprite' ? '表情差分' : '静态立绘'}，引用 {p.referenceCount}）
                 </span>
                 <button type="button" className="danger-link" onClick={() => removePack(p.id)}>卸载</button>
               </label>
             ))}
           </div>
           <div className="inline-actions">
+            <Button variant="secondary" onClick={() => setAudition(selectedPackId)} disabled={!selectedPackId}>试播所选形象</Button>
             <Button onClick={bind} disabled={!selectedPackId}>应用到当前伙伴（{name}）</Button>
             <span className="muted-xs">可见范围：当前租户内该伙伴对话；默认不随私人对话导出。</span>
           </div>
