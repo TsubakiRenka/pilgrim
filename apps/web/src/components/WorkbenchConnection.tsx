@@ -1,3 +1,4 @@
+import { WorkbenchAccess } from './WorkbenchDesk';
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../api/client';
@@ -21,6 +22,7 @@ function ExpenseForm({ scope, name }: { scope: string; name: string }) {
     retry: false,
   });
   const [token, setToken] = useState('');
+  const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
   async function save(disconnect: boolean) {
@@ -50,6 +52,7 @@ function ExpenseForm({ scope, name }: { scope: string; name: string }) {
     <details
       className="sub-card runtime-info wb-connection"
       onToggle={(e) => {
+        setOpen(e.currentTarget.open);
         if (!e.currentTarget.open) setToken('');
       }}
     >
@@ -64,13 +67,15 @@ function ExpenseForm({ scope, name }: { scope: string; name: string }) {
                 ? '单笔直记已开启'
                 : data.stored
                   ? '地址已变化，请重新连接'
-                  : '连接账本'}
+                  : '管理连接'}
         </span>
       </summary>
       <div className="stack-sm">
+        {open && <WorkbenchAccess />}
+        <strong>单笔支出直记</strong>
         <p>
           仅限你与{name}的 Web 私聊。发送「记账
-          买菜15元」会直接写入工作台的个人账本，无需再次确认。工具表单仍使用模拟数据。
+          买菜15元」会直接写入工作台的个人账本，无需再次确认。标明「模拟」的独立插件不会操作真实账本。
         </p>
         {data?.origin ? (
           <p className="muted">工作台地址　{data.origin}</p>

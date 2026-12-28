@@ -5,7 +5,7 @@
 // 需要真实隔离 PostgreSQL（已执行迁移）：
 //   DATABASE_URL=postgresql://... node scripts/e2e-browser.mjs
 // 可选环境变量：
-//   E2E_USERNAME / E2E_PASSWORD          默认 owner / IntegrationTest123!
+//   E2E_USERNAME / E2E_PASSWORD          空库使用临时口令，复用隔离库须显式提供
 //   PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH  使用系统 Chromium（如 /usr/local/bin/chromium）
 //   E2E_API_PORT / E2E_DATA_DIR          覆盖 API 端口与数据目录
 //   E2E_REPORT_PATH                      额外写出 JSON 报告
@@ -23,6 +23,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { randomBytes } from 'node:crypto';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -48,8 +49,9 @@ const { chromium } = await import('playwright');
 const axeSource = readFileSync(require.resolve('axe-core/axe.min.js'), 'utf8');
 
 const USERNAME = process.env.E2E_USERNAME || 'owner';
-const PASSWORD = process.env.E2E_PASSWORD || 'IntegrationTest123!';
-const MASTER_KEY = process.env.APP_MASTER_KEY || 'dGVzdC1tYXN0ZXIta2V5LTMyLWJ5dGVzLXN1cmUhISE=';
+const memberPassword = randomBytes(24).toString('base64url');
+const PASSWORD = process.env.E2E_PASSWORD || randomBytes(24).toString('base64url');
+const MASTER_KEY = process.env.APP_MASTER_KEY || randomBytes(32).toString('base64');
 // A4 动态 import 服务端插件管理器直接校验外部边界配置；与子进程 API/worker 使用同一测试主密钥，避免 CI 未导出 APP_MASTER_KEY 时误报。
 process.env.APP_MASTER_KEY = MASTER_KEY;
 const dataDir = process.env.E2E_DATA_DIR || mkdtempSync(join(tmpdir(), 'companion-e2e-'));
@@ -342,6 +344,7 @@ async function run() {
   // 准备账号/伙伴（隔离库首次运行 setup；已初始化的集成库直接 login）。
   const status = await apiCall(apiBase, '/api/auth/status');
   if (!status.res.ok) throw new Error(`/api/auth/status 失败：${status.res.status} ${JSON.stringify(status.data)}`);
+  if (status.data?.initialized && !process.env.E2E_PASSWORD) throw new Error('复用已初始化的隔离库请提供 E2E_PASSWORD。');
   const auth = status.data?.initialized
     ? await apiCall(apiBase, '/api/auth/login', { method: 'POST', body: { username: USERNAME, password: PASSWORD } })
     : await apiCall(apiBase, '/api/auth/setup', { method: 'POST', body: { username: USERNAME, password: PASSWORD } });
@@ -1744,7 +1747,6 @@ async function run() {
     await db.connect();
     const memberName = 'e2e_member';
     const noAgentMemberName = 'e2e_member_noagent';
-    const memberPassword = 'MemberTest123!';
     try {
       const owner = (await db.query('SELECT tenant_id FROM users WHERE lower(username)=lower($1)', [USERNAME])).rows[0];
       if (!owner) throw new Error('未找到 E2E 所有者租户');
@@ -1815,7 +1817,7 @@ async function run() {
     try {
       await np.goto(`${webBase}/login`, { waitUntil: 'domcontentloaded' });
       await np.getByLabel('用户名').fill('e2e_member_noagent');
-      await np.getByLabel('密码').fill('MemberTest123!');
+      await np.getByLabel('密码').fill(memberPassword);
       await np.getByRole('button', { name: '登录', exact: true }).click();
       await np.waitForURL((u) => !u.pathname.startsWith('/login') && !u.pathname.startsWith('/setup'), { timeout: 20_000 });
       await np.waitForTimeout(300);
@@ -2345,7 +2347,7 @@ async function run() {
     const ts = Date.now();
     const version = `1.0.0-e2e.${ts}`;
     const packName = '八表情示例 E2E';
-    let packId = null;
+    let packId = null, livePackId = null;
     try {
       const ownerRow = (await dbD.query(
         `SELECT id, tenant_id FROM users WHERE lower(username)=lower($1)`,
@@ -2562,8 +2564,62 @@ async function run() {
           relationshipAfterClear.data?.version === relationshipBefore.data?.version,
         JSON.stringify({ chatAfterClear, before: { persona: detailBefore.data?.persona?.version, counts: detailBefore.data?.counts }, after: { persona: detailAfterClear.data?.persona?.version, counts: detailAfterClear.data?.counts } }),
       );
+      // M15.6 tests the real import, private asset routes and fallback. This header-only
+      // fixture is never sent to a Cubism runtime, even when Core is installed locally.
+      await page.route('**/live2d/live2dcubismcore.min.js', route => route.fulfill({ status: 404 }));
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
+      await page.goto(webBase + '/partners', { waitUntil: 'domcontentloaded' });
+      await page.getByRole('button', { name: '形象与声音', exact: true }).click();
+      const live = {
+        ...rawManifest, id: 'live-fallback', name: '动态形象回退检查', renderer: 'live2d',
+        version: '1.0.0-live.' + ts, model: 'model/test.model3.json', live2d: { expressions: { happy: 'Smile' } },
+      };
+      const files = {
+        ...zipFiles,
+        'character.json': JSON.stringify(live),
+        [live.model]: JSON.stringify({ Version: 3, FileReferences: {
+          Moc: 'test.moc3', Textures: ['tex.png'], Expressions: [{ Name: 'Smile', File: 'smile.exp3.json' }],
+        }}),
+        'model/test.moc3': Buffer.concat([Buffer.from('MOC3'), Buffer.alloc(60)]),
+        'model/tex.png': zipFiles[live.base], 'model/smile.exp3.json': '{"Type":"Live2D Expression"}',
+      };
+      await page.getByTestId('character-pack-file').setInputFiles({
+        name: 'live.zip', mimeType: 'application/zip', buffer: makeStoredZip(files),
+      });
+      await page.getByRole('button', { name: '预览', exact: true }).click();
+      await page.getByText('预览通过：' + live.name, { exact: false }).waitFor({ timeout: 10000 });
+      await page.getByRole('button', { name: '导入（不自动绑定）', exact: true }).click();
+      await page.locator('label').filter({ hasText: live.version }).locator('input[name="pack"]').check();
+      await page.getByRole('button', { name: '应用到当前伙伴（' + partnerName + '）', exact: true }).click();
+      await page.getByText(/动态形象未加载/).waitFor({ timeout: 25000 });
+      const bound = (await apiCall(apiBase, '/api/characters/agents/' + agentId + '/appearance', { cookie, agentId })).data.appearance;
+      livePackId = bound.packId;
+      const url = apiBase + bound.assets['model/test.moc3'].url;
+      const binary = await fetch(url, { headers: { cookie } });
+      const model = await fetch(apiBase + bound.assets[live.model].url, { headers: { cookie } });
+      const poster = await page.getByTestId('character-image').evaluate(img => img.complete && img.naturalWidth > 0);
+      check('M15.6 动态形象导入、资源鉴权、缺失运行库回退', bound.renderer === 'live2d' && poster &&
+        (await fetch(url)).status === 401 && binary.ok && binary.headers.get('content-type')?.startsWith('application/octet-stream') &&
+        Buffer.from(await binary.arrayBuffer()).equals(files['model/test.moc3']) && model.ok && (await model.json()).Version === 3);
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await page.getByText(/已减少动态效果/).waitFor({ timeout: 5000 });
+      await page.locator('.live2d-canvas').waitFor({ state: 'detached', timeout: 5000 });
+      await page.getByTestId('character-image').waitFor({ state: 'visible', timeout: 5000 });
+      await page.waitForFunction(() => {
+        const img = document.querySelector('[data-testid="character-image"]');
+        return img && img.complete && img.naturalWidth > 0;
+      }, null, { timeout: 5000 });
+      check('M15.6 减少动态时卸载画布并保留立绘', (await page.locator('.live2d-canvas').count()) === 0 &&
+        await page.getByTestId('character-image').isVisible());
+      await page.getByRole('button', { name: '恢复默认头像', exact: true }).click();
+      await page.getByTestId('character-fallback-avatar').waitFor({ timeout: 10000 });
       return { ok: true, detail: '预览不绑定、导入入库、单选绑定显示立绘、聊天页展示、恢复默认头像与元数据不变均通过（本地示例包/Chromium 真实点击，非真实模型/TTS）' };
     } finally {
+      await page.emulateMedia({ reducedMotion: 'no-preference' }).catch(() => undefined);
+      await page.unroute('**/live2d/live2dcubismcore.min.js').catch(() => undefined);
+      if (livePackId) {
+        await apiCall(apiBase, '/api/characters/packs/' + livePackId, { method: 'DELETE', cookie, csrf, agentId }).catch(() => undefined);
+      }
       if (packId) {
         await apiCall(apiBase, `/api/characters/packs/${packId}`, { method: 'DELETE', cookie, csrf, agentId }).catch(() => undefined);
       }
@@ -3403,7 +3459,7 @@ async function run() {
 
       // 按用户隔离：同一浏览器换成员账号登录，草稿槽位键使用该成员 userId，不读取/写入 owner 的草稿槽位。
       await logoutViaAccountMenu();
-      await loginViaLoginPage('e2e_member', 'MemberTest123!');
+      await loginViaLoginPage('e2e_member', memberPassword);
       const memberMe = await page.evaluate(async () => {
         const r = await fetch('/api/auth/me');
         return r.json();

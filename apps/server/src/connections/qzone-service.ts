@@ -61,7 +61,7 @@ export function parseLive(action: string, input: Data) {
   return { key, args: parsed.data as Data, write: key !== 'read' && key !== 'read_comments' };
 }
 const blocked = () => AppError.forbidden('请检查 QQ 插件、伙伴绑定、空间授权与好友权限');
-async function context(o: Owner, key: Action, args: Data, approved: boolean) {
+export async function spaceContext(o: Owner, key: Action, args: Data, approved: boolean) {
   const instanceId = process.env.PILGRIM_QZONE_INSTANCE_ID ?? '';
   const cfg = spaceConfig(instanceId);
   if (!cfg) throw blocked();
@@ -76,7 +76,7 @@ async function context(o: Owner, key: Action, args: Data, approved: boolean) {
      WHERE f.tenant_id=i.tenant_id AND f.plugin_instance_id=i.id AND f.external_user_id IN ($5,$6)) AS friends
    FROM plugin_instances i JOIN plugin_installations p ON p.tenant_id=i.tenant_id AND p.id=i.installation_id
    JOIN users u ON u.tenant_id=i.tenant_id AND u.id=$2 AND u.role='owner' AND u.disabled_at IS NULL
-   JOIN agents a ON a.tenant_id=i.tenant_id AND a.id=$3 AND a.deleted_at IS NULL
+   JOIN agents a ON a.tenant_id=i.tenant_id AND a.id=$3 AND a.deleted_at IS NULL AND a.archived_at IS NULL
    JOIN channel_agent_bindings b ON b.tenant_id=i.tenant_id AND b.agent_id=a.id AND b.plugin_instance_id=i.id AND b.enabled
    WHERE i.tenant_id=$1 AND i.id=$4 AND i.enabled AND i.desired_enabled AND p.deleted_at IS NULL
      AND p.plugin_id='qq-onebot' AND p.trust_level='first_party' ORDER BY b.id LIMIT 1`,
@@ -169,7 +169,7 @@ export async function invokeSpace(o: Owner, action: string, input: Data, request
   const { key, args, write } = parseLive(action, input);
   if (!requestKey.trim() || requestKey.length > 180 || /^(api|chat):\s*$/.test(requestKey))
     throw AppError.validation('缺少操作编号');
-  const c = await context(o, key, args, false);
+  const c = await spaceContext(o, key, args, false);
   const scope = pageScope(o, c, c.target);
   const cursor = decodeCursor(scope, args.cursor);
   if (write) {
@@ -189,7 +189,7 @@ export async function invokeSpace(o: Owner, action: string, input: Data, request
   }
   const bridge = new SpaceBridge(c.cfg, c.account);
   await bridge.verify();
-  if ((await context(o, key, args, false)).binding !== c.binding) throw blocked();
+  if ((await spaceContext(o, key, args, false)).binding !== c.binding) throw blocked();
   let data: Data;
   if (key === 'read') {
     const { items, next, hasMore } = await bridge.posts(c.target, cursor);
@@ -203,7 +203,7 @@ export async function invokeSpace(o: Owner, action: string, input: Data, request
       throw AppError.validation('动态不在所选好友的这一页中');
     data = await bridge.comments(c.target, String(args.postId));
   }
-  if ((await context(o, key, args, false)).binding !== c.binding) throw blocked();
+  if ((await spaceContext(o, key, args, false)).binding !== c.binding) throw blocked();
   return {
     id: newId(),
     state: 'succeeded',
@@ -221,10 +221,10 @@ export async function dispatchSpace(op: Operation): Promise<Receipt> {
     rate = false;
   try {
     await assertLiveApproval(op);
-    const { account, imageHashes, ...raw } = op.args;
+    const { account, imageHashes, watchVersion, postExcerpt, postHash, ...raw } = op.args;
     const { key, args, write } = parseLive(op.action, raw);
     if (!write || operationDigest(op.action, op.args) !== op.digest) throw blocked();
-    const c = await context(op, key, args, true);
+    const c = await spaceContext(op, key, args, true);
     if (
       c.binding !== op.binding ||
       c.instanceId !== op.instanceId ||
@@ -237,7 +237,9 @@ export async function dispatchSpace(op: Operation): Promise<Receipt> {
     const media = await images(op, args);
     if (JSON.stringify(imageHashes ?? []) !== JSON.stringify(media.map((x) => x.sha256))) throw blocked();
     await bridge.verify();
-    await bridge.preflight(key, { ...args, cursor });
+    const post = await bridge.preflight(key, { ...args, cursor });
+    if (watchVersion !== undefined && (!post || hashArguments(post) !== postHash || post.text.slice(0, 240) !== postExcerpt))
+      throw blocked();
     const params =
       key === 'publish'
         ? {
@@ -263,8 +265,17 @@ export async function dispatchSpace(op: Operation): Promise<Receipt> {
     });
     if (!limit.allowed || limit.duplicate) throw blocked();
     rate = !!limit.reservationId;
-    if ((await context(op, key, args, true)).binding !== op.binding) throw blocked();
+    if ((await spaceContext(op, key, args, true)).binding !== op.binding) throw blocked();
     for (const id of (args.mediaIds ?? []) as string[]) await assertMediaReadable(op.tenantId, op.userId, id);
+    if (watchVersion !== undefined) {
+      const watch = await query(
+        `SELECT 1 FROM qzone_watches w JOIN relationship_states r
+          ON r.tenant_id=w.tenant_id AND r.agent_id=w.agent_id AND r.user_id=w.user_id AND r.status='active'
+          WHERE w.tenant_id=$1 AND w.user_id=$2 AND w.agent_id=$3 AND w.instance_id=$4 AND w.author=$5
+          AND w.mode=$6 AND w.version=$7 AND w.binding=$8 AND w.last_op=$9`,
+        [op.tenantId,op.userId,op.agentId,op.instanceId,c.target,key,watchVersion,c.binding,op.id]);
+      if (!watch.rowCount) throw blocked();
+    }
     await claimBridge(op);
     sent = true;
     const output = await bridge.submit(key, params, op.id, op.digest);

@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, ApiError, getActiveAgentId, uploadFormData } from '../api/client';
 import { Button, Field } from '../design/components';
 
@@ -14,11 +14,19 @@ type Post = { postId: string; nickname: string; text: string; images: number; li
 type Comment = { parentId: string; replyUin: string; nickname: string; text: string };
 type Page<T> = { items: T[]; nextCursor?: string; unavailable?: boolean };
 type Target = { post: Post; reply?: Comment };
+type Watch = { author:string; mode:'like'|'comment'|'off'; state:string; version:number; checkedAt:string|null };
+const watchLabels: Record<string,string> = {
+  waiting:'等待首次检查', baseline:'已记录已有动态', checking:'正在检查', checked:'已检查',
+  pending:'已生成建议，请到待确认中心核对', paused:'当前策略暂停检查', blocked:'检查已暂停，请核对关系和权限，重新保存设置',
+  unavailable:'桥接暂不可用，下次会重新检查',
+};
 export function QzonePanel({
+  instanceId,
   friends,
   writes,
   publish,
 }: {
+  instanceId: string;
   friends: Friend[];
   writes: boolean;
   publish: boolean;
@@ -36,6 +44,23 @@ export function QzonePanel({
   const lock = useRef(false);
   const qc = useQueryClient();
   const agent = getActiveAgentId();
+  const watches = useQuery({
+    queryKey:['qzone-watches', agent, instanceId], retry:false, gcTime:0,
+    queryFn:()=>api.get<{items:Watch[]}>('/qzone/watches/'+instanceId),
+  });
+  const current=watches.data?.items.find(w=>w.author===author);
+  function saveWatch(id:string, mode: Watch['mode']) {
+    const original=watches.data?.items.find(w=>w.author===id);
+    void run(async()=>{
+      if(!watches.data || getActiveAgentId()!==agent) throw Error();
+      try {
+        await api.post('/qzone/watches',{instanceId,author:id,mode,version:original?.version??0});
+      } finally {
+        await watches.refetch();
+        void qc.invalidateQueries({queryKey:['pending-center']});
+      }
+    });
+  }
   const permitted = (f: Friend, k: string) =>
     f.isFriend &&
     f.effective.some(
@@ -228,6 +253,30 @@ export function QzonePanel({
         </div>
       ) : (
         <p>请先同步好友，在好友权限中允许阅读空间动态，并检查下方的默认策略。</p>
+      )}
+      {watches.isError && <p role="alert">读取定时设置失败，请刷新后再试。</p>}
+      {author && writes && watches.data && (
+        <details key={author} className="sub-card">
+          <summary>关注这位好友的新动态 · {current?.mode==='comment'?'建议评论':current?.mode==='like'?'建议点赞':'未开启'}</summary>
+          <div className="stack-xs">
+            <p className="muted-sm">约每 15 分钟读取一次最新一页，首次跳过已有动态。遇到拍照、庆祝等内容时，按本地规则生成建议。每位好友 6 小时内最多一次，未经确认绝不发送。</p>
+            {current && current.mode!=='off' && <p role="status">
+              {watchLabels[current.state]??'请刷新状态'} {current.checkedAt && ' · '+new Date(current.checkedAt).toLocaleString('zh-CN')}
+            </p>}
+            <div className="inline-actions">
+              <Button disabled={busy||!can('like')} onClick={()=>saveWatch(author,'like')}>开启点赞建议</Button>
+              <Button disabled={busy||!can('comment')} onClick={()=>saveWatch(author,'comment')}>开启评论建议</Button>
+              <Button disabled={busy} onClick={()=>void watches.refetch()}>刷新状态</Button>
+            </div>
+            <p className="muted-xs">切换或关闭会取消此前未处理的建议。权限有变化时需重新开启。</p>
+          </div>
+        </details>
+      )}
+      {watches.data?.items.filter(w=>w.mode!=='off').map(w=>
+        <div key={w.author} className="inline-actions">
+          <span>{friends.find(f=>f.externalUserId===w.author)?.displayName || w.author} · {w.mode==='comment'?'评论建议':'点赞建议'}</span>
+          <Button disabled={busy} onClick={()=>saveWatch(w.author,'off')}>关闭关注</Button>
+        </div>
       )}
       {busy && <p role="status">正在处理…</p>}
       {error && (

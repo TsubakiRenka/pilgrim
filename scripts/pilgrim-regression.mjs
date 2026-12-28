@@ -1,6 +1,6 @@
 // 从已构建的项目根目录运行。仅使用本机全新测试库，保留合成数据供核对。
 // 示例：DATABASE_URL=postgresql://localhost/pilgrim_review_01 node pilgrim-regression.mjs
-import {randomUUID as id} from 'node:crypto';
+import {randomBytes,randomUUID as id} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {resolve} from 'node:path';
 import assert from 'node:assert/strict';
@@ -8,7 +8,7 @@ const url = new URL(process.env.DATABASE_URL || 'about:blank');
 if(!['localhost','127.0.0.1','[::1]'].includes(url.hostname) || !/^\/pilgrim_review_[a-z0-9_]+$/.test(url.pathname) || url.search)
   throw Error('需要本机空库 pilgrim_review_加后缀，连接串不能带附加参数');
 process.env.NODE_ENV='test';
-process.env.APP_MASTER_KEY=Buffer.alloc(32,1).toString('base64');
+process.env.APP_MASTER_KEY=randomBytes(32).toString('base64');
 const load = path => import(pathToFileURL(resolve('apps/server/dist',path+'.js')).href);
 const {query:q,closePool}=await load('db/pool');
 const {runMigrations}=await load('db/migrate');
@@ -39,6 +39,22 @@ try {
   const ctx={tenantId:t,agentId:a,userId:u,conversationId:c};
   const first=(await addUserMessage(...args,c,{content:'我最近在练习拍夜景'})).message.id;
   const second=(await addUserMessage(...args,c,{content:'明天再谈镜头'})).message.id;
+  await check('M15.6 表情只属于当前伙伴，时间游标不重复播放', async () => {
+    const { listRecentExpressionEffects } = await load('actions/gateway');
+    const other = id();
+    await q("INSERT INTO agents(id,tenant_id,name) VALUES ($1,$2,'表情隔离测试')",[other,t]);
+    for (const [partner,expression] of [[a,'thinking'],[other,'smile']]) {
+      const action = id();
+      await q("INSERT INTO action_requests(id,tenant_id,agent_id,user_id,tool_name,arguments,args_hash,impact_level,idempotency_key,state) VALUES($1,$2,$3,$4,'expression.play','{}','fixture','local_reversible',$5,'succeeded')",
+        [action,t,partner,u,action]);
+      await q("INSERT INTO action_results(id,tenant_id,action_request_id,status,output_summary,created_at) VALUES($1,$2,$3,'succeeded',$4,date_trunc('milliseconds', now()))",
+        [id(),t,action,{expression}]);
+    }
+    const current = await listRecentExpressionEffects(t,u,a);
+    assert.deepEqual(current.map(r=>r.outputSummary.expression),['thinking']);
+    assert.deepEqual((await listRecentExpressionEffects(t,u,other)).map(r=>r.outputSummary.expression),['smile']);
+    assert.deepEqual(await listRecentExpressionEffects(t,u,a,new Date(current[0].createdAt).toISOString()),[]);
+  });
   await check('主对话复用',async()=>assert.equal((await ensureCanonicalConversation(...args)).id,c));
   await check('按触发 ID 回答第一条消息',async()=>{
     const last=(await build({...ctx,triggerMessageId:first})).messages.at(-1).content;

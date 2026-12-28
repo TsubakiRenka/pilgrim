@@ -1903,3 +1903,15 @@
 .pui .wb-connection summary strong::before {content:"";display:inline-block;width:4px;height:12px;margin-right:10px;transform:skew(-16deg);background:var(--accent)}
 .pui .wb-connection input {display:block;width:min(100%,430px);margin-top:10px}
 .pui .wb-connection .stack-sm {font-size:14px;line-height:1.7}
+
+/* M15.6 · the poster keeps its space until the first model frame. */
+.pui .live2d-canvas { width: min(300px, 70vw); height: min(38vh, 360px); overflow: hidden; }
+.pui .live2d-canvas[data-ready="false"] { position: absolute; visibility: hidden; pointer-events: none; }
+.pui .stage-float .live2d-canvas { width: min(210px, 40vw); height: min(224px, 32vh); }
+.pui .stage-float .character-img { max-height: min(212px, 32vh); }
+.pui .stage-float .character-stage { background: var(--surface); }
+
+.pui :is(.wb-desk, .wb-access) { overflow-wrap: anywhere; min-width: 0; }
+.pui :is(.wb-desk, .wb-access) > summary { cursor: pointer; padding-block: 10px; font-weight: 600; }
+.pui :is(.wb-desk, .wb-access) :is(input,select,textarea) { max-width: 100%; min-width: 0; }
+.pui .wb-desk article > span { white-space: pre-wrap; }

@@ -904,7 +904,7 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
             <div className="stack-sm">
               {qqQzoneCaps.some(c=>c.platformSupported) ?
                 <QzonePanel key={JSON.stringify([getActiveAgentId(),instanceId,friendObjects.map(f=>[f.externalUserId,f.version]),qqQzoneCaps.map(c=>c.policyVersion)])}
-                  friends={friendObjects} writes={qqQzoneCaps.some(c=>c.platformSupported&&c.accessType==='write')}
+                  instanceId={instanceId} friends={friendObjects} writes={qqQzoneCaps.some(c=>c.platformSupported&&c.accessType==='write')}
                   publish={qqQzoneCaps.some(c=>c.key==='qq.qzone.publish'&&c.policyMode==='confirm')} /> :
                 <p className="muted-xs">QQ 空间保持未接入与禁用。请按 Q-R2 指南在服务端设置独立的桥接地址 PILGRIM_QZONE_ORIGIN、访问令牌 PILGRIM_QZONE_TOKEN 和实例编号 PILGRIM_QZONE_INSTANCE_ID。请勿填写 QQ 聊天网关地址。</p>}
               <details><summary>查看 QQ 插件实例编号</summary><code>{instanceId}</code></details>

@@ -10,6 +10,7 @@ import { Badge, Button, Spinner, Empty } from '../components/ui';
 import { Icon } from '../components/icons';
 import { MediaCapturePanel, type CapturedMedia } from '../components/MediaCapturePanel';
 import { MediaSessionPanel } from '../components/MediaSessionPanel';
+import { replyExpression, EXPRESSION_LABEL, FALLBACK_ORDER, type CharacterExpression } from '../characters/renderer';
 import { CharacterStage } from '../components/CharacterAppearancePanel';
 import { MessageBubble, newClientMessageId, type MessageAttachment } from './ChatMessage';
 import { writeProactiveSeen } from '../lib/proactive-seen';
@@ -78,9 +79,6 @@ interface ActionProposalNotice {
 
 const EXPRESSION_EMOJI: Record<string, string> = {
   happy: '😊', smile: '🙂', sad: '😢', thinking: '🤔', surprised: '😮', apologetic: '🙇', calm: '😌', excited: '✨',
-};
-const EXPRESSION_LABEL: Record<string, string> = {
-  happy: '开心', smile: '微笑', sad: '难过', thinking: '思考', surprised: '惊讶', apologetic: '抱歉', calm: '平静', excited: '兴奋',
 };
 const EMPTY_ATTACHED: UploadedMedia[] = [];
 
@@ -196,7 +194,14 @@ export default function Chat() {
   const [privateReply,setPrivateReply]=useState<{scope:string;item:Record<string,unknown>}|null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
   const [proposals, setProposals] = useState<ActionProposalNotice[]>([]);
-  const [expressionEffect, setExpressionEffect] = useState<{ id: string; expression: string } | null>(null);
+  const [expressionEffect, setExpressionEffect] = useState<{ id: string; expression: CharacterExpression } | null>(null);
+  const [tone, setTone] = useState<{ expression: CharacterExpression } | null>(null);
+  const expression = expressionEffect?.expression ?? (busy ? (streaming ? replyExpression(streaming) : 'thinking') : tone?.expression);
+  useEffect(() => {
+    if (!tone) return;
+    const timer = window.setTimeout(() => setTone(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [tone]);
   const [speakingMeta, setSpeakingMeta] = useState<{ sessionId: string; turnId: string; epoch: number } | null>(null);
     const [uploading, setUploading] = useState(false);
   const [consentPrompt, setConsentPrompt] = useState<{
@@ -272,18 +277,18 @@ export default function Chat() {
     setConsentError(null);
   }, [agentId]);
   const expressionEffects = useQuery({
-    queryKey: ['expression-effects', agentId],
+    queryKey: ['expression-effects', userId, agentId],
     enabled: !!agentId,
     retry: false,
-    refetchInterval: 8000,
+    refetchInterval: 4000,
     queryFn: () =>
       api.get<{
-        items: { id: string; outputSummary?: { expression?: string; summary?: { outputSummary?: { expression?: string } } } | null; output_summary?: { expression?: string; summary?: { outputSummary?: { expression?: string } } } | null }[];
+        items: { id: string; createdAt?: string; outputSummary?: { expression?: string; durationMs?: number; summary?: { outputSummary?: { expression?: string } } } | null; output_summary?: { expression?: string; summary?: { outputSummary?: { expression?: string } } } | null }[];
       }>('/actions/effects/latest?limit=1'),
   });
   const latestEffect = expressionEffects.data?.items?.[expressionEffects.data.items.length - 1];
   const appearanceQuery = useQuery({
-    queryKey: ['chat-character-appearance', me?.agent?.id],
+    queryKey: ['character-appearance', agentId, userId],
     enabled: Boolean(me?.agent?.id),
     queryFn: () => api.get<{ appearance: any }>(`/characters/agents/${me!.agent!.id}/appearance`),
   });
@@ -293,12 +298,16 @@ export default function Chat() {
     latestEffect?.output_summary?.expression ??
     latestEffect?.output_summary?.summary?.outputSummary?.expression ??
     '';
+  const effectDuration = latestEffect?.outputSummary?.durationMs ?? 6000;
   useEffect(() => {
-    if (!latestEffect?.id || !latestEffectExpr) return;
-    setExpressionEffect({ id: latestEffect.id, expression: latestEffectExpr });
-    const t = window.setTimeout(() => setExpressionEffect(null), 6000);
+    const value = FALLBACK_ORDER.find(x => x === latestEffectExpr);
+    if (!latestEffect?.id || !value || !latestEffect.createdAt) return;
+    const ttl = Math.min(30000, Math.max(500, effectDuration)) - Math.max(0, Date.now() - Date.parse(latestEffect.createdAt));
+    if (!(ttl > 0)) return;
+    setExpressionEffect({ id: latestEffect.id, expression: value });
+    const t = window.setTimeout(() => setExpressionEffect(null), ttl);
     return () => window.clearTimeout(t);
-  }, [latestEffect?.id, latestEffectExpr]);
+  }, [latestEffect?.id, latestEffectExpr, latestEffect?.createdAt, effectDuration]);
 
   const convQuery = useQuery({
     // 缓存键含用户 + 伙伴 + 路由会话 id，避免切换账号/伙伴/历史会话时复用旧缓存。
@@ -364,6 +373,7 @@ export default function Chat() {
     setProposals([]);
     setSpeakingMeta(null);
     setExpressionEffect(null);
+    setTone(null);
     setShowAddMenu(false);
     setShowCapture(false);
     setShowMediaSession(false);
@@ -761,6 +771,8 @@ export default function Chat() {
     setPendingUser(content || (targetAttached.some((a) => a.kind === 'image') ? '发送了图片附件' : '发送了语音/文件附件'));
     setStreaming('');
     setBusy(true);
+    setTone(null);
+    let replySample = '';
     setHasNewBelow(false);
     nearBottomRef.current = true;
     window.setTimeout(() => scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight }), 0);
@@ -786,7 +798,10 @@ export default function Chat() {
             }
             if (event === 'delta' && data?.text) {
               const pieces = streamNormalizer.push(String(data.text));
-              if (pieces.length) setStreaming((s) => s + pieces.join(''));
+              if (pieces.length) {
+                replySample = (replySample + pieces.join('')).slice(0, 512);
+                setStreaming((s) => s + pieces.join(''));
+              }
             }
             else if (event === 'action_proposal' && data) setProposals((cur) => [...cur, data as ActionProposalNotice]);
             else if (event === 'media_observation' && data?.failures?.length) {
@@ -808,6 +823,9 @@ export default function Chat() {
           restoreDraft();
         }
       } else {
+        const mood = replyExpression(replySample);
+        if (mood !== 'calm') setTone({ expression: mood });
+        void qc.invalidateQueries({ queryKey: ['expression-effects', userId, targetAgent] });
         pendingByScopeRef.current.delete(scopeKey);
         for (const a of targetAttached) if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
         setAttachedByAgent((cur) => ({ ...cur, [targetAgent]: [] }));
@@ -1094,15 +1112,15 @@ export default function Chat() {
               🔊 正在说话
             </span>
           )}
-          {expressionEffect && (
+          {expression && expression !== 'calm' && (
             <span
               data-testid="expression-status"
               aria-live="polite"
               className="tag blue expression hidden sm:inline-flex"
               title="伙伴表情状态"
             >
-              {EXPRESSION_EMOJI[expressionEffect.expression] ?? '🙂'}{' '}
-              {EXPRESSION_LABEL[expressionEffect.expression] ?? expressionEffect.expression}
+              {EXPRESSION_EMOJI[expression] ?? '🙂'}{' '}
+              {EXPRESSION_LABEL[expression]}
             </span>
           )}
           <button
@@ -1168,10 +1186,11 @@ export default function Chat() {
       {showStage && me?.agent?.id && (
         <div className="stage-float pointer-events-none" aria-hidden>
           <CharacterStage
+            key={agentId}
             appearance={appearanceQuery.data?.appearance ?? null}
             avatarUrl={me.agent.avatarUrl ?? null}
             name={me.agent.name}
-            expression={(expressionEffect?.expression ?? 'calm') as any}
+            expression={expression ?? 'calm'}
             speaking={Boolean(speakingMeta)}
             hidden={Boolean(appearanceQuery.data?.appearance?.display?.hidden)}
             scale={Number(appearanceQuery.data?.appearance?.display?.scale ?? 1)}

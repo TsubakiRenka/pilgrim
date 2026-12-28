@@ -1,3 +1,4 @@
+import { WorkbenchDesk } from '../components/WorkbenchDesk';
 import { PrivateApprovals } from '../components/PrivateTools';
 import { getActiveAgentId } from '../api/client';
 import { useMemo, useState } from 'react';
@@ -465,6 +466,7 @@ export default function Proposals() {
         <span>日记 {center.data?.journalApprovals.length??'—'}</span>
         <span>需关注的草稿 {center.data?pendingDraftCount:'—'}</span>
       </div>
+      <WorkbenchDesk key={'wb' + getActiveAgentId()} pendingOnly />
       <PrivateApprovals key={getActiveAgentId()} items={center.data?.privateTools??[]} />
       <Card className="stack-sm">
         <SectionHeader

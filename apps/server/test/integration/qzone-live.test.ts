@@ -4,6 +4,8 @@ import { randomUUID, createHash } from 'node:crypto';
 import { query, closePool } from '../../src/db/pool.js';
 import { buildApp } from '../../src/http/app.js';
 import { pending } from '../../src/plugins/private-ledger.js';
+import { getPool } from '../../src/db/pool.js';
+import { queueSpaceWatches, runSpaceWatch } from '../../src/connections/qzone-watch.js';
 import { fixture } from '../qzone-fixture.js';
 
 test('Q-R2 owner → PostgreSQL approval → isolated HTTP, exactly one dispatch', async () => {
@@ -99,6 +101,50 @@ test('Q-R2 owner → PostgreSQL approval → isolated HTTP, exactly one dispatch
       '9',
     );
     vi.stubEnv('PILGRIM_QZONE_WRITES', '1');
+    const watch = (mode: string, version: number) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/qzone/watches',
+        headers,
+        payload: { mode, author, instanceId: i, version },
+      });
+    expect((await watch('comment', 0)).statusCode).toBe(200);
+    expect((await watch('comment', 0)).statusCode).toBe(409);
+    const watchRow = async () => (await query('SELECT * FROM qzone_watches WHERE tenant_id=$1', [t])).rows[0];
+    const tick = async () => {
+      const w = await watchRow();
+      await query('UPDATE qzone_watches SET next_at=now() WHERE id=$1', [w.id]);
+      await Promise.all([runSpaceWatch(t, w.id, w.version), runSpaceWatch(t, w.id, w.version)]);
+      return (await watchRow()).state;
+    };
+    await queueSpaceWatches(getPool(), t, new Date(Date.now() + 1000));
+    expect(
+      (await query("SELECT * FROM jobs WHERE tenant_id=$1 AND job_type='qzone.watch'", [t])).rowCount,
+    ).toBe(1);
+    expect(await tick()).toBe('baseline');
+    expect(await tick()).toBe('checked');
+    expect(await pending(o)).toHaveLength(0);
+    state.postId = 'p2';
+    expect(await tick()).toBe('pending');
+    const [suggestion] = await pending(o);
+    expect(suggestion.args.postExcerpt).toBe(state.postText);
+    expect(state.writes).toHaveLength(0);
+    state.postText = '原内容已改变';
+    expect((await approve(suggestion)).state).toBe('failed');
+    expect(state.writes).toHaveLength(0);
+    state.postText = '今天拍了照片';
+    state.postId = 'p3';
+    expect(await tick()).toBe('checked');
+    await query("UPDATE qzone_watches SET proposed_at=now()-interval '7 hours' WHERE tenant_id=$1", [t]);
+    state.postId = 'p4';
+    expect(await tick()).toBe('pending');
+    expect((await watch('off', 1)).statusCode).toBe(200);
+    expect(await pending(o)).toHaveLength(0);
+    const calls = state.calls.length;
+    await tick();
+    expect(state.calls).toHaveLength(calls);
+    expect(state.writes).toHaveLength(0);
+    state.postId = 'abc';
     if (process.env.QZONE_BROWSER === '1') {
       const { chromium } = await import('playwright');
       const base = await app.listen({ host: '127.0.0.1', port: 0 });
@@ -110,6 +156,10 @@ test('Q-R2 owner → PostgreSQL approval → isolated HTTP, exactly one dispatch
         await web.goto(base + '/plugins?plugin=qq-onebot&tab=overview');
         await web.getByRole('tab', { name: 'QQ 空间' }).click();
         await web.getByLabel('选择空间好友').selectOption(author);
+        await web.getByText(/关注这位好友的新动态/).click();
+        await web.getByRole('button', { name: '开启评论建议' }).click();
+        await web.getByRole('button', { name: '关闭关注' }).click();
+        await web.getByRole('button', { name: '关闭关注' }).waitFor({ state: 'hidden' });
         await web.getByRole('button', { name: '读取动态' }).click();
         await web.getByText('今天拍了照片').waitFor();
         await web.getByRole('button', { name: '写评论' }).click();
@@ -144,9 +194,9 @@ test('Q-R2 owner → PostgreSQL approval → isolated HTTP, exactly one dispatch
       operationId: x.id,
       params: { content: comment.text, user_id: author },
     });
-    expect((await approve(await preview('reply', { ...comment, parentId: '9', replyUin: author }))).state).toBe(
-      'succeeded',
-    );
+    expect(
+      (await approve(await preview('reply', { ...comment, parentId: '9', replyUin: author }))).state,
+    ).toBe('succeeded');
     expect((await approve(await preview('like', post))).state).toBe('succeeded');
     const draft = { text: '测试发布', audience: 'public' };
     state.public = false;
@@ -189,6 +239,25 @@ test('Q-R2 owner → PostgreSQL approval → isolated HTTP, exactly one dispatch
     const uncertain = await preview('publish', draft);
     for (let n = 0; n < 2; n++) expect((await approve(uncertain)).state).toBe('unknown_external_outcome');
     expect(state.writes).toHaveLength(6);
+
+    state.ambiguous = false;
+    expect((await watch('like', (await watchRow()).version)).statusCode).toBe(200);
+    await query("UPDATE qzone_watches SET proposed_at=now()-interval '7 hours' WHERE tenant_id=$1", [t]);
+    expect(await tick()).toBe('baseline');
+    state.postId = 'p5';
+    expect(await tick()).toBe('pending');
+    const [like] = await pending(o);
+    expect(state.writes).toHaveLength(6);
+    expect((await approve(like)).state).toBe('succeeded');
+    await approve(like);
+    expect(state.writes).toHaveLength(7);
+    await query(
+      'UPDATE qq_friend_permissions SET read_qzone=false,version=version+1 WHERE plugin_instance_id=$1',
+      [i],
+    );
+    const beforeBlocked = state.calls.length;
+    expect(await tick()).toBe('blocked');
+    expect(state.calls).toHaveLength(beforeBlocked);
   } finally {
     vi.unstubAllEnvs();
     close();

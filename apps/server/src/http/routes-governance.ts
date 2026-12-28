@@ -181,7 +181,7 @@ export default async function governanceRoutes(app: FastifyInstance): Promise<vo
     const a = req.auth!;
     const q = (req.query ?? {}) as { since?: string; limit?: string };
     return {
-      items: await listRecentExpressionEffects(a.tenantId, a.userId, q.since ?? null, q.limit ? Number(q.limit) : 3),
+      items: a.agentId ? await listRecentExpressionEffects(a.tenantId, a.userId, a.agentId, q.since ?? null, q.limit ? Number(q.limit) : 3) : [],
     };
   });
 
