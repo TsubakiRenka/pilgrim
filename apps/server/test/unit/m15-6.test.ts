@@ -1,3 +1,9 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { writeZip } from '../../../../scripts/lib/zip-util.mjs';
+import { validateCharacterPackZip } from '../../src/characters/character-pack-service.js';
 import { describe, expect, it } from 'vitest';
 import {
   characterPackManifestSchema,
@@ -41,6 +47,37 @@ describe('M15.6 appearance', () => {
       ['ignored.json', Buffer.from('{}')],
     ]);
   }
+  it('validates explicit ZIP directories consistently in CLI and Web imports', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'm156-model-'));
+    try {
+      const path = join(dir, 'model.zip');
+      const png = readFileSync('characters/examples/sprites-demo/expressions/calm.png');
+      const files = assets();
+      files.set('character.json', Buffer.from(JSON.stringify(manifest)));
+      files.set(manifest.base, png);
+      files.set('demo/img/tex.png', png);
+      files.set('demo/', Buffer.alloc(0));
+      files.set('demo/img/', Buffer.alloc(0));
+      function verify(ok: boolean) {
+        const zip = writeZip([...files].map(([name, data]) => ({ name, data: Buffer.from(data) })));
+        writeFileSync(path, zip);
+        const result = spawnSync(process.execPath, ['scripts/validate-character-pack.mjs', path, '--json'], {
+          encoding: 'utf8',
+        });
+        expect(result.status === 0, result.stderr).toBe(ok);
+        expect(JSON.parse(result.stdout).ok).toBe(ok);
+        expect(validateCharacterPackZip(zip).ok).toBe(ok);
+      }
+      verify(true);
+      files.set('demo/../', Buffer.alloc(0));
+      verify(false);
+      files.delete('demo/../');
+      files.delete('demo/img/tex.png');
+      verify(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it('resolves only referenced files, relative to the model', () => {
     expect(live2dAssets(manifest, assets())).toEqual([...assets().keys()].slice(0, -1));
     const bad = assets();

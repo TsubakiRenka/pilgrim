@@ -71,11 +71,13 @@ async function main() {
       err('file', '危险路径（绝对路径、反斜杠或越界）', '仅使用包内规范相对路径', e.name);
       continue;
     }
+    // Some ZIP writers include explicit directory entries. Check paths and
+    // symlinks first, then apply the resource extension list to files only.
+    if (e.directory) continue;
     if (!/\.(png|webp|json|txt|md|moc3)$/i.test(e.name)) {
       err('file', `形象包禁止该文件类型：${e.name}`, '形象包是纯资源 ZIP，禁止脚本/可执行/SVG/HTML/压缩包', e.name);
       continue;
     }
-    if (e.directory) continue;
     let data;
     try {
       data = e.read();
