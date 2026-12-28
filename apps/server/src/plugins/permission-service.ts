@@ -71,6 +71,8 @@ export interface PermissionRequest {
     userId?: string;
     /** 对外真实写入/执行前已由草稿审批绑定校验通过。 */
     approvalConfirmed?: boolean;
+    /** Only the scheduled, owner-authorized space reader supplies this pair. */
+    spaceWatch?: { id: string; version: number };
     /** 对入站私聊/群消息的直接回复（不是主动发起/插话）。 */
     replyToInbound?: boolean;
     /** 内容涉及主人隐私/敏感信息（不得通过普通低风险授权绕过）。 */
@@ -236,7 +238,7 @@ export function resolveCapabilityDefinition(inst: InstanceContext, capabilityKey
     const live = spaceConfig(inst.id);
     if (live && builtin.accessType === 'write' && !live.writes) return { ...builtin, supportsAutonomous: false, description: '当前空间桥接为只读模式。', verificationNote: '写入开关已关闭。' };
     if (live && (builtin.accessType === 'read' || live.writes)) {
-      return { ...builtin, description: '使用独立空间桥接，限主人在网页中操作。写入需逐次确认。', implementationStatus: 'partial', supportsAutonomous: false,
+      return { ...builtin, description: '主人可按好友开启定时阅读，所有对外写入需逐次确认。', implementationStatus: 'partial', supportsAutonomous: capabilityKey === 'qq.qzone.read' && live.writes,
         verificationStatus: 'verified_controlled', verificationNote: '已通过隔离测试，未验证真实账号。' };
     }
   }
@@ -933,7 +935,19 @@ export async function evaluatePluginPermission(req: PermissionRequest): Promise<
   }
   const mode = ctx.mode;
   const space = def.key.startsWith('qq.qzone.') && pluginFamily(inst) === 'qq-onebot';
-  if (space && mode !== 'interactive') return deny('MANUAL_ONLY', '空间仅接受主人主动操作', def);
+  if (space && mode !== 'interactive') {
+    const watch = ctx.spaceWatch;
+    if (mode !== 'scheduled' || def.key !== 'qq.qzone.read' || !def.supportsAutonomous || !watch ||
+        !ctx.isOwner || req.subjectType !== 'friend' || !ctx.userId || !req.agentId || ctx.agentId !== req.agentId)
+      return deny('MANUAL_ONLY', '未开启该好友的空间阅读', def);
+    const grant = await query(
+      `SELECT 1 FROM qzone_watches w JOIN relationship_states r
+       ON r.tenant_id=w.tenant_id AND r.user_id=w.user_id AND r.agent_id=w.agent_id AND r.status='active'
+       WHERE w.tenant_id=$1 AND w.user_id=$2 AND w.agent_id=$3 AND w.instance_id=$4 AND w.author=$5
+         AND w.id=$6 AND w.version=$7 AND w.mode IN ('like','comment')`,
+      [req.tenantId,ctx.userId,req.agentId,req.pluginInstanceId,req.subjectRef,watch.id,watch.version]);
+    if (!grant.rowCount) return deny('MANUAL_ONLY', '阅读授权或伙伴状态已变化', def);
+  }
   const canonicalSubject = resolveCanonicalSubject(req.subjectType, req.subjectRef, ctx.groupId);
   if (canonicalSubject.conflict) {
     return {

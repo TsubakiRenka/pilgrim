@@ -622,6 +622,12 @@ async function schedulerTick(): Promise<void> {
         logger.warn('租户到期扫描失败', { tenantId: t.id, error: errorDetail(err) });
         await recordSchedulerError(t.id, msg, now).catch(() => undefined);
       }
+      if (process.env.PILGRIM_QZONE_INSTANCE_ID) {
+        try {
+          const { queueSpaceWatches } = await import('../connections/qzone-watch.js');
+          await queueSpaceWatches(client, t.id, now);
+        } catch { logger.warn('空间阅读任务暂时无法入队', { tenantId: t.id }); }
+      }
       // FIX-22：每日一次过期导出清理。
       await enqueueJob(client, {
         tenantId: t.id,

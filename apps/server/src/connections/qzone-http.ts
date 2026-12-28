@@ -167,6 +167,7 @@ export class SpaceBridge {
       if (!comments.items.some((c) => c.parentId === args.parentId && c.replyUin === args.replyUin))
         throw AppError.validation('回复对象与评论不匹配');
     }
+    return post;
   }
   async submit(action: string, params: Data, operationId: string, digest: string) {
     if (!this.cfg.writes || !['publish', 'comment', 'reply', 'like'].includes(action))

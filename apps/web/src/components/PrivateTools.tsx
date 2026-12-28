@@ -1,3 +1,4 @@
+import { WorkbenchDesk } from './WorkbenchDesk';
 import { Link } from 'react-router-dom';
 import { useState, useEffect } from 'react';
 import { PluginSchemaForm, validateConfigAgainstSchema } from './PluginSchemaForm';
@@ -75,6 +76,7 @@ const fields: Record<string, string> = {
   text: '完整正文',
   mediaIds: '图片（按顺序）',
   postId: '目标动态',
+  postExcerpt: '好友动态摘录（外部内容）',
   parentId: '回复目标',
   audience: '可见范围',
   title: '标题',
@@ -210,7 +212,8 @@ export function PrivateApprovals({ items }: { items: PendingRecord[] }) {
                 请核对账号和内容。
               </p>
             )}
-            <Details data={x.args} />
+            {x.args.watchVersion && <p>定时阅读生成的建议。请核对摘录和目标，确认后才会发送。</p>}
+            <Details data={Object.fromEntries(Object.entries(x.args).filter(([k])=>!['watchVersion','postHash'].includes(k)))} />
             {x.action === 'live.qzone.publish' && Array.isArray(x.args.mediaIds) && (
               <div className="inline-actions">
                 {x.args.mediaIds.map((id: string, i: number) => (
@@ -270,13 +273,14 @@ export function PrivatePicker({
   return (
     <Modal open title="私聊工具" onClose={onClose}>
       <div className="stack-sm">
-        <p>查询结果仅本次显示。写入前请在待确认中心核对内容。</p>
+        <p>查询结果仅本次显示。空间互动在待确认中心核对，工作台申请由你在工作台确认。</p>
+        <WorkbenchDesk />
         {isLoading ? (
           '正在读取授权…'
         ) : isError ? (
           '暂时无法读取工具，请稍后重试。'
         ) : !tools.length ? (
-          '暂无可用工具。请在设置的插件详情中检查沙箱、启用状态和逐项授权。'
+          '更多工具可在插件中心连接和授权。'
         ) : (
           <Select
             aria-label="选择工具"

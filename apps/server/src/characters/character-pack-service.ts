@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { characterPackManifestSchema, type CharacterPackManifest } from '@pilgrim/contracts';
+import { live2dAssets, characterPackManifestSchema, type CharacterPackManifest } from '@pilgrim/contracts';
 import { query, withTransaction } from '../db/pool.js';
 import { AppError } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
@@ -7,7 +7,7 @@ import { readZipEntries } from '../plugins/zip.js';
 
 export interface ImportedAsset {
   path: string;
-  mime: 'image/png' | 'image/webp' | 'application/json' | 'text/plain';
+  mime: 'image/png' | 'image/webp' | 'application/json' | 'text/plain' | 'application/octet-stream';
   width: number | null;
   height: number | null;
   sizeBytes: number;
@@ -28,7 +28,7 @@ const MAX_ENTRIES = 128;
 const MAX_TOTAL_BYTES = 20 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_PIXELS = 16_000_000;
-const ALLOWED_EXT = /\.(png|webp|json|txt|md)$/i;
+const ALLOWED_EXT = /\.(png|webp|json|txt|md|moc3)$/i;
 const EXECUTABLE_EXT = /\.(js|mjs|cjs|ts|html|htm|svg|exe|dll|so|dylib|sh|bat|cmd|ps1|php|py|rb|jar|wasm|zip)$/i;
 const SECRET_RE = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|(?:api[_-]?key|secret|password)\s*[:=]\s*["'][^"']{16,}["']/i;
 
@@ -70,6 +70,10 @@ export function validateCharacterPackZip(buf: Buffer): CharacterPackValidationRe
     return { ok: false, manifest: null, warnings, errors, assets: [] };
   }
   if (entries.length > MAX_ENTRIES) err('file', `条目数 ${entries.length} 超过 ${MAX_ENTRIES}`, '删除未引用资源');
+  if (entries.reduce((sum, entry) => sum + entry.data.length, 0) > MAX_TOTAL_BYTES) {
+    err('file', '解压后文件总量超过 20 MiB', '移除未使用的模型资源或压缩纹理');
+    return { ok: false, manifest: null, warnings, errors, assets: [] };
+  }
   const files = new Map<string, Buffer>();
   for (const e of entries) {
     const mode = e.mode & 0o170000;
@@ -83,7 +87,7 @@ export function validateCharacterPackZip(buf: Buffer): CharacterPackValidationRe
       continue;
     }
     if (EXECUTABLE_EXT.test(name) || !ALLOWED_EXT.test(name)) {
-      err('file', `形象包不允许该文件类型：${name}`, '仅接受 PNG/WebP 与 character.json/说明文本/映射 JSON', name);
+      err('file', `形象包不允许该文件类型：${name}`, '仅接受图片、清单、Live2D 模型及说明文本', name);
       continue;
     }
     if (files.has(name)) err('file', `重复条目：${name}`, '去重后重新打包', name);
@@ -119,6 +123,15 @@ export function validateCharacterPackZip(buf: Buffer): CharacterPackValidationRe
   if (manifest.license) referenced.add(manifest.license);
   if (manifest.mappingFile) referenced.add(manifest.mappingFile);
   if (manifest.voiceFile) referenced.add(manifest.voiceFile);
+  let liveFiles: string[] = [];
+  try {
+    liveFiles = live2dAssets(manifest, files);
+    for (const f of liveFiles) referenced.add(f);
+  } catch (e) {
+    err('model', e instanceof Error ? e.message : '模型清单异常', '请核对模型路径与表情映射');
+  }
+  for (const f of files.keys()) if (/\.moc3$/i.test(f) && !liveFiles.includes(f))
+    err('model', '未声明的模型二进制', '仅保留模型引用的 .moc3', f);
   const assets: ImportedAsset[] = [];
   const imageDims = new Map<string, { width: number; height: number }>();
   for (const p of referenced) {
@@ -146,6 +159,9 @@ export function validateCharacterPackZip(buf: Buffer): CharacterPackValidationRe
         }
       }
       assets.push({ path: p, mime, width: dims.width, height: dims.height, sizeBytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), content: data });
+    } else if (/\.moc3$/i.test(p)) {
+      assets.push({ path: p, mime: 'application/octet-stream', width: null, height: null,
+        sizeBytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), content: data });
     } else if (/\.json$/i.test(p)) {
       try {
         const j = JSON.parse(data.toString('utf8')) as unknown;
@@ -176,7 +192,7 @@ export function validateCharacterPackZip(buf: Buffer): CharacterPackValidationRe
   }
   const required = ['calm', 'happy', 'smile', 'thinking', 'surprised', 'sad', 'apologetic', 'excited'] as const;
   for (const k of required) {
-    if (!manifest.expressions?.[k]) warnings.push({ field: `expressions.${k}`, reason: '缺少可选差分，将按 fallback/base/avatar 回退' });
+    if (manifest.renderer === 'sprite' && !manifest.expressions?.[k]) warnings.push({ field: `expressions.${k}`, reason: '缺少可选差分，将按 fallback/base/avatar 回退' });
   }
   const declared = new Set(referenced);
   for (const name of files.keys()) {
@@ -277,7 +293,8 @@ export async function getAgentAppearance(tenantId: string, agentId: string, user
   const assetsRes = await query(`SELECT path, mime, width, height FROM character_pack_assets WHERE pack_id=$1 ORDER BY path`, [bind.pack_id]);
   const assets: Record<string, { url: string; mime: string; width: number | null; height: number | null }> = {};
   for (const a of assetsRes.rows) {
-    if (!String(a.mime).startsWith('image/')) continue;
+    if (!String(a.mime).startsWith('image/') && !(bind.renderer === 'live2d' &&
+      (a.mime === 'application/octet-stream' || a.mime === 'application/json'))) continue;
     assets[a.path] = {
       url: `/api/characters/packs/${bind.pack_id}/assets/${String(a.path).split('/').map(encodeURIComponent).join('/')}`,
       mime: a.mime,

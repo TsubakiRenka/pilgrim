@@ -1,3 +1,5 @@
+import { listSpaceWatches, setSpaceWatch } from '../connections/qzone-watch.js';
+import { setWorkbench, workbenchCommand, workbenchStatus } from '../connections/workbench.js';
 import { connection, configure, recordExpense } from '../connections/workbench-expense.js';
 import { expenseIntent } from '../domain/expense-intent.js';
 import { invokePrivate,checkArgs } from '../plugins/private-tools.js';
@@ -116,13 +118,18 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     return id;
   };
 
-  const expenseOwner = (req: FastifyRequest) => {
+  const privateOwner = (req: FastifyRequest) => {
     const auth = req.auth!;
     if(auth.role !== 'owner') throw AppError.forbidden();
     return {tenantId:auth.tenantId,userId:auth.userId,agentId:agentOf(req)};
   };
-  app.get('/workbench/expense', async req => connection(expenseOwner(req)));
-  app.post('/workbench/expense', async req => configure(expenseOwner(req),req.body));
+  app.get('/qzone/watches/:id', async req => listSpaceWatches(privateOwner(req), (req.params as {id:string}).id));
+  app.post('/qzone/watches', async req => setSpaceWatch(privateOwner(req), req.body));
+  app.get('/workbench/access', async req => workbenchStatus(privateOwner(req)));
+  app.post('/workbench/access', async req => setWorkbench(privateOwner(req), req.body));
+  app.post('/workbench/command', async req => workbenchCommand(privateOwner(req), req.body));
+  app.get('/workbench/expense', async req => connection(privateOwner(req)));
+  app.post('/workbench/expense', async req => configure(privateOwner(req),req.body));
 
   // M6-5：导航红点用——最近一条主动消息（当前租户/Agent/用户）。
   app.get('/proactive/latest', async (req) => {

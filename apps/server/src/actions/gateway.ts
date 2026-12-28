@@ -472,21 +472,22 @@ export async function listActions(tenantId: string, userId: string, stateFilter?
 export async function listRecentExpressionEffects(
   tenantId: string,
   userId: string,
+  agentId: string,
   since?: string | null,
   limit = 3,
 ) {
   const safeLimit = Math.max(1, Math.min(20, Math.trunc(limit || 3)));
-  const params: unknown[] = [tenantId, userId];
+  const params: unknown[] = [tenantId, userId, agentId];
   let where = '';
   if (since && !Number.isNaN(Date.parse(since))) {
     params.push(new Date(since));
-    where = 'AND r.created_at > $3';
+    where = 'AND r.created_at > $4';
   }
   const { rows } = await query(
     `SELECT r.id, r.action_request_id, r.status, r.output_summary, r.created_at
      FROM action_results r
      JOIN action_requests a ON a.id = r.action_request_id AND a.tenant_id = r.tenant_id
-     WHERE r.tenant_id=$1 AND a.user_id=$2 AND a.tool_name='expression.play' AND r.status='succeeded'
+     WHERE r.tenant_id=$1 AND a.user_id=$2 AND a.agent_id=$3 AND a.tool_name='expression.play' AND r.status='succeeded'
        ${where}
      ORDER BY r.created_at DESC LIMIT ${safeLimit}`,
     params,

@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { Live2DStage } from '../characters/Live2DStage';
+import type { CharacterPackManifest } from '@pilgrim/contracts';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, uploadFormData } from '../api/client';
 import { useAuth } from '../auth/auth';
@@ -6,26 +8,17 @@ import { Button, Card, ErrorText, Spinner } from './ui';
 import {
   FALLBACK_ORDER,
   resolveExpressionAsset,
-  supportsMouthSync,
-  createSimulatedAdvancedRenderer,
+  EXPRESSION_LABEL,
   type CharacterExpression,
-  type CharacterRenderer,
 } from '../characters/renderer';
 
 interface Appearance {
   packId: string;
   name: string;
   version: string;
-  renderer: 'static' | 'sprite';
-  manifest: {
-    base: string;
-    avatar?: string;
-    preview?: string;
-    fallback?: CharacterExpression;
-    expressions?: Record<string, string>;
-    speaking?: { active?: string };
-    canvas: { width: number; height: number; anchorX: number; anchorY: number };
-  };
+  renderer: CharacterPackManifest['renderer'];
+  manifest: CharacterPackManifest;
+  visible?: boolean;
   assets: Record<string, { url: string; mime: string }>;
   display?: { hidden: boolean; scale: number };
 }
@@ -51,61 +44,43 @@ export function CharacterStage({
   scale?: number;
   reduceMotion?: boolean;
 }) {
-  const [failed, setFailed] = useState(false);
-  const rendererRef = useRef<CharacterRenderer | null>(null);
-  useEffect(() => () => rendererRef.current?.destroy(), []);
-  if (hidden) return null;
-  if (!appearance || failed) {
-    return avatarUrl ? (
-      <img data-testid="character-fallback-avatar" src={avatarUrl} alt={name} className="avatar-xl" />
-    ) : (
-      <div data-testid="character-fallback-avatar" className="avatar-xl fallback">
-        {name.slice(0, 1)}
-      </div>
-    );
-  }
+  const [failed, setFailed] = useState<string[]>([]);
+  const [systemReduced, setSystemReduced] = useState(() => window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  useEffect(() => {
+    const pref = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const update = () => setSystemReduced(pref.matches);
+    pref.addEventListener('change', update);
+    return () => pref.removeEventListener('change', update);
+  }, []);
+  reduceMotion ||= systemReduced;
+  if (hidden || appearance?.visible === false) return null;
+  const avatar = avatarUrl && !failed.includes(avatarUrl)
+    ? <img data-testid="character-fallback-avatar" src={avatarUrl} alt={name} className="avatar-xl"
+        onError={() => setFailed(old => [...old, avatarUrl])} />
+    : <div data-testid="character-fallback-avatar" className="avatar-xl fallback">{name.slice(0, 1)}</div>;
+  if (!appearance) return avatar;
   const resolved = resolveExpressionAsset({
-    expression,
-    speaking: speaking && !reduceMotion ? speaking : false,
-    assets: appearance.assets,
-    manifest: appearance.manifest,
+    expression, speaking: speaking && !reduceMotion,
+    assets: Object.fromEntries(Object.entries(appearance.assets).filter(([, a]) => !failed.includes(a.url))),
+    manifest: appearance.renderer === 'static' ? { ...appearance.manifest, expressions: undefined } : appearance.manifest,
   });
-  if (!resolved.url) {
-    return avatarUrl ? (
-      <img data-testid="character-fallback-avatar" src={avatarUrl} alt={name} className="avatar-xl" />
-    ) : (
-      <div className="muted-xs">形象不可用，继续文字交流</div>
-    );
-  }
-  const simulated = createSimulatedAdvancedRenderer('live2d');
+  const poster = resolved.url ? (
+    <img src={resolved.url} alt={name + ' · ' + EXPRESSION_LABEL[expression]} data-testid="character-image"
+      onError={() => setFailed(old => [...old, resolved.url!])}
+      style={{ transform: 'scale(' + scale + ')' }} className="character-img" />
+  ) : avatar;
+  const animated = appearance.renderer === 'live2d' && !reduceMotion;
   return (
-    <div
-      data-testid="character-stage"
-      data-expression={expression}
-      data-speaking={speaking ? 'true' : 'false'}
-      data-resolved-via={resolved.via}
-      data-renderer={appearance.renderer}
-      data-mouth-sync={supportsMouthSync(simulated) ? 'true' : 'false'}
-      className="character-stage"
-    >
-      <img
-        src={resolved.url}
-        alt={`${name} ${expression}`}
-        data-testid="character-image"
-        onError={() => setFailed(true)}
-        style={{
-          transform: `scale(${scale})`,
-          transition: reduceMotion ? 'none' : 'transform 160ms ease, opacity 160ms ease',
-          opacity: speaking ? 1 : 0.97,
-        }}
-        className="character-img"
-      />
-      <div className="muted-xs mt-1" data-testid="character-state">
-        {speaking ? '正在说话' : `表情：${expression}`}
-        {resolved.via === 'base' || resolved.via === 'avatar' ? `（回退：${resolved.via}）` : ''}
-        {reduceMotion ? ' · 已减少动态效果' : ''}
+    <div data-testid="character-stage" data-expression={expression} data-speaking={speaking}
+      data-resolved-via={resolved.via} data-renderer={appearance.renderer} data-mouth-sync="false"
+      className="character-stage">
+      {animated ? <Live2DStage key={appearance.packId} source={appearance} name={name}
+        scale={scale} speaking={speaking} expression={expression} poster={poster} /> : poster}
+      <div className="muted-xs" data-testid="character-state">
+        {speaking ? '正在说话 · ' : ''}{EXPRESSION_LABEL[expression]}
+        {reduceMotion && ' · 已减少动态效果'}
+        {!animated && resolved.via === 'base' && appearance.renderer === 'sprite' && ' · 基础立绘'}
       </div>
-      {resolved.warning && <div className="warn-inline">{resolved.warning}</div>}
     </div>
   );
 }
@@ -229,13 +204,14 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
                 key={e}
                 type="button"
                 data-testid={`character-expression-${e}`}
+                aria-pressed={expression === e}
                 onClick={() => {
                   setExpression(e);
                   setSpeaking(false);
                 }}
                 className={`expression-pill ${expression === e ? 'active' : ''}`}
               >
-                {e}
+                {EXPRESSION_LABEL[e]}
               </button>
             ))}
             <Button variant="secondary" onClick={() => setSpeaking((v) => !v)}>
@@ -258,7 +234,7 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
         />
         {current && (
           <div className="inline-actions muted-xs">
-            <span>当前：{current.name} v{current.version}（{current.renderer}）</span>
+            <span>当前：{current.name} v{current.version}（{current.renderer === 'live2d' ? 'Live2D' : current.renderer === 'sprite' ? '表情差分' : '静态立绘'}）</span>
             <Button variant="secondary" onClick={() => toggleDisplay(!current.display?.hidden, Number(current.display?.scale ?? 1))}>
               {current.display?.hidden ? '显示立绘' : '隐藏立绘'}
             </Button>
@@ -272,6 +248,7 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
       {isOwner && (
         <Card className="stack-sm">
           <div className="subtitle">所有者管理：导入与预览形象包</div>
+          <p className="muted-xs">支持静态立绘、表情差分和 Live2D。动态模型需在服务器单独配置 Cubism Core，缺少时显示基础立绘。</p>
           <input
             type="file"
             accept=".zip,application/zip"
@@ -300,7 +277,7 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
             {(packs.data?.items ?? []).map((p) => (
               <label key={p.id} className="pack-row">
                 <span>
-                  <input type="radio" name="pack" checked={selectedPackId === p.id} onChange={() => setSelectedPackId(p.id)} /> {p.name} v{p.version}（{p.renderer}，引用 {p.referenceCount}）
+                  <input type="radio" name="pack" checked={selectedPackId === p.id} onChange={() => setSelectedPackId(p.id)} /> {p.name} v{p.version}（{p.renderer === 'live2d' ? 'Live2D' : p.renderer === 'sprite' ? '表情差分' : '静态立绘'}，引用 {p.referenceCount}）
                 </span>
                 <button type="button" className="danger-link" onClick={() => removePack(p.id)}>卸载</button>
               </label>

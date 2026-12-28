@@ -12,7 +12,7 @@ const ownerWhere = 'tenant_id=$1 AND user_id=$2 AND agent_id=$3';
 const endpoint = '/api/agent/v1/pilgrim/expense';
 const protocol = 'pilgrim.expense.v1';
 const aad = (o: Owner, origin: string, id: string) => ['expense-v1', ...scope(o), origin, id].join('|');
-function origin() {
+export function workbenchOrigin() {
   try {
     const u = new URL(process.env.PILGRIM_WORKBENCH_ORIGIN ?? '');
     if (u.username || u.password || u.search || u.hash || u.pathname !== '/') return null;
@@ -73,7 +73,7 @@ async function call(
   return r.data;
 }
 export async function connection(o: Owner) {
-  const base = origin();
+  const base = workbenchOrigin();
   const row = (await query('SELECT origin FROM workbench_connections WHERE ' + ownerWhere, scope(o))).rows[0];
   return { origin: base, connected: !!row && row.origin === base, stored: !!row };
 }
@@ -83,7 +83,7 @@ export async function configure(o: Owner, raw: unknown) {
     await query('DELETE FROM workbench_connections WHERE ' + ownerWhere, scope(o));
     return connection(o);
   }
-  const base = origin();
+  const base = workbenchOrigin();
   if (
     !base ||
     body?.origin !== base ||
@@ -111,7 +111,7 @@ export async function recordExpense(
   entry: { title: string; amountMinor: number },
   messageId: string,
 ) {
-  const base = origin();
+  const base = workbenchOrigin();
   const missing = '这笔还没记。先到「设置 → 插件中心 → 个人工作台」连接账本吧。';
   if (!base) return missing;
   const key = sha256Hex(JSON.stringify(['direct-expense-v1', ...scope(o), messageId]));

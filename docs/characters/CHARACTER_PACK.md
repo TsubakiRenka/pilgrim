@@ -10,7 +10,7 @@
 | `id` | 是 | `[a-z0-9][a-z0-9-]{1,63}`，同租户内与 version 唯一 |
 | `version` | 是 | semver，如 `1.0.0` |
 | `name` | 是 | 显示名 1–120 字符 |
-| `renderer` | 是 | 本版 `static` / `sprite`；`live2d`/`vrm` 为后续预留，不在本版执行 |
+| `renderer` | 是 | `static` / `sprite`。M15.6 新增可选 `live2d`，暂不接受 `vrm` |
 | `base` | 是 | 基础立绘，包内 PNG/WebP 路径，须与 `canvas` 尺寸一致 |
 | `canvas` | 是 | `{width,height,anchorX,anchorY}`；锚点以左上为原点 0–1；width/height 1–4096 |
 | `preview` / `avatar` | 否 | 预览图/缩略图，不强制与 canvas 同尺寸 |
@@ -21,14 +21,34 @@
 | `mappingFile` | 否 | 映射 JSON：键/值为合法表情或动作别名，不接受任意代码 |
 | `voiceFile` | 否 | 语音 JSON：只允许 `voiceAlias/rate/pitch/volume/language`，不能上传声音或密钥 |
 | `voiceAlias` | 否 | 音色别名；用户显式选择本地已授权音色后生效 |
-| `motions` / `model` | 否 | 后续动作/模型资源占位，本版不执行 |
+| `model` | 动态包必填 | 指向包内的 `.model3.json`，模型引用相对于该清单所在目录 |
+| `live2d.expressions` / `live2d.motions` | 否 | 八个语义键映射到模型表情名或动作组名，动作组默认取第一项 |
+| `motions` | 否 | 保留旧清单字段，动态包请使用上面的动作映射 |
 
 ## 限制
 
-- ZIP ≤20 MiB、条目 ≤128、单文件 ≤5 MiB；仅 PNG/WebP/JSON/TXT/MD；单图最大边 ≤4096 且像素 ≤16MP。
+- ZIP 与解压资源分别不超过 20 MiB，最多 128 项，每项不超过 5 MiB。接受 PNG、WebP、JSON、TXT、MD 和动态模型清单引用的 MOC3。单图最大边 4096，最多 16MP。
 - 图片按真实内容解码签名字节与尺寸，扩展名不符/损坏直接拒绝。
 - 差分画布必须保持一致，避免切换表情人物跳动。
 - 缺可选差分只给警告并降级；缺必填素材/越界路径/脚本/凭据拒绝导入且保留旧绑定。
+
+## Live2D 示例
+
+以下是清单片段。另需填写上表必填字段及基础立绘。完整接入步骤见 [M15.6](../M15.6.md)。
+
+```json
+{
+  "renderer": "live2d",
+  "base": "portrait.png",
+  "model": "model/partner.model3.json",
+  "live2d": {
+    "expressions": { "happy": "Smile" },
+    "motions": { "thinking": "Think" }
+  }
+}
+```
+
+对应的版本 3 模型清单须声明 Moc 和 PNG 纹理，并在 Expressions 与 Motions 中定义 Smile 和 Think。模型清单上限 512 KiB。文件引用只允许模型目录内的相对路径，不允许上级目录、协议、查询串、片段、编码绕行、声音或脚本。支持可选的物理、姿势、用户数据和显示信息文件。导入时检查文件头、依赖和映射，最终可播放性由运行库和浏览器决定。
 
 ## 分离原则
 

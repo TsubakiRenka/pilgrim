@@ -49,6 +49,7 @@ export default function SystemHub() {
       </Card>
 
       <AccountSecurityCard />
+      <p className="muted-sm">pilgrim · M15.6</p>
     </div>
   );
 }

@@ -64,7 +64,7 @@ test('owner chat -> isolated Workbench HTTP -> SQLite record and scoped reply', 
         page.setDefaultTimeout(14000);
         await page.context().addCookies([{ url: base, name: 'companion_session', value: secret }]);
         await page.goto(base + '/plugins');
-        await page.locator('.wb-connection summary').click();
+        await page.locator('.wb-connection > summary').click();
         await page.getByLabel('工作台专用令牌').fill(token);
         await page.getByText('验证并开启直记').click();
         await page.getByText(/验证通过。/).waitFor();

@@ -133,6 +133,8 @@ pilgrim 支持私有化部署，业务数据保存在你自己的 PostgreSQL 数
 
 ## 开发进度 · Development
 
+**[M15.6 功能与升级指南](docs/M15.6.md)**　新增 QQ 空间按好友关注和互动建议、聊天表情、可选 Live2D 形象及个人工作台模块授权。升级后仍需单独开启外部连接。空间互动逐条确认，工作台申请由工作台审批。
+
 pilgrim 仍在积极开发中。当前已有 AI 伴侣后端、中文管理界面、流式对话、人格卡与记忆卡版本管理，以及提案审批机制。配置相应服务后，还可以使用图片理解、语音识别与语音合成。
 
 [界面设计规范](docs/design/UI_STANDARD.md) · [QQ 空间接入与授权](docs/plugin-sdk-v1/Q-R2.md) · [个人工作台快捷记账](docs/plugin-sdk-v1/QUICK-EXPENSE.md)

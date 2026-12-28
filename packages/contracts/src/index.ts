@@ -17,3 +17,6 @@ export * from './media-session-guard.js';
 export * from './message-output.js';
 export * from './usage.js';
 export * from './character-pack.js';
+
+export * from './live2d-pack.js';
+export * from './workbench.js';

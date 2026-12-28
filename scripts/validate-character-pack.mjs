@@ -39,7 +39,7 @@ async function loadSchema() {
   try {
     const mod = await import(pathToFileURL(dist).href);
     if (!mod.characterPackManifestSchema) throw new Error('dist 中缺少 characterPackManifestSchema');
-    return mod.characterPackManifestSchema;
+    return mod;
   } catch (e) {
     throw new Error(`无法加载真实契约（请先 npm run build:contracts）：${e.message}`);
   }
@@ -71,11 +71,13 @@ async function main() {
       err('file', '危险路径（绝对路径、反斜杠或越界）', '仅使用包内规范相对路径', e.name);
       continue;
     }
-    if (!/\.(png|webp|json|txt|md)$/i.test(e.name)) {
+    // Some ZIP writers include explicit directory entries. Check paths and
+    // symlinks first, then apply the resource extension list to files only.
+    if (e.directory) continue;
+    if (!/\.(png|webp|json|txt|md|moc3)$/i.test(e.name)) {
       err('file', `形象包禁止该文件类型：${e.name}`, '形象包是纯资源 ZIP，禁止脚本/可执行/SVG/HTML/压缩包', e.name);
       continue;
     }
-    if (e.directory) continue;
     let data;
     try {
       data = e.read();
@@ -102,7 +104,7 @@ async function main() {
       err('character.json', `JSON 解析失败：${e.message}`, '修复 JSON 语法');
     }
     if (raw) {
-      const schema = await loadSchema();
+      const { characterPackManifestSchema: schema, live2dAssets } = await loadSchema();
       const parsed = schema.safeParse(raw);
       if (!parsed.success) {
         for (const issue of parsed.error.issues) err(issue.path.join('.') || 'character.json', issue.message, '按 docs/characters/CHARACTER_PACK.md 修正');
@@ -117,6 +119,14 @@ async function main() {
         if (m.license) refs.set('license', m.license);
         if (m.mappingFile) refs.set('mappingFile', m.mappingFile);
         if (m.voiceFile) refs.set('voiceFile', m.voiceFile);
+        try {
+          const live = live2dAssets(m, files);
+          for (const path of live) refs.set('model:' + path, path);
+          for (const path of files.keys()) if (/\.moc3$/i.test(path) && !live.includes(path))
+            err('model', '未声明的模型二进制', '仅保留模型引用的 .moc3', path);
+        } catch (e) {
+          err('model', e.message, '核对模型引用和映射');
+        }
         for (const [field, p] of refs) {
           const data = files.get(p);
           if (!data) {
@@ -133,7 +143,7 @@ async function main() {
             if (d.width > 4096 || d.height > 4096 || d.width * d.height > 16_000_000) {
               err(field, `像素超限：${d.width}x${d.height}`, '最大边 4096 且总像素 ≤16MP', p);
             }
-            if (field !== 'preview' && field !== 'avatar' && (d.width !== m.canvas.width || d.height !== m.canvas.height)) {
+            if (!field.startsWith('model:') && field !== 'preview' && field !== 'avatar' && (d.width !== m.canvas.width || d.height !== m.canvas.height)) {
               err('canvas', `尺寸 ${d.width}x${d.height} 与 canvas ${m.canvas.width}x${m.canvas.height} 不一致`, '统一差分画布，避免人物跳位', p);
             }
           }
@@ -156,7 +166,7 @@ async function main() {
           }
         }
         const required = ['calm', 'happy', 'smile', 'thinking', 'surprised', 'sad', 'apologetic', 'excited'];
-        for (const k of required) if (!m.expressions?.[k]) warn(`expressions.${k}`, '缺少可选差分，将按 fallback/base/avatar 回退');
+        for (const k of required) if (m.renderer === "sprite" && !m.expressions?.[k]) warn(`expressions.${k}`, '缺少可选差分，将按 fallback/base/avatar 回退');
         if (m.renderer === 'static' && m.expressions && Object.keys(m.expressions).length) warn('expressions', 'static 渲染器不展示差分');
       }
     }

@@ -32,3 +32,6 @@ _incoming_v0.2/
 Thumbs.db
 .idea/
 .vscode/
+
+# Operator-supplied Cubism Core is never redistributed.
+apps/web/public/live2d/

@@ -100,6 +100,11 @@ export function parseMemories(text: string): { content: string; memoryType: stri
 }
 
 registerJobHandler('memory.extract', handleMemoryExtractJob);
+registerJobHandler('qzone.watch', async (job, ctx) => {
+  if (!job.aggregate_id || !ctx.isLeaseValid()) return;
+  const { runSpaceWatch } = await import('../connections/qzone-watch.js');
+  await runSpaceWatch(job.tenant_id, job.aggregate_id, Number(job.payload.version), ctx.signal);
+});
 
 /** FIX-13：向量嵌入任务（pgvector）。缺少嵌入模型/维度不符时跳过或进死信。 */
 registerJobHandler('memory.embed', async (job) => {

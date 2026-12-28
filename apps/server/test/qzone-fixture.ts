@@ -9,6 +9,8 @@ export async function fixture() {
     public: true,
     next: 'next',
     ambiguous: false,
+    postId:'abc',
+    postText:'今天拍了照片',
     liked: false,
     writes: [] as Record<string, any>[],
     calls: [] as string[],
@@ -32,8 +34,8 @@ export async function fixture() {
       case 'get_emotion_list': {
         const item = {
           uin: '20001',
-          tid: 'abc',
-          content: '今天拍了照片',
+          tid: state.postId,
+          content: state.postText,
           isLiked: state.liked,
           pic: ['private-url'],
           cookie: token,

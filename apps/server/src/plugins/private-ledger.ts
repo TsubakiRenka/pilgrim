@@ -1,4 +1,5 @@
 import { getConfig } from '../config.js';
+import type { PoolClient } from 'pg';
 import { query, withTransaction } from '../db/pool.js';
 import { writeAudit } from '../lib/audit.js';
 import { encryptSecret, decryptSecret, sha256Hex, stableStringify } from '../lib/crypto.js';
@@ -51,11 +52,12 @@ export function operationDigest(action: string, raw: Data) {
   return sha256Hex(JSON.stringify({ version: 1, action, args: normalize(args) }));
 }
 
-export async function reserve(o: Owner, b: Binding, args: Data, requestKey: string) {
+export async function reserve(o: Owner, b: Binding, args: Data, requestKey: string, client?: PoolClient) {
   const id = newId(),
     digest = operationDigest(b.action, args);
   const cipher = encryptSecret(key(), JSON.stringify(args), aad(o, id));
-  const { rows } = await query(
+  const exec = client ? client.query.bind(client) : query;
+  const { rows } = await exec(
     `INSERT INTO private_plugin_operations
     (tenant_id,agent_id,user_id,id,instance_id,installation_id,action,binding,digest,request_key,payload_cipher)
     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)

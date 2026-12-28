@@ -30,7 +30,7 @@ export const characterPackManifestSchema = z
     id: z.string().regex(/^[a-z0-9][a-z0-9-]{1,63}$/, '包 ID 不合法'),
     version: z.string().regex(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, '必须为 semver 版本'),
     name: z.string().trim().min(1).max(120),
-    renderer: z.enum(['static', 'sprite']),
+    renderer: z.enum(['static', 'sprite', 'live2d']),
     preview: optionalAssetPathSchema.optional(),
     avatar: optionalAssetPathSchema.optional(),
     base: relativeAssetPathSchema,
@@ -63,8 +63,14 @@ export const characterPackManifestSchema = z
     voiceAlias: z.string().max(60).optional(),
     motions: optionalAssetPathSchema.optional(),
     model: optionalAssetPathSchema.optional(),
+    live2d: z.object({
+      expressions: z.record(z.enum(CHARACTER_EXPRESSIONS), z.string().min(1).max(100)).optional(),
+      motions: z.record(z.enum(CHARACTER_EXPRESSIONS), z.string().min(1).max(100)).optional(),
+    }).strict().optional(),
   })
-  .strict();
+  .strict()
+  .refine(m => m.renderer === 'live2d' ? !!m.model?.endsWith('.model3.json') : !m.live2d,
+    { path: ['model'], message: 'Live2D 形象需要包内 .model3.json 模型清单' });
 
 export type CharacterPackManifest = z.infer<typeof characterPackManifestSchema>;
 
@@ -73,7 +79,7 @@ export const characterPackSummarySchema = z.object({
   packKey: z.string(),
   version: z.string(),
   name: z.string(),
-  renderer: z.enum(['static', 'sprite']),
+  renderer: z.enum(['static', 'sprite', 'live2d']),
   manifest: characterPackManifestSchema,
   zipSha256: z.string(),
   assetPaths: z.array(z.string()),
