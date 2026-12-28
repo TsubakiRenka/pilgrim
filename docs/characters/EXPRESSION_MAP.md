@@ -1,8 +1,8 @@
 # 表情映射与渲染/声音规范
 
-## 八种语义表情
+## 语义表情
 
-`calm`、`happy`、`smile`、`thinking`、`surprised`、`sad`、`apologetic`、`excited`。
+`calm`、`happy`、`smile`、`thinking`、`surprised`、`sad`、`apologetic`、`excited`。另支持 `shy/cute/annoyed/angry/sleepy/curious/smug`，见 [Live2D](LIVE2D.md)。
 参数：`intensity` 0–1；`durationMs` 500–30000。仅有单张差分时只报告状态，不伪造连续强度变化。
 
 ## 回退顺序
@@ -24,9 +24,7 @@
 
 ## 渲染器接口
 
-见 `apps/web/src/characters/renderer.ts`：
-`capabilities`（static/sprite/live2d/vrm/motionTracks/mouthTrack）、`load`、`setExpression`、`setSpeaking`、`clearAction`、`destroy`。
-`createSimulatedAdvancedRenderer('live2d'|'vrm')` 明确报告运行库不可用并降级；`supportsMouthSync` 在无轨道时返回 false。
+静态差分由 renderer.ts 选择，动态模型由 Live2DStage.tsx 加载与释放。语音播放期间可按音量驱动口型，详见 [动态模型交付与试播](LIVE2D.md)。
 
 ## 声音边界
 

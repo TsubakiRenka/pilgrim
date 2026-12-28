@@ -12190,7 +12190,7 @@ async function main() {
         const fsMod = await import('node:fs');
         const spriteZip = fsMod.readFileSync('characters/examples/sprites-demo/dist/sprite-demo-1.0.0.zip');
         const badZip = fsMod.readFileSync('characters/tests/bad-path/dist/bad-path-demo-1.0.0.zip');
-        const badPreview = charMod.validateCharacterPackZip(badZip);
+        const badPreview = await charMod.validateCharacterPackZip(badZip);
         assert(badPreview.ok === false && badPreview.errors.some((e) => e.field === 'base') && badPreview.errors.some((e) => String(e.file ?? '').includes('evil.js')), `M15.2 D：错误形象包未逐字段拒绝：${JSON.stringify(badPreview.errors)}`);
         const memBeforeAppearance = Number((await db.query(`SELECT count(*)::int AS n FROM memory_records WHERE tenant_id=$1 AND user_id=$2`, [T8, U8])).rows[0].n);
         const importedPack = await charMod.importCharacterPack({ tenantId: T8, createdBy: U8, zip: spriteZip });

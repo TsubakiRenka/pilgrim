@@ -1,6 +1,6 @@
-export type CharacterExpression = 'calm' | 'happy' | 'smile' | 'thinking' | 'surprised' | 'sad' | 'apologetic' | 'excited';
-
-export const FALLBACK_ORDER: CharacterExpression[] = ['calm', 'happy', 'smile', 'thinking', 'surprised', 'sad', 'apologetic', 'excited'];
+import { CHARACTER_EXPRESSIONS } from '@pilgrim/contracts';
+export type CharacterExpression = typeof CHARACTER_EXPRESSIONS[number];
+export const FALLBACK_ORDER: CharacterExpression[] = [...CHARACTER_EXPRESSIONS];
 
 export function resolveExpressionAsset(input: {
   expression: CharacterExpression;
@@ -27,6 +27,7 @@ export function resolveExpressionAsset(input: {
 }
 
 export const EXPRESSION_LABEL: Record<CharacterExpression, string> = {
+  shy: '害羞', cute: '卖萌', annoyed: '无语', angry: '黑脸', sleepy: '困倦', curious: '好奇', smug: '得意',
   happy: '开心', smile: '微笑', sad: '难过', thinking: '思考', surprised: '惊讶', apologetic: '抱歉', calm: '平静', excited: '兴奋',
 };
 
@@ -35,6 +36,13 @@ export function replyExpression(reply: string): CharacterExpression {
   const text = reply.replace(/```[\s\S]*?(?:```|$)|`[^`]*`/g, '').replace(/^\s*>.*$/gm, '').trim().slice(0, 240);
   if (/对不起|抱歉|我的错|我错了|🙇/.test(text)) return 'apologetic';
   if (/不开心|难过|心疼|遗憾|想哭|难受|😢|😭/.test(text)) return 'sad';
+  if (/害羞|脸红了|别这样夸|别一直盯着我|才没有想你|😳/.test(text)) return 'shy';
+  if (/卖个萌|喵[～~！!]|眨眨眼|🥺/.test(text)) return 'cute';
+  if (/我生气了|真是气死|看虫子|黑脸|😠|😡/.test(text)) return 'angry';
+  if (/无语|真拿你没办法|懒得理你|🙄|😑/.test(text)) return 'annoyed';
+  if (/好困|困死了|打哈欠|睁不开眼|🥱|😴/.test(text)) return 'sleepy';
+  if (/有点好奇|很好奇|说来听听|怎么做到的/.test(text)) return 'curious';
+  if (/我就知道|夸我吧|厉害吧|得意|😏/.test(text)) return 'smug';
   if (/太棒了|太好了[！!]|好耶|终于成功|🎉|🤩/.test(text)) return 'excited';
   if (/没想到|真的假的|居然|诶[？?！!]|😮|😲/.test(text)) return 'surprised';
   if (/好开心|很开心|哈哈|好高兴|😊|😄|😂/.test(text)) return 'happy';

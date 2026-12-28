@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { createCharacterBindingRequestSchema, characterDisplayPrefsSchema } from '@pilgrim/contracts';
 import { requireAuth, requireCsrf } from '../auth/middleware.js';
 import { parse } from './validate.js';
-import { parseMultipartSingle } from './multipart.js';
+import { withUpload } from '../characters/archive.js';
 import { AppError } from '../lib/errors.js';
 import {
   bindAgentAppearance,
@@ -20,23 +20,17 @@ function requireOwner(req: FastifyRequest): void {
   if (req.auth?.role !== 'owner') throw AppError.forbidden('仅所有者可管理形象包');
 }
 
-function packZipFromRequest(req: FastifyRequest): Buffer {
-  const contentType = req.headers['content-type'] ?? '';
-  if (!contentType.startsWith('multipart/form-data')) throw AppError.validation('请以 multipart/form-data 上传形象包 ZIP');
-  if (!Buffer.isBuffer(req.body)) throw AppError.validation('形象包上传内容为空');
-  const file = parseMultipartSingle(req.body, contentType);
-  if (file.data.length > 20 * 1024 * 1024) throw new AppError('MEDIA_TOO_LARGE', '形象包超过 20MB 限制');
-  return file.data;
-}
-
 export default async function characterRoutes(app: FastifyInstance): Promise<void> {
+  // Leave this stream unread until authentication, CSRF and owner checks finish.
+  // This override is scoped to the character routes, never media or executable plugins.
+  app.removeContentTypeParser('multipart/form-data');
+  app.addContentTypeParser('multipart/form-data', (_req, stream, done) => done(null, stream));
   app.addHook('preHandler', requireAuth);
   app.addHook('preHandler', requireCsrf);
 
-  app.post('/characters/packs/preview', { bodyLimit: 22 * 1024 * 1024 }, async (req) => {
+  app.post('/characters/packs/preview', async (req) => {
     requireOwner(req);
-    const buf = packZipFromRequest(req);
-    const result = validateCharacterPackZip(buf);
+    const result = await withUpload(req.body, req.headers['content-type'] ?? '', validateCharacterPackZip);
     return {
       ok: result.ok,
       manifest: result.manifest,
@@ -46,11 +40,11 @@ export default async function characterRoutes(app: FastifyInstance): Promise<voi
     };
   });
 
-  app.post('/characters/packs/import', { bodyLimit: 22 * 1024 * 1024 }, async (req) => {
+  app.post('/characters/packs/import', async (req) => {
     requireOwner(req);
     const auth = req.auth!;
-    const buf = packZipFromRequest(req);
-    return importCharacterPack({ tenantId: auth.tenantId, createdBy: auth.userId, zip: buf });
+    return withUpload(req.body, req.headers['content-type'] ?? '', zip =>
+      importCharacterPack({ tenantId: auth.tenantId, createdBy: auth.userId, zip }));
   });
 
   app.get('/characters/packs', async (req) => {
@@ -75,6 +69,7 @@ export default async function characterRoutes(app: FastifyInstance): Promise<voi
     }
     const asset = await getCharacterPackAsset(req.auth!.tenantId, id, path);
     reply.header('Content-Type', asset.mime);
+    reply.header('Content-Length', asset.size_bytes);
     reply.header('Cache-Control', 'private, max-age=60');
     reply.header('X-Content-Type-Options', 'nosniff');
     return reply.send(asset.content);

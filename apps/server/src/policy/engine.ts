@@ -1,3 +1,4 @@
+import { CHARACTER_EXPRESSIONS } from '@pilgrim/contracts';
 import { z } from 'zod';
 import { getConfig } from '../config.js';
 import { safeFetchText, type FetchAuditContext } from './ssrf.js';
@@ -72,7 +73,7 @@ async function executeVoice(args: Record<string, unknown>, ctx?: ToolExecuteCont
 }
 
 const expressionArgsSchema = z.object({
-  expression: z.enum(['happy', 'smile', 'sad', 'thinking', 'surprised', 'apologetic', 'calm', 'excited']),
+  expression: z.enum(CHARACTER_EXPRESSIONS),
   intensity: z.number().min(0).max(1).optional(),
   durationMs: z.number().int().min(500).max(30000).optional(),
 });

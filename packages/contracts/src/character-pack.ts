@@ -9,6 +9,13 @@ export const CHARACTER_EXPRESSIONS = [
   'sad',
   'apologetic',
   'excited',
+  'shy',
+  'cute',
+  'annoyed',
+  'angry',
+  'sleepy',
+  'curious',
+  'smug',
 ] as const;
 
 const relativeAssetPathSchema = z
@@ -52,6 +59,14 @@ export const characterPackManifestSchema = z
         sad: relativeAssetPathSchema.optional(),
         apologetic: relativeAssetPathSchema.optional(),
         excited: relativeAssetPathSchema.optional(),
+        shy: relativeAssetPathSchema.optional(),
+        cute: relativeAssetPathSchema.optional(),
+        annoyed: relativeAssetPathSchema.optional(),
+        angry: relativeAssetPathSchema.optional(),
+        sleepy: relativeAssetPathSchema.optional(),
+        curious: relativeAssetPathSchema.optional(),
+        smug: relativeAssetPathSchema.optional(),
+
       })
       .strict()
       .optional(),

@@ -2368,41 +2368,8 @@ async function run() {
       if (!relationshipBefore.res.ok) throw new Error(`D：读取关系失败 ${relationshipBefore.res.status} ${JSON.stringify(relationshipBefore.data)}`);
       const partnerName = String(detailBefore.data?.name ?? '');
 
-      const makeStoredZip = (files) => {
-        const localParts = [];
-        const centralParts = [];
-        let offset = 0;
-        const names = Object.keys(files);
-        for (const name of names) {
-          const data = Buffer.isBuffer(files[name]) ? files[name] : Buffer.from(String(files[name]), 'utf8');
-          const nameBuf = Buffer.from(name, 'utf8');
-          const local = Buffer.alloc(30);
-          local.writeUInt32LE(0x04034b50, 0);
-          local.writeUInt16LE(20, 4);
-          local.writeUInt32LE(data.length, 18);
-          local.writeUInt32LE(data.length, 22);
-          local.writeUInt16LE(nameBuf.length, 26);
-          localParts.push(local, nameBuf, data);
-          const cd = Buffer.alloc(46);
-          cd.writeUInt32LE(0x02014b50, 0);
-          cd.writeUInt16LE(20, 4);
-          cd.writeUInt16LE(20, 6);
-          cd.writeUInt32LE(data.length, 20);
-          cd.writeUInt32LE(data.length, 24);
-          cd.writeUInt16LE(nameBuf.length, 28);
-          cd.writeUInt32LE(offset, 42);
-          centralParts.push(cd, nameBuf);
-          offset += 30 + nameBuf.length + data.length;
-        }
-        const central = Buffer.concat(centralParts);
-        const end = Buffer.alloc(22);
-        end.writeUInt32LE(0x06054b50, 0);
-        end.writeUInt16LE(names.length, 8);
-        end.writeUInt16LE(names.length, 10);
-        end.writeUInt32LE(central.length, 12);
-        end.writeUInt32LE(offset, 16);
-        return Buffer.concat([...localParts, central, end]);
-      };
+      const { writeZip } = await import('./lib/zip-util.mjs');
+      const makeStoredZip = files => writeZip(Object.entries(files).map(([name, data]) => ({name, data:Buffer.from(data)})));
       const fixtureDir = join(root, 'characters/examples/sprites-demo');
       const rawManifest = JSON.parse(readFileSync(join(fixtureDir, 'character.json'), 'utf8'));
       rawManifest.version = version;
@@ -2580,17 +2547,24 @@ async function run() {
         [live.model]: JSON.stringify({ Version: 3, FileReferences: {
           Moc: 'test.moc3', Textures: ['tex.png'], Expressions: [{ Name: 'Smile', File: 'smile.exp3.json' }],
         }}),
-        'model/test.moc3': Buffer.concat([Buffer.from('MOC3'), Buffer.alloc(60)]),
+        'model/test.moc3': Buffer.concat([Buffer.from('MOC3'), Buffer.alloc(23 * 1024 ** 2)]),
         'model/tex.png': zipFiles[live.base], 'model/smile.exp3.json': '{"Type":"Live2D Expression"}',
       };
       await page.getByTestId('character-pack-file').setInputFiles({
         name: 'live.zip', mimeType: 'application/zip', buffer: makeStoredZip(files),
       });
       await page.getByRole('button', { name: '预览', exact: true }).click();
-      await page.getByText('预览通过：' + live.name, { exact: false }).waitFor({ timeout: 10000 });
+      await page.getByText('预览通过：' + live.name, { exact: false }).waitFor({ timeout: 30000 });
       await page.getByRole('button', { name: '导入（不自动绑定）', exact: true }).click();
+      await page.getByText('试播中', { exact: false }).first().waitFor({timeout:30000});
+      await page.getByTestId('character-expression-shy').click();
+      check('Live2D 试播可选 15 个语义表情且不改绑定',
+        await page.locator('button[data-testid^="character-expression-"]').count() === 15 &&
+        (await page.getByTestId('character-stage').getAttribute('data-expression')) === 'shy' &&
+        (await apiCall(apiBase, '/api/characters/agents/' + agentId + '/appearance', { cookie, agentId })).data.appearance === null);
       await page.locator('label').filter({ hasText: live.version }).locator('input[name="pack"]').check();
       await page.getByRole('button', { name: '应用到当前伙伴（' + partnerName + '）', exact: true }).click();
+      await page.getByText('已应用到当前伙伴', { exact: false }).first().waitFor({ timeout: 15000 });
       await page.getByText(/动态形象未加载/).waitFor({ timeout: 25000 });
       const bound = (await apiCall(apiBase, '/api/characters/agents/' + agentId + '/appearance', { cookie, agentId })).data.appearance;
       livePackId = bound.packId;
@@ -2651,41 +2625,8 @@ async function run() {
         [T, U, agentId],
       );
 
-      const makeStoredZip = (filesMap) => {
-        const localParts = [];
-        const centralParts = [];
-        let offset = 0;
-        const names = Object.keys(filesMap);
-        for (const name of names) {
-          const data = Buffer.isBuffer(filesMap[name]) ? filesMap[name] : Buffer.from(String(filesMap[name]), 'utf8');
-          const nameBuf = Buffer.from(name, 'utf8');
-          const local = Buffer.alloc(30);
-          local.writeUInt32LE(0x04034b50, 0);
-          local.writeUInt16LE(20, 4);
-          local.writeUInt32LE(data.length, 18);
-          local.writeUInt32LE(data.length, 22);
-          local.writeUInt16LE(nameBuf.length, 26);
-          localParts.push(local, nameBuf, data);
-          const cd = Buffer.alloc(46);
-          cd.writeUInt32LE(0x02014b50, 0);
-          cd.writeUInt16LE(20, 4);
-          cd.writeUInt16LE(20, 6);
-          cd.writeUInt32LE(data.length, 20);
-          cd.writeUInt32LE(data.length, 24);
-          cd.writeUInt16LE(nameBuf.length, 28);
-          cd.writeUInt32LE(offset, 42);
-          centralParts.push(cd, nameBuf);
-          offset += 30 + nameBuf.length + data.length;
-        }
-        const central = Buffer.concat(centralParts);
-        const end = Buffer.alloc(22);
-        end.writeUInt32LE(0x06054b50, 0);
-        end.writeUInt16LE(names.length, 8);
-        end.writeUInt16LE(names.length, 10);
-        end.writeUInt32LE(central.length, 12);
-        end.writeUInt32LE(offset, 16);
-        return Buffer.concat([...localParts, central, end]);
-      };
+      const { writeZip } = await import('./lib/zip-util.mjs');
+      const makeStoredZip = files => writeZip(Object.entries(files).map(([name, data]) => ({name, data:Buffer.from(data)})));
       const fixtureDir = join(root, 'characters/examples/sprites-demo');
       const rawManifest = JSON.parse(readFileSync(join(fixtureDir, 'character.json'), 'utf8'));
       rawManifest.version = version;

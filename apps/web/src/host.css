@@ -1915,3 +1915,8 @@
 .pui :is(.wb-desk, .wb-access) > summary { cursor: pointer; padding-block: 10px; font-weight: 600; }
 .pui :is(.wb-desk, .wb-access) :is(input,select,textarea) { max-width: 100%; min-width: 0; }
 .pui .wb-desk article > span { white-space: pre-wrap; }
+
+.pui .character-panel input[type="file"], .pui .live2d-tests { min-width: 0; max-width: 100%; }
+.pui .live2d-tests summary { cursor: pointer; padding-block: 12px; color: var(--muted); }
+.pui .live2d-tests .expression-row { margin-block: 8px; }
+.pui .live2d-tests button, .pui .character-panel .pack-row span { overflow-wrap: anywhere; white-space: normal; }

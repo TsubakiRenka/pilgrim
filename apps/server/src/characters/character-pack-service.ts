@@ -1,9 +1,13 @@
-import { createHash } from 'node:crypto';
+import verifier from 'stream-json/utils/verifier.js';
+import { pipeline } from 'node:stream/promises';
+import { Readable } from 'node:stream';
+import { buffer } from 'node:stream/consumers';
+import { withArchive, type ArchiveItem } from './archive.js';
 import { live2dAssets, characterPackManifestSchema, type CharacterPackManifest } from '@pilgrim/contracts';
 import { query, withTransaction } from '../db/pool.js';
 import { AppError } from '../lib/errors.js';
 import { newId } from '../lib/ids.js';
-import { readZipEntries } from '../plugins/zip.js';
+
 
 export interface ImportedAsset {
   path: string;
@@ -12,7 +16,7 @@ export interface ImportedAsset {
   height: number | null;
   sizeBytes: number;
   sha256: string;
-  content: Buffer;
+  open: ArchiveItem['open'];
 }
 
 export interface CharacterPackValidationResult {
@@ -24,14 +28,9 @@ export interface CharacterPackValidationResult {
   zipSha256?: string;
 }
 
-const MAX_ENTRIES = 128;
-const MAX_TOTAL_BYTES = 20 * 1024 * 1024;
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-const MAX_PIXELS = 16_000_000;
+const MAX_PIXELS = 4096 ** 2;
 const ALLOWED_EXT = /\.(png|webp|json|txt|md|moc3)$/i;
 const EXECUTABLE_EXT = /\.(js|mjs|cjs|ts|html|htm|svg|exe|dll|so|dylib|sh|bat|cmd|ps1|php|py|rb|jar|wasm|zip)$/i;
-const SECRET_RE = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|(?:api[_-]?key|secret|password)\s*[:=]\s*["'][^"']{16,}["']/i;
-
 function imageDimensions(buf: Buffer, mime: 'image/png' | 'image/webp'): { width: number; height: number } | null {
   if (mime === 'image/png') {
     if (buf.length < 24 || buf[0] !== 0x89 || buf.subarray(1, 4).toString('ascii') !== 'PNG' || buf.subarray(12, 16).toString('ascii') !== 'IHDR') return null;
@@ -52,59 +51,43 @@ function imageDimensions(buf: Buffer, mime: 'image/png' | 'image/webp'): { width
   return null;
 }
 
-function isSafeRelativePath(p: string): boolean {
-  if (!p || p.includes('\\') || p.includes('\0') || p.startsWith('/') || /^[A-Za-z]:/.test(p) || p.includes('://')) return false;
-  return !p.split('/').some((seg) => seg === '' || seg === '.' || seg === '..');
+function autoManifest(files: Map<string, Buffer>, sha: string) {
+  const models = [...files.keys()].filter(p => p.endsWith('.model3.json'));
+  if (models.length !== 1) throw Error('请提供唯一的 .model3.json 或在根目录添加 character.json');
+  const model = models[0];
+  const posters = [...files.keys()].filter(p => /(^|\/)(poster|portrait|base|calm)\.(png|webp)$/i.test(p));
+  if (posters.length !== 1) throw Error('请放入一张名为 poster.png 或 poster.webp 的日常立绘，或用 character.json 指定 base');
+  const base = posters[0];
+  const dims = imageDimensions(files.get(base)!, /png$/i.test(base) ? 'image/png' : 'image/webp');
+  if (!dims) throw Error('日常立绘无法识别');
+  return {
+    schemaVersion: 1, id: 'live-' + sha.slice(0,24), version: '1.0.0',
+    name: model.split('/').pop()!.replace(/\.model3\.json$/, '') || 'Live2D',
+    renderer: 'live2d', model, base, canvas: { ...dims, anchorX: 0.5, anchorY: 1 },
+  };
 }
 
-export function validateCharacterPackZip(buf: Buffer): CharacterPackValidationResult {
+async function validate(entries: ArchiveItem[], sha: string): Promise<CharacterPackValidationResult> {
   const errors: CharacterPackValidationResult['errors'] = [];
   const warnings: CharacterPackValidationResult['warnings'] = [];
   const err = (field: string, reason: string, fix: string, file?: string) => errors.push({ field, ...(file ? { file } : {}), reason, fix });
-  if (buf.length > MAX_TOTAL_BYTES) err('file', `ZIP 超过 ${MAX_TOTAL_BYTES} 字节上限`, '压缩资源并移除未引用文件');
-  let entries;
-  try {
-    entries = readZipEntries(buf);
-  } catch (e) {
-    err('file', e instanceof Error ? e.message : String(e), '使用标准 ZIP 重新打包，仅包含纯图片与清单/说明文本');
-    return { ok: false, manifest: null, warnings, errors, assets: [] };
-  }
-  if (entries.length > MAX_ENTRIES) err('file', `条目数 ${entries.length} 超过 ${MAX_ENTRIES}`, '删除未引用资源');
-  if (entries.reduce((sum, entry) => sum + entry.data.length, 0) > MAX_TOTAL_BYTES) {
-    err('file', '解压后文件总量超过 20 MiB', '移除未使用的模型资源或压缩纹理');
-    return { ok: false, manifest: null, warnings, errors, assets: [] };
-  }
+  const items = new Map(entries.map(e => [e.name, e]));
   const files = new Map<string, Buffer>();
   for (const e of entries) {
-    const mode = e.mode & 0o170000;
-    if (mode === 0o120000) {
-      err('file', '禁止符号链接', '移除链接并包含真实文件', e.name);
-      continue;
-    }
-    const name = e.name.replace(/^\.\//, '');
-    if (!isSafeRelativePath(name)) {
-      err('file', '危险路径（绝对路径、反斜杠、越界或 URL）', '使用包内规范相对路径', e.name);
-      continue;
-    }
+    const name = e.name;
     if (EXECUTABLE_EXT.test(name) || !ALLOWED_EXT.test(name)) {
       err('file', `形象包不允许该文件类型：${name}`, '仅接受图片、清单、Live2D 模型及说明文本', name);
       continue;
     }
-    if (files.has(name)) err('file', `重复条目：${name}`, '去重后重新打包', name);
-    if (e.data.length > MAX_IMAGE_BYTES) err('file', `单文件超过 ${MAX_IMAGE_BYTES} 字节`, '压缩图片', name);
-    if (SECRET_RE.test(e.data.toString('utf8'))) err('file', '疑似包含密钥或凭据', '删除凭据/私人数据，形象包只含可分享素材', name);
-    files.set(name, e.data);
+    if (e.secret) err('file', '疑似包含密钥或凭据', '删除凭据/私人数据，形象包只含可分享素材', name);
+    files.set(name, e.header);
   }
   const manifestBytes = files.get('character.json');
-  if (!manifestBytes) {
-    err('character.json', '根目录缺少 character.json', '按 docs/characters/CHARACTER_PACK.md 添加清单');
-    return { ok: false, manifest: null, warnings, errors, assets: [] };
-  }
   let raw: unknown;
   try {
-    raw = JSON.parse(manifestBytes.toString('utf8'));
+    raw = manifestBytes ? JSON.parse(manifestBytes.toString('utf8')) : autoManifest(files, sha);
   } catch (e) {
-    err('character.json', `JSON 解析失败：${e instanceof Error ? e.message : String(e)}`, '修复 JSON 语法');
+    err('character.json', e instanceof Error ? e.message : '无法识别形象包', '检查清单或模型目录');
     return { ok: false, manifest: null, warnings, errors, assets: [] };
   }
   const parsed = characterPackManifestSchema.safeParse(raw);
@@ -133,10 +116,10 @@ export function validateCharacterPackZip(buf: Buffer): CharacterPackValidationRe
   for (const f of files.keys()) if (/\.moc3$/i.test(f) && !liveFiles.includes(f))
     err('model', '未声明的模型二进制', '仅保留模型引用的 .moc3', f);
   const assets: ImportedAsset[] = [];
-  const imageDims = new Map<string, { width: number; height: number }>();
   for (const p of referenced) {
+    const item = items.get(p);
     const data = files.get(p);
-    if (!data) {
+    if (!data || !item) {
       err(p === manifest.base ? 'base' : 'referencedAsset', `引用的资源不存在：${p}`, '将资源打入 ZIP 或修正清单路径', p);
       continue;
     }
@@ -148,24 +131,37 @@ export function validateCharacterPackZip(buf: Buffer): CharacterPackValidationRe
         err(p, '图片内容无法解码或与扩展名不符', '使用真实 PNG/WebP 文件', p);
         continue;
       }
-      if (dims.width > 4096 || dims.height > 4096 || dims.width * dims.height > MAX_PIXELS) {
-        err('canvas', `图片像素超限：${p} (${dims.width}x${dims.height})`, '缩放到 4096 边以内且总像素 ≤16MP', p);
+      if (!dims.width || !dims.height || dims.width > 4096 || dims.height > 4096 || dims.width * dims.height > MAX_PIXELS) {
+        err('canvas', `图片像素超限：${p} (${dims.width}x${dims.height})`, '缩放到 4096 边以内', p);
         continue;
       }
-      imageDims.set(p, dims);
       if (p === manifest.base || p === manifest.avatar || p === manifest.preview || manifest.speaking?.active === p || Object.values(manifest.expressions ?? {}).includes(p)) {
         if (p !== manifest.preview && p !== manifest.avatar && (dims.width !== manifest.canvas.width || dims.height !== manifest.canvas.height)) {
           err('canvas', `立绘/差分尺寸 ${dims.width}x${dims.height} 与 canvas ${manifest.canvas.width}x${manifest.canvas.height} 不一致`, '统一差分画布，避免切表情时人物跳位', p);
         }
       }
-      assets.push({ path: p, mime, width: dims.width, height: dims.height, sizeBytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), content: data });
+      assets.push({ path: p, mime, width: dims.width, height: dims.height, sizeBytes: item.size, sha256: item.sha256, open: item.open });
     } else if (/\.moc3$/i.test(p)) {
       assets.push({ path: p, mime: 'application/octet-stream', width: null, height: null,
-        sizeBytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), content: data });
+        sizeBytes: item.size, sha256: item.sha256, open: item.open });
     } else if (/\.json$/i.test(p)) {
       try {
-        const j = JSON.parse(data.toString('utf8')) as unknown;
-        if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error('必须为 JSON 对象');
+        let j: unknown;
+        if (p === manifest.mappingFile || p === manifest.voiceFile) {
+          if (item.size > 512 * 1024) throw Error('别名配置超过 512 KiB');
+          j = JSON.parse((await buffer(await item.open())).toString('utf8'));
+          if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error('必须为 JSON 对象');
+        } else {
+          // Motion curves can be large. Verify JSON syntax without materializing their arrays.
+          let first = '';
+          await pipeline(await item.open(), async function* (source) {
+            for await (const part of source) {
+              if (!first) first = part.toString('latin1').trimStart().charAt(0);
+              yield part;
+            }
+          }, verifier.asStream());
+          if (first !== '{') throw Error('必须为 JSON 对象');
+        }
         if (p === manifest.mappingFile) {
           const map = j as Record<string, unknown>;
           for (const [k, v] of Object.entries(map)) {
@@ -176,15 +172,15 @@ export function validateCharacterPackZip(buf: Buffer): CharacterPackValidationRe
           const allowed = new Set(['voiceAlias', 'rate', 'pitch', 'volume', 'language']);
           for (const k of Object.keys(j as Record<string, unknown>)) if (!allowed.has(k)) throw new Error(`语音文件包含不支持的字段：${k}`);
         }
-        assets.push({ path: p, mime: 'application/json', width: null, height: null, sizeBytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), content: data });
+        assets.push({ path: p, mime: 'application/json', width: null, height: null, sizeBytes: item.size, sha256: item.sha256, open: item.open });
       } catch (e) {
-        err(p, `映射/语音 JSON 非法：${e instanceof Error ? e.message : String(e)}`, '仅使用合法参数或动作别名，不放敏感信息', p);
+        err(p, `资源 JSON 非法：${e instanceof Error ? e.message : String(e)}`, '仅使用合法参数或动作别名，不放敏感信息', p);
       }
     } else {
-      if (data.toString('utf8').includes('http://') || data.toString('utf8').includes('https://')) {
+      if (/https?:\/\//.test(data.toString('utf8'))) {
         warnings.push({ field: 'license', file: p, reason: '授权说明包含外部链接（不会自动下载，仅作文字记录）' });
       }
-      assets.push({ path: p, mime: 'text/plain', width: null, height: null, sizeBytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), content: data });
+      assets.push({ path: p, mime: 'text/plain', width: null, height: null, sizeBytes: item.size, sha256: item.sha256, open: item.open });
     }
   }
   if (manifest.renderer === 'static' && manifest.expressions && Object.keys(manifest.expressions).length > 0) {
@@ -206,8 +202,36 @@ export function validateCharacterPackZip(buf: Buffer): CharacterPackValidationRe
     warnings,
     errors,
     assets,
-    zipSha256: createHash('sha256').update(buf).digest('hex'),
+    zipSha256: sha,
   };
+}
+
+export async function validateCharacterPackZip(zip: Buffer | string) {
+  try {
+    const { assets, ...report } = await withArchive(zip, validate);
+    return { ...report, assets: assets.map(({ open, ...asset }) => asset) };
+  } catch (error) {
+    return {
+      ok: false, manifest: null, assets: [], warnings: [], zipSha256: undefined,
+      errors: [{ field: 'file', reason: error instanceof Error ? error.message : '无效 ZIP', fix: '请重新打包运行资源' }],
+    };
+  }
+}
+
+const CHUNK = 4 * 1024 ** 2;
+
+async function* chunks(asset: ImportedAsset) {
+  let batch: Buffer[] = [], size = 0;
+  for await (const part of await asset.open()) {
+    batch.push(part);
+    size += part.length;
+    if (size >= CHUNK) {
+      yield Buffer.concat(batch);
+      batch = [];
+      size = 0;
+    }
+  }
+  if (size) yield Buffer.concat(batch);
 }
 
 function summaryFromRow(row: Record<string, unknown>, assetPaths: string[], referenceCount = 0) {
@@ -225,8 +249,21 @@ function summaryFromRow(row: Record<string, unknown>, assetPaths: string[], refe
   };
 }
 
-export async function importCharacterPack(input: { tenantId: string; createdBy: string | null; zip: Buffer }) {
-  const v = validateCharacterPackZip(input.zip);
+export async function importCharacterPack(input: { tenantId: string; createdBy: string | null; zip: Buffer | string }) {
+  let saving = false;
+  try {
+    return await withArchive(input.zip, async (items, sha) => {
+      const v = await validate(items, sha);
+      saving = true;
+      return savePack(input, v);
+    });
+  } catch (err) {
+    if (saving || err instanceof AppError) throw err;
+    throw AppError.validation('无法读取形象包，请检查 ZIP 完整性与格式');
+  }
+}
+
+async function savePack(input: { tenantId: string; createdBy: string | null }, v: CharacterPackValidationResult) {
   if (!v.ok || !v.manifest) {
     throw new AppError('CHARACTER_PACK_INVALID', '形象包校验失败', {
       details: { errors: v.errors, warnings: v.warnings },
@@ -236,9 +273,13 @@ export async function importCharacterPack(input: { tenantId: string; createdBy: 
   const id = newId();
   return withTransaction(async (client) => {
     const dup = await client.query(
-      `SELECT id FROM character_packs WHERE tenant_id=$1 AND pack_key=$2 AND version=$3 FOR UPDATE`,
+      `SELECT * FROM character_packs WHERE tenant_id=$1 AND pack_key=$2 AND version=$3 FOR UPDATE`,
       [input.tenantId, manifest.id, manifest.version],
     );
+    if (dup.rows[0]?.deleted_at && dup.rows[0].zip_sha256 === v.zipSha256) {
+      await client.query('UPDATE character_packs SET deleted_at=NULL WHERE id=$1', [dup.rows[0].id]);
+      return summaryFromRow(dup.rows[0], v.assets.map(a => a.path));
+    }
     if (dup.rows[0]) throw new AppError('VALIDATION_ERROR', '相同形象包 ID 与版本已存在，请升级 version');
     await client.query(
       `INSERT INTO character_packs(id, tenant_id, pack_key, version, name, renderer, manifest, zip_sha256, created_by)
@@ -249,8 +290,15 @@ export async function importCharacterPack(input: { tenantId: string; createdBy: 
       await client.query(
         `INSERT INTO character_pack_assets(pack_id, path, mime, width, height, size_bytes, sha256, content)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-        [id, a.path, a.mime, a.width, a.height, a.sizeBytes, a.sha256, a.content],
+        [id, a.path, a.mime, a.width, a.height, a.sizeBytes, a.sha256, a.sizeBytes <= CHUNK ? await buffer(await a.open()) : Buffer.alloc(0)],
       );
+      if (a.sizeBytes > CHUNK) {
+        let index = 0;
+        for await (const part of chunks(a)) {
+          await client.query('INSERT INTO character_asset_chunks(pack_id,path,ordinal,content) VALUES ($1,$2,$3,$4)',
+            [id, a.path, index++, part]);
+        }
+      }
     }
     const row = (await client.query(`SELECT * FROM character_packs WHERE id=$1`, [id])).rows[0];
     return summaryFromRow(row, v.assets.map((a) => a.path), 0);
@@ -273,12 +321,27 @@ export async function listCharacterPacks(tenantId: string) {
 export async function getCharacterPackAsset(tenantId: string, packId: string, path: string) {
   const pack = await query(`SELECT id FROM character_packs WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`, [packId, tenantId]);
   if (!pack.rows[0]) throw new AppError('MEDIA_NOT_FOUND', '形象包不存在或无权访问');
-  const asset = await query<{ mime: string; content: Buffer }>(
-    `SELECT mime, content FROM character_pack_assets WHERE pack_id=$1 AND path=$2`,
+  const asset = await query<{ mime: string; content: Buffer; size_bytes: string }>(
+    `SELECT mime, content, size_bytes FROM character_pack_assets WHERE pack_id=$1 AND path=$2`,
     [packId, path],
   );
   if (!asset.rows[0]) throw new AppError('MEDIA_NOT_FOUND', '形象资源不存在');
-  return asset.rows[0];
+  const row = asset.rows[0];
+  const size = Number(row.size_bytes);
+  if (row.content.length || !size) return row;
+  async function* parts() {
+    let read = 0;
+    for (let index = 0; read < size; index++) {
+      const result = await query<{content: Buffer}>(
+        'SELECT content FROM character_asset_chunks WHERE pack_id=$1 AND path=$2 AND ordinal=$3',
+        [packId, path, index]);
+      const data = result.rows[0]?.content;
+      if (!data?.length || read + data.length > size) throw Error('形象数据不完整');
+      read += data.length;
+      yield data;
+    }
+  }
+  return { mime: row.mime, size_bytes: row.size_bytes, content: Readable.from(parts(), { highWaterMark: 1 }) };
 }
 
 export async function getAgentAppearance(tenantId: string, agentId: string, userId?: string | null) {

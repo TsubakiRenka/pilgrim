@@ -1253,7 +1253,7 @@ export default function Partners() {
                 <MemoryCardTab detail={detailData} onChanged={refreshDetail} readOnly={detailData.isArchived} />
               )}
               {tab === 'appearance' && (
-                <CharacterAppearancePanel agentId={detailData.id} avatarUrl={detailData.avatarUrl} name={detailData.name} />
+                <CharacterAppearancePanel key={detailData.id} agentId={detailData.id} avatarUrl={detailData.avatarUrl} name={detailData.name} />
               )}
               {tab === 'behavior' && (
                 <div className="stack">

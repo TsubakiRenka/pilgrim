@@ -11,6 +11,7 @@ import { Icon } from '../components/icons';
 import { MediaCapturePanel, type CapturedMedia } from '../components/MediaCapturePanel';
 import { MediaSessionPanel } from '../components/MediaSessionPanel';
 import { replyExpression, EXPRESSION_LABEL, FALLBACK_ORDER, type CharacterExpression } from '../characters/renderer';
+import { onlineCoreEnabled } from '../characters/core';
 import { CharacterStage } from '../components/CharacterAppearancePanel';
 import { MessageBubble, newClientMessageId, type MessageAttachment } from './ChatMessage';
 import { writeProactiveSeen } from '../lib/proactive-seen';
@@ -202,7 +203,7 @@ export default function Chat() {
     const timer = window.setTimeout(() => setTone(null), 6000);
     return () => window.clearTimeout(timer);
   }, [tone]);
-  const [speakingMeta, setSpeakingMeta] = useState<{ sessionId: string; turnId: string; epoch: number } | null>(null);
+  const [speakingMeta, setSpeakingMeta] = useState<{ sessionId: string; turnId: string; epoch: number; audio?: HTMLAudioElement; text?: string } | null>(null);
     const [uploading, setUploading] = useState(false);
   const [consentPrompt, setConsentPrompt] = useState<{
     scopes: ('media.image' | 'media.audio' | 'cloud.llm')[];
@@ -533,7 +534,7 @@ export default function Chat() {
   };
 
   // R10：语音播放只维护说话状态/嘴形提示，不再强制写入 happy/calm 表情动作。
-  const handleVoiceChange = (speaking: boolean, meta?: { sessionId: string; turnId: string; epoch: number }) => {
+  const handleVoiceChange = (speaking: boolean, meta?: { sessionId: string; turnId: string; epoch: number; audio?: HTMLAudioElement; text?: string }) => {
     setSpeakingMeta(speaking ? meta ?? null : null);
   };
 
@@ -1190,7 +1191,9 @@ export default function Chat() {
             appearance={appearanceQuery.data?.appearance ?? null}
             avatarUrl={me.agent.avatarUrl ?? null}
             name={me.agent.name}
-            expression={expression ?? 'calm'}
+            expression={expression ?? (speakingMeta?.text ? replyExpression(speakingMeta.text) : 'calm')}
+            online={onlineCoreEnabled(userId ?? '')}
+            audio={speakingMeta?.audio}
             speaking={Boolean(speakingMeta)}
             hidden={Boolean(appearanceQuery.data?.appearance?.display?.hidden)}
             scale={Number(appearanceQuery.data?.appearance?.display?.scale ?? 1)}
