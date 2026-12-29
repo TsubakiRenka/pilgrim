@@ -691,7 +691,7 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
     const settings = (s.settings as Record<string, unknown> | undefined) ?? {};
     setForm((prev) => {
       if (formDirtyRef.current) return prev;
-      return { ...instance.config, ...settings };
+      return { ...instance.config, ...settings, watchTimeoutSeconds: settings.watchTimeoutSeconds ?? '' };
     });
     if (s.loginState === 'qr_pending' && typeof s.pendingQrUrl === 'string' && s.pendingQrUrl) {
       setQr((prev) => {
@@ -965,7 +965,7 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
           <Badge tone={block ? 'amber' : 'green'}>{block ? '暂不可用' : '基础检查通过'}</Badge>
         </div>
         {block && <p className="muted-sm">{block}</p>}
-        {watch.agentId ? <p className="muted-sm">已绑定伙伴 · {bound?.displayName ?? bound?.display_name ?? bound?.name ?? '已绑定'}</p> :
+        {watch.agentId ? <p className="muted-sm">{bound ? <>已绑定伙伴 · {bound.displayName ?? bound.display_name ?? bound.name}</> : '已绑定伙伴'}</p> :
           <div className="inline-actions">
             <Select aria-label="B站绑定伙伴" className="filter-select" value={binding} onChange={e => setBinding(e.target.value)}>
               <option value="">请选择伙伴</option>

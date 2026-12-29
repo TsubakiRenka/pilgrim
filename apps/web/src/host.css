@@ -1567,7 +1567,8 @@
 .pui .detail-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
 .pui .detail-tab { min-height: 38px; padding: 6px 12px; border-radius: 8px; font-size: 13px; color: var(--muted); background: var(--wash); }
 .pui .detail-tab:hover { color: var(--accent); }
-.pui .detail-tab.active { background: var(--accent); color: #fff; font-weight: 600; }
+.pui button.detail-tab.active,
+.pui button.detail-tab.active:hover { background: var(--accent); color: var(--surface); font-weight: 600; }
 .pui .modal-scroll { max-height: 70vh; overflow-y: auto; padding-right: 4px; }
 .pui .add-memory-row { display: grid; grid-template-columns: minmax(150px, 180px) minmax(0, 1fr) auto; gap: 12px; align-items: end; }
 @media (max-width: 720px) { .pui .add-memory-row { grid-template-columns: 1fr; } }
@@ -1578,7 +1579,8 @@
 .pui .character-img { max-height: 256px; max-width: 100%; border-radius: var(--r); object-fit: contain; }
 .pui .expression-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .pui .expression-pill { display: inline-flex; align-items: center; justify-content: center; padding: 5px 10px; border-radius: 8px; font-size: 12px; background: var(--wash); color: var(--muted); min-height: 44px; min-width: 44px; }
-.pui .expression-pill.active { background: var(--accent); color: #fff; font-weight: 600; }
+.pui button.expression-pill.active,
+.pui button.expression-pill.active:hover { background: var(--accent); color: var(--surface); font-weight: 600; }
 .pui .pack-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border: 1px solid var(--hair); border-radius: 10px; background: var(--surface); font-size: 12px; }
 .pui .danger-link { color: var(--danger); font-size: 12px; text-decoration: underline; text-underline-offset: 2px; }
 .pui .check-row.small { font-size: 12px; gap: 5px; align-items: center; }

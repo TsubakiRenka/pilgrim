@@ -970,7 +970,7 @@ export function PluginPermissionPanel({ instanceId, pluginId, spaceOnly = false 
         </Panel>
       )}
 
-      {unsupportedCaps.length > 0 && (
+      {!spaceOnly && unsupportedCaps.length > 0 && (
         <details className="sub-card muted-xs">
           <summary className="cursor-pointer">暂未接入的能力（{unsupportedCaps.length} 项 · 自动保持关闭，不提供无效开关）</summary>
           <div className="stack-xs mt-2">
