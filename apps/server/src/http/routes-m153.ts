@@ -512,7 +512,7 @@ export default async function m153Routes(app: FastifyInstance): Promise<void> {
   app.get('/plugins/instances/:id/bilibili/status', async (req) => {
     const a = req.auth!;
     const { id } = req.params as { id: string };
-    return getBilibiliAccountStatus(a.tenantId, id);
+    return getBilibiliAccountStatus(a.tenantId, id, a.role === 'owner' ? a.userId : undefined);
   });
 
   app.post('/plugins/instances/:id/bilibili/login/qr', async (req) => {

@@ -72,6 +72,7 @@ function runFixed(bin: string, args: string[], timeoutMs: number, signal?: Abort
       args,
       { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, env: minEnv(), windowsHide: true, encoding: 'utf8' },
       (err, stdout, stderr) => {
+        signal?.removeEventListener('abort', onAbort);
         if (err) {
           const aborted = signal?.aborted || (err as { killed?: boolean }).killed;
           const code = (err as { code?: string }).code;
@@ -174,14 +175,16 @@ export function chooseFrameTimestamps(durationMs: number, maxFrames = 6): number
 /** 受限 ffmpeg 抽帧：每帧独立进程、单线程、固定滤镜与超时；无论成功失败都清理临时目录。 */
 export async function sampleVideoFrames(
   filePath: string,
-  opts: { durationMs?: number; maxFrames?: number; timeoutMs?: number; signal?: AbortSignal } = {},
+  opts: { durationMs?: number; timestampsMs?: number[]; maxFrames?: number; timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<FrameSamplingResult> {
   const probe = opts.durationMs ? null : await probeVideoFile(filePath, { signal: opts.signal });
   const durationMs = Math.max(0, Math.floor(opts.durationMs ?? probe?.durationMs ?? 0));
   if (durationMs <= 0) throw new AppError('MEDIA_UNSUPPORTED', '无法确认视频时长');
   if (probe && !probe.hasVideo) throw new AppError('MEDIA_UNSUPPORTED', '媒体不包含视频轨道');
   const maxFrames = Math.max(4, Math.min(8, Math.floor(opts.maxFrames ?? 6)));
-  const timestamps = chooseFrameTimestamps(durationMs, maxFrames);
+  const timestamps = opts.timestampsMs
+    ? opts.timestampsMs.filter(t=>Number.isSafeInteger(t) && t>=0 && t<durationMs).slice(0,8)
+    : chooseFrameTimestamps(durationMs, maxFrames);
   const root = join(getConfig().DATA_DIR, 'tmp');
   await mkdir(root, { recursive: true });
   const workdir = await mkdtemp(join(root, 'video-frames-'));

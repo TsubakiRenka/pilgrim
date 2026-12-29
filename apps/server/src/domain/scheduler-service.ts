@@ -518,7 +518,7 @@ export async function scanSchedulesForTenant(
             tenantId,
             jobType: 'bilibili.activity',
             idempotencyKey: `bilibili.activity.resume:${act.id}:g${gen}`,
-            payload: { tenantId, pluginInstanceId: row.id, activityId: act.id, triggerSource: 'scheduler_resume', mode: 'resume' },
+            payload: { tenantId, pluginInstanceId: row.id, activityId: act.id, generation: gen, triggerSource: 'scheduler_resume', mode: 'resume' },
             aggregateId: row.id,
             partitionKey: `bilibili:${row.id}`,
             availableAt: now,

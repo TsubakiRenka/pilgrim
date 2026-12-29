@@ -2,7 +2,7 @@
 // M15.5.1 自动行动闭环与外部感知修复 —— 本地可执行验收（真实 PostgreSQL + API/Worker + 受控上游/模型夹具）。
 // 明确区分：本脚本使用受控本地 B站上游与受控 OpenAI 兼容模型，不等同真实平台/真实模型/NAS 验收。
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, appendFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -275,7 +275,8 @@ async function startBilibiliFixture({ videoPath, subtitleOverride = null, failMo
     if (url.pathname === '/x/web-interface/popular') {
       state.calls.popular += 1;
       const list = [v()];
-      if (state.multiPopular) list.push(v('BV1AbCdEfGhI', '44700796999', '星空天文观测入门', '天文'));
+      // 旧摄影视频处于失败冷却期，提供第二个未冷却的摄影候选，独立验证换题逻辑。
+      if (state.multiPopular) list.push(v('BV1newSample', '44700796221','新的摄影测试','摄影'), v('BV1AbCdEfGhI', '44700796999', '星空天文观测入门', '天文'));
       return send({ code: 0, data: { list } });
     }
     if (url.pathname === '/x/player/wbi/v2') {
@@ -302,7 +303,25 @@ async function startBilibiliFixture({ videoPath, subtitleOverride = null, failMo
     if (url.pathname === '/x/player/playurl') {
       state.calls.playurl += 1;
       if (!state.videoPath) return send({ code: -404, message: 'no media fixture' });
+      if (state.dash) {
+        const offset = state.dash.indexOf('sidx') - 4;
+        const last = offset + state.dash.readUInt32BE(offset) - 1;
+        return send({code:0, data:{dash:{video:[{
+          mimeType:'video/mp4', baseUrl:baseRef.origin + '/media/segments.mp4',
+          SegmentBase:{Initialization:'0-' + (offset-1), indexRange:offset + '-' + last}
+        }]}}});
+      }
       return send({ code: 0, data: { quality: 64, durl: [{ url: `${baseRef.origin}/media/video.mp4`, size: statSync(state.videoPath).size }] } });
+    }
+    if (url.pathname === '/media/segments.mp4' && state.dash) {
+      const match = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '');
+      if (!match || req.headers.cookie) { res.writeHead(400); return res.end(); }
+      const start = Number(match[1]), end = Number(match[2]);
+      const part = state.dash.subarray(start,end+1);
+      state.ranges.push([start,end]);
+      res.writeHead(206, {'content-type':'video/mp4', 'content-length': String(part.length),
+        'content-range': `bytes ${start}-${end}/${state.dash.length}`});
+      return res.end(part);
     }
     if (url.pathname === '/media/video.mp4') {
       state.calls.media += 1;
@@ -344,7 +363,6 @@ try {
   const mock = await startMock(defaultMockHandler);
   const clipPath = path.join(tempDir, 'clip.mp4');
   {
-    const { execFileSync } = await import('node:child_process');
     execFileSync('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:d=44', '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast', clipPath], { stdio: 'ignore' });
   }
   const fixture = await startBilibiliFixture({ videoPath: clipPath });
@@ -808,6 +826,9 @@ try {
       const failedCountBeforeRetry = (await q(`SELECT count(*)::int AS n FROM growth_activities WHERE tenant_id=$1 AND plugin_instance_id=$2`, [tenantId, instId])).rows[0].n;
       // 生产重试入口：仅 failed/unsupported 可同一 activity 重试，不新建活动；恢复后由 Scheduler→Worker 幂等重放。
       fixture.state.failMode = null;
+      const stale = Date.now() - 2 * 3600_000;
+      await q("UPDATE growth_activities SET progress=jsonb_set(progress,'{startedAtMs}',to_jsonb($2::bigint)) WHERE id=$1",[actId,stale]);
+      const beforeRetry = await pipeline.watchQuota(tenantId,agentId,instId,{backgroundMaxActivitiesPerDay:6});
       const retryRes = await api('POST', `/plugins/instances/${instId}/bilibili/activities/${actId}/retry`, {});
       let retried = null;
       for (let i = 0; i < 40; i += 1) {
@@ -828,6 +849,10 @@ try {
         if (deadRow && deadRow.status === 'dead' && deadLetter) break;
         await sleep(500);
       }
+      const afterRetry = await pipeline.watchQuota(tenantId,agentId,instId,{backgroundMaxActivitiesPerDay:6});
+      check('A12d','两小时前的失败重试独立计时，成功后才计入完成次数',
+        Number(retried?.progress?.startedAtMs) > stale && afterRetry.completed === beforeRetry.completed + 1 &&
+        afterRetry.failed === beforeRetry.failed - 1, JSON.stringify({beforeRetry,afterRetry}));
       check('A12a', '外部 412 风控失败不绕过：有界重试后进入 failed 终态，保留重试记录且不产生经历',
         attemptLogs.length >= 2 && attemptLogs[0].ok === false && failedRow.state === 'failed' && failedRow.progress?.outcome?.experienceFormed === false &&
           events.length >= 2 && events.some((e) => e.event_type === 'activity.failed' || e.lifecycle_state === 'failed'),
@@ -947,10 +972,10 @@ try {
     {
       const oldPolicy = (await api('GET', '/settings/autonomy-policy')).data;
       await api('PUT', '/settings/autonomy-policy', { ...oldPolicy, backgroundMaxActivitiesPerDay: 50 });
-      // 确保有效完成样本（F034 仅统计非失败/非不支持的有效活动）至少 4 个集中在 film-photo，同时存在不同主题的替代兴趣。
+      // 确保有效完成样本（F034 仅统计非失败/非不支持的有效活动）至少 9 个集中在 film-photo，同时存在不同主题的替代兴趣。
       const existingCount = (await q(`SELECT count(*)::int AS n FROM growth_activities WHERE tenant_id=$1 AND agent_id=$2 AND state='completed' AND progress->>'topicKey'='film-photo'`, [tenantId, agentId])).rows[0].n;
-      if (existingCount < 4) {
-        for (let i = existingCount; i < 4; i += 1) {
+      if (existingCount < 9) {
+        for (let i = existingCount; i < 9; i += 1) {
           await q(`INSERT INTO growth_activities(id,tenant_id,agent_id,user_id,kind,title,step,state,progress,lifecycle_state) VALUES ($1,$2,$3,$4,'video_watch','历史摄影探索','completed','completed',$5::jsonb,'completed')`,
             [randomUUID(), tenantId, agentId, userId, JSON.stringify({ topicKey: 'film-photo', videoRef: 'BV1u7UQzYEuc' })]);
         }
@@ -962,6 +987,8 @@ try {
       const run = await bili.runBilibiliAutonomousActivity({ tenantId, pluginInstanceId: instId, triggerSource: 'm1551_test', mode: 'popular' });
       fixture.state.multiPopular = false;
       const actRow = run.activityId ? (await q(`SELECT id, state, progress, title FROM growth_activities WHERE id=$1`, [run.activityId])).rows[0] : null;
+      check('A21b','冷却中的同一分 P 在主题筛选前已被移除，其他视频仍可选取',
+        actRow?.progress?.pathDependency?.candidatesBefore === 2, JSON.stringify(actRow?.progress?.pathDependency));
       const selectionReq = mock.requests.slice(callsBefore).find((r) => r.flat.includes(MODEL_PROMPTS.selection));
       check('A21', '路径依赖检测实际影响探索候选：主题集中时筛选替代主题候选，并向主体提供替代主题提示',
         insight.nextStep.action === 'explore_alternate' && insight.nextStep.topicKey === 'astro' &&
@@ -993,6 +1020,48 @@ try {
           row.progress?.perception?.actual?.audio?.listened === false && Number(row.progress?.usage?.visionCalls ?? 0) >= 1 &&
           Array.isArray(visionObs) && visionObs.length >= 1 && Boolean(mem?.content.includes('抽看')) && Boolean(obs?.content?.l1?.visionObservations?.some?.((v) => String(v).includes('画面'))),
         JSON.stringify({ res, rowState: row.state, frameCount: frameEv.length, frameEv, visionReqs: visionReqs.length, visionObs, mem: mem?.content, usage: row.progress?.usage, logs: logs.join('').slice(-1800) }));
+      // 分段读取使用真实的分片 MP4、按字节请求和 ffmpeg，既不下载全片也不回退到字幕。
+      const segmented = path.join(tempDir,'dash.mp4');
+      execFileSync('ffmpeg',['-y','-f','lavfi','-i','testsrc2=s=160x90:d=44:r=5','-c:v','libx264','-g','10','-sc_threshold','0',
+        '-an','-movflags','+dash+global_sidx+skip_trailer',segmented],{stdio:'ignore'});
+      fixture.state.dash = readFileSync(segmented);
+      fixture.state.ranges = [];
+      fixture.state.failMode = 'wbi_no_subtitle';
+      const segmentId = await mkActivity(`dash-${Date.now()}`);
+      const outcome = await pipeline.advanceBilibiliActivity(segmentId);
+      const data = (await q('SELECT progress FROM growth_activities WHERE id=$1',[segmentId])).rows[0].progress;
+      const hits = fixture.state.ranges;
+      const bytes = hits.reduce((n,[a,b])=>n+b-a+1,0);
+      check('A22b','无字幕分片视频只读取索引和代表片段，真实解码、按字节记账，保留有限观看标记',
+        outcome.status === 'completed' && hits.length >= 4 && bytes < fixture.state.dash.length &&
+        bytes === data.usage.downloadBytes && data.perception.actual.vision.frameCount >= 2 &&
+        data.outcome.fullWatch === false && data.acquisition.vision.strategy === 'dash_segments',
+        JSON.stringify({outcome,hits,vision:data.acquisition?.vision,usage:data.usage}));
+      const clock = await import(pathToFileURL(path.join(dist, 'lib/clock.js')).href);
+      const resumeId = await mkActivity(`resume-dash-${Date.now()}`);
+      const start = Date.now();
+      const offset = mock.requests.length;
+      fixture.state.ranges = [];
+      const frameCalls = () => mock.requests.slice(offset).filter(r => r.flat.includes('image_url'));
+      clock.setClock(() => new Date(start + (frameCalls().length ? 900_000 : 0)));
+      let stopped;
+      try { stopped = await pipeline.advanceBilibiliActivity(resumeId); }
+      finally { clock.resetClock(); }
+      const stoppedRow = (await q('SELECT progress FROM growth_activities WHERE id=$1',[resumeId])).rows[0].progress;
+      const retried = await api('POST', `/plugins/instances/${instId}/bilibili/activities/${resumeId}/retry`, {});
+      // A13 起停止后台调度，在此用重试实际写入的任务调用同一处理器。
+      const queued = (await q("SELECT payload FROM jobs WHERE tenant_id=$1 AND job_type='bilibili.activity' AND payload->>'activityId'=$2 AND payload->>'triggerSource'='owner_retry'",[tenantId,resumeId])).rows;
+      if (queued.length === 1) await bili.handleBilibiliActivityJob({...queued[0].payload,tenantId});
+      const resumed = (await q('SELECT state,progress FROM growth_activities WHERE id=$1',[resumeId])).rows[0];
+      check('A22c','已分析首帧后超时，重试不重复下载或分析已完成片段，保留累计用量',
+        stopped?.errorCode === 'ACTIVITY_DURATION_LIMIT' && stoppedRow.usage.visionCalls === 1 &&
+        retried.ok && resumed.state === 'completed' && resumed.progress.usage.visionCalls === frameCalls().length &&
+        frameCalls().length === hits.length - 2 && fixture.state.ranges.length === hits.length + 2 &&
+        new Set(frameCalls().map(r => r.flat)).size === frameCalls().length,
+        JSON.stringify({stopped,stage:stoppedRow.watchStage,usage:stoppedRow.usage,status:retried.status,
+          state:resumed.state,resumedUsage:resumed.progress.usage,hits:fixture.state.ranges,calls:frameCalls().length}));
+      fixture.state.dash = null;
+      fixture.state.failMode = null;
       // 清理，恢复默认视觉关闭
       await q(`UPDATE plugin_instances SET config = jsonb_set(config, '{allowVision}', 'false', true) WHERE tenant_id=$1 AND id=$2`, [tenantId, instId]);
     }
