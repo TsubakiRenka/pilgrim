@@ -1235,7 +1235,7 @@ export default function Partners() {
                     className={`detail-tab ${tab === key ? 'active' : ''}`}
                     aria-pressed={tab === key}
                   >
-                    {label}
+                    {label}{key === 'appearance' && <span aria-hidden="true"> · Live2D</span>}
                   </button>
                 ))}
               </div>

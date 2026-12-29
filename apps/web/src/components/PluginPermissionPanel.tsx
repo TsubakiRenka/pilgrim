@@ -455,7 +455,7 @@ function GroupRow({ instanceId, group, onSaved }: { instanceId: string; group: G
   );
 }
 
-export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: string; pluginId: string }) {
+export function PluginPermissionPanel({ instanceId, pluginId, spaceOnly = false }: { instanceId: string; pluginId: string; spaceOnly?: boolean }) {
   const [data, setData] = useState<CapabilitiesPayload | null>(null);
   const [objects, setObjects] = useState<ObjectsPayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -465,7 +465,7 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
   const [editing, setEditing] = useState<string | null>(null);
   const [policyDraft, setPolicyDraft] = useState<{ mode: string; maxPerHour: string; maxPerDay: string; cooldownSeconds: string }>({ mode: 'confirm', maxPerHour: '', maxPerDay: '', cooldownSeconds: '' });
   const [newGroupId, setNewGroupId] = useState('');
-  const [qqSection, setQqSection] = useState<'owner' | 'friend' | 'group' | 'qzone'>('owner');
+  const [qqSection, setQqSection] = useState<'owner' | 'friend' | 'group' | 'qzone'>(spaceOnly ? 'qzone' : 'owner');
   const [selectedFriendId, setSelectedFriendId] = useState<string>('');
   const [selectedGroupId, setSelectedGroupId] = useState<string>('');
   const [biliSection, setBiliSection] = useState<'account' | 'browse' | 'interact'>('browse');
@@ -757,11 +757,12 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
       <Panel className="stack">
         <div className="row">
           <div className="grow">
-            <h2>权限与对象范围</h2>
-            <p className="muted">按实际使用对象控制伙伴能看什么、能做什么；未接入或平台暂不支持的能力已自动收起并保持关闭。</p>
+            <h2>{spaceOnly ? 'QQ 空间设置' : '权限与对象范围'}</h2>
+            <p className="muted">{spaceOnly ? '可分别设置好友动态的阅读和互动权限。' : '按对象控制伙伴能看什么、能做什么。未接入的能力保持关闭。'}</p>
           </div>
           <Button busy={busy === 'refresh'} onClick={() => void load()}>刷新状态</Button>
         </div>
+        {!spaceOnly && <>
         {privateSimulation ? <p className="muted">仅限主人主动调用，所有写入逐次确认。当前未连接真实账号。</p> : <Facts rows={[
           ['插件状态', data.enabled ? '已启用' : '已停用'],
           ['账号与连接', accountStatusLabel(runtime?.accountStatus ?? data.accountStatus)],
@@ -779,12 +780,13 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
             ]} />
           </div>
         </details>
+        </>}
         {(notice || err) && (notice ? <div role="status" className="success-inline">{notice}</div> : <State kind="error" text={err ?? ''} retry={() => void load()} />)}
       </Panel>
 
       {isQq && (
         <Panel className="stack">
-          <div className="toolbar-row">
+          {!spaceOnly && <div className="toolbar-row">
             <div role="tablist" aria-label="QQ 权限分组" className="pills">
               {([
                 ['owner', '主人'],
@@ -807,7 +809,7 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
             {qqSection === 'friend' && (
               <Button busy={busy === 'sync-friends'} onClick={() => void syncFriends()}>同步好友列表</Button>
             )}
-          </div>
+          </div>}
 
           {qqSection === 'owner' && (
             <div className="stack-sm">
@@ -906,9 +908,15 @@ export function PluginPermissionPanel({ instanceId, pluginId }: { instanceId: st
                 <QzonePanel key={JSON.stringify([getActiveAgentId(),instanceId,friendObjects.map(f=>[f.externalUserId,f.version]),qqQzoneCaps.map(c=>c.policyVersion)])}
                   instanceId={instanceId} friends={friendObjects} writes={qqQzoneCaps.some(c=>c.platformSupported&&c.accessType==='write')}
                   publish={qqQzoneCaps.some(c=>c.key==='qq.qzone.publish'&&c.policyMode==='confirm')} /> :
-                <p className="muted-xs">QQ 空间保持未接入与禁用。请按 Q-R2 指南在服务端设置独立的桥接地址 PILGRIM_QZONE_ORIGIN、访问令牌 PILGRIM_QZONE_TOKEN 和实例编号 PILGRIM_QZONE_INSTANCE_ID。请勿填写 QQ 聊天网关地址。</p>}
-              <details><summary>查看 QQ 插件实例编号</summary><code>{instanceId}</code></details>
-              {qqQzoneCaps.length === 0 ? <State kind="empty" text="暂无 QQ 空间能力项" /> : qqQzoneCaps.map(renderCapability)}
+                <div className="notice amber">未连接 QQ 空间桥接。请先在服务端配置桥接，再刷新状态。仅连接 OneBot 聊天无法读取空间动态。</div>}
+              <details className="sub-card muted-xs">
+                <summary>接入说明与 QQ 插件实例编号</summary>
+                <p className="break-text">实例编号 <code>{instanceId}</code></p>
+                <p className="break-text">在服务端分别配置独立桥接地址 PILGRIM_QZONE_ORIGIN、访问令牌 PILGRIM_QZONE_TOKEN 和当前实例的 PILGRIM_QZONE_INSTANCE_ID。请勿使用 QQ 聊天网关地址。</p>
+              </details>
+              {qqQzoneCaps.length === 0 ? <State kind="empty" text="暂无 QQ 空间能力项" /> :
+                qqQzoneCaps.some(c => c.platformSupported) ? qqQzoneCaps.map(renderCapability) :
+                <details className="sub-card"><summary>查看未接入的空间权限</summary>{qqQzoneCaps.map(renderCapability)}</details>}
             </div>
           )}
         </Panel>

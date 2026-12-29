@@ -1,3 +1,5 @@
+import { useQuery } from '@tanstack/react-query';
+import { watchMessage } from '../lib/bilibili-watch';
 import type { ConnectionDTO } from '@pilgrim/contracts';
 import { LoginQr } from './LoginQr';
 import { useEffect, useRef, useState } from 'react';
@@ -69,6 +71,7 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
   const [availableGroups, setAvailableGroups] = useState<OneBotGroup[] | null>(null);
   const [groupsFetchError, setGroupsFetchError] = useState<string | null>(null);
 
+  const [draftModes, setDraftModes] = useState<Record<string, string>>({});
   const [groupId, setGroupId] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [mode, setMode] = useState('natural');
@@ -374,7 +377,7 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
       <div className="meta-grid">
         <div>账号：{connection.configuredSelfId ? `机器人 QQ ${String(connection.configuredSelfId)}` : '未填写机器人 QQ 号'} · 真实账号未端到端验证（以 OneBot 实际回执为准）</div>
         <div>真实文字/引用收发：依赖真实 OneBot 网关与回执，当前环境未验证</div>
-        <div>QQ 空间/语音：仅草稿或未开放，不显示为已实现能力</div>
+        <div>空间动态请到「QQ 空间」单独连接和授权。群语音暂未开放。</div>
         <div>主人绑定：{boundOwner ? `${boundOwner.external_user_id}（${boundOwner.user_name ?? '已绑定'}）` : '未绑定'} · 伙伴：{boundCompanion ? (agents.find((a) => a.id === boundCompanion.agent_id)?.name ?? boundCompanion.agent_id.slice(0, 8)) : '未绑定'}</div>
       </div>
       <InfoBanner tone="amber">未授权群不接收、不落库、不下载媒体、不调用模型；真实平台端到端未验证前不能把本地测试当真实成功。</InfoBanner>
@@ -477,17 +480,16 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
 
           <section className="stack-sm" aria-label="第三步 绑定伙伴与主人 QQ">
             <div className="subtitle">3. 绑定伙伴与主人 QQ</div>
-            <div className="form-grid">
-              <Field label="伙伴" hint="私聊与群聊只绑定给所选伙伴；群聊内容不会自动进入主人私聊。">
+            <div className="form-grid settings-fields">
+              <Field label="伙伴" hint="绑定私聊和群聊，群消息不会自动进入主人私聊。">
                 <Select aria-label="绑定伙伴" value={companionId} onChange={(e) => setCompanionId(e.target.value)} disabled={!!busy}>
                   <option value="">请选择伙伴</option>
                   {agents.map((a) => <option key={a.id} value={a.id}>{a.displayName ?? a.display_name ?? a.name ?? a.id}</option>)}
                 </Select>
               </Field>
-              <div className="inline-actions items-end">
-                <div className="min-w-[180px] flex-1"><Field label="主人 QQ 号" hint="只绑定你自己的 QQ 号；未绑定账号默认拒绝进入长期主对话。"><Input aria-label="主人 QQ 号" value={ownerQq} onChange={(e) => setOwnerQq(e.target.value)} inputMode="numeric" placeholder="例如 123456789" disabled={!!busy} /></Field></div>
-                <Button variant="secondary" loading={busy === 'friends'} disabled={!!busy || !conn.credentialBound} onClick={() => void fetchFriends()}>从 OneBot 读取好友</Button>
-              </div>
+              <Field label="主人 QQ 号" hint="只绑定自己的 QQ，其他账号默认不能进入长期主对话。">
+                <Input aria-label="主人 QQ 号" value={ownerQq} onChange={(e) => setOwnerQq(e.target.value)} inputMode="numeric" placeholder="例如 123456789" disabled={!!busy} />
+              </Field>
             </div>
             {friendsError && <div role="alert" className="notice amber">{friendsError}；仍可在上方手动填写主人 QQ。</div>}
             {friends !== null && friends.length > 0 && (
@@ -502,6 +504,7 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
             <div className="inline-actions">
               <Button variant="secondary" loading={busy === 'binding'} disabled={!!busy || !companionId} onClick={() => void saveCompanionBinding()}>保存伙伴绑定</Button>
               <Button variant="secondary" loading={busy === 'identity'} disabled={!!busy || !ownerQq.trim()} onClick={() => void bindOwner()}>绑定主人 QQ</Button>
+              <Button variant="secondary" loading={busy === 'friends'} disabled={!!busy || !conn.credentialBound} onClick={() => void fetchFriends()}>从 OneBot 读取好友</Button>
             </div>
             {(overview?.identities ?? []).filter((i) => i.plugin_instance_id === instanceId).map((i) => (
               <div key={i.id} className="sub-card panel-head muted-xs">
@@ -540,13 +543,13 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
           <Field label="QQ 群号"><Input aria-label="新授权 QQ 群号" value={groupId} onChange={(e) => setGroupId(e.target.value)} placeholder="例如 123456789" /></Field>
           <Field label="群备注（可选）"><Input aria-label="QQ 群备注" value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="例如 摄影交流群" /></Field>
           <Field label="群模式"><Select aria-label="新授权群模式" value={mode} onChange={(e) => setMode(e.target.value)}>{MODE_OPTIONS.filter((m) => m.value !== 'close').map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}</Select></Field>
-          <div className="inline-actions items-end check-group">
+        </div>
+        <div className="inline-actions check-group">
             <label className="check-row small"><input type="checkbox" checked={allowContinuation} onChange={(e) => setAllowContinuation(e.target.checked)} /> 允许自然接续</label>
             <label className="check-row small"><input type="checkbox" checked={allowProactive} onChange={(e) => setAllowProactive(e.target.checked)} /> 主动开新话题（默认关）</label>
             <label className="check-row small muted-xs"><input type="checkbox" disabled checked={false} /> 群语音（暂未开放）</label>
-          </div>
         </div>
-        <Button className="mt-2" loading={busy === 'add-group'} onClick={() => void addNewGroup()}>授权并保存群设置</Button>
+        <div className="inline-actions"><Button disabled={!!busy || !groupId.trim()} loading={busy === 'add-group'} onClick={() => void addNewGroup()}>授权并保存群设置</Button></div>
       </section>
 
       {groups.length === 0 ? (
@@ -555,20 +558,20 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
         <div className="stack-sm">
           {groups.map((g) => {
             const gid = String(g.groupId ?? '');
-            const current = String(g.mode ?? 'natural');
+            const draftKey = [instanceId, gid, g.version].join('/');
+            const current = draftModes[draftKey] ?? String(g.mode ?? 'natural');
             return (
               <div key={gid} className="sub-card stack-sm" data-testid={`qq-group-${gid}`}>
                 <div className="panel-head">
                   <div className="subtitle">{String(g.displayName ?? '')} {gid}</div>
-                  <Badge tone={g.enabled && current !== 'close' ? 'green' : 'gray'}>{g.enabled && current !== 'close' ? '已授权' : '已关闭'}</Badge>
+                  <Badge tone={g.enabled && g.mode !== 'close' ? 'green' : 'gray'}>{g.enabled && g.mode !== 'close' ? '已授权' : '已关闭'}</Badge>
                 </div>
                 <div className="inline-actions mt-1">
-                  <Select aria-label={`群 ${gid} 模式`} className="filter-select" defaultValue={current} id={`qq-mode-${gid}`}>
-                    {MODE_OPTIONS.map((m) => <option key={m.value} value={m.value}>{m.label} · {m.hint}</option>)}
+                  <Select aria-label={`群 ${gid} 模式`} className="filter-select" value={current} onChange={e => setDraftModes({ ...draftModes, [draftKey]: e.target.value })}>
+                    {MODE_OPTIONS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
                   </Select>
                   <Button variant="secondary" loading={busy === `save-${gid}`} onClick={() => {
-                    const el = document.getElementById(`qq-mode-${gid}`) as HTMLSelectElement | null;
-                    const nextMode = el?.value ?? current;
+                    const nextMode = current;
                     void saveGroup(gid, { displayName: g.displayName ?? null, enabled: nextMode !== 'close', mode: nextMode, expectedVersion: Number(g.version ?? 1), allowVoice: false }, `save-${gid}`);
                   }}>保存</Button>
                   <Button variant="secondary" loading={busy === `del-${gid}`} onClick={() => void run(`del-${gid}`, async () => {
@@ -576,6 +579,7 @@ export function QqGroupPanel({ instance, onSaved }: { instance: PluginInstanceLi
                     setNotice('已关闭该群授权；后续消息不会落库或触发模型。');
                   })}>关闭授权</Button>
                 </div>
+                <span className="muted-xs">{MODE_OPTIONS.find(m => m.value === current)?.hint}</span>
               </div>
             );
           })}
@@ -608,10 +612,23 @@ function isAbortError(e: unknown): boolean {
   return e instanceof Error && e.name === 'AbortError';
 }
 
+interface WatchStatus {
+  agentId: string | null;
+  paused: boolean;
+  policyTimeoutSeconds: number;
+  access: { blocked: string | null; visionError: string | null; subtitleError: string | null } | null;
+  quota: {completed: number; failed: number; limit: number; failureLimit: number} | null;
+}
+
 export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceLike; onSaved?: () => Promise<unknown> }) {
   const [status, setStatus] = useState<Record<string, unknown> | null>(null);
   const [qr, setQr] = useState<Record<string, unknown> | null>(null);
   const [cookie, setCookie] = useState('');
+  const [binding, setBinding] = useState('');
+  const partners = useQuery({
+    queryKey: ['bilibili', 'partners', instance.id],
+    queryFn: () => api.get<{items: AgentItem[]}>('/agents?includeArchived=true'),
+  });
   const [testRef, setTestRef] = useState('');
   const [result, setResult] = useState<Record<string, unknown> | null>(null);
   const [busy, setBusy] = useState('');
@@ -674,7 +691,7 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
     const settings = (s.settings as Record<string, unknown> | undefined) ?? {};
     setForm((prev) => {
       if (formDirtyRef.current) return prev;
-      return { ...prev, ...settings };
+      return { ...instance.config, ...settings };
     });
     if (s.loginState === 'qr_pending' && typeof s.pendingQrUrl === 'string' && s.pendingQrUrl) {
       setQr((prev) => {
@@ -753,6 +770,10 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
     formDirtyRef.current = false;
     setFormDirty(false);
     setStatus(null);
+    setForm({ ...instance.config });
+    setBinding('');
+    setResult(null);
+    setCookie('');
     setQr(null);
     setErr(null);
     setNotice('');
@@ -849,6 +870,10 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
   });
 
   const saveSettings = () => run('settings', async () => {
+    const seconds = form.watchTimeoutSeconds === '' || form.watchTimeoutSeconds == null ? undefined : Number(form.watchTimeoutSeconds);
+    if (seconds !== undefined && (!Number.isInteger(seconds) || seconds < 10 || seconds > 600)) {
+      throw new Error('单次处理时限需填写 10 到 600 之间的整数秒，或留空使用全局设置。');
+    }
     // 写能力一律以显式布尔值落库，避免首次打开时尚未完成的 status 加载导致默认关闭项缺失。
     const next = {
       ...(instance.config ?? {}),
@@ -865,6 +890,7 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
       allowHistorySync: (instance.config?.allowHistorySync as boolean | undefined) ?? false,
       allowQqShare: (instance.config?.allowQqShare as boolean | undefined) ?? false,
       ...form,
+      watchTimeoutSeconds: seconds,
       interestTerms: Array.isArray(form.interestTerms)
         ? form.interestTerms
         : String(form.interestTerms ?? '').split(/[,，\n]/).map((s) => s.trim()).filter(Boolean),
@@ -903,6 +929,16 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
     anonymous: '未登录（仅公开读取）', qr_pending: '等待扫码', valid: '已登录（凭据已保存）',
     expired: '登录已过期', verification_required: '需要人工验证（不自动绕过）', revoked: '已退出登录',
   };
+  const watch = status?.watch as WatchStatus | undefined;
+  const access = watch?.access;
+  const quota = watch?.quota;
+  const bound = partners.data?.items.find(a => a.id === watch?.agentId);
+  const block = !instance.enabled ? '插件已停用' : !watch?.agentId ? '请先绑定伙伴' :
+    watch.paused ? '全局自主活动已关闭或处于休眠状态' :
+    (status?.settings as Record<string, unknown>)?.activityMode !== 'autonomous' ? '当前未开启自主活动' :
+    access?.blocked ? watchMessage(access.blocked) :
+    quota && quota.completed >= quota.limit ? watchMessage('DAILY_ACTIVITY_LIMIT_REACHED') :
+    quota && quota.failed >= quota.failureLimit ? watchMessage('WATCH_FAILURE_LIMIT') : '';
   const caps = (status?.capabilityStatus as Record<string, unknown> | undefined) ?? {};
   const qrActive = Boolean(qr && (qr.status === 'qr_pending' || qr.status === 'qr_scanned'));
   const discoveryModes = Array.isArray(form.discoveryModes)
@@ -922,17 +958,38 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
         </div>
         <Badge tone={loginState === 'valid' ? 'green' : loginState === 'verification_required' ? 'amber' : 'gray'}>{loginLabel[loginState] ?? loginState}</Badge>
       </div>
-      <div className="meta-grid">
-        <div>账号：{status?.uid ? `${String(status.uname ?? '')}（UID ${String(status.uid)}）` : '未登录'} · 凭据{status?.credentialBound ? '已加密绑定' : '未绑定'}</div>
-        <div>真实平台状态：公开读取/登录/写入尚未在真实账号 E2E 验收；本页如实显示未验证</div>
-        <div>评论写入：{String(caps.commentWrite ?? '未验证')}</div>
-        <div>私信/历史同步：{String(caps.dmWrite ?? '仅草稿/不支持')} / {String(caps.historySync ?? '不支持')}</div>
-        <div>字幕读取：{String(caps.subtitleRead ?? '服务端验证票据消费；预览只读不写证据')}</div>
-        <div>视觉/音频：{String(caps.vision ?? '默认关闭')} / {String(caps.audio ?? 'ASR 未启用')}</div>
-        <div>发现模式：{String(caps.discovery ?? '默认热门；关注需登录；推荐降级不绕过')}</div>
-        <div>外部写入：{String(caps.externalWrite ?? '默认关闭，需显式开关与逐稿审批')}</div>
-      </div>
-      <InfoBanner tone="amber">真实 QQ/B站平台端到端与真实模型/TTS 未在当前环境验证；页面上的登录态与错误均来自服务端真实请求，网络失败不会伪装成功。</InfoBanner>
+      {Boolean(status?.uid) && <div className="muted-sm">{String(status?.uname || 'B站账号')} · UID {String(status?.uid)}</div>}
+      {watch && <section className="sub-card stack-sm" aria-label="观看条件">
+        <div className="panel-head">
+          <div className="subtitle">自主观看</div>
+          <Badge tone={block ? 'amber' : 'green'}>{block ? '暂不可用' : '基础检查通过'}</Badge>
+        </div>
+        {block && <p className="muted-sm">{block}</p>}
+        {watch.agentId ? <p className="muted-sm">已绑定伙伴 · {bound?.displayName ?? bound?.display_name ?? bound?.name ?? '已绑定'}</p> :
+          <div className="inline-actions">
+            <Select aria-label="B站绑定伙伴" className="filter-select" value={binding} onChange={e => setBinding(e.target.value)}>
+              <option value="">请选择伙伴</option>
+              {partners.data?.items.filter(a => !a.isArchived).map(a => <option key={a.id} value={a.id}>{a.displayName ?? a.display_name ?? a.name}</option>)}
+            </Select>
+            <Button variant="secondary" disabled={!binding || !!busy} onClick={() => void run('bind', async () => {
+              await api.put('/channels/bindings', {pluginInstanceId:instance.id,agentId:binding,enabled:true});
+              await loadStatus();
+            })}>绑定伙伴</Button>
+          </div>}
+        {access && <div className="meta-grid">
+          <div>字幕 · {watchMessage(access.subtitleError) || '允许读取'}</div>
+          <div>画面 · {watchMessage(access.visionError) || '允许抽帧'}</div>
+          <div>音频 · 暂不支持转写</div>
+        </div>}
+        {access?.visionError === 'CONSENT_REQUIRED' &&
+          <p className="muted-sm">遇到无字幕视频时无法分析画面。请核对当前视觉服务商的 <a href="/consents">云端视觉理解授权</a>。</p>}
+        {quota && <p className="muted-xs">过去 24 小时已完成 {quota.completed} / {quota.limit} 次，失败 {quota.failed} 次。失败不占完成次数，达到 {quota.failureLimit} 次后暂停自动选片。</p>}
+        <details className="muted-xs">
+          <summary className="details-summary">高级诊断 · 观看条件与真实平台状态</summary>
+          <p>仅检查当前配置和授权，实际能否读取以每次活动结果为准。真实 QQ/B站平台端到端验证仍需使用已授权账号。</p>
+          <pre className="code max-h-48">{JSON.stringify({access, capabilities:caps}, null, 2)}</pre>
+        </details>
+      </section>}
       {err && <div role="alert" className="notice red">{err}</div>}
       {notice && <div role="status" className="notice green">{notice}</div>}
 
@@ -980,6 +1037,10 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
           <Field label="自主唤醒间隔（分钟，5–1440）">
             <Input aria-label="B站自主唤醒间隔分钟" type="number" min={5} max={1440} value={Number(form.wakeIntervalMinutes ?? 30)} onChange={(e) => applyFormPatch({ wakeIntervalMinutes: Number(e.target.value) })} />
           </Field>
+          <Field label="单次处理时限（秒）" hint="留空沿用全局时限。重试会重新计时，已用模型额度保留。">
+            <Input type="number" min={10} max={600} step={1} aria-label="B站单次处理时限" placeholder={String(watch?.policyTimeoutSeconds ?? 600)}
+              value={String(form.watchTimeoutSeconds ?? '')} onChange={e => applyFormPatch({watchTimeoutSeconds:e.target.value})} />
+          </Field>
           <div className="muted-xs span-all">
             <span className="strong">发现模式轮换</span>（默认仅热门；推荐失败会明确降级，不绕过风控；搜索失败进入冷却）
             <div className="inline-actions check-group mt-1">
@@ -995,10 +1056,10 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
             <Input aria-label="B站兴趣词" value={Array.isArray(form.interestTerms) ? (form.interestTerms as string[]).join(', ') : String(form.interestTerms ?? '')} onChange={(e) => applyFormPatch({ interestTerms: e.target.value })} placeholder="摄影, 胶片, 天文" />
           </Field></details>
         </div>
-        <details className="details-inline"><summary className="details-summary subtitle">高级 · 内容理解</summary><div className="form-grid">
-          {toggle('allowSubtitles', '读取字幕', '无字幕与接口失败会明确区分')}
-          {toggle('allowVision', '视觉抽帧分析', '复用核心视觉路由，不新建模型配置')}
-          {toggle('allowAudio', '音频转写', '默认关闭；关闭时不启动 ASR')}
+        <details className="details-inline" open><summary className="details-summary subtitle">内容理解</summary><div className="form-grid consent-grid">
+          {toggle('allowSubtitles', '读取字幕', '字幕读取失败时会显示原因')}
+          {toggle('allowVision', '视觉抽帧分析', '使用已配置的图像理解服务，抽样画面不代表整片')}
+          {unsupportedToggle('allowAudio', '音频转写', '当前版本仅处理字幕和抽取的画面')}
           {toggle('allowDanmaku', '弹幕热区线索', '只作抽帧辅助，不影响人格')}
         </div></details>
       </div>
@@ -1024,12 +1085,15 @@ export function BilibiliPanel({ instance, onSaved }: { instance: PluginInstanceL
             setNotice('已重新读取服务端保存的设置；未保存的本地修改已丢弃。');
           })}>重新读取设置</Button>
           {String(form.activityMode ?? 'manual') === 'autonomous' && (
-            <Button variant="secondary" loading={busy === 'activity'} onClick={() => void run('activity', async () => {
+            <Button variant="secondary" loading={busy === 'activity'} disabled={!!busy || formDirty} onClick={() => void run('activity', async () => {
               const res = await api.post<Record<string, unknown>>(`/plugins/instances/${instance.id}/bilibili/activity/run`, { mode: 'popular' });
               setResult(res);
-              if (['planned', 'completed', 'paused', 'unsupported'].includes(String(res.status))) setNotice(`自主活动结果：${String(res.lifecycleLabel ?? res.lifecycle ?? res.status)}；仅真实验证的字幕/抽帧才可作为感知证据。`);
-              else if (res.status === 'skipped') setNotice(`主体选择暂不观看：${String(res.reason ?? res.errorCode ?? '暂无合适内容')}`);
-              else setErr(`自主活动未执行：${String(res.errorCode ?? res.reason ?? res.status ?? '')}`);
+              const reason = String(res.errorCode ?? (res.outcome as {reasonCode?: string})?.reasonCode ?? res.reason ?? '');
+              if (res.status === 'completed') setNotice('已完成本次探索，请在「她的世界」查看实际读取范围。');
+              else if (res.status === 'planned') setNotice('活动已排队。');
+              else if (res.status === 'skipped' && !res.errorCode) setNotice('她这次没有选择视频。');
+              else setErr(watchMessage(reason) || '未完成本次活动，请查看运行诊断。');
+              await loadStatus();
             })}>试运行一次自主活动（会写入活动与经历）</Button>
           )}
         </div>

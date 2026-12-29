@@ -4,6 +4,7 @@ import type {
   ActionRequestDTO,
   ActionResultDTO,
   ConsentDTO,
+  ConnectionDTO,
   PolicyDecision,
   CreateConsentRequest,
   ActionProposalRequest,
@@ -27,7 +28,7 @@ import {
 } from '../components/ui';
 
 const SCOPES: { value: string; label: string; hint: string }[] = [
-  { value: 'cloud.llm', label: '云端大模型', hint: '允许把对话内容发送给已配置的云端模型服务商（需绑定 Provider）' },
+  { value: 'cloud.llm', label: '云端大模型', hint: '允许将对话内容发送给已配置的云端模型服务商' },
   { value: 'cloud.vision', label: '云端视觉理解', hint: '允许把图片发送给已批准的云端视觉服务；只授权本地时不会自动切换云端' },
   { value: 'cloud.audio', label: '云端语音处理', hint: '允许把语音内容发送给已批准的云端语音服务；只授权本地时不会自动切换云端' },
   { value: 'media.image', label: '本地图片处理', hint: '允许上传/采集图片并按保留策略处理；文件上传本身不索取摄像头权限' },
@@ -50,6 +51,13 @@ export function Consents() {
   const [scopes, setScopes] = useState<string[]>([]);
   const [purpose, setPurpose] = useState('');
   const [location, setLocation] = useState('either');
+  const [customProvider, setCustomProvider] = useState(false);
+  const connections = useQuery({
+    queryKey: ['connections', 'consent-picker'],
+    queryFn: () => api.get<{ items: ConnectionDTO[] }>('/connections'),
+    enabled: isOwner,
+  });
+  const services = connections.data?.items.filter(c => c.enabled) ?? [];
   const [providerId, setProviderId] = useState('');
   const [retentionClass, setRetentionClass] = useState('standard');
   const [expiresAt, setExpiresAt] = useState('');
@@ -102,6 +110,7 @@ export function Consents() {
       setPurpose('');
       setScopes([]);
       setProviderId('');
+      setCustomProvider(false);
       setExpiresAt('');
       qc.invalidateQueries({ queryKey: ['consents'] });
     } catch (err) {
@@ -129,13 +138,13 @@ export function Consents() {
     <div className="stack">
       <PageHeader
         title="授权同意"
-        description="所有涉及云端模型、联网抓取与数据导出的处理都需要你明确授权，可随时撤销。"
+        description="云端处理、联网抓取和数据导出需要你明确授权，可随时撤销。"
       />
 
       {isOwner ? (
         <Card className="stack">
         <ErrorText error={error} />
-        <div className="form-grid">
+        <div className="form-grid consent-grid">
           {SCOPES.map((s) => (
             <label
               key={s.value}
@@ -161,7 +170,7 @@ export function Consents() {
             placeholder="例如：用于日常对话回复与记忆整理"
           />
         </Field>
-        <div className="form-grid">
+        <div className="form-grid settings-fields">
           <Field label="处理位置">
             <Select value={location} onChange={(e) => setLocation(e.target.value)}>
               <option value="local_only">仅本地</option>
@@ -171,26 +180,36 @@ export function Consents() {
           </Field>
           <Field label="保留范围">
             <Select value={retentionClass} onChange={(e) => setRetentionClass(e.target.value)}>
-              <option value="ephemeral">仅当次（ephemeral）</option>
-              <option value="session">会话期间（session）</option>
-              <option value="standard">标准保留（standard）</option>
-              <option value="user_managed">用户管理（user_managed）</option>
+              <option value="ephemeral">仅当次</option>
+              <option value="session">会话期间</option>
+              <option value="standard">标准保留</option>
+              <option value="user_managed">用户管理</option>
             </Select>
           </Field>
           <Field label="到期时间（可选，UTC 保存）" hint="留空表示不自动过期，可随时撤销">
             <Input type="datetime-local" value={expiresAt} onChange={(e) => setExpiresAt(e.target.value)} />
           </Field>
         </div>
-        <Field label="绑定 Provider（可选）" hint="cloud.llm 授权绑定到具体 Provider 后，切换到其他 Provider 需重新授权">
-          <Input
-            value={providerId}
-            onChange={(e) => setProviderId(e.target.value)}
-            placeholder="如 openai_compatible，留空表示不限定"
-          />
+        <Field label="限定服务商（可选）" hint="限定后只对所选连接生效，切换服务商需重新授权。">
+          <Select aria-label="限定服务商" value={customProvider ? ':custom:' : providerId} onChange={e => {
+            const custom = e.target.value === ':custom:';
+            setCustomProvider(custom);
+            setProviderId(custom ? '' : e.target.value);
+          }}>
+            <option value="">不限定服务商</option>
+            {services.map(c => <option key={c.id} value={c.connectionKey}>{c.displayName}（{c.connectionKey}）</option>)}
+            <option value=":custom:">手动填写服务商标识</option>
+          </Select>
         </Field>
-        <Button onClick={grant} loading={busy}>
-          授予同意
-        </Button>
+        {customProvider && <Field label="服务商标识">
+          <Input value={providerId} onChange={e => setProviderId(e.target.value)} placeholder="请输入连接标识" />
+        </Field>}
+        <div className="inline-actions">
+          <Button onClick={grant} loading={busy} disabled={customProvider ? !providerId.trim() : !!providerId && !services.some(c => c.connectionKey === providerId)}>
+            授予同意
+          </Button>
+          <span className="muted-xs">已选择 {scopes.length} 项权限</span>
+        </div>
       </Card>
       ) : (
         <Card>
@@ -216,8 +235,8 @@ export function Consents() {
                   </div>
                   <p className="muted-sm">{c.purpose}</p>
                   <div className="muted-xs mt-1">
-                    {c.processingLocation}
-                    {c.providerId ? ` · Provider：${c.providerId}` : ''} · 授权于{' '}
+                    {{local_only:'仅本地',approved_cloud:'仅已批准云端',either:'本地或已批准云端'}[c.processingLocation] ?? c.processingLocation}
+                    {c.providerId ? ` · 服务商 ${services.find(s => s.connectionKey === c.providerId)?.displayName ?? c.providerId}` : ''} · 授权于{' '}
                     {formatDate(c.grantedAt)}
                     {c.revokedAt ? ` · 撤销于 ${formatDate(c.revokedAt)}` : ''}
                     {c.expiresAt ? ` · 到期 ${formatDate(c.expiresAt)}` : ''}

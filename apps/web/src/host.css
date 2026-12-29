@@ -1588,6 +1588,11 @@
 .pui .account-avatar { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; border-radius: 50%; flex: none; background: color-mix(in srgb, var(--accent) 12%, var(--surface)); color: var(--accent); font-size: 14px; font-weight: 650; }
 .pui .links-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding-top: 12px; border-top: 1px solid var(--hair); font-size: 13px; }
 .pui .check-card { display: flex; align-items: flex-start; gap: 10px; padding: 12px; border: 1px solid var(--hair); border-radius: var(--r); background: var(--surface); cursor: pointer; transition: border-color .15s, background .15s; min-width: 0; }
+.pui .form-grid.settings-fields { align-items: start; }
+.pui .form-grid.consent-grid { align-items: stretch; }
+.pui .consent-grid .check-card { margin: 0; align-items: flex-start; }
+.pui .consent-grid .check-input { flex: none; margin: 3px 0 0; }
+.pui .consent-grid .check-card .muted-xs { margin-top: 4px; }
 .pui .check-card:hover { background: var(--wash); }
 .pui .check-card.active { border-color: var(--accent); background: var(--wash); }
 .pui .check-input { width: 16px; height: 16px; margin-top: 2px; flex: none; accent-color: var(--accent); }

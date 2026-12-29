@@ -104,6 +104,7 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
   const online = choice?.userId === userId ? choice.enabled : onlineCoreEnabled(userId);
   const [progress, setProgress] = useState<number | null>(null);
   const [audition, setAudition] = useState('');
+  const importPanel = useRef<HTMLDivElement>(null);
   const upload = useRef<AbortController | null>(null);
   useEffect(() => () => { upload.current?.abort(); }, []);
   const [previewManifest, setPreviewManifest] = useState<any>(null);
@@ -250,6 +251,19 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
             </label>
           </div>
         </div>
+        <div className="subtitle">Live2D 预览与试播</div>
+        {shown?.renderer !== 'live2d' && !packs.isLoading && !packs.error && (
+          <div className="sub-card stack-sm">
+            <p className="muted-sm">{!isOwner ? '当前没有启用 Live2D 形象，请由所有者选择模型。' :
+              packs.data?.items.some(p => p.renderer === 'live2d')
+                ? '下方已导入 Live2D 模型。选中模型，点击「试播所选形象」即可在这里播放。'
+                : '尚未导入 Live2D 模型。导入模型 ZIP 即可试播，应用后才会替换当前形象。'}</p>
+            {isOwner && <div className="inline-actions">
+              <Button variant="secondary" onClick={() => importPanel.current?.scrollIntoView({block:'start'})}>导入或选择形象包</Button>
+            </div>}
+          </div>
+        )}
+        {shown?.renderer === 'live2d' && reduceMotion && <p className="muted-sm">已开启「减少动态」，关闭后可播放模型动作。</p>}
         {trial && <div className="inline-actions" role="status">
           试播中 · {trial.name}（尚未应用）
           <Button variant="secondary" onClick={() => setAudition('')}>结束试播</Button>
@@ -289,7 +303,7 @@ export function CharacterAppearancePanel({ agentId, avatarUrl, name }: { agentId
       </Card>
       {isOwner && (
         <Card className="stack-sm">
-          <div className="subtitle">所有者管理：导入与预览形象包</div>
+          <div ref={importPanel} className="subtitle">所有者管理：导入与预览形象包</div>
           <p className="muted-xs">Live2D 运行目录放入一张 poster.png 或 poster.webp，连同模型和依赖压成 ZIP 即可。支持原有形象包。可直接导入试播，点击应用后才会切换形象。</p>
           <input
             type="file" disabled={progress !== null} aria-label="选择形象包 ZIP"

@@ -1,3 +1,4 @@
+import { watchMessage } from '../lib/bilibili-watch';
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -463,6 +464,11 @@ interface RecentBilibiliActivity {
   bvid: string | null;
   lifecycle: string;
   lifecycleLabel: string;
+  watchStage?: string | null;
+  elapsedMs?: number;
+  subtitleError?: string | null;
+  visionError?: string | null;
+  diagnostic?: { failureStage: string; recoveryAction?: string | null };
   state: string;
   pauseReason: string | null;
   resumeAfter: string | null;
@@ -532,6 +538,8 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
   const recentActivities = useQuery({
     queryKey: ['growth-bilibili-activities'],
     queryFn: () => api.get<{ items: RecentBilibiliActivity[] }>('/growth/bilibili/activities?limit=10'),
+    refetchInterval: query => query.state.data?.items.some(item =>
+      ['selected','queued','acquiring','interpreting','reflecting','waiting_retry'].includes(item.lifecycle)) ? 4000 : false,
   });
   const autonomy = useQuery({
     queryKey: ['growth-autonomy'],
@@ -572,24 +580,6 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
     } finally {
       setDiaryBusy(false);
     }
-  };
-
-  const humanizeOutcomeReason = (code?: string | null): string => {
-    if (!code) return '';
-    const map: Record<string, string> = {
-      NO_VERIFIED_PERCEPTION: '暂无可核验内容',
-      BUDGET_EXHAUSTED: '已达今日额度上限',
-      DAILY_ACTIVITY_LIMIT_REACHED: '已达今日探索上限',
-      PERMISSION_REVOKED: '相关权限已关闭',
-      PERMISSION_REVOKED_MANUAL_MODE: '已切回手动模式',
-      ACTIVITY_PAUSED: '活动已暂停',
-      OWNER_INTERACTION_PRIORITY: '优先响应你的对话',
-      SLEEP_MODE: '休眠中已暂停',
-      QUIET_HOURS_ACTIVE: '安静时段已暂停',
-      NO_CANDIDATES: '暂无合适内容',
-      experience_committed: '已整理为个人经历',
-    };
-    return map[code] ?? '状态已更新';
   };
 
   const activityAction = async (id: string, action: 'pause' | 'resume' | 'cancel') => {
@@ -762,23 +752,29 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
                             {' '}· 音频{item.perceptionSummary.audioStatus === 'disabled' ? '未启用' : item.perceptionSummary.audioStatus === 'unavailable' ? '无可用音轨' : '已读取'}
                             {' '}· 完整观看：否
                           </div>
-                          {(item.outcome?.experienceFormed || item.outcome?.reasonCode || (item as any).diagnostic?.recoveryAction) && (
+                          {item.watchStage && <div className="muted-xs">{item.canRetry ? '停止时的步骤' : item.canPause ? '当前步骤' : '上次步骤'} · {item.watchStage}</div>}
+                          {item.outcome?.reasonCode === 'NO_VERIFIED_PERCEPTION' && <div className="muted-xs">
+                            {[item.subtitleError && '字幕 · ' + watchMessage(item.subtitleError),item.visionError && '画面 · ' + watchMessage(item.visionError)].filter(Boolean).join('，')}
+                          </div>}
+                          {(item.outcome?.experienceFormed || item.outcome?.reasonCode || item.diagnostic?.recoveryAction) && (
                             <div className="muted-xs">
                               {item.outcome?.experienceFormed ? '已形成学习与探索记录' : ''}
-                              {item.outcome?.reasonCode ? `${item.outcome?.experienceFormed ? ' · ' : ''}${humanizeOutcomeReason(item.outcome.reasonCode)}` : ''}
-                              {(item as any).diagnostic?.recoveryAction ? ` · 建议：${(item as any).diagnostic.recoveryAction}` : ''}
+                              {item.outcome?.reasonCode ? `${item.outcome?.experienceFormed ? ' · ' : ''}${watchMessage(item.outcome.reasonCode)}` : ''}
+                              {item.diagnostic?.recoveryAction ? ` · 建议：${item.diagnostic.recoveryAction}` : ''}
                             </div>
                           )}
                           <details className="muted-xs mt-1">
                             <summary className="cursor-pointer">运行诊断与用量明细</summary>
                             <div className="sub-card mt-1">
+                              {!!item.elapsedMs && <div>本次处理用时 {Math.round(item.elapsedMs / 1000)} 秒</div>}
+                              <div className="break-text">{[item.outcome?.reasonCode,item.subtitleError,item.visionError].filter(Boolean).join(' · ')}</div>
                               模型调用 {Number(item.usage?.modelCalls ?? 0)} 次 · {Number(item.usage?.totalTokens ?? 0)} tokens
                               {item.usage?.knownCostUsd !== undefined ? ` · 估算费用 $${Number(item.usage.knownCostUsd).toFixed(4)}` : ''}
                             </div>
                           </details>
                         </div>
                         <Badge tone={item.lifecycle === 'completed' ? 'green' : item.lifecycle === 'failed' || item.lifecycle === 'unsupported' ? 'amber' : item.lifecycle === 'cancelled' || item.lifecycle === 'superseded' ? 'gray' : 'blue'}>
-                          {item.lifecycleLabel}
+                          {item.outcome?.reasonCode === 'ACTIVITY_DURATION_LIMIT' ? '处理超时' : item.lifecycleLabel}
                         </Badge>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">

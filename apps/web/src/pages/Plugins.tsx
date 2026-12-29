@@ -1130,6 +1130,7 @@ export default function Plugins() {
   const detailProduct = detail ? products.find((p) => p.pluginId === detail.pluginId) ?? null : null;
   const detailTabsFor = (p: ProductView) => {
     const base: Array<{ key: string; label: string }> = [{ key: 'overview', label: '常规与连接' }];
+    if (p.pluginId === 'qq-onebot') base.push({ key: 'qzone', label: 'QQ 空间' });
     base.push({ key: 'behavior', label: '功能与行为' });
     if (p.requiredCapabilities.some(c=>c!=='op.qzone.bridge') || data.bindings.some((b) => b.capabilityKey!=='op.qzone.bridge' && p.instances.some((i) => i.id === b.pluginInstanceId))) {
       base.push({ key: 'model', label: '模型与能力' });
@@ -1956,8 +1957,11 @@ export default function Plugins() {
               value={activeTab}
               onChange={(key) => setDetail({ pluginId: p.pluginId, tab: key })}
             />
-            {activeTab === 'overview' && (
+            {(activeTab === 'overview' || activeTab === 'qzone') && (
               <div className="stack">
+                {activeTab === 'qzone' ? (
+                  <p className="muted-sm">QQ 空间集成在 QQ 插件中。聊天和空间使用独立的连接与权限。</p>
+                ) : <>
                 <p className="muted-sm">{pluginPresentation(p).summary}</p>
                 {pluginPresentation(p).advanced && (
                   <details className="sub-card muted-xs">
@@ -1977,6 +1981,7 @@ export default function Plugins() {
                   </div></details>
                 )}
 
+                </>}
                 {special ? (
                   <div className="stack-sm">
                     {!approvedIns ? (
@@ -2045,6 +2050,9 @@ export default function Plugins() {
                                 </Button>
                               </div>
                             </div>
+                            {activeTab === 'qzone' ? (
+                              <PluginPermissionPanel key={selectedInstance.id} instanceId={selectedInstance.id} pluginId={p.pluginId} spaceOnly />
+                            ) : <>
                             {/* E-01：常用连接、账号与群聊设置优先置顶，细粒度权限矩阵置于其后并支持按对象折叠查看 */}
                             {p.pluginId === 'qq-onebot' ? (
                               <QqGroupPanel instance={selectedInstance} onSaved={refresh} />
@@ -2059,6 +2067,7 @@ export default function Plugins() {
                                 </div>
                               </details>
                             ) : null}
+                            </>}
                           </div>
                         ) : (
                           <div className="sub-card muted-xs">请选择一个账号实例后继续；系统不会替你猜测要使用哪个账号。</div>
