@@ -1,3 +1,4 @@
+import { SettingsTabs } from '../components/SettingsTabs';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -284,6 +285,7 @@ function PersonaTab({
   readOnly?: boolean;
 }) {
   const persona = detail.persona;
+  const [advanced, setAdvanced] = useState(false);
   const [name, setName] = useState(persona.name);
   const [avatarUrl, setAvatarUrl] = useState(persona.avatarUrl ?? '');
   const [tagline, setTagline] = useState(persona.tagline);
@@ -456,68 +458,62 @@ function PersonaTab({
           人设卡为只读状态：请先到「归档与删除」恢复该伙伴后再编辑。
         </div>
       )}
+      <SettingsTabs label="人设设置" advanced={advanced} onChange={setAdvanced} />
       <div className="form-grid">
-        <Field label="名称">
-          <Input value={name} onChange={(e) => setName(e.target.value)} disabled={readOnly} />
-        </Field>
-        <Field label="头像 URL">
-          <Input value={avatarUrl} onChange={(e) => setAvatarUrl(e.target.value)} disabled={readOnly} />
-        </Field>
-        <Field label="一句话签名">
-          <Input value={tagline} onChange={(e) => setTagline(e.target.value)} disabled={readOnly} />
-        </Field>
-        <Field label="角色背景">
-          <Textarea value={background} onChange={(e) => setBackground(e.target.value)} disabled={readOnly} />
-        </Field>
+        {advanced ? <>
+          <Field label="自我概念（每行/逗号分隔）">
+            <Textarea value={selfConcept} onChange={(e) => setSelfConcept(e.target.value)} disabled={readOnly} />
+          </Field>
+          <Field label="节奏">
+            <Input value={pace} onChange={(e) => setStyle('pace', e.target.value)} disabled={readOnly} />
+          </Field>
+          <Field label="幽默">
+            <Input value={humor} onChange={(e) => setStyle('humor', e.target.value)} disabled={readOnly} />
+          </Field>
+          <Field label="句子长度">
+            <Input value={sentenceLength} onChange={(e) => setStyle('sentenceLength', e.target.value)} disabled={readOnly} />
+          </Field>
+          <Field label="其他说话习惯">
+            <Input value={notes} onChange={(e) => setStyle('notes', e.target.value)} disabled={readOnly} />
+          </Field>
+          <Field label="场景语气（每行 场景: 语气）">
+            <Textarea
+              value={sceneText}
+              onChange={(e) => setSceneText(e.target.value)}
+              placeholder="web: 轻松自然"
+              disabled={readOnly}
+            />
+          </Field>
+        </> : <>
+          <Field label="名称">
+            <Input value={name} onChange={(e) => setName(e.target.value)} disabled={readOnly} />
+          </Field>
+          <Field label="头像 URL">
+            <Input value={avatarUrl} onChange={(e) => setAvatarUrl(e.target.value)} disabled={readOnly} />
+          </Field>
+          <Field label="一句话签名">
+            <Input value={tagline} onChange={(e) => setTagline(e.target.value)} disabled={readOnly} />
+          </Field>
+          <Field label="角色背景">
+            <Textarea value={background} onChange={(e) => setBackground(e.target.value)} disabled={readOnly} />
+          </Field>
+          <Field label="核心价值观（每行/逗号分隔）">
+            <Textarea value={coreValues} onChange={(e) => setCoreValues(e.target.value)} disabled={readOnly} />
+          </Field>
+          <Field label="性格特征（每行/逗号分隔）">
+            <Textarea value={traits} onChange={(e) => setTraits(e.target.value)} disabled={readOnly} />
+          </Field>
+          <Field label="语气">
+            <Input value={tone} onChange={(e) => setStyle('tone', e.target.value)} disabled={readOnly} />
+          </Field>
+          <Field label="主动性">
+            <Input value={initiative} onChange={(e) => setStyle('initiative', e.target.value)} disabled={readOnly} />
+          </Field>
+          <Field label="边界与雷区（每行一条）">
+            <Textarea value={boundaries} onChange={(e) => setBoundaries(e.target.value)} disabled={readOnly} />
+          </Field>
+        </>}
       </div>
-
-      <div className="form-grid">
-        <Field label="核心价值观（每行/逗号分隔）">
-          <Textarea value={coreValues} onChange={(e) => setCoreValues(e.target.value)} disabled={readOnly} />
-        </Field>
-        <Field label="性格特征（每行/逗号分隔）">
-          <Textarea value={traits} onChange={(e) => setTraits(e.target.value)} disabled={readOnly} />
-        </Field>
-        <Field label="自我概念（每行/逗号分隔）">
-          <Textarea value={selfConcept} onChange={(e) => setSelfConcept(e.target.value)} disabled={readOnly} />
-        </Field>
-      </div>
-
-      <div className="form-grid">
-        <Field label="语气 tone">
-          <Input value={tone} onChange={(e) => setStyle('tone', e.target.value)} disabled={readOnly} />
-        </Field>
-        <Field label="节奏 pace">
-          <Input value={pace} onChange={(e) => setStyle('pace', e.target.value)} disabled={readOnly} />
-        </Field>
-        <Field label="幽默 humor">
-          <Input value={humor} onChange={(e) => setStyle('humor', e.target.value)} disabled={readOnly} />
-        </Field>
-        <Field label="主动性 initiative">
-          <Input value={initiative} onChange={(e) => setStyle('initiative', e.target.value)} disabled={readOnly} />
-        </Field>
-        <Field label="句子长度 sentenceLength">
-          <Input value={sentenceLength} onChange={(e) => setStyle('sentenceLength', e.target.value)} disabled={readOnly} />
-        </Field>
-        <Field label="其他说话习惯 notes">
-          <Input value={notes} onChange={(e) => setStyle('notes', e.target.value)} disabled={readOnly} />
-        </Field>
-      </div>
-
-      <div className="form-grid">
-        <Field label="边界与雷区（每行一条）">
-          <Textarea value={boundaries} onChange={(e) => setBoundaries(e.target.value)} disabled={readOnly} />
-        </Field>
-        <Field label="场景语气（每行 场景: 语气）">
-          <Textarea
-            value={sceneText}
-            onChange={(e) => setSceneText(e.target.value)}
-            placeholder="web: 轻松自然"
-            disabled={readOnly}
-          />
-        </Field>
-      </div>
-
       <div className="notice amber">
         <div className="strong">不可修改的核心约束（只读）</div>
         <ul className="bullet-list mt-1">
@@ -528,96 +524,99 @@ function PersonaTab({
       </div>
 
       <div className="inline-actions">
+        <span className="muted-xs">常规和高级设置会一起保存。</span>
         <Button onClick={save} loading={busy} disabled={readOnly}>
           保存人设卡（生成 v{persona.version + 1}）
         </Button>
       </div>
 
-      <div className="item-card" data-testid="persona-version-history">
-        <div className="subtitle mb-1">版本历史</div>
-        <p className="muted-xs mb-2">
-          切换基础人设不会回滚记忆、兴趣、目标、关系、成长或历史对话；当前使用版本不可归档或删除。
-        </p>
-        <ErrorText error={versionError} />
-        {versions.isLoading ? (
-          <Spinner />
-        ) : versions.data?.items?.length ? (
-          <div className="stack-sm">
-            {versions.data.items.map((v, index) => {
-              const newer = versions.data.items[index - 1];
-              const previous = versions.data.items[index + 1];
-              const isCurrent = v.version === persona.version;
-              const archived = Boolean(v.archivedAt);
-              return (
-                <div
-                  key={v.version}
-                  data-testid={`persona-version-${v.version}`}
-                  className="sub-card"
-                >
-                  <div className="panel-head">
-                    <div className="row-main stack-xs">
-                      <div className="badge-row">
-                        <span className="strong">v{v.version} · {v.name || '未命名版本'}</span>
-                        {isCurrent && <Badge tone="green">当前使用</Badge>}
-                        {archived && <Badge tone="amber">已归档</Badge>}
-                        {!isCurrent && !archived && <Badge tone="gray">历史版本</Badge>}
+      {advanced && (
+        <div className="item-card" data-testid="persona-version-history">
+          <div className="subtitle mb-1">版本历史</div>
+          <p className="muted-xs mb-2">
+            切换基础人设不会回滚记忆、兴趣、目标、关系、成长或历史对话；当前使用版本不可归档或删除。
+          </p>
+          <ErrorText error={versionError} />
+          {versions.isLoading ? (
+            <Spinner />
+          ) : versions.data?.items?.length ? (
+            <div className="stack-sm">
+              {versions.data.items.map((v, index) => {
+                const newer = versions.data.items[index - 1];
+                const previous = versions.data.items[index + 1];
+                const isCurrent = v.version === persona.version;
+                const archived = Boolean(v.archivedAt);
+                return (
+                  <div
+                    key={v.version}
+                    data-testid={`persona-version-${v.version}`}
+                    className="sub-card"
+                  >
+                    <div className="panel-head">
+                      <div className="row-main stack-xs">
+                        <div className="badge-row">
+                          <span className="strong">v{v.version} · {v.name || '未命名版本'}</span>
+                          {isCurrent && <Badge tone="green">当前使用</Badge>}
+                          {archived && <Badge tone="amber">已归档</Badge>}
+                          {!isCurrent && !archived && <Badge tone="gray">历史版本</Badge>}
+                        </div>
+                        <div className="muted-xs">{formatDate(v.updatedAt)}</div>
+                        <div className="muted-xs">{v.changeSummary || '初始版本'}</div>
                       </div>
-                      <div className="muted-xs">{formatDate(v.updatedAt)}</div>
-                      <div className="muted-xs">{v.changeSummary || '初始版本'}</div>
-                    </div>
-                    <div className="inline-actions">
-                      <Button
-                        variant="secondary"
-                        onClick={() => setExpandedVersion((cur) => (cur === v.version ? null : v.version))}
-                      >
-                        {expandedVersion === v.version ? '收起详情' : '查看详情'}
-                      </Button>
-                      {!isCurrent && !archived && (
-                        <>
-                          <Button variant="secondary" onClick={() => rollback(v.version)} disabled={readOnly}>
-                            切换到此版本
-                          </Button>
-                          <Button variant="secondary" onClick={() => archiveVersion(v.version, true)} disabled={readOnly}>
-                            归档
-                          </Button>
-                        </>
-                      )}
-                      {archived && (
-                        <Button variant="secondary" onClick={() => archiveVersion(v.version, false)} disabled={readOnly}>
-                          恢复归档
+                      <div className="inline-actions">
+                        <Button
+                          variant="secondary"
+                          onClick={() => setExpandedVersion((cur) => (cur === v.version ? null : v.version))}
+                        >
+                          {expandedVersion === v.version ? '收起详情' : '查看详情'}
                         </Button>
-                      )}
-                      {!isCurrent && (
-                        <Button variant="secondary" onClick={() => deleteVersion(v.version)} disabled={readOnly}>
-                          删除
-                        </Button>
-                      )}
+                        {!isCurrent && !archived && (
+                          <>
+                            <Button variant="secondary" onClick={() => rollback(v.version)} disabled={readOnly}>
+                              切换到此版本
+                            </Button>
+                            <Button variant="secondary" onClick={() => archiveVersion(v.version, true)} disabled={readOnly}>
+                              归档
+                            </Button>
+                          </>
+                        )}
+                        {archived && (
+                          <Button variant="secondary" onClick={() => archiveVersion(v.version, false)} disabled={readOnly}>
+                            恢复归档
+                          </Button>
+                        )}
+                        {!isCurrent && (
+                          <Button variant="secondary" onClick={() => deleteVersion(v.version)} disabled={readOnly}>
+                            删除
+                          </Button>
+                        )}
+                      </div>
                     </div>
+                    {expandedVersion === v.version && (
+                      <div className="sub-card stack-xs mt-2">
+                        <div><span className="muted-xs">名称：</span>{v.name}</div>
+                        <div><span className="muted-xs">一句话签名：</span>{v.tagline || '（空）'}</div>
+                        <div><span className="muted-xs">角色背景：</span>{v.background || '（空）'}</div>
+                        <div><span className="muted-xs">核心价值观：</span>{v.coreValues.join('、') || '（空）'}</div>
+                        <div><span className="muted-xs">性格特征：</span>{v.personalityTraits.join('、') || '（空）'}</div>
+                        <div><span className="muted-xs">自我概念：</span>{v.selfConcept.join('、') || '（空）'}</div>
+                        <div><span className="muted-xs">边界与雷区：</span>{v.boundaries.join('、') || '（空）'}</div>
+                        <div className="muted-xs">
+                          差异摘要：{v.changeSummary || '初始版本'}
+                          {newer ? `；之后创建了 v${newer.version}` : '；当前为最新保留版本'}
+                          {previous ? `；可与此前 v${previous.version} 对照` : ''}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  {expandedVersion === v.version && (
-                    <div className="sub-card stack-xs mt-2">
-                      <div><span className="muted-xs">名称：</span>{v.name}</div>
-                      <div><span className="muted-xs">一句话签名：</span>{v.tagline || '（空）'}</div>
-                      <div><span className="muted-xs">角色背景：</span>{v.background || '（空）'}</div>
-                      <div><span className="muted-xs">核心价值观：</span>{v.coreValues.join('、') || '（空）'}</div>
-                      <div><span className="muted-xs">性格特征：</span>{v.personalityTraits.join('、') || '（空）'}</div>
-                      <div><span className="muted-xs">自我概念：</span>{v.selfConcept.join('、') || '（空）'}</div>
-                      <div><span className="muted-xs">边界与雷区：</span>{v.boundaries.join('、') || '（空）'}</div>
-                      <div className="muted-xs">
-                        差异摘要：{v.changeSummary || '初始版本'}
-                        {newer ? `；之后创建了 v${newer.version}` : '；当前为最新保留版本'}
-                        {previous ? `；可与此前 v${previous.version} 对照` : ''}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="empty-inline">暂无历史版本</div>
-        )}
-      </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="empty-inline">暂无历史版本</div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -998,6 +997,22 @@ function DangerTab({ detail }: { detail: AgentDetailDTO }) {
   );
 }
 
+function BehaviorSettings() {
+  const [advanced, setAdvanced] = useState(false);
+  return (
+    <div className="stack">
+      <SettingsTabs label="伙伴行为设置" advanced={advanced} onChange={setAdvanced} />
+      <div className="settings-pane stack" hidden={advanced}>
+        <AutonomyPolicyCard />
+        <ProactiveSettingsCard />
+      </div>
+      <div className="settings-pane" hidden={!advanced}>
+        <CognitivePolicyCard />
+      </div>
+    </div>
+  );
+}
+
 export default function Partners() {
   const { me, refresh } = useAuth();
   const qc = useQueryClient();
@@ -1247,7 +1262,7 @@ export default function Partners() {
               )}
 
               {tab === 'persona' && (
-                <PersonaTab detail={detailData} onChanged={refreshDetail} readOnly={detailData.isArchived} />
+                <PersonaTab key={detailData.id} detail={detailData} onChanged={refreshDetail} readOnly={detailData.isArchived} />
               )}
               {tab === 'memory' && (
                 <MemoryCardTab detail={detailData} onChanged={refreshDetail} readOnly={detailData.isArchived} />
@@ -1255,13 +1270,7 @@ export default function Partners() {
               {tab === 'appearance' && (
                 <CharacterAppearancePanel key={detailData.id} agentId={detailData.id} avatarUrl={detailData.avatarUrl} name={detailData.name} />
               )}
-              {tab === 'behavior' && (
-                <div className="stack">
-                  <CognitivePolicyCard />
-                  <AutonomyPolicyCard />
-                  <ProactiveSettingsCard />
-                </div>
-              )}
+              {tab === 'behavior' && <BehaviorSettings />}
               {tab === 'settings' && <DangerTab detail={detailData} />}
             </Card>
           )}

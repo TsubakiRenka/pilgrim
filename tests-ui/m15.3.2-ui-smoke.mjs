@@ -101,7 +101,7 @@ await page.getByLabel('主人 QQ 号').fill('12345678');
 await page.getByRole('button',{name:'绑定主人 QQ'}).click();
 await page.getByText('主人 QQ 已绑定',{exact:false}).waitFor();
 assert.equal(identities[0].external_user_id,'12345678');
-await page.getByText('调整监听地址与机器人 QQ 号',{exact:false}).click();
+await page.getByRole('tab', { name: '高级设置', exact: true }).click();
 await page.getByLabel('机器人 QQ 号').fill('87654321');
 await page.getByRole('button',{name:'保存监听设置'}).click();
 await page.getByText('监听地址与机器人 QQ 号已保存',{exact:false}).waitFor();

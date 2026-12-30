@@ -222,7 +222,9 @@ export function PluginSchemaForm({
   value,
   onChange,
   disabled,
+  advanced: level,
 }: {
+  advanced?: boolean;
   schema: unknown;
   value: Record<string, unknown>;
   onChange: (next: Record<string, unknown>) => void;
@@ -234,6 +236,7 @@ export function PluginSchemaForm({
     const ordered: Array<{ name: string; fields: Array<[string, PluginConfigProperty]> }> = [];
     for (const entry of entries) {
       const advanced = entry[1]['x-advanced'] === true && !(schema as PluginConfigSchema)?.required?.includes(entry[0]);
+      if (level !== undefined && level !== advanced) continue;
       const g = advanced ? '高级设置' : String(entry[1]['x-group'] ?? entry[1].group ?? '基本设置');
       let found = ordered.find((x) => x.name === g);
       if (!found) {
@@ -244,7 +247,7 @@ export function PluginSchemaForm({
     }
     return ordered;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [schema]);
+  }, [schema, level]);
 
   const unsupported = unsupportedSchemaReasons(schema);
   if (unsupported.length > 0) {
@@ -259,6 +262,7 @@ export function PluginSchemaForm({
     );
   }
   if (entries.length === 0) return null;
+  if (!groups.length) return <p className="muted-sm">此插件没有{level ? '高级' : '常规'}参数。</p>;
 
   const setKey = (key: string, next: unknown) => {
     const copy = { ...value };
@@ -391,7 +395,7 @@ export function PluginSchemaForm({
               );
             })}
           </div>;
-        return group.name === '高级设置' ? (
+        return level === undefined && group.name === '高级设置' ? (
           <details key={group.name} className="sub-card"><summary className="details-summary subtitle">高级配置</summary><div className="pb-3">{fields}</div></details>
         ) : <fieldset key={group.name} className="stack-sm form-fieldset"><legend className="subtitle mb-2">{group.name}</legend>{fields}</fieldset>;
       })}

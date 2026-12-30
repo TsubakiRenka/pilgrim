@@ -293,6 +293,7 @@ async function main() {
     const groupRow2 = (await db.query(`SELECT mode, version FROM social_group_settings WHERE tenant_id=$1 AND group_id=$2`, [tenantId, qqGroupId])).rows[0];
     check('M15.4 UI：浏览器切换群为仅旁听并递增版本', groupRow2?.mode === 'listen' && Number(groupRow2?.version) >= 2, JSON.stringify(groupRow2));
 
+    await qqModal.getByRole('tab', { name: '高级设置', exact: true }).click();
     await qqModal.getByText('拉黑用户（冷处理，不落库）', { exact: true }).click();
     await qqModal.getByLabel('拉黑 QQ 号').fill(blockUid);
     await qqModal.getByLabel('拉黑原因').fill('M154 联调');
@@ -308,11 +309,17 @@ async function main() {
     const biliModal = page.locator('[role="dialog"]');
     await biliModal.getByTestId('bilibili-panel').waitFor({ timeout: 12000 });
     const biliText = await biliModal.getByTestId('bilibili-panel').innerText();
-    check('M15.4 UI：B站详情显示未登录/默认写关闭/真实平台未验证', biliText.includes('未登录（仅公开读取）') && biliText.includes('社交权限（默认全部关闭') && biliText.includes('真实平台状态'), biliText.slice(0, 800));
+    check('M15.4 UI：B站详情显示未登录/默认写关闭/真实平台未验证', biliText.includes('未登录（仅公开读取）') && biliText.includes('社交权限（默认全部关闭') && biliText.includes('实际读取范围以活动记录为准') && !biliText.includes('发现模式轮换'), biliText.slice(0, 800));
 
     await biliModal.getByLabel('B站活动模式').selectOption('paused');
-    await biliModal.getByText('高级 · 补充兴趣词', { exact: true }).click();
     await biliModal.getByLabel('B站兴趣词').fill('摄影, 胶片');
+    await biliModal.getByRole('tab', { name: '高级设置' }).click();
+    const biliAdvanced = await biliModal.getByTestId('bilibili-panel').innerText();
+    await biliModal.getByLabel('B站单次处理时限').fill('300');
+    await biliModal.getByLabel('B站媒体下载上限').fill('32');
+    await biliModal.getByRole('tab', { name: '常规设置' }).click();
+    check('B站切换分组保留兴趣词和活动模式', await biliModal.getByLabel('B站兴趣词').inputValue() === '摄影, 胶片' &&
+      await biliModal.getByLabel('B站活动模式').inputValue() === 'paused' && !await biliModal.getByLabel('B站单次处理时限').isVisible());
     await biliModal.getByRole('button', { name: '保存 B站设置' }).click();
     await biliModal.getByText('B站设置已保存。所有写能力默认关闭，开启后仍需逐稿审批。', { exact: false }).waitFor({ timeout: 10000 });
     const biliRow = (await db.query(`SELECT config FROM plugin_instances WHERE id=$1`, [biliInstance.id])).rows[0];
@@ -322,7 +329,8 @@ async function main() {
       JSON.stringify(biliRow?.config));
     // M15.5.1 新增：唤醒间隔、发现模式与能力状态入口可见并可保存
     check('M15.5.1 UI：B站面板显示唤醒间隔/发现模式/感知能力边界并保存配置',
-      biliText.includes('自主唤醒间隔') && biliText.includes('发现模式轮换') && biliText.includes('字幕读取') && biliText.includes('视觉'),
+      biliText.includes('自主唤醒间隔') && biliAdvanced.includes('发现模式轮换') && biliAdvanced.includes('真实平台状态') &&
+      biliRow.config.watchTimeoutSeconds === 300 && biliRow.config.maxMediaBytes === 32 * 1024 * 1024 && biliText.includes('字幕读取') && biliText.includes('视觉'),
       biliText.slice(0, 900));
 
     await biliModal.getByRole('button', { name: '退出登录', exact: true }).click();

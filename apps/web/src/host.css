@@ -1927,3 +1927,30 @@
 .pui .live2d-tests summary { cursor: pointer; padding-block: 12px; color: var(--muted); }
 .pui .live2d-tests .expression-row { margin-block: 8px; }
 .pui .live2d-tests button, .pui .character-panel .pack-row span { overflow-wrap: anywhere; white-space: normal; }
+
+/* 设置分组与上层导航区分。隐藏时保留子表单的草稿。 */
+.pui .settings-pane[hidden] { display: none; }
+.pui .tabs.settings-levels {
+  width: fit-content;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+}
+.pui .tabs.settings-levels button {
+  flex: 1;
+  text-align: center;
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 7px;
+  font-size: 14px;
+}
+.pui .tabs.settings-levels button:hover { color: var(--accent); }
+.pui .tabs.settings-levels button:focus-visible { outline-offset: -2px; }
+.pui .tabs.settings-levels button[aria-selected='true'] {
+  background: var(--surface);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 10%);
+}
+@media (max-width: 640px) {
+  .pui .tabs.settings-levels { width: 100%; }
+}

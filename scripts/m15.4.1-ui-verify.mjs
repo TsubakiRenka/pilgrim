@@ -351,7 +351,8 @@ async function main() {
       (await qqCard.getByRole('button', { name: '打开', exact: true }).count()) === 1, await qqCard.innerText());
     await privacy.click();
     const privacyDialog = page.getByRole('dialog');
-    await privacyDialog.getByRole('tablist', { name: '插件详情分组' }).getByRole('tab', { name: '权限与隐私', selected: true }).waitFor({ timeout: 8000 });
+    await privacyDialog.getByText('权限与隐私', { exact: true }).first().waitFor({ timeout: 8000 });
+    await privacyDialog.getByText(/所需模型能力/).first().waitFor({ timeout: 8000 });
     await privacyDialog.getByTestId('modal-close').click();
     await privacyDialog.waitFor({ state: 'hidden' });
 
@@ -464,6 +465,7 @@ async function main() {
     });
     if (!personaV2.res.ok || !personaV3.res.ok) throw new Error(`准备人设版本失败 ${personaV2.status}/${personaV3.status}`);
     await page.goto(`${webBase}/partners`, { waitUntil: 'domcontentloaded' });
+    await page.getByRole('tablist', { name: '人设设置' }).getByRole('tab', {name: '高级设置'}).click();
     const versionHistory = page.getByTestId('persona-version-history');
     await versionHistory.waitFor({ timeout: 12000 });
     await shot(page, 'desktop-partners-version-history.png');
@@ -523,7 +525,8 @@ async function main() {
     await page.locator('.feature-card').filter({ hasText: 'B站插件' }).getByRole('button', { name: '打开', exact: true }).click();
     const devDialog = page.locator('[role="dialog"]');
     await devDialog.getByTestId('bilibili-panel').waitFor({ timeout: 12000 });
-    check('M15.4.1 UI：开发者模式下插件详情出现“开发者维护”分组', (await devDialog.getByRole('tab', { name: '开发者维护' }).count()) === 1);
+    await devDialog.getByRole('tab', { name: '高级设置', exact: true }).click();
+    check('M15.4.1 UI：开发者模式下插件详情出现“开发者维护”分组', (await devDialog.getByRole('button', { name: '开发者维护' }).count()) === 1);
     await devDialog.getByTestId('modal-close').click();
     await page.goto(`${webBase}/audit`, { waitUntil: 'domcontentloaded' });
     await page.getByTestId('developer-mode-card').getByRole('switch', { name: '开发者模式' }).uncheck();

@@ -455,7 +455,7 @@ function GroupRow({ instanceId, group, onSaved }: { instanceId: string; group: G
   );
 }
 
-export function PluginPermissionPanel({ instanceId, pluginId, spaceOnly = false }: { instanceId: string; pluginId: string; spaceOnly?: boolean }) {
+export function PluginPermissionPanel({ instanceId, pluginId, spaceOnly = false, active = true }: { instanceId: string; pluginId: string; spaceOnly?: boolean; active?: boolean }) {
   const [data, setData] = useState<CapabilitiesPayload | null>(null);
   const [objects, setObjects] = useState<ObjectsPayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -490,9 +490,10 @@ export function PluginPermissionPanel({ instanceId, pluginId, spaceOnly = false 
   };
 
   useEffect(() => {
-    void load();
+    // 回到高级设置时刷新有效授权，同时保留当前编辑对象和未保存的策略。
+    if (active) void load();
     /* eslint-disable-next-line react-hooks/exhaustive-deps */
-  }, [instanceId, pluginId]);
+  }, [instanceId, pluginId, active]);
 
   const capabilities = data?.capabilities ?? [];
   const friendObjects = objects?.friends ?? [];
