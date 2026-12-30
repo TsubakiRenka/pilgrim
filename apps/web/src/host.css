@@ -1908,7 +1908,9 @@
 .pui .expense-turn small {color:var(--muted);font-size:12px;margin-left:46px}
 .pui .wb-connection {overflow-wrap:anywhere}
 .pui .wb-connection summary strong::before {content:"";display:inline-block;width:4px;height:12px;margin-right:10px;transform:skew(-16deg);background:var(--accent)}
-.pui .wb-connection input {display:block;width:min(100%,430px);margin-top:10px}
+.pui .expense-turn .camera-choices { min-width: 0; justify-items: start; }
+.pui .expense-turn .camera-choices button { height: auto; max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.pui .wb-connection input:not([type="checkbox"]) {display:block;width:min(100%,430px);margin-top:10px}
 .pui .wb-connection .stack-sm {font-size:14px;line-height:1.7}
 
 /* M15.6 · the poster keeps its space until the first model frame. */

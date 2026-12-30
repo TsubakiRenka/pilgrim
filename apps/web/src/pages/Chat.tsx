@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { AssistantOutputNormalizer } from '@pilgrim/contracts';
+import { AssistantOutputNormalizer, type CameraReply } from '@pilgrim/contracts';
 import { api, postSse, uploadFormData, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { Horizon } from '../components/Horizon';
@@ -191,7 +191,7 @@ export default function Chat() {
   const [stopping, setStopping] = useState(false);
   const messageBox=useRef<HTMLTextAreaElement>(null);
   const [toolsOpen,setToolsOpen]=useState(false);
-  const [expense,setExpense]=useState<{scope:string; question:string; answer:string}|null>(null);
+  const [receipt, setReceipt] = useState<({ scope: string; question: string; saving?: boolean } & CameraReply) | null>(null);
   const [privateReply,setPrivateReply]=useState<{scope:string;item:Record<string,unknown>}|null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
   const [proposals, setProposals] = useState<ActionProposalNotice[]>([]);
@@ -339,6 +339,22 @@ export default function Chat() {
   });
   const conversationId = convQuery.data?.conversation?.id ?? null;
   convRef.current = conversationId;
+  async function confirmMachine(ticket: string) {
+    if (!receipt?.choices || receipt.saving || busy || !conversationId || !agentId ||
+      receipt.scope !== draftKey + ':' + conversationId) return;
+    const inFlight = { ...receipt, saving: true };
+    setReceipt(inFlight);
+    let result: CameraReply;
+    try {
+      result = await api.post<CameraReply>('/workbench/filmcam/confirm', { conversationId, ticket });
+    } catch (err) {
+      result = { text: err instanceof ApiError && err.status < 500 ? err.message :
+        '暂时没拿到回执，请先查台账，避免重复记入。' };
+    }
+    setReceipt(current => current === inFlight ?
+      { scope: inFlight.scope, question: inFlight.question, text: result.text } : current);
+  }
+
   // 新伙伴激活后，在身份/对话/缓存一致前锁定发送。
   const switching = !!agentId && !!userId && (!convQuery.isSuccess || (convQuery.isFetching && !convQuery.data));
 
@@ -365,6 +381,7 @@ export default function Chat() {
     sendTokenRef.current += 1;
     uploadTokenRef.current += 1;
     historyTokenRef.current += 1;
+    setReceipt(null);
     setStreaming('');
     setPendingUser(null);
     setBusy(false);
@@ -745,7 +762,7 @@ export default function Chat() {
       setSendError('请先点击“确认上传”或“取消”处理待上传附件。');
       return;
     }
-    if ((!content && targetAttached.length === 0) || !targetConv || !targetAgent || busy || uploading || switching) return;
+    if ((!content && targetAttached.length === 0) || !targetConv || !targetAgent || busy || receipt?.saving || uploading || switching) return;
     if (agentRef.current !== targetAgent || convRef.current !== targetConv) return;
     // 被中止/切换伙伴时恢复 A 的草稿，但不覆盖 A 槽位中用户已经新输入的内容。
     const restoreDraft = () => {
@@ -768,7 +785,7 @@ export default function Chat() {
     if (options?.content === undefined) setDraft('');
     setSendError(null);
     setProposals([]);
-    setExpense(null);
+    setReceipt(null);
     setPendingUser(content || (targetAttached.some((a) => a.kind === 'image') ? '发送了图片附件' : '发送了语音/文件附件'));
     setStreaming('');
     setBusy(true);
@@ -790,8 +807,11 @@ export default function Chat() {
           signal: controller.signal,
           onEvent: (event, data) => {
             if (!stillSame()) return;
-            if(event==='expense_reply'&&typeof data?.text==='string'){
-              setExpense({scope:scopeKey,question:content,answer:data.text});
+            if ((event === 'expense_reply' || event === 'filmcam_reply') && typeof data?.text === 'string') {
+              setReceipt({
+                scope: scopeKey, question: content, text: data.text,
+                choices: event === 'filmcam_reply' ? data.choices : undefined,
+              });
             }
             if(event==='private_tool'&&data){
               setPrivateReply({scope:draftKey,item:data});
@@ -1048,7 +1068,7 @@ export default function Chat() {
       return;
     }
     if (nearBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, [displayItems, streaming, pendingUser, proposals, expense]);
+  }, [displayItems, streaming, pendingUser, proposals, receipt]);
 
   useEffect(() => {
     if (convQuery.dataUpdatedAt && !nearBottomRef.current && !locatedItems) setHasNewBelow(true);
@@ -1068,7 +1088,7 @@ export default function Chat() {
   }
 
   const showAlertImage = showCapture || showMediaSession;
-  const canSend = (!!draft.trim() || attached.length > 0) && pendingUploads.length === 0;
+  const canSend = !receipt?.saving && (!!draft.trim() || attached.length > 0) && pendingUploads.length === 0;
 
   return (
     <div data-testid="chat-page" className="talk chat-layout">
@@ -1325,7 +1345,7 @@ export default function Chat() {
           <Spinner text="加载当前伙伴的历史消息…" />
         ) : convQuery.isError ? (
           <Empty text="对话加载失败，请刷新重试" />
-        ) : displayItems.length === 0 && !pendingUser && !streaming && expense?.scope!==draftKey+":"+conversationId ? (
+        ) : displayItems.length === 0 && !pendingUser && !streaming && receipt?.scope!==draftKey+":"+conversationId ? (
           <section className="welcome">
             {!showStage && <Horizon />}
             <h2>和{me?.agent?.name||'伙伴'}聊聊吧</h2>
@@ -1411,10 +1431,22 @@ export default function Chat() {
                   </div>
                 );
               })}
-            {!pendingUser && expense && expense.scope===draftKey+':'+conversationId && (
+            {!pendingUser && receipt && receipt.scope === draftKey + ':' + conversationId && (
               <section role="status" className="expense-turn">
-                <MessageBubble role="user" content={expense.question} />
-                <MessageBubble role="assistant" content={expense.answer} />
+                <MessageBubble role="user" content={receipt.question} />
+                <MessageBubble role="assistant" content={receipt.text} />
+                {!!receipt.choices?.length && (
+                  <div className="stack-sm camera-choices">
+                    {receipt.choices.map(({ label, ticket }) => (
+                      <Button key={ticket} variant="secondary" disabled={busy || receipt.saving}
+                        onClick={() => void confirmMachine(ticket)}>{label}</Button>
+                    ))}
+                    <Button variant="ghost" disabled={receipt.saving}
+                      onClick={() => setReceipt({ ...receipt, choices: undefined, text: '已取消，台账没有改动。' })}>
+                      {receipt.saving ? '正在核对回执…' : '取消'}
+                    </Button>
+                  </div>
+                )}
                 <small>私密回执 · 仅本次显示</small>
               </section>
             )}

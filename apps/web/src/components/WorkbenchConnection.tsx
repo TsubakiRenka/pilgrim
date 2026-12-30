@@ -1,3 +1,4 @@
+import { CameraConnection } from './CameraConnection';
 import { WorkbenchAccess } from './WorkbenchDesk';
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
@@ -13,9 +14,9 @@ const path = '/workbench/expense';
 export function WorkbenchConnection() {
   const { me } = useAuth();
   if (me?.user.role !== 'owner' || !me.agent) return null;
-  return <ExpenseForm key={me.user.id + me.agent.id} scope={me.user.id + me.agent.id} name={me.agent.name} />;
+  return <ExpenseForm key={me.user.id + me.agent.id} scope={me.user.id + me.agent.id} agentId={me.agent.id} name={me.agent.name} />;
 }
-function ExpenseForm({ scope, name }: { scope: string; name: string }) {
+function ExpenseForm({ scope, agentId, name }: { scope: string; agentId: string; name: string }) {
   const { data, isError, refetch } = useQuery({
     queryKey: ['workbench-expense', scope],
     queryFn: () => api.get<Status>(path),
@@ -71,6 +72,7 @@ function ExpenseForm({ scope, name }: { scope: string; name: string }) {
         </span>
       </summary>
       <div className="stack-sm">
+        {open && <CameraConnection scope={scope} agentId={agentId} />}
         {open && <WorkbenchAccess />}
         <strong>单笔支出直记</strong>
         <p>
