@@ -44,6 +44,7 @@ const label: Record<string, string> = {
   expense: '支出',
   income: '收入',
   stock: '在库',
+  listed: '在售',
   sold: '已售',
   JPY: '日元',
   CNY: '人民币',

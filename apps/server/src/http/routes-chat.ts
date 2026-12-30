@@ -1,3 +1,6 @@
+import { z } from 'zod';
+import { cameraIntent } from '../domain/filmcam-intent.js';
+import { cameraChat, cameraStatus, configureCamera, confirmCamera } from '../connections/workbench-filmcam.js';
 import { listSpaceWatches, setSpaceWatch } from '../connections/qzone-watch.js';
 import { setWorkbench, workbenchCommand, workbenchStatus } from '../connections/workbench.js';
 import { connection, configure, recordExpense } from '../connections/workbench-expense.js';
@@ -128,6 +131,20 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
   app.get('/workbench/access', async req => workbenchStatus(privateOwner(req)));
   app.post('/workbench/access', async req => setWorkbench(privateOwner(req), req.body));
   app.post('/workbench/command', async req => workbenchCommand(privateOwner(req), req.body));
+  app.get('/workbench/filmcam', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return cameraStatus(privateOwner(req));
+  });
+  app.post('/workbench/filmcam', async req => configureCamera(privateOwner(req), req.body));
+  app.post('/workbench/filmcam/confirm', async req => {
+    const owner = privateOwner(req);
+    const { conversationId, ticket } = parse(z.object({
+      conversationId: z.string().uuid(),
+      ticket: z.string().min(32).max(8192).regex(/^[A-Za-z0-9+/]+=*$/),
+    }).strict(), req.body);
+    await getConversation(owner.tenantId, owner.agentId, owner.userId, conversationId);
+    return confirmCamera(owner, conversationId, ticket);
+  });
   app.get('/workbench/expense', async req => connection(privateOwner(req)));
   app.post('/workbench/expense', async req => configure(privateOwner(req),req.body));
 
@@ -359,6 +376,18 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     const agentId = agentOf(req);
 
     const owner=auth.role==='owner'?{tenantId:auth.tenantId,userId:auth.userId,agentId}:undefined;
+    const camera = cameraIntent(body.content ?? '');
+    if (camera) {
+      if (!owner || !body.clientMessageId?.trim()) throw AppError.forbidden('仅限主人 Web 私聊');
+      await getConversation(owner.tenantId, agentId, auth.userId, conversationId);
+      const result = body.mediaIds?.length
+        ? { text: '没改台账。请单独发送文字指令，一次只处理一台。' }
+        : await cameraChat(owner, conversationId, camera, body.clientMessageId);
+      reply.hijack();
+      reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' });
+      reply.raw.end('event: filmcam_reply\ndata: ' + JSON.stringify(result) + '\n\nevent: done\ndata: {"privateTool":true}\n\n');
+      return;
+    }
     const entry = expenseIntent(body.content ?? '');
     if (entry !== undefined) {
       if (!owner || !body.clientMessageId?.trim()) throw AppError.forbidden('仅限主人 Web 私聊');
