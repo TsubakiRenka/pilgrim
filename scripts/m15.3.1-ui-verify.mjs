@@ -244,9 +244,11 @@ async function main() {
 
   await go(page, '/settings', 'body');
   const settingsText = await page.locator('body').innerText();
+  await page.getByRole('tab', { name: '高级设置' }).click();
+  const advancedText = await page.locator('body').innerText();
   check(
     'UI07 模型中心精简为 模型服务商→模型用途，保留高级路由/诊断入口与费用链接',
-    settingsText.includes('模型服务商') && settingsText.includes('模型用途') && settingsText.includes('高级路由 · 任务覆盖、回退与参数') && settingsText.includes('高级能力诊断') && settingsText.includes('运行与费用'),
+    settingsText.includes('模型服务商') && settingsText.includes('模型用途') && !settingsText.includes('高级路由') && advancedText.includes('高级路由 · 任务覆盖、回退与参数') && advancedText.includes('高级能力诊断') && advancedText.includes('运行与费用'),
     settingsText.slice(0, 700),
   );
   await page.getByText('高级路由 · 任务覆盖、回退与参数', { exact: true }).click();
@@ -321,31 +323,34 @@ async function main() {
   const qqOpen = await openPluginCard(page, catalog, 'QQ插件');
   const modal = qqOpen.dialog;
   await page.waitForTimeout(300);
+  if (qqOpen.label === '审阅并批准') await modal.getByRole('button', {name: /返回常规设置/}).click();
   const overviewText = await modal.innerText();
   const detailTabs = modal.getByRole('tablist', { name: '插件详情分组' });
   const visibleTabs = (await detailTabs.getByRole('tab').allInnerTexts()).map((x) => x.trim());
-  const allowedTabs = ['常规与连接', '功能与行为', '模型与能力', '权限与隐私', '开发者维护'];
-  const tabsAllowed = visibleTabs.every((t) => allowedTabs.includes(t));
-  const requiredTabsPresent = visibleTabs.includes('常规与连接') && visibleTabs.includes('权限与隐私');
-  const noDeveloperLeak = !overviewText.includes('manifest 与安装记录') && !overviewText.includes('实例额度与用量') && !overviewText.includes('多版本升级/回退');
-  const normalDetailOk = tabsAllowed && requiredTabsPresent && !visibleTabs.includes('高级维护') && !visibleTabs.includes('开发者维护') && noDeveloperLeak;
-  for (const tab of visibleTabs.filter((x) => x !== '常规与连接')) {
-    await detailTabs.getByRole('tab', { name: tab, exact: true }).click();
-    await page.waitForTimeout(150);
-    const t = await modal.innerText();
-    const expected = tab === '功能与行为' ? '支持的功能范围' : tab === '权限与隐私' ? '所需模型能力' : tab === '模型与能力' ? '继承' : '';
-    if (expected && !t.includes(expected)) {
-      check(`QQ详情分组 ${tab} 内容缺失`, false, t.slice(0, 500));
-    }
+  const normalDetailOk = visibleTabs.join('/') === '常规设置/高级设置' &&
+    await detailTabs.getByRole('tab', {name: '常规设置', selected: true}).isVisible() &&
+    await modal.getByRole('button', {name: 'QQ 空间', exact: true}).isVisible() &&
+    !/manifest 与安装记录|实例额度与用量|多版本升级|开发者维护|高级维护/.test(overviewText);
+  await modal.getByRole('button', {name: '权限与隐私', exact: true}).click();
+  await modal.getByText(/所需模型能力/).first().waitFor();
+  await modal.getByRole('button', {name: /返回常规设置/}).click();
+  await detailTabs.getByRole('tab', {name: '高级设置'}).click();
+  check('UI06 高级设置仍隔离开发者维护', !/manifest 与安装记录|开发者维护|高级维护/.test(await modal.innerText()));
+  for (const [name, expected] of [['功能与行为', '支持的功能范围'], ['模型与能力', '继承']]) {
+    const button = modal.getByRole('button', {name, exact: true});
+    if (name === '模型与能力' && !await button.count()) continue;
+    await button.click();
+    await modal.getByText(expected, {exact: false}).first().waitFor();
+    await modal.getByRole('button', {name: /返回高级设置/}).click();
   }
-  await modal.getByRole('tab', { name: '常规与连接', exact: true }).click();
+  await detailTabs.getByRole('tab', { name: '常规设置', exact: true }).click();
   await page.waitForTimeout(250);
   const qqDetailText = await modal.innerText();
   if (qqAlreadyInstalled) {
     // 已安装时：可能已有实例显示 QQ 连接与群聊，也可能尚未批准显示明确提示，不得暴露旧 Wizard/维护
     const hasConnectionOrPrompt = qqDetailText.includes('QQ 连接与群聊') || qqDetailText.includes('该插件尚未批准所需权限');
     check(
-      'UI06 已安装 QQ 插件普通详情：三组常规标签、无高级维护泄漏，连接向导/权限提示真实可达',
+      'UI06 已安装 QQ 插件普通详情：常规与高级双页签、无高级维护泄漏，连接向导/权限提示真实可达',
       normalDetailOk && hasConnectionOrPrompt,
       JSON.stringify({ visibleTabs, snippet: qqDetailText.slice(0, 700) }),
     );

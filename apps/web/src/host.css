@@ -1567,7 +1567,8 @@
 .pui .detail-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
 .pui .detail-tab { min-height: 38px; padding: 6px 12px; border-radius: 8px; font-size: 13px; color: var(--muted); background: var(--wash); }
 .pui .detail-tab:hover { color: var(--accent); }
-.pui .detail-tab.active { background: var(--accent); color: #fff; font-weight: 600; }
+.pui button.detail-tab.active,
+.pui button.detail-tab.active:hover { background: var(--accent); color: var(--surface); font-weight: 600; }
 .pui .modal-scroll { max-height: 70vh; overflow-y: auto; padding-right: 4px; }
 .pui .add-memory-row { display: grid; grid-template-columns: minmax(150px, 180px) minmax(0, 1fr) auto; gap: 12px; align-items: end; }
 @media (max-width: 720px) { .pui .add-memory-row { grid-template-columns: 1fr; } }
@@ -1578,7 +1579,8 @@
 .pui .character-img { max-height: 256px; max-width: 100%; border-radius: var(--r); object-fit: contain; }
 .pui .expression-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .pui .expression-pill { display: inline-flex; align-items: center; justify-content: center; padding: 5px 10px; border-radius: 8px; font-size: 12px; background: var(--wash); color: var(--muted); min-height: 44px; min-width: 44px; }
-.pui .expression-pill.active { background: var(--accent); color: #fff; font-weight: 600; }
+.pui button.expression-pill.active,
+.pui button.expression-pill.active:hover { background: var(--accent); color: var(--surface); font-weight: 600; }
 .pui .pack-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border: 1px solid var(--hair); border-radius: 10px; background: var(--surface); font-size: 12px; }
 .pui .danger-link { color: var(--danger); font-size: 12px; text-decoration: underline; text-underline-offset: 2px; }
 .pui .check-row.small { font-size: 12px; gap: 5px; align-items: center; }
@@ -1588,6 +1590,11 @@
 .pui .account-avatar { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; border-radius: 50%; flex: none; background: color-mix(in srgb, var(--accent) 12%, var(--surface)); color: var(--accent); font-size: 14px; font-weight: 650; }
 .pui .links-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding-top: 12px; border-top: 1px solid var(--hair); font-size: 13px; }
 .pui .check-card { display: flex; align-items: flex-start; gap: 10px; padding: 12px; border: 1px solid var(--hair); border-radius: var(--r); background: var(--surface); cursor: pointer; transition: border-color .15s, background .15s; min-width: 0; }
+.pui .form-grid.settings-fields { align-items: start; }
+.pui .form-grid.consent-grid { align-items: stretch; }
+.pui .consent-grid .check-card { margin: 0; align-items: flex-start; }
+.pui .consent-grid .check-input { flex: none; margin: 3px 0 0; }
+.pui .consent-grid .check-card .muted-xs { margin-top: 4px; }
 .pui .check-card:hover { background: var(--wash); }
 .pui .check-card.active { border-color: var(--accent); background: var(--wash); }
 .pui .check-input { width: 16px; height: 16px; margin-top: 2px; flex: none; accent-color: var(--accent); }
@@ -1920,3 +1927,30 @@
 .pui .live2d-tests summary { cursor: pointer; padding-block: 12px; color: var(--muted); }
 .pui .live2d-tests .expression-row { margin-block: 8px; }
 .pui .live2d-tests button, .pui .character-panel .pack-row span { overflow-wrap: anywhere; white-space: normal; }
+
+/* 设置分组与上层导航区分。隐藏时保留子表单的草稿。 */
+.pui .settings-pane[hidden] { display: none; }
+.pui .tabs.settings-levels {
+  width: fit-content;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+}
+.pui .tabs.settings-levels button {
+  flex: 1;
+  text-align: center;
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 7px;
+  font-size: 14px;
+}
+.pui .tabs.settings-levels button:hover { color: var(--accent); }
+.pui .tabs.settings-levels button:focus-visible { outline-offset: -2px; }
+.pui .tabs.settings-levels button[aria-selected='true'] {
+  background: var(--surface);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 10%);
+}
+@media (max-width: 640px) {
+  .pui .tabs.settings-levels { width: 100%; }
+}

@@ -2,19 +2,27 @@ import { definePlugin } from '../../../sdk/index.js';
 import { describeCapabilities } from '../lib/catalog.js';
 
 // B站插件入口：第一方可选版本。当前仅离线导入/模拟/草稿，不发起真实平台网络请求，不假报外发成功。
+let configured = false;
+function configure({ config = {} } = {}) {
+  configured = !!config && ['manual', 'autonomous', 'paused'].includes(config.activityMode ?? 'manual');
+  return { ok: configured };
+}
 const plugin = definePlugin({
-  initialize: () => ({
-    protocolVersion: 1,
-    apiVersion: '1',
-    pluginId: 'bilibili',
-    version: '1.0.0',
-    simulated: true,
-    capabilities: describeCapabilities(),
-  }),
-  configure: () => ({ ok: true }),
+  initialize: (params) => {
+    configure(params);
+    return {
+      protocolVersion: 1,
+      apiVersion: '1',
+      pluginId: 'bilibili',
+      version: '1.0.0',
+      simulated: true,
+      capabilities: describeCapabilities(),
+    };
+  },
+  configure,
   health: () => ({
-    ok: true,
-    status: 'degraded',
+    ok: configured,
+    status: configured ? 'ok' : 'error',
     details: {
       simulated: true,
       offlineImportReady: true,
@@ -28,7 +36,7 @@ const plugin = definePlugin({
         dmWrite: 'draft_only_unsupported',
         historySync: 'unsupported',
       },
-      reason: '未核实目标账号获准使用 B 站开放接口写入评论/私信或读取任意视频流；保留离线导入、草稿与模拟。',
+      reason: configured ? '插件进程已就绪，平台能力由服务端另行检查' : '活动模式配置无效',
     },
   }),
   async deliver(params) {

@@ -7,11 +7,13 @@
  * - 模型仅通过现有能力网关调用（L1 客观理解，L2 主体整合），外发默认关闭；
  * - 活动完成与经历提交幂等协调，崩溃重跑不重复生成证据/经历/提案。
  */
+import { createHash } from 'node:crypto';
 import { query, withTransaction, getPool } from '../db/pool.js';
 import { newId } from '../lib/ids.js';
 import { AppError } from '../lib/errors.js';
 import { now as clockNow, nowMs } from '../lib/clock.js';
 import { assertCurrentJobActive, withJobSignal, currentJobContext } from '../jobs/job-execution-context.js';
+import { enqueueJob } from '../jobs/queue.js';
 import { appendEvent } from '../events/outbox.js';
 import { writeAudit } from '../lib/audit.js';
 import { completeChat, callCapability, preflightCapability } from '../capabilities/gateway.js';
@@ -19,14 +21,16 @@ import { encodeAttributionTags } from './memory-quality-service.js';
 import { getAutonomyPolicy, type AutonomyPolicy } from '../settings/cognitive-policy-service.js';
 import { evaluatePluginPermission } from '../plugins/permission-service.js';
 import {
+  type BilibiliSettings,
   consumeBilibiliSubtitleRanges,
-  fetchBilibiliMedia,
+  fetchBilibiliMedia, openBilibiliSegments,
   getBilibiliRuntimeInfo,
   getBilibiliVideoDetail,
   verifyAndStoreBilibiliSubtitleTrack,
 } from './bilibili-service.js';
 import { getOwnedMedia, resolveStoragePath } from '../media/media-service.js';
-import { sampleVideoFrames, chooseFrameTimestamps } from '../media/video-probe.js';
+import { SegmentError } from '../media/bilibili-segments.js';
+import { sampleVideoFrames, type SampledFrame } from '../media/video-probe.js';
 import { createProposalInTx } from './proposal-service.js';
 
 type Queryable = Pick<typeof query, never> | { query: typeof query };
@@ -240,6 +244,45 @@ async function activeOwnerTurn(tenantId: string, agentId: string): Promise<boole
   return Boolean(res.rows[0]);
 }
 
+/** 按伙伴与实例统计过去 24 小时的完成事件。失败单独限流，取消不消耗成功额度。 */
+export async function watchQuota(tenantId: string, agentId: string, instanceId: string, policy: AutonomyPolicy) {
+  const { rows } = await query<{completed: number; failed: number}>(
+    `SELECT count(*) FILTER (WHERE state='completed')::int AS completed,
+            count(*) FILTER (WHERE state IN ('failed','unsupported'))::int AS failed
+     FROM growth_activities WHERE tenant_id=$1 AND agent_id=$2 AND plugin_instance_id=$3
+       AND kind='video_watch' AND COALESCE(completed_at,updated_at,created_at)>$4`,
+    [tenantId, agentId, instanceId, new Date(nowMs() - 86400000)]);
+  const limit = policy.backgroundMaxActivitiesPerDay;
+  return { completed: rows[0]?.completed ?? 0, failed: rows[0]?.failed ?? 0, limit, failureLimit: Math.max(12, limit * 2) };
+}
+
+/** 仅检查策略和模型连接，既不发出平台请求，也不消耗模型额度。 */
+export async function checkWatchAccess(input: {
+  tenantId: string; agentId: string; userId: string; instanceId: string; config: BilibiliSettings;
+}) {
+  const { tenantId, agentId, userId, instanceId, config } = input;
+  async function denied(key: string) {
+    const d = await evaluatePluginPermission({ tenantId, agentId, pluginInstanceId: instanceId, capabilityKey: key,
+      subjectType: 'object', subjectRef: 'autonomous_activity', context: { mode: 'autonomous', isOwner: false, agentId } });
+    return d.allowed ? null : d.reasonCode ?? 'PERMISSION_DENIED';
+  }
+  const browse = await denied('bilibili.video.browse');
+  const subtitleError = config.allowSubtitles ? await denied('bilibili.perceive.subtitle') : 'SUBTITLES_DISABLED';
+  let visionError = config.allowVision ? await denied('bilibili.perceive.image') : 'VISION_DISABLED';
+  if (!visionError) visionError = await denied('bilibili.perceive.video_frames');
+  if (!visionError && !browse) {
+    try {
+      await preflightCapability(tenantId, {agentId, userId, source: 'bilibili.autonomous.vision',
+        priorityClass: 'background', cognitiveTier: 'L1', taskPurpose: 'autonomous_visual_observation'}, 'vision.analyze');
+    } catch (err) {
+      visionError = err instanceof AppError ? err.code : 'VISION_CAPABILITY_UNAVAILABLE';
+    }
+  }
+  const blocked = browse ?? (subtitleError && visionError
+    ? config.allowVision ? visionError : config.allowSubtitles ? subtitleError : 'PERCEPTION_DISABLED' : null);
+  return { blocked, subtitleError, visionError };
+}
+
 async function budgetPrecheck(tenantId: string, agentId: string, pluginInstanceId: string, policy: AutonomyPolicy): Promise<{ ok: boolean; errorCode?: string; detail?: Record<string, unknown> }> {
   const now = clockNow();
   const limRes = await query<{
@@ -271,15 +314,9 @@ async function budgetPrecheck(tenantId: string, agentId: string, pluginInstanceI
       return { ok: false, errorCode: 'BUDGET_EXHAUSTED', detail: { limitUsd: Number(lim.limit_usd), spent, reserveForForegroundUsd: Number(lim.reserve_for_foreground_usd ?? 0) } };
     }
   }
-  const since = new Date(now.getTime() - 24 * 60 * 60_000);
-  const countRes = await query<{ n: number }>(
-    `SELECT count(*)::int AS n FROM growth_activities
-     WHERE tenant_id=$1 AND agent_id=$2 AND plugin_instance_id=$3 AND kind='video_watch' AND created_at >= $4`,
-    [tenantId, agentId, pluginInstanceId, since],
-  );
-  if (Number(countRes.rows[0]?.n ?? 0) >= policy.backgroundMaxActivitiesPerDay) {
-    return { ok: false, errorCode: 'DAILY_ACTIVITY_LIMIT_REACHED', detail: { count: Number(countRes.rows[0]?.n ?? 0), max: policy.backgroundMaxActivitiesPerDay } };
-  }
+  const stats = await watchQuota(tenantId, agentId, pluginInstanceId, policy);
+  if (stats.completed >= stats.limit) return { ok: false, errorCode: 'DAILY_ACTIVITY_LIMIT_REACHED', detail: stats };
+  if (stats.failed >= stats.failureLimit) return { ok: false, errorCode: 'WATCH_FAILURE_LIMIT', detail: stats };
   return { ok: true };
 }
 
@@ -411,22 +448,24 @@ function extractJsonObject(text: string): Record<string, unknown> | null {
   }
 }
 
-function splitSubtitleSegments(lines: Array<{ fromMs: number; toMs: number; content: string }>, maxChars = 4000, maxSegments = 3): Array<Array<{ fromMs: number; toMs: number; content: string }>> {
+export function splitSubtitleSegments(lines: Array<{ fromMs: number; toMs: number; content: string }>, maxChars = 4000, maxSegments = 3): Array<Array<{ fromMs: number; toMs: number; content: string }>> {
   const segments: Array<Array<{ fromMs: number; toMs: number; content: string }>> = [];
   let current: Array<{ fromMs: number; toMs: number; content: string }> = [];
   let chars = 0;
   for (const line of lines) {
     if (current.length && (chars + line.content.length > maxChars || current.length >= 120)) {
       segments.push(current);
-      if (segments.length >= maxSegments) break;
+      // 先完整分段，再在预算内从片头到片尾取样。
       current = [];
       chars = 0;
     }
     current.push({ fromMs: line.fromMs, toMs: line.toMs, content: line.content });
     chars += line.content.length;
   }
-  if (current.length && segments.length < maxSegments) segments.push(current);
-  return segments;
+  if (current.length) segments.push(current);
+  if (segments.length <= maxSegments) return segments;
+  return Array.from({length: maxSegments}, (_, i) =>
+    segments[Math.round(i * (segments.length - 1) / Math.max(1, maxSegments - 1))]!);
 }
 
 function parseStringArray(value: unknown, max = 12): string[] {
@@ -511,10 +550,6 @@ function enforceActivityBudget(u: UsageTracker, policy: AutonomyPolicy, startedA
   if (u.modelCalls + nextCalls > policy.backgroundMaxModelCallsPerActivity) throw new BudgetStop('activity', 'ACTIVITY_MODEL_CALL_LIMIT');
   if (u.inputTokens + u.outputTokens >= policy.backgroundMaxTokensPerActivity) throw new BudgetStop('activity', 'ACTIVITY_TOKEN_LIMIT');
   if (nowMs() - startedAtMs > policy.backgroundMaxDurationMs) throw new BudgetStop('activity', 'ACTIVITY_DURATION_LIMIT');
-}
-
-async function ensureActivityResourceBudget(u: UsageTracker, row: ActivityRow, generation: number): Promise<void> {
-  if (u.downloadBytes > 0) await updateActivityProgressOnly(row, generation, { usage: usageSnapshot(u) });
 }
 
 async function persistEvidenceForFrame(input: {
@@ -879,9 +914,32 @@ async function markPaused(row: ActivityRow, generation: number, reasonCode: stri
   return { status: 'paused', lifecycle: 'paused', activityId: row.id, errorCode: reasonCode, reason: reasonCode, modelCalls: Number(((next.progress as Record<string, unknown>)?.usage as Record<string, unknown> | undefined)?.modelCalls ?? 0), outcome: (next.progress as Record<string, unknown>)?.outcome as Record<string, unknown> };
 }
 
-export async function advanceBilibiliActivity(activityId: string, opts: { maxAttempts?: number } = {}): Promise<PipelineResult> {
+export async function advanceBilibiliActivity(activityId: string, opts: { maxAttempts?: number; generation?: number } = {}): Promise<PipelineResult> {
+  // 手动试运行、定时调度和重试任务可能同时到达。每个活动只允许一个执行者调用模型。
+  // 会话锁可跨网络请求，不占用长事务。异常断连时由数据库释放。
+  const lock = await getPool().connect();
+  const key = 'bilibili-watch:' + activityId;
+  let held = false;
+  try {
+    held = (await lock.query('SELECT pg_try_advisory_lock(hashtextextended($1,0)) AS acquired', [key])).rows[0].acquired;
+    if (!held) return {status:'blocked',lifecycle:'queued',activityId,errorCode:'ACTIVITY_IN_PROGRESS',modelCalls:0};
+    return await advanceExclusive(activityId, opts);
+  } finally {
+    let discard = false;
+    if (held) {
+      try { await lock.query('SELECT pg_advisory_unlock(hashtextextended($1,0))', [key]); }
+      catch { discard = true; }
+    }
+    lock.release(discard);
+  }
+}
+
+async function advanceExclusive(activityId: string, opts: {maxAttempts?: number; generation?: number}): Promise<PipelineResult> {
   const initial = await loadActivity(activityId);
   if (!initial) return { status: 'failed', lifecycle: 'failed', activityId, errorCode: 'ACTIVITY_NOT_FOUND', reason: 'ACTIVITY_NOT_FOUND', modelCalls: 0 };
+  if (opts.generation != null && opts.generation !== Number(initial.activity_generation)) {
+    return {status:'blocked',lifecycle:activityLifecycle(initial),activityId,errorCode:'ACTIVITY_GENERATION_CHANGED',modelCalls:0};
+  }
   const tenantId = initial.tenant_id;
   const agentId = initial.agent_id;
   const userId = initial.user_id;
@@ -891,7 +949,7 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
   let lifecycle = activityLifecycle(row);
   if (TERMINAL.includes(lifecycle)) {
     if (lifecycle === 'completed') {
-      return { status: 'completed', lifecycle, activityId, modelCalls: Number(((row.progress ?? {}) as Record<string, unknown>).usageMap ?? 0), outcome: (row.progress as Record<string, unknown> | null)?.outcome as Record<string, unknown> };
+      return { status: 'completed', lifecycle, activityId, modelCalls: initialUsage(row.progress ?? {}).modelCalls, outcome: (row.progress as Record<string, unknown> | null)?.outcome as Record<string, unknown> };
     }
     return {
       status: lifecycle === 'cancelled' ? 'cancelled' : lifecycle === 'unsupported' ? 'unsupported' : lifecycle === 'paused' ? 'paused' : 'failed',
@@ -901,10 +959,18 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
     };
   }
   const generation = Number(row.activity_generation ?? 1);
-  const policy = await getAutonomyPolicy(tenantId);
+  const policy = { ...await getAutonomyPolicy(tenantId) };
   const progress0 = (row.progress ?? {}) as Record<string, unknown>;
   const usage = initialUsage(progress0);
-  const startedAtMs = typeof progress0.startedAtMs === 'number' ? progress0.startedAtMs : nowMs();
+  // 仅计算本轮执行。排队、暂停、等待重试以及上次失败不计入本轮。
+  const startedAtMs = nowMs();
+  let stage = '检查权限';
+  const checkpoint = async (name: string) => {
+    await assertAlive(row, generation);
+    enforceActivityBudget(usage, policy, startedAtMs, 0);
+    stage = name;
+    await updateActivityProgressOnly(row, generation, { watchStage: stage, startedAtMs, elapsedMs: nowMs() - startedAtMs });
+  };
   const correlationId = String(progress0.correlationId ?? newId());
   const rawRef = String(progress0.videoRef ?? progress0.bvid ?? '');
   const bvidRaw = String(progress0.bvid ?? progress0.videoRef ?? '').replace(/^BV/i, '');
@@ -925,11 +991,18 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
 
   try {
     // 权限/配置运行时复检（撤权或关闭插件后拒绝继续获取/理解/提交）。
+    await assertAlive(row,generation);
     const runtime = await getBilibiliRuntimeInfo(tenantId, pluginInstanceId);
     if (!runtime.enabled) return await markFailedOrUnsupported(row, generation, 'failed', 'PERMISSION_REVOKED_PLUGIN_DISABLED', {});
     if (runtime.config.activityMode === 'paused') return await markPaused(row, generation, 'ACTIVITY_PAUSED', {}, null);
     if (runtime.config.activityMode !== 'autonomous') return await markFailedOrUnsupported(row, generation, 'failed', 'PERMISSION_REVOKED_MANUAL_MODE', {});
 
+    policy.backgroundMaxDurationMs = runtime.config.watchTimeoutSeconds
+      ? runtime.config.watchTimeoutSeconds * 1000 : policy.backgroundMaxDurationMs;
+    if (!policy.autonomousActivityEnabled || policy.sleepMode)
+      return await markPaused(row, generation, policy.sleepMode ? 'SLEEP_MODE' : 'AUTONOMY_DISABLED_BY_POLICY', {}, null);
+    const ready = await checkWatchAccess({tenantId, agentId, userId, instanceId: pluginInstanceId, config: runtime.config});
+    if (ready.blocked) return await markFailedOrUnsupported(row, generation, 'failed', ready.blocked, {stage});
     // ---------------- acquiring ----------------
     if (['selected', 'queued', 'waiting_retry', 'paused'].includes(lifecycle)) {
       // paused 不应直接进入（除非调用方显式恢复且 generation 已更新）；这里复检会拦截。
@@ -949,6 +1022,7 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
     let perceptionPlan = (progress.perceptionPlan && typeof progress.perceptionPlan === 'object' ? progress.perceptionPlan : {}) as Record<string, unknown>;
 
     if (!acquisition.detailConfirmed) {
+      await checkpoint('获取视频信息');
       const detail = await getBilibiliVideoDetail(tenantId, pluginInstanceId, `BV${bvidRaw}`, { mode: 'autonomous' });
       if (detail.status !== 'success' || !detail.video) {
         return await markFailedOrUnsupported(row, generation, 'failed', detail.errorCode ?? 'VIDEO_DETAIL_FAILED', { detailStatus: detail.status });
@@ -981,10 +1055,13 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
 
     // 字幕获取：只保存服务端 WBI 验证过的字幕轨票据，再按其生成分段证据；失败/隔离不写有效证据。
     const prevSubtitle = (acquisition.subtitle && typeof acquisition.subtitle === 'object' ? acquisition.subtitle : null) as Record<string, unknown> | null;
+    if (ready.subtitleError && prevSubtitle?.status === 'verified') {
+      acquisition = { ...acquisition, subtitle: {status:'disabled', errorCode:ready.subtitleError} };
+    }
     if (!acquisition.subtitleAttempted || prevSubtitle?.status === 'failed') {
-      await assertAlive(row, generation);
-      if (!runtime.config.allowSubtitles) {
-        acquisition = { ...acquisition, subtitleAttempted: true, subtitle: { status: 'disabled', errorCode: 'SUBTITLES_DISABLED' } };
+      await checkpoint('校验字幕');
+      if (!runtime.config.allowSubtitles || ready.subtitleError) {
+        acquisition = { ...acquisition, subtitleAttempted: true, subtitle: { status: 'disabled', errorCode: ready.subtitleError ?? 'SUBTITLES_DISABLED' } };
       } else {
         const track = await verifyAndStoreBilibiliSubtitleTrack({
           tenantId, instanceId: pluginInstanceId, agentId, rawRef: `BV${bvidRaw}`, cid, partRef, mode: 'autonomous',
@@ -992,6 +1069,7 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
         if (track.status === 'success' && 'verificationState' in track && track.verificationState === 'verified' && 'verificationId' in track && track.verificationId) {
           // 写证据前复检取消/暂停/世代，阻断主人交互打断后的迟到提交。
           await assertAlive(row, generation);
+          await checkpoint('保存字幕分段');
           const consumed = await consumeBilibiliSubtitleRanges({
             tenantId, instanceId: pluginInstanceId, agentId, userId, activityId: row.id,
             videoRef: `BV${bvidRaw}`, cid, partRef, verificationId: track.verificationId,
@@ -1024,88 +1102,65 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
       await updateActivityProgressOnly(row, generation, { acquisition });
     }
 
-    // 轻量非实时视觉 v0：仅在 allowVision=true 且视觉路由可用时下载视频并抽 4–8 帧；否则明确降级。
-    if (!acquisition.visionAttempted) {
-      await assertAlive(row, generation);
-      let visionPermissionError: string | null = null;
-      if (runtime.config.allowVision) {
-        const vg = await evaluatePluginPermission({
-          tenantId, pluginInstanceId, agentId, capabilityKey: 'bilibili.perceive.image',
-          subjectType: 'object', subjectRef: row.id,
-          context: { mode: 'autonomous', isOwner: false, agentId },
-        });
-        if (!vg.allowed) visionPermissionError = vg.reasonCode ?? 'PERMISSION_DENIED';
+    // 只保留时间、已完成的观察及内容哈希。签名地址和临时媒体不写入检查点。
+    let dash: Awaited<ReturnType<typeof openBilibiliSegments>> | undefined;
+    let extracted: SampledFrame[] = [];
+    const priorVideo = acquisition.vision as {strategy?: string; mediaId?: string} | undefined;
+    if (ready.visionError) {
+      acquisition = { ...acquisition, visionAttempted:true, vision:{status:'disabled',errorCode:ready.visionError} };
+      perceptionPlan = { ...perceptionPlan, vision:false };
+    } else if (!acquisition.visionAttempted || priorVideo?.strategy === 'dash_segments') {
+      await checkpoint('获取视频片段');
+      const remaining = Math.min(policy.backgroundMaxDownloadBytes, runtime.config.maxMediaBytes) - usage.downloadBytes;
+      let vision: Record<string,unknown>;
+      try {
+        if (remaining <= 0) throw new SegmentError('DOWNLOAD_BUDGET_EXHAUSTED');
+        const media = durationMs > 30 * 60_000 || priorVideo?.strategy === 'dash_segments' ? null :
+          await fetchBilibiliMedia(tenantId, pluginInstanceId, `BV${bvidRaw}`, {
+            cid, actor:{userId,correlationId}, agentId, activityId:row.id, quality:16, maxBytes:remaining, writeEvidence:true,
+          });
+        if (media?.status === 'success' && media.mediaId) {
+          usage.downloadBytes += Number(media.bytes);
+          const owned = await getOwnedMedia(tenantId,userId,media.mediaId,agentId);
+          await checkpoint('提取关键帧');
+          const sampled = await sampleVideoFrames(resolveStoragePath(String(owned.storage_path)), {
+            durationMs:Number(media.durationMs ?? durationMs),maxFrames:policy.backgroundMaxFramesPerVideo,signal:withJobSignal(),
+          });
+          extracted = sampled.actualFrames;
+          vision = {status:'frames_sampled',mediaId:media.mediaId,mediaEvidenceId:media.evidenceId ?? null,
+            bytes:media.bytes,durationMs:sampled.durationMs,strategy:sampled.strategy,requestedFrames:sampled.requestedFrames,
+            framePlan:extracted.map(({timestampMs,sha256,bytes})=>({timestampMs,sha256,bytes})),limitations:sampled.limitations};
+          progress = {...progress,mediaRef:media.mediaId,mediaEvidenceId:media.evidenceId ?? null};
+        } else if (!media || ['MEDIA_TOO_LARGE','DASH_UNSUPPORTED','NO_PROGRESSIVE_STREAM'].includes(String(media.errorCode))) {
+          dash = await openBilibiliSegments(tenantId,pluginInstanceId,`BV${bvidRaw}`,cid,{
+            durationMs, maxFrames:policy.backgroundMaxFramesPerVideo,maxBytes:remaining,
+            beforeRead:async () => {
+              await checkpoint('分段读取画面');
+              const current = await getBilibiliRuntimeInfo(tenantId,pluginInstanceId);
+              const check = await checkWatchAccess({tenantId,agentId,userId,instanceId:pluginInstanceId,config:current.config});
+              if (!current.enabled || current.config.activityMode !== 'autonomous' || check.blocked || check.visionError)
+                throw new SegmentError(check.visionError ?? check.blocked ?? 'PERMISSION_REVOKED');
+            },
+            charge:async bytes => {
+              usage.downloadBytes += bytes;
+              await updateActivityProgressOnly(row,generation,{usage:usageSnapshot(usage)});
+            },
+          });
+          vision = {status:'segments_ready',strategy:'dash_segments',durationMs,
+            framePlan:dash.plan.map(({timestampMs})=>({timestampMs})),limitations:['仅抽取部分片段的首帧']};
+        } else throw new SegmentError(media.errorCode ?? 'MEDIA_FETCH_FAILED');
+      } catch (err) {
+        if (err instanceof BudgetStop || err instanceof ActivityStop) throw err;
+        vision = {status:'degraded',errorCode:err instanceof SegmentError ? err.message : err instanceof AppError ? err.code : 'MEDIA_FETCH_FAILED'};
       }
-      if (!runtime.config.allowVision) {
-        acquisition = { ...acquisition, visionAttempted: true, vision: { status: 'disabled', errorCode: 'VISION_DISABLED' } };
-        perceptionPlan = { ...perceptionPlan, vision: false };
-      } else if (visionPermissionError) {
-        acquisition = { ...acquisition, visionAttempted: true, vision: { status: 'disabled', errorCode: visionPermissionError } };
-        perceptionPlan = { ...perceptionPlan, vision: false };
-      } else {
-        let visionReady = false;
-        let visionError: string | null = null;
-        try {
-          await preflightCapability(tenantId, {
-            agentId, userId, source: 'bilibili.autonomous.vision', priorityClass: 'background',
-            correlationId, taskId: row.id, cognitiveTier: 'L1', taskPurpose: 'autonomous_visual_observation',
-          }, 'vision.analyze');
-          visionReady = true;
-        } catch (err) {
-          visionError = err instanceof AppError ? err.code : 'VISION_CAPABILITY_UNAVAILABLE';
-        }
-        if (!visionReady) {
-          acquisition = { ...acquisition, visionAttempted: true, vision: { status: 'degraded', errorCode: visionError ?? 'VISION_CAPABILITY_UNAVAILABLE' } };
-          perceptionPlan = { ...perceptionPlan, vision: false };
-        } else {
-          const remainingDownload = policy.backgroundMaxDownloadBytes - usage.downloadBytes;
-          if (remainingDownload <= 0) {
-            acquisition = { ...acquisition, visionAttempted: true, vision: { status: 'degraded', errorCode: 'DOWNLOAD_BUDGET_EXHAUSTED' } };
-          } else {
-            await assertAlive(row, generation);
-            const media = await fetchBilibiliMedia(tenantId, pluginInstanceId, `BV${bvidRaw}`, {
-              cid, actor: { userId, correlationId }, agentId, activityId: row.id,
-              maxBytes: Math.min(remainingDownload, runtime.config.maxMediaBytes), writeEvidence: true,
-            });
-            if (media.status === 'success' && media.mediaId) {
-              usage.downloadBytes += Number(media.bytes ?? 0);
-              const owned = await getOwnedMedia(tenantId, userId, media.mediaId, agentId);
-              const filePath = resolveStoragePath(String(owned.storage_path));
-              try {
-                const sampled = await sampleVideoFrames(filePath, {
-                  durationMs: Number(media.durationMs ?? durationMs),
-                  maxFrames: policy.backgroundMaxFramesPerVideo,
-                  signal: withJobSignal(),
-                });
-                acquisition = {
-                  ...acquisition, visionAttempted: true,
-                  vision: {
-                    status: 'frames_sampled', mediaId: media.mediaId, mediaEvidenceId: media.evidenceId ?? null,
-                    bytes: Number(media.bytes ?? 0), durationMs: Number(media.durationMs ?? durationMs),
-                    strategy: sampled.strategy, requestedFrames: sampled.requestedFrames,
-                    framePlan: sampled.actualFrames.map((f) => ({ timestampMs: f.timestampMs, sha256: f.sha256, bytes: f.bytes })),
-                    limitations: sampled.limitations,
-                  },
-                };
-                perceptionPlan = { ...perceptionPlan, vision: true };
-                progress = { ...progress, mediaRef: media.mediaId, mediaEvidenceId: media.evidenceId ?? null };
-              } catch (err) {
-                const code = err instanceof AppError ? err.code : 'VISION_SAMPLING_FAILED';
-                acquisition = { ...acquisition, visionAttempted: true, vision: { status: 'degraded', errorCode: code, mediaId: media.mediaId } };
-                progress = { ...progress, mediaRef: media.mediaId };
-              }
-            } else {
-              acquisition = { ...acquisition, visionAttempted: true, vision: { status: 'degraded', errorCode: media.errorCode ?? 'MEDIA_FETCH_FAILED' } };
-            }
-          }
-        }
-      }
-      await updateActivityProgressOnly(row, generation, { acquisition, perceptionPlan });
+      acquisition = {...acquisition,visionAttempted:true,vision};
+      perceptionPlan = {...perceptionPlan, vision:!!vision.framePlan};
+      await updateActivityProgressOnly(row, generation, { acquisition, perceptionPlan, usage: usageSnapshot(usage) });
     }
     await assertAlive(row, generation);
     row = await transitionActivity(row, generation, 'interpreting', {
       reasonCode: 'interpreting_content',
-      progressPatch: { acquisition, perceptionPlan, usage: usageSnapshot(usage), ...progress },
+      progressPatch: { ...progress, acquisition, perceptionPlan, usage: usageSnapshot(usage), watchStage: stage },
       checkpoint: { stage: 'interpreting' },
     });
     lifecycle = 'interpreting';
@@ -1132,21 +1187,26 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
     // 若取消/权限撤销发生在这里，直接停止，不调用模型。
     await assertAlive(row, generation);
     const runtimeMid = await getBilibiliRuntimeInfo(tenantId, pluginInstanceId);
-    if (!runtimeMid.enabled || runtimeMid.config.activityMode !== 'autonomous') {
+    if (!runtimeMid.enabled || runtimeMid.config.activityMode !== 'autonomous' ||
+        (subtitleLines.length && !runtimeMid.config.allowSubtitles) || (visionAcq.framePlan && !runtimeMid.config.allowVision)) {
       return await markFailedOrUnsupported(row, generation, 'failed', 'PERMISSION_REVOKED', { phase: 'interpreting' });
     }
 
     let priorInterpret = (progress.interpretation && typeof progress.interpretation === 'object' ? progress.interpretation : {}) as Record<string, unknown>;
+    if (ready.visionError || !runtimeMid.config.allowVision) priorInterpret = { ...priorInterpret, visionFrames: [] };
+    if (!subtitleLines.length) priorInterpret = { ...priorInterpret, l1Segments: [] };
     const l1Segments = Array.isArray(priorInterpret.l1Segments) ? priorInterpret.l1Segments as Array<Record<string, unknown>> : [];
 
     // L1 字幕分段理解
     if (subtitleLines.length) {
-      const segments = splitSubtitleSegments(subtitleLines, 4000, 3);
-      const results = [...l1Segments];
+      const segments = splitSubtitleSegments(subtitleLines, 4000, Math.min(3, Math.max(1,policy.backgroundMaxModelCallsPerActivity - 1)));
+      const results = l1Segments.slice(0,segments.length);
       for (let i = 0; i < segments.length; i++) {
-        const existing = results[i];
-        if (existing && existing.status === 'ok') continue;
+        const existing = results[i] as {status?: string; range?: { fromMs: number; toMs: number }} | undefined;
+        if (existing?.status === 'ok' && existing.range?.fromMs === segments[i]![0]!.fromMs &&
+            existing.range?.toMs === segments[i]!.at(-1)!.toMs) continue;
         await assertAlive(row, generation);
+        await checkpoint(`理解字幕（${i+1}/${segments.length}）`);
         enforceActivityBudget(usage, policy, startedAtMs, 1);
         try {
           const res = await completeChat(
@@ -1172,7 +1232,7 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
           const summary = String(parsed.summary ?? '').trim().slice(0, 1200);
           if (!summary) throw new AppError('PROVIDER_INVALID_OUTPUT', 'L1 理解摘要为空', { retryable: true });
           results[i] = {
-            status: 'ok', summary, observations: parseStringArray(parsed.observations), uncertainties: parseStringArray(parsed.uncertainties),
+            status: 'ok', chars: segments[i]!.reduce((n,l)=>n+l.content.length,0), lineCount: segments[i]!.length, summary, observations: parseStringArray(parsed.observations), uncertainties: parseStringArray(parsed.uncertainties),
             model: res.model, finishReason: res.finishReason, tokens: Number(res.usage?.totalTokens ?? ((res.usage?.inputTokens ?? 0) + (res.usage?.outputTokens ?? 0))),
             range: { fromMs: segments[i]![0]!.fromMs, toMs: segments[i]![segments[i]!.length - 1]!.toMs },
           };
@@ -1187,7 +1247,7 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
             throw new ActivityStop('cancelled', err.code);
           }
           results[i] = { status: 'failed', errorCode: err instanceof AppError ? err.code : 'MODEL_CALL_FAILED', error: err instanceof Error ? err.message.slice(0, 300) : String(err) };
-          await updateActivityProgressOnly(row, generation, { interpretation: { l1Segments: results, updatedAt: clockNow().toISOString() }, usage: usageSnapshot(usage) });
+          await updateActivityProgressOnly(row, generation, { interpretation: { ...priorInterpret, l1Segments: results, updatedAt: clockNow().toISOString() }, usage: usageSnapshot(usage) });
           throw err;
         }
         priorInterpret = { ...priorInterpret, l1Segments: results };
@@ -1203,31 +1263,37 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
     const mediaId = typeof visionAcq.mediaId === 'string' ? visionAcq.mediaId : null;
     const visionResults = Array.isArray(priorInterpret.visionFrames) ? priorInterpret.visionFrames as Array<Record<string, unknown>> : [];
     const frameEvidenceIds: string[] = [];
-    if (framePlan.length && mediaId) {
+    if (framePlan.length && (mediaId || dash)) {
       await assertAlive(row, generation);
-      const owned = await getOwnedMedia(tenantId, userId, mediaId, agentId);
-      const filePath = resolveStoragePath(String(owned.storage_path));
-      let extracted: Array<{ timestampMs: number; sha256: string; bytes: number; buffer: Buffer }> = [];
-      try {
-        const sampled = await sampleVideoFrames(filePath, { durationMs: Number(visionAcq.durationMs ?? durationMs), maxFrames: framePlan.length, signal: withJobSignal() });
-        extracted = sampled.actualFrames.map((f) => ({ timestampMs: f.timestampMs, sha256: f.sha256, bytes: f.bytes, buffer: f.buffer }));
-      } catch (err) {
-        priorInterpret = { ...priorInterpret, visionFrames: visionResults, visionDegraded: err instanceof AppError ? err.code : 'VISION_SAMPLING_FAILED' };
-      }
-      for (const planned of framePlan) {
-        const actual = extracted.find((f) => f.timestampMs === planned.timestampMs && f.sha256 === planned.sha256);
-        if (!actual) {
-          visionResults.push({ timestampMs: planned.timestampMs, status: 'skipped_hash_mismatch', sha256: planned.sha256 });
-          continue;
+      const pending = framePlan.filter(p => !visionResults.some(v=>v.status === 'ok' && v.timestampMs === p.timestampMs &&
+        (!p.sha256 || p.sha256 === v.sha256)));
+      if (mediaId && pending.length && !extracted.length) {
+        const owned = await getOwnedMedia(tenantId,userId,mediaId,agentId);
+        await checkpoint('继续提取关键帧');
+        try {
+          extracted = (await sampleVideoFrames(resolveStoragePath(String(owned.storage_path)), {
+            durationMs:Number(visionAcq.durationMs ?? durationMs),timestampsMs:pending.map(p=>p.timestampMs),signal:withJobSignal()
+          })).actualFrames;
+        } catch (err) {
+          visionAcq.errorCode = err instanceof AppError ? err.code : 'VISION_SAMPLING_FAILED';
         }
-        const already = visionResults.find((v) => Number(v.timestampMs) === planned.timestampMs && v.status === 'ok');
-        if (!already) {
+      }
+      for (const planned of pending) {
           await assertAlive(row, generation);
-          if (usage.visionCalls >= 8 || usage.modelCalls >= policy.backgroundMaxModelCallsPerActivity) {
+          if (usage.visionCalls >= 8 || usage.modelCalls >= policy.backgroundMaxModelCallsPerActivity - 1 && (l1Segments.length > 0 || visionResults.some(v => v.status === 'ok'))) {
             visionResults.push({ timestampMs: planned.timestampMs, status: 'skipped_budget', sha256: planned.sha256 });
             break;
           }
           try {
+            const actual = dash ? await dash.frame(planned.timestampMs)
+              : extracted.find(f=>f.timestampMs === planned.timestampMs && f.sha256 === planned.sha256);
+            if (!actual) {
+              visionAcq.errorCode ??= 'FRAME_HASH_MISMATCH';
+              continue;
+            }
+            planned.sha256 = actual.sha256;
+            planned.bytes = actual.bytes;
+            await checkpoint(`分析画面（${framePlan.indexOf(planned)+1}/${framePlan.length}）`);
             enforceActivityBudget(usage, policy, startedAtMs, 1);
             const vr = await callCapability<{ text?: string; model?: string; usage?: { inputTokens?: number; outputTokens?: number } }>(
               tenantId,
@@ -1253,18 +1319,18 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
               callId: vr.meta.callId ?? null, tokens: Number((vr.output.usage as Record<string, unknown> | undefined)?.totalTokens ?? ((vr.output.usage?.inputTokens ?? 0) + (vr.output.usage?.outputTokens ?? 0))),
             });
           } catch (err) {
-            if (err instanceof BudgetStop) throw err;
+            if (err instanceof BudgetStop || err instanceof ActivityStop) throw err;
             if (err instanceof AppError && (err.code === 'BUDGET_EXCEEDED' || err.code === 'PRICE_NOT_CONFIGURED')) throw new BudgetStop('tenant', err.code);
             if (err instanceof AppError && err.code === 'EXPIRED') {
               const fresh = await loadActivity(row.id, tenantId);
               if (fresh?.state === 'paused' || fresh?.lifecycle_state === 'paused') throw new ActivityStop('paused', err.code);
               throw new ActivityStop('cancelled', err.code);
             }
-            visionResults.push({ timestampMs: planned.timestampMs, status: 'failed', errorCode: err instanceof AppError ? err.code : 'VISION_CALL_FAILED' });
+            visionAcq.errorCode = err instanceof SegmentError ? err.message : err instanceof AppError ? err.code : 'VISION_CALL_FAILED';
+            visionResults.push({ timestampMs:planned.timestampMs, status:'failed', errorCode:visionAcq.errorCode });
           }
-        }
         priorInterpret = { ...priorInterpret, visionFrames: visionResults };
-        await updateActivityProgressOnly(row, generation, { interpretation: priorInterpret, usage: usageSnapshot(usage) });
+        await updateActivityProgressOnly(row, generation, { acquisition, interpretation: priorInterpret, usage: usageSnapshot(usage) });
       }
     }
     for (const vr of visionResults) {
@@ -1290,7 +1356,7 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
     const visionObservations = visionOk.map((v) => `[${Number(v.timestampMs)}ms] ${String(v.text ?? '')}`).slice(0, 12);
     const uncertainties = Array.from(new Set([
       ...l1Ok.flatMap((s) => Array.isArray(s.uncertainties) ? s.uncertainties as unknown[] : []).map(String),
-      ...(subtitleLines.length ? [] : ['未获得可信字幕']),
+      ...(subtitleLines.length ? (l1Ok.reduce((n,l)=>n+Number(l.lineCount ?? 0),0) < subtitleLines.length ? ['仅分析了部分字幕段落'] : []) : ['未获得可信字幕']),
       ...(visionOk.length ? ['画面仅抽样若干时间点，不能推断连续动作'] : ['未抽看视频画面']),
       '未获取音频或语音转写',
     ])).slice(0, 12);
@@ -1330,8 +1396,11 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
       progressPatch: { interpretation: priorInterpret, usage: usageSnapshot(usage) },
     });
     lifecycle = 'reflecting';
+    // 复用整合结果前核对实际使用的证据，防止撤销画面授权后沿用先前的视觉总结。
+    const reflectionInput = JSON.stringify([subtitleTrackMeta?.normalizedHash, l1Summary, visionObservations]);
     let l2Parsed = (progress.reflection && typeof progress.reflection === 'object' ? progress.reflection : null) as Record<string, unknown> | null;
-    if (!l2Parsed || l2Parsed.status !== 'ok') {
+    if (!l2Parsed || l2Parsed.status !== 'ok' || l2Parsed.inputHash !== createHash('sha256').update(reflectionInput).digest('hex')) {
+      await checkpoint('整理观看结果');
       enforceActivityBudget(usage, policy, startedAtMs, 1);
       const interestsRes = await query<{ id: string; topic_key: string; display_name: string; version: number; source_kind: string }>(
         `SELECT id, topic_key, display_name, version, source_kind FROM interest_profiles
@@ -1407,7 +1476,7 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
       if (!experienceSummary) throw new AppError('PROVIDER_INVALID_OUTPUT', 'L2 经历摘要为空', { retryable: true });
       const rawSignals = Array.isArray(parsed.interestSignals) ? parsed.interestSignals as Array<Record<string, unknown>> : [];
       l2Parsed = {
-        status: 'ok', experienceSummary,
+        status: 'ok', experienceSummary, inputHash: createHash('sha256').update(reflectionInput).digest('hex'),
         thoughts: String(parsed.thoughts ?? '').trim().slice(0, 800) || null,
         uncertainties: parseStringArray(parsed.uncertainties).slice(0, 8),
         interestSignals: rawSignals
@@ -1422,10 +1491,12 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
       await updateActivityProgressOnly(row, generation, { reflection: l2Parsed, usage: usageSnapshot(usage) });
     }
 
-    await assertAlive(row, generation);
+    await checkpoint('保存观看结果');
     // 提交前最后一次权限复检：运行期间撤权/关闭插件不得继续提交经历或记忆。
     const runtimeFinal = await getBilibiliRuntimeInfo(tenantId, pluginInstanceId);
-    if (!runtimeFinal.enabled || runtimeFinal.config.activityMode !== 'autonomous') {
+    const finalAccess = await checkWatchAccess({tenantId, agentId, userId, instanceId: pluginInstanceId, config: runtimeFinal.config});
+    if (!runtimeFinal.enabled || runtimeFinal.config.activityMode !== 'autonomous' ||
+        finalAccess.blocked || (visionOk.length && finalAccess.visionError) || (l1Ok.length && finalAccess.subtitleError)) {
       return await markFailedOrUnsupported(row, generation, 'failed', 'PERMISSION_REVOKED', { phase: 'before_commit' });
     }
     const matchedInterestRes = typeof progress.topicKey === 'string' && progress.topicKey
@@ -1451,13 +1522,13 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
         },
         vision: {
           status: visionOk.length ? 'sampled_frames_understood' : framePlan.length ? 'sampled_but_not_understood' : 'degraded_or_disabled',
-          strategy: framePlan.length ? 'uniform_4_8' : null, frameCount: visionOk.length, plannedFrames: framePlan.length,
+          strategy: framePlan.length ? visionAcq.strategy : null, frameCount: visionOk.length, plannedFrames: framePlan.length,
           analyzedFrames: visionOk.map((v) => ({ timestampMs: Number(v.timestampMs), sha256: String(v.sha256 ?? ''), model: v.model ?? null })),
           mediaId, errorCode: visionAcq.errorCode ?? null, limitations: visionAcq.limitations ?? [],
         },
         audio: acoustic,
         modelUnderstanding: {
-          l1Segments: l1Ok.length, subtitleCharsReceived: subtitleLines.reduce((n, l) => n + l.content.length, 0),
+          l1Segments: l1Ok.length, subtitleCharsReceived: l1Ok.reduce((n, l) => n + Number(l.chars ?? 0), 0),
           l2SubjectIntegrated: true, models: Array.from(new Set([...l1Ok.map((s) => s.model), (l2Parsed as Record<string, unknown>).model].filter(Boolean).map(String))),
         },
         fullWatch: false, canClaimFullWatch: false,
@@ -1468,6 +1539,7 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
     const committed = await commitExperienceAndProposals({
       row, generation, lifecycle: 'completed',
       progressPatch: {
+        watchStage: '处理完成', elapsedMs: nowMs() - startedAtMs,
         perception,
         interpretation: priorInterpret,
         reflection: l2Parsed,
@@ -1536,7 +1608,8 @@ export async function advanceBilibiliActivity(activityId: string, opts: { maxAtt
         // 单活动预算耗尽：做有限探索收尾，不产生经历/记忆。
         const fresh = await loadActivity(row.id, tenantId);
         if (fresh && fresh.state === 'active' && !fresh.cancel_intent && Number(fresh.activity_generation) === generation) {
-          return await markFailedOrUnsupported(fresh, generation, 'unsupported', err.reasonCode, { budgetScope: 'activity' }, {
+          return await markFailedOrUnsupported(fresh, generation, 'unsupported', err.reasonCode, { budgetScope: 'activity', stage, elapsedMs: nowMs() - startedAtMs, limitMs: policy.backgroundMaxDurationMs }, {
+            watchStage: stage, elapsedMs: nowMs() - startedAtMs,
             usage: usageSnapshot(usage),
             outcome: { kind: 'limited_exploration', reasonCode: err.reasonCode, experienceFormed: false, limitedExploration: true, fullWatch: false },
           });
@@ -1595,6 +1668,17 @@ export function classifyBilibiliFailureDiagnostic(
 } {
   if (!errorCode) return { failureStage: 'none', recoveryAction: null };
   const code = String(errorCode).toUpperCase();
+  const limits: Record<string, string> = {
+    ACTIVITY_DURATION_LIMIT: '本次处理超时。可从已保存的进度重试，或在 B站插件调整单次时限。',
+    ACTIVITY_TOKEN_LIMIT: '本次文字用量已达上限，请减少分析内容或调整单次用量。',
+    ACTIVITY_MODEL_CALL_LIMIT: '本次模型调用次数已达上限，请减少抽帧或调整模型调用次数。',
+    DAILY_ACTIVITY_LIMIT_REACHED: '过去 24 小时的完成次数已达上限，较早的记录满 24 小时后恢复。',
+    WATCH_FAILURE_LIMIT: '过去 24 小时多次探索失败，已暂停自动选片。请先检查失败原因。',
+  };
+  if (limits[code]) return { failureStage: 'budget', recoveryAction: limits[code] };
+  if (code === 'CONSENT_REQUIRED') return { failureStage: 'permission', recoveryAction: '请在权限与隐私中核对当前模型服务的云端授权。' };
+  if (/^(NETWORK_ERROR|TIMEOUT|MEDIA_HTTP_|RISK_CONTROL_BACKOFF|UPSTREAM_UNAVAILABLE)/.test(code))
+    return { failureStage: 'network', recoveryAction: '网络请求失败或平台暂时限制读取，请稍后再试。' };
   if (/(LOGIN|COOKIE|SESSDATA|AUTH_EXPIRED|NOT_LOGGED_IN|QR_EXPIRED|UNAUTHORIZED)/.test(code)) {
     return { failureStage: 'auth', recoveryAction: 'B站登录凭证已失效或未登录，请前往插件中心重新扫码或更新登录态。' };
   }
@@ -1604,13 +1688,13 @@ export function classifyBilibiliFailureDiagnostic(
   if (/(BUDGET|QUOTA|RATE_LIMIT)/.test(code)) {
     return { failureStage: 'budget', recoveryAction: '已触达活动或模型预算上限，可等待次日额度恢复或在策略设置中调整限额。' };
   }
-  if (/(SUBTITLE|VIDEO_NOT_FOUND|MEDIA_FETCH|CID|BVID|UNSUPPORTED|NO_PERCEPTUAL)/.test(code) || step === 'acquiring') {
+  if (/(SUBTITLE|VIDEO_NOT_FOUND|MEDIA_FETCH|CID|BVID|UNSUPPORTED|NO_VERIFIED_PERCEPTION|NO_PERCEPTUAL)/.test(code) || step === 'acquiring') {
     return { failureStage: 'material', recoveryAction: '未能获取该视频的有效字幕或画面素材，可更换有字幕的视频或开启轻量抽帧后重试。' };
   }
   if (/(ROUTE_NOT_CONFIGURED|MODEL|CAPABILITY|OUTPUT_INVALID|PARSE)/.test(code) || step === 'interpreting' || step === 'reflecting') {
     return { failureStage: 'model', recoveryAction: '内容理解模型调用失败或未配置可用路由，请检查「设置 -> 模型与能力」后点击重试。' };
   }
-  return { failureStage: 'network', recoveryAction: '网络或上游接口暂时不可达，请稍后点击重试同一活动。' };
+  return { failureStage: 'none', recoveryAction: '请展开运行诊断查看具体原因。' };
 }
 
 /** 供 UI/诊断：读取最近活动生命周期、感知范围与经历结果（不泄露模型/凭据/第三方敏感正文）。 */
@@ -1631,6 +1715,11 @@ export async function listRecentBilibiliActivities(tenantId: string, agentId: st
     const perception = (p.perception && typeof p.perception === 'object' ? p.perception : {}) as Record<string, any>;
     const outcome = (p.outcome && typeof p.outcome === 'object' ? p.outcome : {}) as Record<string, unknown>;
     const lifecycle = activityLifecycle(r);
+    const acquisition = p.acquisition as {subtitle?: {errorCode?:string}; vision?: {errorCode?:string}} | undefined;
+    const detail = outcome.detail as {subtitle?:string; vision?:string} | undefined;
+    const subtitleError = acquisition?.subtitle?.errorCode ?? detail?.subtitle ?? null;
+    const visionError = acquisition?.vision?.errorCode ?? detail?.vision ?? null;
+    const reasonCode = String(outcome.reasonCode ?? p.failureCode ?? r.pause_reason ?? '');
     return {
       id: r.id,
       pluginInstanceId: r.plugin_instance_id,
@@ -1641,6 +1730,9 @@ export async function listRecentBilibiliActivities(tenantId: string, agentId: st
       lifecycle,
       state: r.state,
       step: r.step,
+      watchStage: typeof p.watchStage === 'string' ? p.watchStage : null,
+      elapsedMs: Number(p.elapsedMs ?? 0),
+      subtitleError, visionError,
       pauseReason: r.pause_reason,
       resumeAfter: r.resume_after ? new Date(String(r.resume_after)).toISOString() : null,
       createdAt: new Date(String(r.created_at)).toISOString(),
@@ -1651,7 +1743,7 @@ export async function listRecentBilibiliActivities(tenantId: string, agentId: st
       canResume: r.state === 'paused',
       canCancel: ['active','paused','waiting_retry'].includes(lifecycle) || r.state === 'active' || r.state === 'paused',
       canRetry: ['failed','unsupported'].includes(lifecycle),
-      lifecycleLabel: ({
+      lifecycleLabel: reasonCode === 'ACTIVITY_DURATION_LIMIT' ? '处理超时' : ({
         selected: '准备探索', queued: '排队中', acquiring: '获取内容中', interpreting: '理解中',
         reflecting: '主体整合中', completed: outcome.limitedExploration ? '有限探索完成' : '探索完成',
         paused: '已暂停', waiting_retry: '等待重试', failed: '探索失败', cancelled: '已取消',
@@ -1685,7 +1777,7 @@ export async function listRecentBilibiliActivities(tenantId: string, agentId: st
       errorCode: r.state === 'failed' ? ((p.failureCode as string | undefined) ?? r.pause_reason ?? null) : (r.pause_reason ?? null),
       diagnostic: classifyBilibiliFailureDiagnostic(
         ['failed', 'unsupported', 'paused'].includes(lifecycle)
-          ? String(outcome.reasonCode ?? p.failureCode ?? r.pause_reason ?? '')
+          ? (reasonCode === 'NO_VERIFIED_PERCEPTION' && visionError === 'CONSENT_REQUIRED' ? visionError : reasonCode)
           : null,
         r.step,
       ),
@@ -1719,7 +1811,7 @@ export async function retryBilibiliActivity(tenantId: string, activityId: string
     const resetAcq: Record<string, unknown> = {
       ...oldAcq,
       ...(oldSub?.status === 'verified' ? {} : { subtitleAttempted: false, subtitle: null }),
-      ...(oldVis?.status === 'frames_sampled' ? {} : { visionAttempted: false, vision: null }),
+      ...(oldVis?.status === 'frames_sampled' || oldVis?.strategy === 'dash_segments' ? {} : { visionAttempted: false, vision: null }),
     };
     const nextGen = Number(row.activity_generation ?? 1) + 1;
     const nextProgress = {
@@ -1731,6 +1823,7 @@ export async function retryBilibiliActivity(tenantId: string, activityId: string
       lifecycleHistory: [...(Array.isArray(oldProgress.lifecycleHistory) ? oldProgress.lifecycleHistory as unknown[] : []).slice(-40), { lifecycle: 'queued', at: clockNow().toISOString(), reasonCode: 'owner_retry_same_activity', generation: nextGen }],
       attempts: 0, lastErrorCode: null, lastErrorMessage: null,
       retryOfGeneration: Number(row.activity_generation ?? 1),
+      startedAtMs: null, elapsedMs: 0, watchStage: '等待继续', perception: null,
     };
     await client.query(
       `UPDATE growth_activities
@@ -1745,7 +1838,12 @@ export async function retryBilibiliActivity(tenantId: string, activityId: string
        ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`,
       [newId(), tenantId, activityId, nextGen, `${activityId}:${nextGen}:retry`, JSON.stringify({ outbox: true, actorUserId: actor.userId })],
     );
-    // 复用任务队列：由 scheduler 扫描 queued 活动入队，或直接 enqueue 同一个 resume job（幂等键含 generation）。
+    await enqueueJob(client, {
+      tenantId, jobType: 'bilibili.activity', aggregateId: row.plugin_instance_id,
+      partitionKey: `bilibili:${row.plugin_instance_id}`,
+      idempotencyKey: `bilibili.activity.resume:${row.id}:g${nextGen}`,
+      payload: { pluginInstanceId: row.plugin_instance_id, activityId: row.id, generation: nextGen, triggerSource: 'owner_retry' },
+    });
     await appendEvent(client, {
       tenantId, agentId: row.agent_id, userId: row.user_id, correlationId: actor.correlationId ?? null,
       eventType: 'growth.activity.retry_requested', aggregateType: 'growth_activity',

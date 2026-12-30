@@ -578,6 +578,7 @@ async function main() {
       JSON.stringify(preservedRoute),
     );
 
+    await page.getByRole('tab', { name: '高级设置', exact: true }).click();
     await page.getByText('高级路由 · 任务覆盖、回退与参数', { exact: true }).click();
     await page.waitForTimeout(250);
     const advanced = page.locator('#model-routes');
@@ -672,11 +673,12 @@ async function main() {
     let qqModal = await openQQDetail();
 
     // 4.1 首次连接向导：监听地址/端口/机器人 QQ（真实保存，实例保持停用）
-    await qqModal.getByText('调整监听地址与机器人 QQ 号', { exact: false }).click();
+    await qqModal.getByRole('tab', { name: '高级设置', exact: true }).click();
     await qqModal.getByLabel('机器人 QQ 号').fill('87654321');
     await qqModal.getByLabel('反向监听端口').fill(String(listenPort));
     await qqModal.getByRole('button', { name: '保存监听设置' }).click();
     await qqModal.getByText('监听地址与机器人 QQ 号已保存', { exact: false }).waitFor({ timeout: 10000 });
+    await qqModal.getByRole('tab', { name: '常规设置', exact: true }).click();
     const qqCfgRow = (await db.query(`SELECT config, enabled, version FROM plugin_instances WHERE id=$1`, [qqInstanceId])).rows[0];
     check(
       'M15.3.2 QQ：向导保存机器人 QQ 号与监听端口，实例仍保持停用',

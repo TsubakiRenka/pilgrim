@@ -1,3 +1,4 @@
+import { SettingsTabs } from './SettingsTabs';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, uploadFormData } from '../api/client';
@@ -295,6 +296,7 @@ function DeviceSimulatorPanel() {
 }
 
 export function MediaManager() {
+  const [advanced, setAdvanced] = useState(false);
   const qc = useQueryClient();
   const [note, setNote] = useState<string | null>(null);
   const list = useQuery({
@@ -315,38 +317,41 @@ export function MediaManager() {
   };
   return (
     <div className="stack">
-      <Card className="stack-sm">
-        <div className="panel-head">
-          <div>
-            <div className="section-title">媒体库与声明/推断</div>
-            <p className="muted-xs">
-              区分「你提供的说明」与「模型自动推断」；删除前展示影响范围，确认后级联清理派生数据并删除物理文件。
-            </p>
+      <SettingsTabs label="媒体与设备设置" advanced={advanced} onChange={setAdvanced} />
+      <div className="settings-pane" hidden={advanced}>
+        <Card className="stack-sm">
+          <div className="panel-head">
+            <div>
+              <div className="section-title">媒体库与声明/推断</div>
+              <p className="muted-xs">
+                区分「你提供的说明」与「模型自动推断」；删除前展示影响范围，确认后级联清理派生数据并删除物理文件。
+              </p>
+            </div>
+            <label className="btn secondary file-btn">
+              上传到媒体库
+              <input
+                type="file"
+                className="input-hidden"
+                accept="image/jpeg,image/png,image/webp,image/gif,audio/mpeg,audio/wav,audio/mp4,audio/ogg,application/pdf,text/plain,text/markdown,.docx"
+                onChange={(e) => void upload(e.target.files?.[0])}
+              />
+            </label>
           </div>
-          <label className="btn secondary file-btn">
-            上传到媒体库
-            <input
-              type="file"
-              className="input-hidden"
-              accept="image/jpeg,image/png,image/webp,image/gif,audio/mpeg,audio/wav,audio/mp4,audio/ogg,application/pdf,text/plain,text/markdown,.docx"
-              onChange={(e) => void upload(e.target.files?.[0])}
-            />
-          </label>
-        </div>
-        {note && <div className="sub-card muted-xs">{note}</div>}
-        {list.isLoading ? (
-          <Spinner />
-        ) : list.data?.items?.length ? (
-          <div className="stack-sm">
-            {list.data.items.map((m) => (
-              <MediaCard key={m.mediaId} item={m} onDeleted={() => setNote('已删除并触达传播；物理文件清理任务已入队/执行。')} />
-            ))}
-          </div>
-        ) : (
-          <div className="empty-inline">媒体库为空。</div>
-        )}
-      </Card>
-      <DeviceSimulatorPanel />
+          {note && <div className="sub-card muted-xs">{note}</div>}
+          {list.isLoading ? (
+            <Spinner />
+          ) : list.data?.items?.length ? (
+            <div className="stack-sm">
+              {list.data.items.map((m) => (
+                <MediaCard key={m.mediaId} item={m} onDeleted={() => setNote('已删除并触达传播；物理文件清理任务已入队/执行。')} />
+              ))}
+            </div>
+          ) : (
+            <div className="empty-inline">媒体库为空。</div>
+          )}
+        </Card>
+      </div>
+      {advanced && <DeviceSimulatorPanel />}
     </div>
   );
 }

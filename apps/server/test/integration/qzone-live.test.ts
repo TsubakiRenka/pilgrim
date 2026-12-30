@@ -154,7 +154,7 @@ test('Q-R2 owner → PostgreSQL approval → isolated HTTP, exactly one dispatch
         web.setDefaultTimeout(20000);
         await web.context().addCookies([{ url: base, name: 'companion_session', value: secret }]);
         await web.goto(base + '/plugins?plugin=qq-onebot&tab=overview');
-        await web.getByRole('tab', { name: 'QQ 空间' }).click();
+        await web.getByRole('button', { name: 'QQ 空间', exact: true }).click();
         await web.getByLabel('选择空间好友').selectOption(author);
         await web.getByText(/关注这位好友的新动态/).click();
         await web.getByRole('button', { name: '开启评论建议' }).click();

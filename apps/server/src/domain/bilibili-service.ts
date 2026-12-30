@@ -18,6 +18,7 @@ import { planAutonomousNextStep, type ActivitySlice } from './growth-autonomy-se
 import { getAutonomyPolicy } from '../settings/cognitive-policy-service.js';
 import { assertCurrentJobActive, withJobSignal } from '../jobs/job-execution-context.js';
 import { now as clockNow } from '../lib/clock.js';
+import { prepareDash, SegmentError } from '../media/bilibili-segments.js';
 import { probeVideoFile } from '../media/video-probe.js';
 import { evaluatePluginPermission } from '../plugins/permission-service.js';
 
@@ -55,6 +56,7 @@ export interface BilibiliSettings {
   allowQqShare: boolean;
   interestTerms: string[];
   maxMediaBytes: number;
+  watchTimeoutSeconds?: number;
 }
 
 const DEFAULT_SETTINGS: BilibiliSettings = {
@@ -90,6 +92,7 @@ const DEFAULT_SETTINGS: BilibiliSettings = {
 function normalizeSettings(config: Record<string, unknown>): BilibiliSettings {
   const mode = String(config.activityMode ?? 'manual');
   return {
+    ...(Number(config.watchTimeoutSeconds) > 0 ? {watchTimeoutSeconds: Math.max(10, Math.min(600, Math.floor(Number(config.watchTimeoutSeconds))))} : {}),
     accountKey: String(config.accountKey || 'main').slice(0, 60),
     activityMode: mode === 'autonomous' || mode === 'paused' ? mode : 'manual',
     allowSubtitles: config.allowSubtitles !== false,
@@ -850,7 +853,7 @@ export async function logoutBilibili(
   return result;
 }
 
-export async function getBilibiliAccountStatus(tenantId: string, instanceId: string) {
+export async function getBilibiliAccountStatus(tenantId: string, instanceId: string, ownerId?: string) {
   const inst = await getBilibiliInstance(tenantId, instanceId);
   const session = await query<{ login_state: string; uid: string | null; uname: string | null; last_verified_at: string | null; error_code: string | null; generation: number; qr_expires_at: string | null; qr_url: string | null }>(
     `SELECT login_state, uid, uname, last_verified_at, error_code, generation, qr_expires_at, qr_url
@@ -861,6 +864,20 @@ export async function getBilibiliAccountStatus(tenantId: string, instanceId: str
   const state = s?.login_state === 'qr_pending' && s.qr_expires_at && new Date(s.qr_expires_at).getTime() < Date.now()
     ? 'expired'
     : s?.login_state ?? 'anonymous';
+  let watch = null;
+  if (ownerId) {
+    const binding = await query<{agent_id:string}>(
+      'SELECT agent_id FROM channel_agent_bindings WHERE tenant_id=$1 AND plugin_instance_id=$2 AND enabled=true ORDER BY created_at LIMIT 1',
+      [tenantId,instanceId]);
+    const agentId = binding.rows[0]?.agent_id;
+    const policy = await getAutonomyPolicy(tenantId);
+    const {watchQuota,checkWatchAccess} = await import('./bilibili-activity-pipeline.js');
+    const access = agentId && inst.enabled ? await checkWatchAccess({ tenantId, agentId, userId:ownerId, instanceId, config:inst.config }) : null;
+    watch = { agentId: agentId ?? null, access,
+      policyTimeoutSeconds: policy.backgroundMaxDurationMs / 1000,
+      paused: policy.sleepMode || !policy.autonomousActivityEnabled,
+      quota: agentId ? await watchQuota(tenantId,agentId,instanceId,policy) : null };
+  }
   const pendingQrUrl = state === 'qr_pending' && typeof s?.qr_url === 'string' && s.qr_url.startsWith('https://') ? s.qr_url : null;
   return {
     instanceId,
@@ -876,7 +893,7 @@ export async function getBilibiliAccountStatus(tenantId: string, instanceId: str
     lastVerifiedAt: s?.last_verified_at ?? null,
     errorCode: s?.error_code ?? null,
     generation: Number(s?.generation ?? 1),
-    settings: inst.config,
+    settings: inst.config, watch,
     // 平台写入/历史同步能力未完成真实账号验收前明确标注，不伪造通过。
     capabilityStatus: {
       publicRead: 'implemented_not_verified_on_real_platform',
@@ -995,7 +1012,7 @@ export function rankVideoCandidates(
   const seen = new Set<string>();
   const deduped = candidates.filter((c) => {
     const key = `${c.bvid ?? c.aid ?? ''}:${c.partRef ?? 'p1'}`;
-    if (seen.has(key) || (c.bvid && blocked.has(c.bvid)) || (!c.bvid && !c.aid)) return false;
+    if (seen.has(key) || blocked.has(key) || (c.bvid && blocked.has(c.bvid)) || (!c.bvid && !c.aid)) return false;
     seen.add(key);
     return true;
   });
@@ -1078,7 +1095,7 @@ export function sanitizeBilibiliSearchKeyword(raw: unknown): string {
 
 export async function discoverBilibiliVideos(
   tenantId: string, instanceId: string,
-  input: { mode: 'recommend' | 'popular' | 'search' | 'following'; keyword?: string; maxCandidates?: number; interestTerms?: string[]; permissionMode?: 'interactive' | 'autonomous' | 'scheduled' | 'event' | 'retry' },
+  input: { mode: 'recommend' | 'popular' | 'search' | 'following'; keyword?: string; maxCandidates?: number; interestTerms?: string[]; blockedBvids?: string[]; permissionMode?: 'interactive' | 'autonomous' | 'scheduled' | 'event' | 'retry' },
 ) {
   const inst = await getBilibiliInstance(tenantId, instanceId);
   if (!inst.enabled) return { status: 'blocked', errorCode: 'PLUGIN_DISABLED', items: [], modelCalls: 0 };
@@ -1145,6 +1162,7 @@ export async function discoverBilibiliVideos(
     const candidates = rawItems.map((item) => mapCandidate(item, `bilibili.${mode}`)).filter((c) => c.bvid || c.aid);
     const ranked = rankVideoCandidates(candidates, {
       interests: input.interestTerms ?? inst.config.interestTerms,
+      blockedBvids: input.blockedBvids,
       maxCandidates: input.maxCandidates ?? 6,
       maxPerTopic: 2,
       explorationRatio: 0.2,
@@ -1157,7 +1175,8 @@ export async function discoverBilibiliVideos(
       [tenantId, instanceId, JSON.stringify({ mode, count: ranked.length, at })],
     );
     return {
-      status: 'success', errorCode: null, items: ranked, rawCount: candidates.length, modelCalls: 0,
+      status: 'success', errorCode: !ranked.length && candidates.length && input.blockedBvids?.length ? 'VIDEO_COOLDOWN' : null,
+      items: ranked, rawCount: candidates.length, modelCalls: 0,
       sourceMode: mode, authenticated, candidateMode: true,
     };
   } catch (err) {
@@ -1500,6 +1519,34 @@ async function resolveDefaultAgentId(tenantId: string): Promise<string> {
 }
 
 /** B2：受限媒体下载（64MiB 上限、白名单域名、取消/超时不伪装完整）。 */
+export async function openBilibiliSegments(tenantId: string, instanceId: string, bvid: string, cid: string,
+  opts: {durationMs:number; maxFrames:number; maxBytes:number; charge:(n:number)=>Promise<void>; beforeRead:()=>Promise<void>}) {
+  const inst = await getBilibiliInstance(tenantId, instanceId);
+  if (!inst.enabled || !inst.config.allowVision || inst.config.activityMode !== 'autonomous') throw new SegmentError('PERMISSION_REVOKED');
+  const res = await biliFetch(inst, `/x/player/playurl?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&qn=16&fnval=16`,
+    { authenticated:Boolean(inst.cookie), timeoutMs:15000 });
+  if (res.json?.code !== 0) throw new SegmentError(mapBiliError(Number(res.json?.code),res.json?.message).errorCode);
+  const data = res.json.data as {dash?:{video?:Record<string,unknown>[]}} | undefined;
+  const videos = data?.dash?.video;
+  const video = Array.isArray(videos) && videos.filter(v => v && (v.SegmentBase || v.segment_base) &&
+    (v.mimeType ?? v.mime_type) === 'video/mp4' && !v.drm && !v.pssh)
+    .sort((a,b)=>Number(a.bandwidth)-Number(b.bandwidth))[0];
+  if (!video) throw new SegmentError('DASH_UNSUPPORTED');
+  const url = new URL(String(video.baseUrl ?? video.base_url));
+  if (url.username || url.password || !((url.protocol === 'https:' && MEDIA_HOST_SUFFIXES.some(s=>url.hostname.endsWith(s))) ||
+    testBilibiliUpstream()?.origin === url.origin)) throw new SegmentError('MEDIA_HOST_NOT_ALLOWED');
+  return prepareDash(video, {
+    ...opts, signal:withJobSignal(), maxBytes: Math.min(opts.maxBytes,inst.config.maxMediaBytes),
+    request: async (start,end) => {
+      await opts.beforeRead();
+      return platformFetch(url, {
+        headers: { Range: `bytes=${start}-${end}`, Referer:`https://www.bilibili.com/video/${bvid}`, 'User-Agent':'Mozilla/5.0 (compatible; PilgrimBilibiliAdapter/1.0)' },
+        timeoutMs:20000, maxBytes:end-start+1, authenticated:false,
+      });
+    }
+  });
+}
+
 export async function fetchBilibiliMedia(
   tenantId: string, instanceId: string, rawRef: string,
   opts: {
@@ -1540,7 +1587,7 @@ export async function fetchBilibiliMedia(
       || (parsed.protocol === 'https:' && MEDIA_HOST_SUFFIXES.some((s) => parsed.hostname.endsWith(s)));
     if (!hostAllowed) return { status: 'blocked', errorCode: 'MEDIA_HOST_NOT_ALLOWED' };
     const declared = Number(durl?.size ?? 0);
-    if (declared > effectiveMaxBytes) return { status: 'blocked', errorCode: 'MEDIA_TOO_LARGE' };
+    if (declared > effectiveMaxBytes || (opts.activityId && (data.durl as unknown[]).length > 1)) return { status: 'blocked', errorCode: 'MEDIA_TOO_LARGE' };
     // 不信任 Content-Length：safeFetch/流式读取 maxBytes 限制实际字节，超限即终止。
     const mediaRes = await platformFetch(parsed, {
       headers: { 'User-Agent': 'Mozilla/5.0 (compatible; PilgrimBilibiliAdapter/1.0)', Referer: `https://www.bilibili.com/video/${bvid}` },
@@ -2247,41 +2294,37 @@ export async function consumeBilibiliSubtitleRanges(input: {
   }
   const evidenceIds: string[] = [];
   const subtitleRanges: Array<[number, number]> = [];
-  for (const line of lines) {
-    const startMs = Math.max(0, Math.floor(Number(line.fromMs)));
-    const endMs = Math.max(startMs + 1, Math.floor(Number(line.toMs)));
-    const contentHash = line.segmentHash || sha256(`${track.bvid}:${track.cid}:${track.part_ref}:${track.track_id}:${track.language ?? ''}:${startMs}:${endMs}:${line.content}`);
-    const inserted = await query<{ id: string }>(
+  // 批量落库。独立 SELECT 使用新快照，也能读到并发写入产生的冲突行。
+  for (let i = 0; i < lines.length; i += 256) {
+    assertCurrentJobActive();
+    const batch = lines.slice(i, i + 256).map(line => {
+      const a = Math.max(0, Math.floor(Number(line.fromMs)));
+      const b = Math.max(a + 1, Math.floor(Number(line.toMs)));
+      subtitleRanges.push([a,b]);
+      const hash = line.segmentHash || sha256(`${track.bvid}:${track.cid}:${track.part_ref}:${track.track_id}:${track.language ?? ''}:${a}:${b}`);
+      return { id: newId(), a, b, hash };
+    });
+    const key = [input.tenantId, input.instanceId, track.bvid, track.cid, track.part_ref, JSON.stringify(batch)];
+    await query(
       `INSERT INTO bilibili_evidence(
          id, tenant_id, agent_id, plugin_instance_id, activity_id, video_ref, cid, part_ref, source_type,
          start_ms, end_ms, actual_sample_timestamps, content_hash, source_version, request_id,
          subtitle_track_id, track_id, language, verification_state, verification_reason, limitations
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'subtitle',$9,$10,'[]'::jsonb,$11,$12,$13,$14,$15,$16,'verified',NULL,$17::jsonb)
-       ON CONFLICT DO NOTHING RETURNING id`,
-      [
-        newId(), input.tenantId, input.agentId, input.instanceId, input.activityId ?? null,
-        track.bvid, track.cid, track.part_ref, startMs, endMs, contentHash,
-        track.source_version, track.request_id, track.id, track.track_id, track.language,
-        JSON.stringify([
-          '字幕来自平台字幕轨（自动/机器转写或第三方文本）；字幕覆盖不等于完整观看',
-          ...(track.truncated ? ['字幕轨已按服务端上限截断，仅消费已保存范围'] : []),
-        ]),
-      ],
-    );
-    let evidenceId = inserted.rows[0]?.id ?? null;
-    if (!evidenceId) {
-      const existing = await query<{ id: string }>(
-        `SELECT id FROM bilibili_evidence
-          WHERE tenant_id=$1 AND plugin_instance_id=$2 AND video_ref=$3 AND COALESCE(cid,'')=$4 AND COALESCE(part_ref,'')=$5
-            AND source_type='subtitle' AND start_ms=$6 AND end_ms=$7 AND content_hash=$8 AND verification_state='verified'
-          LIMIT 1`,
-        [input.tenantId, input.instanceId, track.bvid, track.cid, track.part_ref, startMs, endMs, contentHash],
-      );
-      evidenceId = existing.rows[0]?.id ?? null;
-    }
-    if (!evidenceId) return { status: 'failed' as const, errorCode: 'EVIDENCE_FAILED', evidenceIds };
-    evidenceIds.push(evidenceId);
-    subtitleRanges.push([startMs, endMs]);
+       )
+       SELECT x.id,$1,$7,$2,$8,$3,$4,$5,'subtitle',x.a,x.b,'[]'::jsonb,x.hash,$9,$10,
+              $11,$12,$13,'verified',NULL,$14::jsonb
+         FROM jsonb_to_recordset($6::jsonb) AS x(id uuid,a int,b int,hash text)
+       ON CONFLICT DO NOTHING`,
+      [...key, input.agentId, input.activityId ?? null, track.source_version, track.request_id, track.id, track.track_id, track.language,
+        JSON.stringify(['平台字幕可能含自动转写误差，字幕覆盖不代表完整观看', ...(track.truncated ? ['字幕轨已截断'] : [])])]);
+    const existing = await query<{id:string}>(
+      `SELECT e.id FROM jsonb_to_recordset($6::jsonb) AS x(a int,b int,hash text)
+       JOIN bilibili_evidence e ON e.start_ms=x.a AND e.end_ms=x.b AND e.content_hash=x.hash
+       WHERE e.tenant_id=$1 AND e.plugin_instance_id=$2 AND e.video_ref=$3 AND COALESCE(e.cid,'')=$4
+       AND COALESCE(e.part_ref,'')=$5 AND e.source_type='subtitle' AND e.verification_state='verified'
+       ORDER BY x.a,x.b`, key);
+    if (existing.rows.length !== batch.length) return {status:'failed' as const, errorCode:'EVIDENCE_FAILED', evidenceIds};
+    evidenceIds.push(...existing.rows.map(r => r.id));
   }
   const mergedSubtitleRanges: Array<[number, number]> = [];
   for (const [a, b] of [...subtitleRanges].sort((x, y) => x[0] - y[0])) {
@@ -2405,6 +2448,16 @@ export async function runBilibiliAutonomousActivity(input: {
       outcome: resumed.outcome, resumedExisting: true,
     };
   }
+  const access = await pipeline.checkWatchAccess({tenantId, agentId, instanceId: pluginInstanceId, userId: ownerIdEarly, config: inst.config});
+  if (access.blocked) return reject('blocked', access.blocked);
+  // 从整批候选中先排除刚失败的分 P，避免重新选中同一个视频耗尽尝试次数。
+  const recentFailures = await query<{bvid:string; part:string}>(
+    `SELECT DISTINCT progress->>'bvid' AS bvid, COALESCE(progress->>'partRef','p1') AS part
+       FROM growth_activities WHERE tenant_id=$1 AND agent_id=$2 AND plugin_instance_id=$3
+       AND kind='video_watch' AND state IN ('failed','unsupported','cancelled')
+       AND COALESCE(completed_at,updated_at)>$4 AND progress->>'bvid' IS NOT NULL`,
+    [tenantId,agentId,pluginInstanceId,new Date(clockNow().getTime()-6*3600000)]);
+  const blockedBvids = recentFailures.rows.map(r => `BV${r.bvid.replace(/^BV/i,'')}:${r.part}`);
   // 路径依赖/联系边界必须实际影响候选，而不是只作为提示：先读近期真实活动、联系控制与兴趣替代项。
   const recentRows = await query<{
     id: string; kind: string; title: string; state: string; pause_reason: string | null;
@@ -2454,7 +2507,7 @@ export async function runBilibiliAutonomousActivity(input: {
     mode: mode === 'search' && !input.keyword ? 'popular' : mode,
     keyword: input.keyword,
     maxCandidates: 6,
-    interestTerms: terms,
+    interestTerms: terms, blockedBvids,
     permissionMode: 'autonomous',
   });
   if (discovered.status !== 'success' || !discovered.items.length) {
@@ -2584,10 +2637,12 @@ export async function handleBilibiliActivityJob(payload: Record<string, unknown>
   const pluginInstanceId = String(payload.pluginInstanceId ?? '');
   if (!tenantId || !pluginInstanceId) throw AppError.validation('bilibili.activity 载荷不完整');
   if (typeof payload.activityId === 'string' && payload.activityId) {
-    const check = await query(`SELECT id FROM growth_activities WHERE id=$1 AND tenant_id=$2 AND plugin_instance_id=$3`, [payload.activityId, tenantId, pluginInstanceId]);
+    const check = await query(`SELECT id, activity_generation FROM growth_activities WHERE id=$1 AND tenant_id=$2 AND plugin_instance_id=$3`, [payload.activityId, tenantId, pluginInstanceId]);
     if (!check.rows[0]) throw AppError.validation('恢复任务的活动不属于当前实例');
+    if (payload.generation != null && Number(payload.generation) !== Number(check.rows[0].activity_generation))
+      return { status: 'skipped', reason: 'ACTIVITY_GENERATION_CHANGED' };
     const pipeline = await import('./bilibili-activity-pipeline.js');
-    const resumed = await pipeline.advanceBilibiliActivity(payload.activityId);
+    const resumed = await pipeline.advanceBilibiliActivity(payload.activityId, {generation:Number(check.rows[0].activity_generation)});
     if (resumed.status === 'failed') {
       // 最终失败在活动表中已标记 failed；这里抛出不可重试错误让 Worker 写入 dead_letters，保证死信可见。
       throw new AppError('PROVIDER_UNAVAILABLE', `B站自主活动失败：${resumed.errorCode ?? resumed.reason ?? 'unknown'}`, { retryable: false });

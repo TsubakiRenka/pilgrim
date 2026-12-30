@@ -144,6 +144,7 @@ try {
   // 1) QQ 插件权限面板（真实 API）
   await page.goto(`${WEB}/plugins?plugin=qq-onebot&tab=overview`, { waitUntil: 'domcontentloaded' });
   const modal = page.getByRole('dialog');
+  await modal.getByRole('tab', { name: '高级设置', exact: true }).click();
   const qqTabs = modal.getByRole('tablist', { name: 'QQ 权限分组' });
   await qqTabs.getByRole('tab', { name: /^普通好友/ }).click();
   const friendSelect = modal.getByLabel('选择要配置权限的 QQ 好友');
@@ -173,8 +174,19 @@ try {
   await shot(page, '02-plugins-qq-permissions-mobile-dark.png');
   await page.setViewportSize({ width: 1360, height: 920 }); await page.emulateMedia({ colorScheme: 'light' }); await page.waitForTimeout(300);
 
+  const pluginTabs = modal.getByRole('tablist', { name: '插件详情分组' });
+  await pluginTabs.getByRole('tab', { name: '常规设置', exact: true }).click();
+  await modal.getByRole('button', {name: 'QQ 空间', exact:true}).click();
+  await modal.getByRole('heading', { name: 'QQ 空间设置' }).waitFor();
+  check('UI-S3-01b', '空间直达页在桥接未配置时显示接入说明且不开放读写',
+    (await modal.innerText()).includes('未接入与禁用') &&
+    await modal.getByText('接入说明与 QQ 插件实例编号', { exact: true }).isVisible() &&
+    await modal.locator('[aria-label="我的 QQ 空间"]').count() === 0 &&
+    await modal.getByRole('button', { name: /读取动态|写评论|发布动态/ }).count() === 0);
+
   // 2) B站插件
   await page.goto(`${WEB}/plugins?plugin=bilibili&tab=overview`, { waitUntil: 'domcontentloaded' });
+  await modal.getByRole('tab', { name: '高级设置', exact: true }).click();
   const biliTabs = modal.getByRole('tablist', { name: 'B站权限分组' });
   await biliTabs.getByRole('tab', { name: /^浏览与学习/ }).click();
   const biliText = await modal.innerText();
@@ -213,6 +225,8 @@ try {
   await page.goto(`${WEB}/settings/network`, { waitUntil: 'domcontentloaded' });
   await page.getByText('网络与代理', { exact: false }).first().waitFor({ timeout: 20000 });
   await page.waitForTimeout(600);
+  await page.getByRole('heading', {name: /代理节点/}).waitFor();
+  await page.getByRole('tab', {name: '高级设置'}).click();
   const netText = await page.locator('body').innerText();
   check('UI-S3-07', '正式 NetworkSettings 页展示代理/订阅/Mihomo/迁移真实配置与状态', /代理/.test(netText) && /Mihomo|订阅/.test(netText) && /迁移/.test(netText), netText.slice(0, 1200));
   await shot(page, '07-network-settings-desktop.png');
@@ -221,6 +235,38 @@ try {
   check('UI-S3-08', '390px 移动端/深色主题下网络与代理页无横向溢出', overflowNet.doc <= overflowNet.win + 1, JSON.stringify(overflowNet));
   await shot(page, '08-network-settings-mobile-dark.png');
   await page.setViewportSize({ width: 1360, height: 920 }); await page.emulateMedia({ colorScheme: 'light' });
+
+  // 7) 授权必须在常规页确认。验证切换分组不会清空草稿或扩大授权。
+  await page.goto(WEB + '/consents');
+  const consentTabs = page.getByRole('tablist', { name: '授权设置' });
+  const grant = page.getByRole('button', { name: '授予同意' });
+  const purpose = '分组切换测试，仅限隔离环境';
+  const scope = page.getByRole('checkbox', { name: /云端视觉理解/ });
+  await scope.check();
+  await page.getByLabel('使用目的').fill(purpose);
+  await consentTabs.getByRole('tab', {name: '常规设置'}).press('ArrowRight');
+  await page.getByLabel('保留范围').selectOption('session');
+  await page.getByLabel('限定服务商').selectOption(':custom:');
+  await consentTabs.getByRole('tab', {name: '常规设置'}).click();
+  check('UI-S3-10', '服务商未填写时无法提交不限服务商的授权', await grant.isDisabled());
+  await page.getByRole('button', {name: '修改授权限制'}).click();
+  await page.getByPlaceholder('请输入连接标识').fill('local_ui_test');
+  await page.getByRole('button', {name: '返回确认授权范围'}).click();
+  check('UI-S3-11', '回到常规页可核对范围、用途、保留限制和服务商',
+    await scope.isChecked() && await page.getByLabel('使用目的').inputValue() === purpose &&
+    await page.getByText(/会话期间.*限定 local_ui_test/).isVisible());
+  const submitted = page.waitForResponse(r => r.url().endsWith('/api/consents') && r.request().method() === 'POST');
+  await grant.click();
+  const response = await submitted;
+  const created = response.request().postDataJSON();
+  check('UI-S3-12', '提交只包含选中权限，限制随表单一起保存', response.ok() &&
+    created.scopes.join(',') === 'cloud.vision' && created.providerId === 'local_ui_test' && created.retentionClass === 'session');
+  await page.getByText(purpose, {exact: true}).waitFor();
+  const revoke = page.getByTestId('consent-revoke-cloud.vision').first();
+  page.once('dialog', dialog => dialog.accept());
+  await revoke.click();
+  await page.getByText(/撤销于/).first().waitFor();
+  check('UI-S3-13', '常规页能撤销刚保存的授权', !await revoke.isVisible());
 
   check('UI-S3-09', '正式工程页面无未捕获脚本错误', pageErrors.length === 0, pageErrors.join('\n'));
 } catch (err) {

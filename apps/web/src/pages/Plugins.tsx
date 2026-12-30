@@ -1,3 +1,4 @@
+import { SettingsTabs } from '../components/SettingsTabs';
 import { WorkbenchConnection } from '../components/WorkbenchConnection';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -404,7 +405,7 @@ function isTestingCategory(p: ProductView): boolean {
   return categoryOf(p) === 'testing' || p.uiSchema.displayGroup === 'developer';
 }
 
-function InstanceConfigEditor({ instance, schema, onSaved }: { instance: PluginInstance; schema: unknown; onSaved: () => Promise<unknown> }) {
+function InstanceConfigEditor({ instance, schema, advanced, onSaved }: { instance: PluginInstance; schema: unknown; advanced: boolean; onSaved: () => Promise<unknown> }) {
   const hasFields = Object.keys(schemaProperties(schema)).length > 0;
   const [config, setConfig] = useState(() => ({ ...initialConfigFromSchema(schema), ...instance.config }));
   const [raw, setRaw] = useState(() => JSON.stringify(instance.config ?? {}, null, 2));
@@ -429,8 +430,9 @@ function InstanceConfigEditor({ instance, schema, onSaved }: { instance: PluginI
     } catch (e) { setError(e instanceof Error ? e.message : '保存失败'); }
     finally { setBusy(false); }
   };
+  if (!hasFields && !advanced) return null;
   return <div className="stack-sm" data-testid="plugin-instance-config">
-    {hasFields ? <PluginSchemaForm schema={schema} value={config} onChange={setConfig} disabled={busy} /> : <details className="sub-card"><summary className="details-summary subtitle">高级 JSON 配置（禁止写入密钥）</summary><Textarea aria-label="实例配置 JSON" value={raw} onChange={(e) => setRaw(e.target.value)} disabled={busy} className="mono" /></details>}
+    {hasFields ? <PluginSchemaForm schema={schema} advanced={advanced} value={config} onChange={setConfig} disabled={busy} /> : <details className="sub-card"><summary className="details-summary subtitle">高级 JSON 配置（禁止写入密钥）</summary><Textarea aria-label="实例配置 JSON" value={raw} onChange={(e) => setRaw(e.target.value)} disabled={busy} className="mono" /></details>}
     <ErrorText error={error ? new Error(error) : null} />
     {version !== instance.version && <div className="notice amber">配置已被其他操作修改。<Button variant="secondary" onClick={() => { setConfig({ ...initialConfigFromSchema(schema), ...instance.config }); setRaw(JSON.stringify(instance.config ?? {}, null, 2)); setVersion(instance.version); setSavedConfig(JSON.stringify(instance.config ?? {})); setError(null); }}>重新加载已保存配置</Button></div>}
     {notice && <p role="status" className="success-inline">{notice}</p>}
@@ -1129,7 +1131,8 @@ export default function Plugins() {
 
   const detailProduct = detail ? products.find((p) => p.pluginId === detail.pluginId) ?? null : null;
   const detailTabsFor = (p: ProductView) => {
-    const base: Array<{ key: string; label: string }> = [{ key: 'overview', label: '常规与连接' }];
+    const base = [{ key: 'overview', label: '常规设置' }, { key: 'options', label: '高级设置' }];
+    if (p.pluginId === 'qq-onebot') base.push({ key: 'qzone', label: 'QQ 空间' });
     base.push({ key: 'behavior', label: '功能与行为' });
     if (p.requiredCapabilities.some(c=>c!=='op.qzone.bridge') || data.bindings.some((b) => b.capabilityKey!=='op.qzone.bridge' && p.instances.some((i) => i.id === b.pluginInstanceId))) {
       base.push({ key: 'model', label: '模型与能力' });
@@ -1924,6 +1927,10 @@ export default function Plugins() {
         const p = detailProduct;
         const tabs = detailTabsFor(p);
         const activeTab = tabs.some((t) => t.key === detail.tab) ? detail.tab : 'overview';
+        const advanced = activeTab === 'options';
+        const settings = advanced || activeTab === 'overview';
+        const openTab = (tab: string) => setDetail({ pluginId: p.pluginId, tab });
+        const parentTab = ['behavior', 'model', 'advanced'].includes(activeTab) ? 'options' : 'overview';
         const latestIns = p.installations[0] ?? null;
         const perms = (latestIns?.manifest.permissions ?? p.permissions ?? {}) as Record<string, unknown>;
         const category = categoryOf(p);
@@ -1941,24 +1948,36 @@ export default function Plugins() {
             <div className="panel-head">
               <button type="button" onClick={() => setDetail(null)} className="link-inline">← 返回插件列表</button>
               <div className="badge-row muted-xs">
-              <span>v{p.version}</span>
-              <Badge tone={CATEGORY_TONE[category] ?? 'gray'}>{CATEGORY_LABEL[category] ?? '其他'}</Badge>
-              <Badge tone={productStatus(p).tone}>{productStatus(p).label}</Badge>
+              {advanced && <span>v{p.version}</span>}
+              {advanced && <Badge tone={CATEGORY_TONE[category] ?? 'gray'}>{CATEGORY_LABEL[category] ?? '其他'}</Badge>}
+              {(!special || !selectedInstance || !approvedIns) && <Badge tone={productStatus(p).tone}>{productStatus(p).label}</Badge>}
               {p.uiSchema.recommended === false && <Badge tone="amber">非默认推荐</Badge>}
               {isTestingCategory(p) && <Badge tone="amber">测试/模拟，不代表真实设备</Badge>}
               </div>
             </div>
             {error && <ErrorText error={error} />}
             {notice && <div role="status" className="notice green">{notice}</div>}
-            <Tabs
-              ariaLabel="插件详情分组"
-              tabs={tabs}
-              value={activeTab}
-              onChange={(key) => setDetail({ pluginId: p.pluginId, tab: key })}
-            />
-            {activeTab === 'overview' && (
+            <div className="panel-head">
+              {settings ? (
+                <SettingsTabs label="插件详情分组" advanced={advanced} onChange={next => openTab(next ? 'options' : 'overview')} />
+              ) : (
+                <Button variant="secondary" onClick={() => openTab(parentTab)}>
+                  ← 返回{parentTab === 'options' ? '高级设置' : '常规设置'}
+                </Button>
+              )}
+              {settings ? (
+                <div className="inline-actions">
+                  {tabs.filter(t => advanced ? ['behavior', 'model', 'advanced'].includes(t.key) : ['qzone', 'permissions'].includes(t.key)).map(t => (
+                    <Button key={t.key} variant="secondary" onClick={() => openTab(t.key)}>{t.label}</Button>
+                  ))}
+                </div>
+              ) : <strong>{tabs.find(t => t.key === activeTab)?.label}</strong>}
+            </div>
+            {(settings || activeTab === 'qzone') && (
               <div className="stack">
-                <p className="muted-sm">{pluginPresentation(p).summary}</p>
+                {activeTab === 'qzone' ? (
+                  <p className="muted-sm">QQ 空间集成在 QQ 插件中。聊天和空间使用独立的连接与权限。</p>
+                ) : advanced ? <>
                 {pluginPresentation(p).advanced && (
                   <details className="sub-card muted-xs">
                     <summary className="details-summary">高级说明 · 技术实现与验证边界</summary>
@@ -1977,6 +1996,7 @@ export default function Plugins() {
                   </div></details>
                 )}
 
+                </> : !special && <p className="muted-sm">{pluginPresentation(p).summary}</p>}
                 {special ? (
                   <div className="stack-sm">
                     {!approvedIns ? (
@@ -2045,20 +2065,22 @@ export default function Plugins() {
                                 </Button>
                               </div>
                             </div>
-                            {/* E-01：常用连接、账号与群聊设置优先置顶，细粒度权限矩阵置于其后并支持按对象折叠查看 */}
-                            {p.pluginId === 'qq-onebot' ? (
-                              <QqGroupPanel instance={selectedInstance} onSaved={refresh} />
-                            ) : (
-                              <BilibiliPanel instance={selectedInstance} onSaved={refresh} />
+                            {activeTab === 'qzone' && (
+                              <PluginPermissionPanel key={selectedInstance.id} instanceId={selectedInstance.id} pluginId={p.pluginId} spaceOnly />
                             )}
-                            {p.pluginId === 'qq-onebot' || p.pluginId === 'bilibili' ? (
-                              <details className="sub-card" open>
+                            <div className="settings-pane stack" hidden={!settings}>
+                              {p.pluginId === 'qq-onebot' ? (
+                                <QqGroupPanel key={selectedInstance.id} advanced={advanced} instance={selectedInstance} onSaved={refresh} />
+                              ) : (
+                                <BilibiliPanel key={selectedInstance.id} advanced={advanced} developerMode={developerMode} instance={selectedInstance} onSaved={refresh} />
+                              )}
+                              <details className="settings-pane sub-card" hidden={!advanced} open>
                                 <summary className="details-summary subtitle">按对象管理权限与安全边界</summary>
                                 <div className="mt-2">
-                                  <PluginPermissionPanel instanceId={selectedInstance.id} pluginId={p.pluginId} />
+                                  <PluginPermissionPanel key={selectedInstance.id} active={advanced} instanceId={selectedInstance.id} pluginId={p.pluginId} />
                                 </div>
                               </details>
-                            ) : null}
+                            </div>
                           </div>
                         ) : (
                           <div className="sub-card muted-xs">请选择一个账号实例后继续；系统不会替你猜测要使用哪个账号。</div>
@@ -2068,7 +2090,7 @@ export default function Plugins() {
                   </div>
                 ) : (
                   <>
-                    {p.provides.channel && (
+                    {!advanced && p.provides.channel && (
                       <div className="stack-sm">
                         <SectionHeader icon="link" title="连接与身份绑定" description="填写连接信息并绑定你的账号与伙伴。" />
                         <ChannelConnectionPanel pluginId={p.pluginId} />
@@ -2092,7 +2114,7 @@ export default function Plugins() {
                               <Badge tone={inst.enabled ? 'green' : 'gray'}>{inst.enabled ? '已启用' : '已停用'}</Badge>
                             </div>
                             <span className="muted-sm">{inst.enabled?(inst.running?'进程运行中':'尚未运行，请检查沙箱和权限'):'停用中'}{inst.health?.status==='error'?' · 检查失败，请核对配置后再试':inst.health?.status==='degraded'?' · 部分能力不可用':''}</span>
-                            <InstanceConfigEditor key={inst.id} instance={inst} schema={schema} onSaved={refresh} />
+                            <InstanceConfigEditor key={inst.id} instance={inst} advanced={advanced} schema={schema} onSaved={refresh} />
                             <div className="inline-actions">
                               <Button variant={inst.enabled?'secondary':'primary'} loading={busy==='toggle-'+inst.id}
                                 onClick={()=>void toggleInstance(inst.id,inst.enabled,inst.version)}>{inst.enabled?'停用':'启用插件'}</Button>
@@ -2128,7 +2150,6 @@ export default function Plugins() {
                     {!p.provides.actions?.length && !p.provides.tools?.length && p.kind !== 'input_channel' && <li>仅提供后台辅助能力</li>}
                   </ul>
                   {(p.pluginId === 'qq-onebot' || p.pluginId === 'bilibili') && <p className="notice amber">对外发送与平台互动默认关闭，开启后仍受全局待确认中心与逐对象权限保护；暂未接入的平台能力会明确标注为未开放。</p>}
-                  <Button variant="secondary" onClick={() => setDetail({ pluginId: p.pluginId, tab: 'overview' })}>返回常用设置</Button>
                 </div>
                 {isTestingCategory(p) && (
                   <InfoBanner tone="amber">此为开发/测试或模拟插件，不代表真实设备、真实模型或真实平台能力已验证。</InfoBanner>
@@ -2206,6 +2227,9 @@ export default function Plugins() {
 
             {activeTab === 'permissions' && (
               <div className="stack-sm muted-sm">
+                {special && approvedIns && p.instances.length > 0 && (
+                  <div><Button variant="secondary" onClick={() => openTab('options')}>按对象管理权限与安全边界</Button></div>
+                )}
                 <div className="sub-card">
                   {!special && p.instances.map(i=><div className="stack-sm" key={i.id}>
                     <strong>{i.displayName} · 主人私聊工具授权</strong>

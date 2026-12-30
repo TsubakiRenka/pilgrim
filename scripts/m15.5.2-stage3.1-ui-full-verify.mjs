@@ -317,6 +317,10 @@ try {
     // 禁用态：打开 B站插件详情，检查未实现/未验证能力处于真实禁用且明确标注
     await pg.goto(`${WEB}/plugins?plugin=bilibili&tab=overview`, { waitUntil: 'domcontentloaded' }); await sleep(1100);
     // The detail route loads capabilities asynchronously after the catalog.
+    const levels = pg.getByRole('tablist', {name: '插件详情分组'});
+    await levels.getByRole('tab', {name: '常规设置', selected: true}).waitFor();
+    check('UI31-DEFAULT', '常规页不展示技术说明和诊断原文', !/高级说明 · 技术实现|高级诊断|manifest 技术说明/.test(await pg.getByRole('dialog').innerText()));
+    await levels.getByRole('tab', {name: '高级设置'}).click();
     await pg.locator('[role="dialog"] details summary').first().waitFor({ state: 'visible', timeout: 10000 });
     states.disabled = await pg.evaluate(() => {
       const dis = [...document.querySelectorAll('input:disabled, select:disabled, textarea:disabled, button:disabled')];
@@ -332,7 +336,7 @@ try {
         disabledLabels: dis.slice(0, 12).map((el) => (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 60)),
       };
     });
-    states.disabledShot = await capture(pg, '/plugins?plugin=bilibili&tab=overview', 'state-disabled', 'plugins-bilibili');
+    states.disabledShot = await capture(pg, '/plugins?plugin=bilibili&tab=options', 'state-disabled', 'plugins-bilibili');
     // 加载态：正则拦截 /api/memories 延迟 1800ms
     const memoriesRe = /\/api\/memories(\?|$)/;
     await pg.route(memoriesRe, async (route) => { await sleep(1800); await route.continue(); });

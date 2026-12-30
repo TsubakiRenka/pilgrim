@@ -222,12 +222,16 @@ try {
   const hasTaskLabels = optionTexts.some((t) => t.includes('日常陪伴 / 主体对话')) && optionTexts.some((t) => t.includes('L1 专业任务')) && optionTexts.some((t) => t.includes('L3 深度认知'));
   await page.getByRole('button', { name: '添加服务商' }).click();
   await page.getByText('新建连接', { exact: true }).waitFor({ timeout: 10000 });
-  await page.locator('summary', { hasText: '高级连接设置' }).click();
+  await page.getByLabel('显示名称').fill('草稿测试');
+  await page.getByRole('tab', { name: '高级设置' }).click();
   await page.getByText('本地模型定价', { exact: true }).waitFor({ timeout: 10000 });
   const proxyLabelVisible = await page.getByText('网络代理', { exact: true }).isVisible();
   const pricingSelect = page.getByLabel('本地模型定价');
   await pricingSelect.selectOption('custom');
   const customPricingVisible = await page.getByText('输入单价 / 1K Token', { exact: true }).isVisible();
+  await page.getByRole('tab', { name: '常规设置' }).click();
+  check('模型连接切换分组保留草稿', await page.getByLabel('显示名称').inputValue() === '草稿测试');
+  await page.getByRole('tab', { name: '高级设置' }).click();
   await pricingSelect.selectOption('free');
   await page.getByLabel('处理位置策略').selectOption('local_only');
   const localLimitsVisible = await page.getByText('本地最大并发', { exact: true }).isVisible() &&
@@ -241,12 +245,14 @@ try {
   // 2) 认知策略与自主活动偏好（伙伴与人设卡 → 行为与主动消息）
   await page.goto(`${WEB}/partners`, { waitUntil: 'domcontentloaded' });
   await page.getByRole('button', { name: '行为与主动消息' }).click();
-  await page.getByText('认知策略与资源预算', { exact: true }).waitFor({ timeout: 15000 });
   await page.getByText('自主活动、主动联系与休眠', { exact: true }).waitFor({ timeout: 10000 });
+  await page.getByRole('tab', { name: '高级设置', exact: true }).click();
+  await page.getByText('认知策略与资源预算', { exact: true }).waitFor({ timeout: 15000 });
   const callsInput = page.getByLabel(/每轮最多模型调用次数/);
   await callsInput.fill('2');
   await page.getByRole('button', { name: '保存认知策略' }).click();
   await page.getByText('已保存认知策略与资源预算').waitFor({ timeout: 10000 });
+  await page.getByRole('tab', { name: '常规设置', exact: true }).click();
   await page.getByRole('button', { name: '保存自主偏好' }).click();
   await page.getByText('已保存自主活动与主动联系偏好').waitFor({ timeout: 10000 });
   const pol = await apiCall(API, '/api/settings/cognitive-policy', { cookie });
@@ -257,6 +263,7 @@ try {
   await shot(page, 'partners-behavior-desktop.png');
 
   // 3) 移动端 + 暗色模式无横向溢出
+  await page.getByRole('tab', { name: '高级设置', exact: true }).click();
   await page.setViewportSize({ width: 375, height: 812 });
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.waitForTimeout(300);
@@ -367,6 +374,8 @@ try {
   await composer.fill('先说一段很长的话。');
   await composer.press('Enter');
   await page.getByTestId('stop-generation').waitFor({ timeout: 10000 });
+  // 等首条流真正开始，否则在请求发出前取消会把第一条模拟回复留给下一轮。
+  await page.getByText(/这是一段很长/).first().waitFor({timeout: 10000});
   await composer.fill('打断并改为只回复这一句。');
   await page.getByTestId('interrupt-send').waitFor({ timeout: 5000 });
   const interruptVisible = await page.getByTestId('interrupt-send').isVisible();

@@ -69,7 +69,7 @@ export const DEFAULT_AUTONOMY_POLICY: AutonomyPolicy = {
   quietHoursTimeZone: 'Asia/Shanghai',
   backgroundMaxModelCallsPerActivity: 8,
   backgroundMaxTokensPerActivity: 12_000,
-  backgroundMaxDurationMs: 180_000,
+  backgroundMaxDurationMs: 600_000,
   backgroundMaxDownloadBytes: 64 * 1024 * 1024,
   backgroundMaxActivitiesPerDay: 6,
   backgroundMaxFramesPerVideo: 6,

@@ -53,6 +53,13 @@
         "description": "手动/自主/暂停；自主不设强制每日任务。",
         "x-group": "自主观看"
       },
+      "watchTimeoutSeconds": {
+        "type": "integer",
+        "minimum": 10,
+        "maximum": 600,
+        "title": "单次观看时限（秒）",
+        "x-advanced": true
+      },
       "interestTerms": {
         "type": "array",
         "items": {
