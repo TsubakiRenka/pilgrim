@@ -173,6 +173,15 @@ try {
   await shot(page, '02-plugins-qq-permissions-mobile-dark.png');
   await page.setViewportSize({ width: 1360, height: 920 }); await page.emulateMedia({ colorScheme: 'light' }); await page.waitForTimeout(300);
 
+  const pluginTabs = modal.getByRole('tablist', { name: '插件详情分组' });
+  await pluginTabs.getByRole('tab', { name: 'QQ 空间' }).click();
+  await modal.getByRole('heading', { name: 'QQ 空间设置' }).waitFor();
+  check('UI-S3-01b', '空间直达页在桥接未配置时显示接入说明且不开放读写',
+    (await modal.innerText()).includes('未接入与禁用') &&
+    await modal.getByText('接入说明与 QQ 插件实例编号', { exact: true }).isVisible() &&
+    await modal.locator('[aria-label="我的 QQ 空间"]').count() === 0 &&
+    await modal.getByRole('button', { name: /读取动态|写评论|发布动态/ }).count() === 0);
+
   // 2) B站插件
   await page.goto(`${WEB}/plugins?plugin=bilibili&tab=overview`, { waitUntil: 'domcontentloaded' });
   const biliTabs = modal.getByRole('tablist', { name: 'B站权限分组' });

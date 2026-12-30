@@ -908,7 +908,7 @@ export function PluginPermissionPanel({ instanceId, pluginId, spaceOnly = false 
                 <QzonePanel key={JSON.stringify([getActiveAgentId(),instanceId,friendObjects.map(f=>[f.externalUserId,f.version]),qqQzoneCaps.map(c=>c.policyVersion)])}
                   instanceId={instanceId} friends={friendObjects} writes={qqQzoneCaps.some(c=>c.platformSupported&&c.accessType==='write')}
                   publish={qqQzoneCaps.some(c=>c.key==='qq.qzone.publish'&&c.policyMode==='confirm')} /> :
-                <div className="notice amber">未连接 QQ 空间桥接。请先在服务端配置桥接，再刷新状态。仅连接 OneBot 聊天无法读取空间动态。</div>}
+                <div className="notice amber">QQ 空间仍处于未接入与禁用状态。请先在服务端配置独立的空间桥接，再刷新状态。仅连接 OneBot 聊天无法读取动态。</div>}
               <details className="sub-card muted-xs">
                 <summary>接入说明与 QQ 插件实例编号</summary>
                 <p className="break-text">实例编号 <code>{instanceId}</code></p>
