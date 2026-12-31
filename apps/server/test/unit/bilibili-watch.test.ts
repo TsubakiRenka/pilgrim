@@ -17,6 +17,25 @@ describe('B站观看 · 12 月 29 日超时复现', () => {
   });
 });
 
+describe('B站模型诊断', () => {
+  it('按具体步骤区分字幕模型、视觉模型与平台读取', () => {
+    expect(diagnose('PROVIDER_UNAVAILABLE', '理解字幕（1/3）').recoveryAction).toContain('文字对话');
+    expect(diagnose('PROVIDER_TIMEOUT', '分析画面（1/2）').recoveryAction).toContain('图像理解');
+    expect(diagnose('PROVIDER_UNAVAILABLE', '整理观看结果').failureStage).toBe('model');
+    expect(diagnose('PROVIDER_UNAVAILABLE', '获取视频信息').failureStage).not.toBe('model');
+    expect(diagnose('CONSENT_REQUIRED', '理解字幕（1/3）').failureStage).toBe('permission');
+  });
+
+  it.each(['l1-0', 'vision-1200', 'l2'])('把旧版 %s 编号异常识别为可重试的本地问题，不回显日志', phase => {
+    const log = 'invalid input syntax for type uuid: "act-00000000-0000-4000-8000-000000000000-' + phase + '-g1"';
+    const result = diagnose('PROVIDER_UNAVAILABLE', 'failed', log);
+    expect(result.summary).toContain('调用编号');
+    expect(result.recoveryAction).toContain('重试此活动');
+    expect(JSON.stringify(result)).not.toContain('act-');
+    expect(diagnose('PROVIDER_UNAVAILABLE', '理解字幕（1/3）', 'ordinary upstream error').summary).toBeUndefined();
+  });
+});
+
 describe('长视频受限取样', () => {
   it('在有限调用下覆盖片头、中段和片尾，不重复发送前几段', () => {
     const lines = Array.from({ length: 7 }, (_, i) => ({fromMs: i * 1000, toMs: (i+1)*1000, content: String(i)}));

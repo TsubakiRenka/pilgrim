@@ -1209,6 +1209,8 @@ async function advanceExclusive(activityId: string, opts: {maxAttempts?: number;
         await checkpoint(`理解字幕（${i+1}/${segments.length}）`);
         enforceActivityBudget(usage, policy, startedAtMs, 1);
         try {
+          // The gateway allocates UUID call IDs for budget reservations and usage records.
+          // taskId and traceId link all subtitle, frame and reflection calls back to this activity.
           const res = await completeChat(
             tenantId,
             {
@@ -1216,7 +1218,6 @@ async function advanceExclusive(activityId: string, opts: {maxAttempts?: number;
               source: 'bilibili.autonomous', priorityClass: 'background', cognitiveTier: 'L1',
               taskPurpose: 'content_understanding', reasonCode: 'bilibili_subtitle_understanding',
               traceId: correlationId, taskId: row.id, pluginInstanceId,
-              callId: `act-${row.id}-l1-${i}-g${generation}`,
             },
             {
               taskType: 'conversation', maxOutputTokens: 700, temperature: 0.2,
@@ -1301,7 +1302,6 @@ async function advanceExclusive(activityId: string, opts: {maxAttempts?: number;
                 agentId, userId, source: 'bilibili.autonomous.vision', priorityClass: 'background',
                 cognitiveTier: 'L1', taskPurpose: 'autonomous_visual_observation',
                 reasonCode: 'bilibili_frame_observation', traceId: correlationId, taskId: row.id, pluginInstanceId,
-                callId: `act-${row.id}-vision-${planned.timestampMs}-g${generation}`,
               },
               'vision.analyze',
               {
@@ -1437,7 +1437,6 @@ async function advanceExclusive(activityId: string, opts: {maxAttempts?: number;
             source: 'bilibili.autonomous', priorityClass: 'background', cognitiveTier: 'L2',
             taskPurpose: 'subjective_integration', reasonCode: 'bilibili_subject_integration',
             traceId: correlationId, taskId: row.id, pluginInstanceId,
-            callId: `act-${row.id}-l2-g${generation}`,
           },
           {
             taskType: 'conversation', maxOutputTokens: 800, temperature: 0.4,
@@ -1662,12 +1661,24 @@ async function advanceExclusive(activityId: string, opts: {maxAttempts?: number;
 export function classifyBilibiliFailureDiagnostic(
   errorCode: string | null | undefined,
   step: string | null | undefined,
+  lastError?: unknown,
 ): {
+  summary?: string;
   failureStage: 'auth' | 'permission' | 'material' | 'model' | 'network' | 'budget' | 'none';
   recoveryAction: string | null;
 } {
   if (!errorCode) return { failureStage: 'none', recoveryAction: null };
   const code = String(errorCode).toUpperCase();
+  // Old activity rows retain the database message. Recognize only the known
+  // call-id failure, never return database or upstream exception text to the UI.
+  if (code === 'PROVIDER_UNAVAILABLE' && typeof lastError === 'string' &&
+      /invalid input syntax for type uuid: "act-[0-9a-f-]{36}-(?:l1-\d+|vision-\d+|l2)-g\d+"/i.test(lastError)) {
+    return {
+      failureStage: 'model',
+      summary: '旧版调用编号格式错误，模型未收到这次请求',
+      recoveryAction: '问题已修复。点「重试此活动」继续处理。',
+    };
+  }
   const limits: Record<string, string> = {
     ACTIVITY_DURATION_LIMIT: '本次处理超时。可从已保存的进度重试，或在 B站插件调整单次时限。',
     ACTIVITY_TOKEN_LIMIT: '本次文字用量已达上限，请减少分析内容或调整单次用量。',
@@ -1687,6 +1698,11 @@ export function classifyBilibiliFailureDiagnostic(
   }
   if (/(BUDGET|QUOTA|RATE_LIMIT)/.test(code)) {
     return { failureStage: 'budget', recoveryAction: '已触达活动或模型预算上限，可等待次日额度恢复或在策略设置中调整限额。' };
+  }
+  if (/^PROVIDER_(?:UNAVAILABLE|TIMEOUT|INVALID_OUTPUT)$/.test(code) &&
+      (step === 'interpreting' || step === 'reflecting' || /^(理解字幕|分析画面|整理观看结果)/.test(step ?? ''))) {
+    const target = step?.startsWith('分析画面') ? '图像理解' : '文字对话';
+    return { failureStage: 'model', recoveryAction: '请在「设置 → 模型与能力」检查' + target + '模型的连接和路由，再重试。' };
   }
   if (/(SUBTITLE|VIDEO_NOT_FOUND|MEDIA_FETCH|CID|BVID|UNSUPPORTED|NO_VERIFIED_PERCEPTION|NO_PERCEPTUAL)/.test(code) || step === 'acquiring') {
     return { failureStage: 'material', recoveryAction: '未能获取该视频的有效字幕或画面素材，可更换有字幕的视频或开启轻量抽帧后重试。' };
@@ -1715,7 +1731,7 @@ export async function listRecentBilibiliActivities(tenantId: string, agentId: st
     const perception = (p.perception && typeof p.perception === 'object' ? p.perception : {}) as Record<string, any>;
     const outcome = (p.outcome && typeof p.outcome === 'object' ? p.outcome : {}) as Record<string, unknown>;
     const lifecycle = activityLifecycle(r);
-    const acquisition = p.acquisition as {subtitle?: {errorCode?:string}; vision?: {errorCode?:string}} | undefined;
+    const acquisition = p.acquisition as {subtitle?: {status?:string; lines?:number; errorCode?:string}; vision?: {errorCode?:string}} | undefined;
     const detail = outcome.detail as {subtitle?:string; vision?:string} | undefined;
     const subtitleError = acquisition?.subtitle?.errorCode ?? detail?.subtitle ?? null;
     const visionError = acquisition?.vision?.errorCode ?? detail?.vision ?? null;
@@ -1757,6 +1773,8 @@ export async function listRecentBilibiliActivities(tenantId: string, agentId: st
           plannedAudio: false,
           subtitleCoverageMs: subLines > 0 ? Number(perception.actual?.subtitle?.coverageMs ?? p.subtitleCoverageMs ?? 0) : 0,
           subtitleCoverageRatio: subLines > 0 ? Number(perception.actual?.subtitle?.coverageRatio ?? p.subtitleCoverageRatio ?? 0) : 0,
+          // Acquired lines are not evidence of completed understanding.
+          fetchedSubtitleLines: acquisition?.subtitle?.status === 'verified' ? Number(acquisition.subtitle.lines ?? 0) : 0,
           subtitleLines: subLines,
           frameCount: Number(perception.actual?.vision?.frameCount ?? (Array.isArray(p.analyzedFrameMs) ? p.analyzedFrameMs.length : 0)),
           audioStatus: String(perception.actual?.audio?.status ?? 'disabled'),
@@ -1779,7 +1797,8 @@ export async function listRecentBilibiliActivities(tenantId: string, agentId: st
         ['failed', 'unsupported', 'paused'].includes(lifecycle)
           ? (reasonCode === 'NO_VERIFIED_PERCEPTION' && visionError === 'CONSENT_REQUIRED' ? visionError : reasonCode)
           : null,
-        r.step,
+        typeof p.watchStage === 'string' ? p.watchStage : r.step,
+        p.lastErrorMessage,
       ),
     };
   });
