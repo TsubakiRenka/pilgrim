@@ -108,13 +108,15 @@ export async function configure(o: Owner, raw: unknown) {
 const uncertain = '没能确认这笔账的结果。先看看工作台的账本，别重复记。';
 export async function recordExpense(
   o: Owner,
-  entry: { title: string; amountMinor: number },
+  entry: { title: string; amountMinor: number; date?: string },
   messageId: string,
+  guard?: () => Promise<void>,
 ) {
   const base = workbenchOrigin();
   const missing = '这笔还没记。先到「设置 → 插件中心 → 个人工作台」连接账本吧。';
   if (!base) return missing;
   const key = sha256Hex(JSON.stringify(['direct-expense-v1', ...scope(o), messageId]));
+  await guard?.();
   const claim = await withTransaction(async (c) => {
     const row = (
       await c.query(
@@ -129,7 +131,7 @@ export async function recordExpense(
       )
     ).rows[0];
     if (!row) return null;
-    const digest = sha256Hex(JSON.stringify([key, base, row.client_id, entry.title, entry.amountMinor]));
+    const digest = sha256Hex(JSON.stringify([key, base, row.client_id, entry.title, entry.amountMinor, ...(entry.date ? [entry.date] : [])]));
     const inserted = await c.query(
       `INSERT INTO workbench_expenses(request_key,digest,state)
  VALUES($1,$2,'running') ON CONFLICT DO NOTHING`,
@@ -149,14 +151,14 @@ export async function recordExpense(
   if (!prior) {
     state = 'uncertain';
     try {
-      const date = new Intl.DateTimeFormat('sv-SE', {
+      const date = entry.date ?? new Intl.DateTimeFormat('sv-SE', {
         timeZone: 'Asia/Shanghai',
         year: 'numeric',
         month: '2-digit',
         day: '2-digit',
       }).format(new Date());
       const token = decryptSecret(getConfig().APP_MASTER_KEY, row.token_cipher, aad(o, base, row.client_id));
-      const r = await call(base, token, { ...entry, date }, key);
+      const r = await call(base, token, { title: entry.title, amountMinor: entry.amountMinor, date }, key);
       if (r === null) state = 'rejected';
       else if (
         r.state === 'recorded' &&

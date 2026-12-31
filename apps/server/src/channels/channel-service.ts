@@ -41,6 +41,7 @@ import {
 import { assertCurrentJobActive, currentJobContext } from '../jobs/job-execution-context.js';
 import { deliverViaPluginInstance } from '../plugins/manager.js';
 import { preflightQqGroupSend, ingestQqGroupEnvelope } from '../domain/qq-group-service.js';
+import { ingestQqWorkbench } from './qq-workbench.js';
 import { ingestQqThirdPartyPrivateEvent } from '../domain/qq-friend-service.js';
 import { evaluatePluginPermission } from '../plugins/permission-service.js';
 
@@ -234,6 +235,12 @@ export async function ingestChannelEnvelope(
       throw new AppError(ownerReceiveGate.requiresApproval ? 'APPROVAL_REQUIRED' : 'POLICY_DENIED', ownerReceiveGate.reason ?? 'QQ 私聊接收未获授权', {
         details: { reasonCode: ownerReceiveGate.reasonCode, capabilityKey: 'qq.private.receive' },
       });
+    }
+    if (manifest.id === 'qq-onebot') {
+      const handled = await ingestQqWorkbench(
+        { tenantId, userId: peer.user_id, agentId: binding.agentId }, pluginInstanceId, env,
+      );
+      if (handled) return handled;
     }
   }
 

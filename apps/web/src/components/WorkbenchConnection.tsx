@@ -1,3 +1,4 @@
+import { WorkbenchChatSettings } from './WorkbenchChatSettings';
 import { CameraConnection } from './CameraConnection';
 import { WorkbenchAccess } from './WorkbenchDesk';
 import { useState } from 'react';
@@ -72,12 +73,12 @@ function ExpenseForm({ scope, agentId, name }: { scope: string; agentId: string;
         </span>
       </summary>
       <div className="stack-sm">
+        {open && <WorkbenchChatSettings scope={scope} agentId={agentId} />}
         {open && <CameraConnection scope={scope} agentId={agentId} />}
         {open && <WorkbenchAccess />}
         <strong>单笔支出直记</strong>
         <p>
-          仅限你与{name}的 Web 私聊。发送「记账
-          买菜15元」会直接写入工作台的个人账本，无需再次确认。标明「模拟」的独立插件不会操作真实账本。
+          在你与{name}的 Web 私聊或已授权的 QQ 私聊中，发送「记账 买菜15元」会直接写入工作台的个人账本，无需再次确认。标明「模拟」的独立插件不会操作真实账本。
         </p>
         {data?.origin ? (
           <p className="muted">工作台地址　{data.origin}</p>

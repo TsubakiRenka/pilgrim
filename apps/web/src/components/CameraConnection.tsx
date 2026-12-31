@@ -92,8 +92,7 @@ export function CameraConnection({ scope, agentId }: { scope: string; agentId: s
       {open && (
         <div className="stack-sm">
           <p>
-            仅限主人 Web
-            私聊。用「台账」开头可以查库存、批次和回本情况。勾选的操作会直接记入工作台，售出需明确买家已确认收货。
+            在主人 Web 私聊或已授权的 QQ 私聊中，用「台账」开头可以查库存、批次和回本情况。勾选的操作会直接记入工作台，售出需明确买家已确认收货。
           </p>
           <ErrorText error={problem ?? error} />
           {data?.origin ? (
