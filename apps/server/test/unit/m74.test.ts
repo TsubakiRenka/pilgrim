@@ -347,10 +347,10 @@ describe('M7.4 Phase 4 Knowledge Engine', () => {
     expect(script).not.toContain("memory_records SET status='active'");
   });
 
-  it('UI：四区导航登记表含知识与探索，界面无 validated 操作入口并解释 supported≠已验证事实', () => {
+  it('UI：三区导航登记表含知识与探索，界面无 validated 操作入口并解释 supported≠已验证事实', () => {
     const nav = webSrc('navigation.ts');
     const iZones = nav.indexOf("key: 'world'");
-    const iKnowledge = nav.indexOf("to: '/knowledge'");
+    const iKnowledge = nav.indexOf("'/knowledge'");
     const iSettings = nav.indexOf("key: 'settings'");
     expect(iZones).toBeGreaterThan(0);
     expect(iKnowledge).toBeGreaterThan(iZones);

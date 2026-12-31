@@ -539,7 +539,7 @@ export function ModelCapabilitiesPanel() {
             <div>
               <div className="panel-head"><div className="section-title">模型服务商</div><Button onClick={() => { setEditingConn(null); setConnForm(EMPTY_CONNECTION); setShowConnectionForm(true); }}>添加服务商</Button></div>
               <p className="muted-xs">
-                每个服务商只配置一次 API 地址、密钥和模型名称。密钥会加密保存，不会在页面中明文显示；连接测试只检查服务是否能用，不代表回答质量。
+                密钥加密保存，测试只检查能否连接。
               </p>
             </div>
           )}

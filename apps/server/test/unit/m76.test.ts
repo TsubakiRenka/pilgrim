@@ -293,19 +293,19 @@ describe('Phase 6 Ops hardening / product shell / vision extras', () => {
     expect(doc).toContain('expression.play');
   });
 
-  it('产品壳：四区导航/她的世界/设置/旧路由兼容/表情展示/保留期面板/PWA/可访问性', () => {
+  it('产品壳：三区导航/她的世界/设置/旧路由兼容/表情展示/保留期面板/PWA/可访问性', () => {
     const nav = webSrc('navigation.ts');
-    for (const zone of ["label: '陪伴'", "label: '她的世界'", "label: '共同回忆'", "label: '设置'"]) {
+    for (const zone of ["label: '陪伴'", "label: '她的世界'", "label: '设置'"]) {
       expect(nav).toContain(zone);
     }
     expect(nav.indexOf("label: '陪伴'")).toBeLessThan(nav.indexOf("label: '她的世界'"));
-    expect(nav.indexOf("label: '她的世界'")).toBeLessThan(nav.indexOf("label: '共同回忆'"));
-    expect(nav.indexOf("label: '共同回忆'")).toBeLessThan(nav.indexOf("label: '设置'"));
+    expect(nav.indexOf("label: '她的世界'")).toBeLessThan(nav.indexOf("label: '设置'"));
+    expect(nav).not.toContain("label: '共同回忆'");
     // 旧地址作为别名保留深链兼容；渠道为实验性延后范围，主入口隐藏。
     expect(nav).toContain("aliases: ['/capabilities']");
     expect(nav).toContain("aliases: ['/channels']");
     const layout = webSrc('components/Layout.tsx');
-    expect(layout).toContain('aria-label="四区主导航"');
+    expect(layout).toContain('aria-label="主导航"');
     expect(layout).toContain("ZONES.map");
     expect(layout).not.toContain("label: '渠道与消息'");
     const app = webSrc('App.tsx');

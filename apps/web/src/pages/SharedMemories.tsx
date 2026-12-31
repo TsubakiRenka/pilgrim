@@ -71,7 +71,7 @@ export function SharedExperiences() {
   return (
     <div className="stack">
       <PageHeader
-        eyebrow="共同回忆"
+        eyebrow="她的世界"
         title="共同经历"
         description="按事情真正发生的时间，回看你们一起经历过的重要时刻。"
       />
@@ -156,7 +156,7 @@ export function MemoryAlbum() {
   return (
     <div className="stack">
       <PageHeader
-        eyebrow="共同回忆"
+        eyebrow="她的世界"
         title="相册"
         description="这里保存着你们在对话和记录中留下的照片与图片。"
       />

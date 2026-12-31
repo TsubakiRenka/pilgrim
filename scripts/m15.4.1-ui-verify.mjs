@@ -360,16 +360,18 @@ async function main() {
     await page.waitForURL((u) => u.searchParams.get('plugin') === 'qq-onebot', { timeout: 8000 });
     const qqModal = page.locator('[role="dialog"]');
     await qqModal.getByTestId('qq-group-panel').waitFor({ timeout: 12000 });
+    await qqModal.getByRole('button',{name:'查看地址',exact:true}).click();
     await qqModal.getByTestId('qq-connection-wizard').getByText(`ws://127.0.0.1:8093/onebot/v11/ws`).waitFor({ timeout: 10000 });
     await shot(page, 'desktop-qq-connection-wizard.png');
     const wizardText = await qqModal.getByTestId('qq-connection-wizard').innerText();
     check('M15.4.1 UI：插件详情 URL 深链接且首次连接向导展示可复制反向 WS 地址与 TLS/令牌说明',
-      wizardText.includes('ws://127.0.0.1:8093/onebot/v11/ws') && wizardText.includes('令牌认证') && wizardText.includes('wss://') && (await qqModal.getByTestId('qq-connection-wizard').locator('a').count()) === 0,
+      wizardText.includes('ws://127.0.0.1:8093/onebot/v11/ws') && wizardText.includes('同一令牌') && wizardText.includes('加密代理') && (await qqModal.getByTestId('qq-connection-wizard').locator('a').count()) === 0,
       wizardText.slice(0, 900));
 
+    await qqModal.getByRole('button',{name:/^(连接账号|修改)$/}).first().click();
     await qqModal.getByLabel('OneBot HTTP 地址').fill(`http://127.0.0.1:${gatewayPort}`);
     await qqModal.getByLabel('Access Token').fill(gatewayToken);
-    await qqModal.getByRole('button', { name: '保存并测试连接' }).click();
+    await qqModal.getByRole('button', { name: '保存并测试' }).click();
     const testResult = qqModal.getByTestId('qq-connection-test-result');
     await testResult.waitFor({ timeout: 15000 });
     const testText = await testResult.innerText();
@@ -389,7 +391,8 @@ async function main() {
       JSON.stringify({ config: qqRow?.config, binding: qqRow?.platform_binding }));
 
     // 读取真实（受控网关返回的）好友列表并绑定主人
-    await qqModal.getByRole('button', { name: '从 OneBot 读取好友' }).click();
+    await qqModal.getByRole('button',{name:/^(去绑定|修改绑定)$/}).click();
+    await qqModal.getByRole('button', { name: '从好友中选' }).click();
     const friendSelect = qqModal.getByLabel('从 OneBot 好友选择主人 QQ');
     await friendSelect.waitFor({ timeout: 12000 });
     await friendSelect.selectOption('20001');
@@ -404,7 +407,8 @@ async function main() {
     await qqModal.getByText('伙伴绑定已保存', { exact: false }).waitFor({ timeout: 10000 });
 
     // 读取群列表、选择并授权落库
-    await qqModal.getByRole('button', { name: '从 OneBot 获取群列表' }).click();
+    await qqModal.getByRole('button',{name:/^(添加群|管理群聊)$/}).click();
+    await qqModal.getByRole('button', { name: '选择群聊' }).click();
     const groupSelect = qqModal.getByLabel('从 OneBot 群列表选择群');
     await groupSelect.waitFor({ timeout: 12000 });
     await groupSelect.selectOption('70001');
@@ -416,9 +420,9 @@ async function main() {
     check('M15.4.1 UI：选择 OneBot 群后授权真实落库', groupRow?.mode === 'natural' && groupRow?.enabled === true && groupRow?.display_name === '摄影群', JSON.stringify(groupRow));
 
     // 返回插件列表保留列表与路由
-    await qqModal.getByRole('button', { name: '← 返回插件列表' }).click();
+    await qqModal.getByTestId('modal-close').click();
     await page.waitForURL((u) => !u.searchParams.get('plugin'), { timeout: 8000 });
-    check('M15.4.1 UI：返回后保留插件列表筛选状态', await page.getByLabel('搜索插件').isVisible() && (await page.locator('.feature-card').filter({ hasText: 'QQ插件' }).count()) === 1);
+    check('M15.4.1 UI：返回后保留插件列表筛选状态', await page.getByRole('tab',{name:'已安装',selected:true}).isVisible() && (await page.locator('.feature-card').filter({ hasText: 'QQ插件' }).count()) === 1);
 
     // 浏览器后退可关闭详情并恢复列表
     await page.locator('.feature-card').filter({ hasText: 'QQ插件' }).getByRole('button', { name: '打开', exact: true }).click();

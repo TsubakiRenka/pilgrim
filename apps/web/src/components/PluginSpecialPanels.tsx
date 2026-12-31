@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { watchMessage } from '../lib/bilibili-watch';
 import type { ConnectionDTO } from '@pilgrim/contracts';
+import { McpAccess } from './McpPanel';
 import { LoginQr } from './LoginQr';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
@@ -45,6 +46,7 @@ function errText(e: unknown) { return e instanceof Error ? e.message : '操作�
 export function QqGroupPanel({ instance, onSaved, advanced = false }: { advanced?: boolean; instance: PluginInstanceLike; onSaved?: () => Promise<unknown> }) {
   const instanceId = instance.id;
   const [status, setStatus] = useState<Record<string, unknown> | null>(null);
+  const [editing,setEditing] = useState<'account'|'api'|'receive'|'groups'|null>(null);
   const [groups, setGroups] = useState<Array<Record<string, unknown>>>([]);
   const [blocks, setBlocks] = useState<Array<Record<string, unknown>>>([]);
   const [connections, setConnections] = useState<ConnectionDTO[] | null>(null);
@@ -236,6 +238,7 @@ export function QqGroupPanel({ instance, onSaved, advanced = false }: { advanced
     const res = await doTestConnection();
     if (res.ok) {
       const bot = (res.bot ?? {}) as Record<string, unknown>;
+      if(res.selfIdMatches===true)setEditing(null);
       const mismatch = res.selfIdMatches === false;
       setNotice(
         mismatch
@@ -355,94 +358,62 @@ export function QqGroupPanel({ instance, onSaved, advanced = false }: { advanced
 
   const copyText = async (text: string, label: string) => {
     try {
-      await navigator.clipboard?.writeText(text);
+      if(!navigator.clipboard?.writeText)throw new Error();
+      await navigator.clipboard.writeText(text);
       setNotice(`已复制${label}。`);
     } catch {
       setNotice('当前浏览器不允许自动复制，请手动选择地址文本复制。');
     }
   };
 
+  const paired=!!boundOwner&&!!boundCompanion;
+  const configured=!!conn.credentialBound&&!!conn.tokenConfigured;
+  const companion=agents.find(a=>a.id===boundCompanion?.agent_id);
+  const mapped=connections?.find(c=>c.id===boundConnectionId)?.config.wsUrl;
+  const addresses=typeof mapped==='string'&&/^wss?:\/\//i.test(mapped)
+    ? [{label:'已保存地址',url:mapped,scope:'saved'},...candidates.filter(c=>c.url!==mapped)] : candidates;
+  function toggle(part:NonNullable<typeof editing>,label:string){
+    return <Button variant="ghost" aria-expanded={editing===part} onClick={()=>setEditing(editing===part?null:part)}>{editing===part?'收起':label}</Button>
+  }
   return (
-    <div className="stack" data-testid="qq-group-panel">
-      <div className="panel-head">
-        <div className="row-main">
-          <div className="section-title">{advanced ? '连接与安全' : 'QQ 连接与群聊'}</div>
-          <div className="muted-xs">聊天和 QQ 空间分别授权，群聊与私聊相互隔离。</div>
-        </div>
-        <Badge tone={connected ? 'green' : status?.enabled ? 'amber' : 'gray'}>
-          {connected ? '已连接 OneBot' : status?.enabled ? '等待 OneBot 连接' : '插件未启用'}
-        </Badge>
-      </div>
-
-      <div className="muted-sm">
-        {connection.configuredSelfId ? '机器人 QQ ' + String(connection.configuredSelfId) : '未填写机器人 QQ 号'} · 主人 {boundOwner?.external_user_id ?? '未绑定'} · 伙伴 {agents.find(a => a.id === boundCompanion?.agent_id)?.name ?? (boundCompanion ? '已绑定' : '未绑定')}
-      </div>
-      <p className="muted-xs">未授权群不接收、不落库、不下载媒体、不调用模型。真实文字/引用收发以 OneBot 回执为准，当前环境未验证。</p>
+    <div className="stack-sm" data-testid="qq-group-panel">
       {err && <div role="alert" className="notice red">{err}</div>}
       {notice && <div role="status" className="notice green">{notice}</div>}
-
-      <div className="settings-pane stack" hidden={advanced}>
-        <details open={!connected || !boundOwner || !boundCompanion} className="sub-card stack-sm" data-testid="qq-connection-wizard">
-          <summary className="details-summary subtitle">首次连接向导（OneBot 地址、认证、机器人、主人与伙伴）</summary>
-          <div className="stack">
-
-            <section className="stack-sm" aria-label="第一步 OneBot 反向连接地址">
-              <div className="subtitle">1. 在 OneBot 端配置反向 WebSocket</div>
-              <div className="sub-card muted-xs">
-                <div>
-                  {status
-                    ? `连接方向：由 OneBot 主动连接到 pilgrim 的反向 WebSocket。监听：${String(conn.listenHost ?? '127.0.0.1')}:${String(conn.listenPort ?? 8090)} · 路径 ${String(conn.wsPath ?? '/onebot/v11/ws')}`
-                    : '正在读取当前监听配置与真实连接状态…'}
-                </div>
-                <div className="strong mt-1">可复制的实际地址（按当前监听配置生成）</div>
-                {!status ? (
-                  <div className="muted-xs">正在加载连接地址…</div>
-                ) : candidates.length === 0 ? (
-                  <div className="warn-inline">尚无可复制地址，请先在下方保存监听地址与端口。</div>
-                ) : (
-                  <ul className="stack-xs mt-1">
-                    {candidates.map((c) => (
-                      <li key={c.url} className="flex flex-wrap items-center gap-2">
-                        <span className="muted-xs nowrap">{c.label}：</span>
-                        <code className="inline-code">{c.url}</code>
-                        <button type="button" className="link-inline nowrap" onClick={() => void copyText(c.url, '反向 WebSocket 地址')}>复制</button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                <div className="mt-1">令牌认证：{conn.tokenConfigured ? '已保存访问令牌（OneBot 端需填相同值）' : '尚未保存访问令牌；插件拒绝无令牌启动反向 WS'}</div>
-                <div className="warn-inline mt-1">{guide?.note ?? '当前仅监听本机回环地址时，外部 OneBot 无法直接连接；跨容器/跨设备需使用可达监听地址并发布端口。'}</div>
-                <div className="mt-1">{guide?.tls?.note ?? '直接连接为 ws://；公网 wss:// 需由反向代理/隧道终止 TLS 并转发到本端口。'}</div>
-              </div>
-              <p className="muted-xs">需要修改监听地址、端口或机器人 QQ 号时，请切换到「高级设置」。</p>
-            </section>
-
-            <section className="stack-sm" aria-label="第二步 OneBot 访问连接与验证">
-              <div className="subtitle">2. 保存 OneBot 访问连接并验证机器人账号</div>
+      <div className="settings-pane" hidden={advanced}>
+        {!status||!overview ? <p className="muted-sm">正在读取账号…</p> :
+        <div className="connection-list" data-testid="qq-connection-wizard">
+           <div className="connection-line">
+             <div><strong>机器人{connection.configuredSelfId?' · '+String(connection.configuredSelfId):''}</strong>
+               <div className="muted-sm">{!configured?'还没连接账号':testResult?.ok===false?'测试失败':testResult?.selfIdMatches===false?'账号不一致':testResult?.ok?'接口测试通过':'已保存连接'}</div>
+             </div>
+             <div className="inline-actions">
+               {configured&&<Button variant="secondary" loading={busy==='test'} disabled={!!busy} onClick={()=>void testConnection()}>测试连接</Button>}
+               {toggle('api',configured?'修改':'连接账号')}
+             </div>
+           </div>
+           {editing==='api'&&<section className="stack-sm connection-edit" aria-label="连接账号">
               <div className="form-grid">
                 {connectionChoices.length > 0 && (
-                  <Field label="复用已有连接">
+                  <Field label="选择连接">
                     <Select aria-label="复用已有 OneBot 连接" value={selectedConnId} onChange={(e) => selectConnection(e.target.value)} disabled={!!busy}>
                       <option value="">新建连接</option>
                       {connectionChoices.map((c) => <option key={c.id} value={c.id}>{c.displayName}</option>)}
                     </Select>
                   </Field>
                 )}
-                <Field label="OneBot HTTP 地址" hint="用于只读获取机器人账号、好友与群列表。填写 OneBot 在 pilgrim 网络中实际可达的地址。">
+                <Field label="OneBot HTTP 地址" >
                   <Input aria-label="OneBot HTTP 地址" value={httpUrl} onChange={(e) => setHttpUrl(e.target.value)} placeholder="http://127.0.0.1:3000" disabled={!!busy} />
                 </Field>
-                <Field label="Access Token" hint={selectedConnection?.hasSecret ? '已保存，留空保持不变；反向 WS 连接必须使用相同令牌。' : '必填；用于 OneBot HTTP 与反向 WebSocket 鉴权。'}>
+                <Field label="访问令牌" hint={selectedConnection?.hasSecret ? '已保存，留空沿用。' : '与 OneBot 的令牌保持一致。'}>
                   <Input aria-label="Access Token" type="password" autoComplete="new-password" value={token} onChange={(e) => setToken(e.target.value)} disabled={!!busy} />
                 </Field>
-                <Field label="反向地址参考（可选）" hint="仅用于记录实际映射的公网/隧道地址；真正监听由上方监听地址与端口决定。">
-                  <Input aria-label="反向地址参考" value={wsUrl} onChange={(e) => setWsUrl(e.target.value)} placeholder="wss://your-domain/onebot/v11/ws" disabled={!!busy} />
-                </Field>
-              </div>
-              <div className="inline-actions">
-                <Button loading={busy === 'credential'} disabled={!!busy} onClick={() => void saveCredentialAndTest()}>保存并测试连接</Button>
-                <Button variant="secondary" loading={busy === 'test'} disabled={!!busy || !conn.credentialBound} onClick={() => void testConnection()}>测试已保存连接</Button>
-              </div>
-              {testResult && (
+</div><details><summary className="details-summary">自定义转发地址</summary>
+              <Field label="反向地址参考" hint="只用于复制，不改变监听端口。">
+              <Input aria-label="反向地址参考" value={wsUrl} onChange={(e) => setWsUrl(e.target.value)} placeholder="wss://your-domain/onebot/v11/ws" disabled={!!busy} />
+                </Field></details>
+              <div className="inline-actions"><Button loading={busy==='credential'} disabled={!!busy} onClick={()=>void saveCredentialAndTest()}>保存并测试</Button></div>
+           </section>}
+           {testResult && (!testResult.ok||testResult.selfIdMatches!==true) && (
                 <div role="status" data-testid="qq-connection-test-result" className={`notice ${testResult.ok ? 'green' : 'red'}`}>
                   {testResult.ok ? (
                     <>
@@ -465,25 +436,46 @@ export function QqGroupPanel({ instance, onSaved, advanced = false }: { advanced
                   )}
                 </div>
               )}
-            </section>
 
-            <section className="stack-sm" aria-label="第三步 绑定伙伴与主人 QQ">
-              <div className="subtitle">3. 绑定伙伴与主人 QQ</div>
+           <div className="connection-line">
+             <div><strong>接收消息</strong>
+               <div className="muted-sm">{!instance.enabled?'插件已停用':connected?'已连接':!configured?'请先连接账号':'等待 OneBot 连接'}</div>
+             </div>
+             {toggle('receive','查看地址')}
+           </div>
+           {editing==='receive'&&<section className="stack-sm connection-edit" aria-label="接收消息">
+             <p className="muted-sm">把可达的地址填到 OneBot 的「反向 WebSocket」，两端使用同一令牌。</p>
+             {addresses.length===0?<p>暂无地址，请检查高级设置中的监听端口。</p>:addresses.map(c=>
+              <div key={c.url} className="connection-line">
+                <div className="break-text"><span className="muted-xs">{c.scope==='saved'?c.label:/127\.0\.0\.1|localhost/.test(c.url)?'同一主机或容器':'同一网络 · '+c.label}</span>
+                  <div><code>{c.url}</code></div></div>
+                <Button variant="secondary" onClick={()=>void copyText(c.url,'地址')}>复制</Button>
+              </div>)}
+             <p className="muted-xs">跨设备请用实际映射地址。公网连接请使用加密代理。</p>
+           </section>}
+           <div className="connection-line">
+             <div><strong>私人聊天</strong>
+               <div className="muted-sm">{paired?(companion?.displayName??companion?.display_name??companion?.name??'已绑定伙伴')+' · 我的 QQ '+boundOwner.external_user_id:boundOwner?'未选择伙伴':'未绑定我的 QQ'}</div>
+             </div>
+             {toggle('account',paired?'修改绑定':'去绑定')}
+           </div>
+           {paired&&<McpAccess instance={instanceId}/>}
+           {editing==='account'&&<section className="stack-sm connection-edit" aria-label="绑定伙伴与主人 QQ">
               <div className="form-grid settings-fields">
-                <Field label="伙伴" hint="绑定私聊和群聊，群消息不会自动进入主人私聊。">
+                <Field label="伙伴">
                   <Select aria-label="绑定伙伴" value={companionId} onChange={(e) => setCompanionId(e.target.value)} disabled={!!busy}>
                     <option value="">请选择伙伴</option>
                     {agents.map((a) => <option key={a.id} value={a.id}>{a.displayName ?? a.display_name ?? a.name ?? a.id}</option>)}
                   </Select>
                 </Field>
-                <Field label="主人 QQ 号" hint="只绑定自己的 QQ，其他账号默认不能进入长期主对话。">
+                <Field label="我的 QQ" hint="仅绑定本人账号。">
                   <Input aria-label="主人 QQ 号" value={ownerQq} onChange={(e) => setOwnerQq(e.target.value)} inputMode="numeric" placeholder="例如 123456789" disabled={!!busy} />
                 </Field>
               </div>
               {friendsError && <div role="alert" className="notice amber">{friendsError}；仍可在上方手动填写主人 QQ。</div>}
               {friends !== null && friends.length > 0 && (
                 <div className="sub-card">
-                  <div className="subtitle mb-1">OneBot 返回的真实好友列表（选择后填入主人 QQ）</div>
+                  <div className="subtitle mb-1">选择好友填入 QQ 号</div>
                   <Select aria-label="从 OneBot 好友选择主人 QQ" value="" onChange={(e) => { const f = friends.find((x) => x.userId === e.target.value); if (f) setOwnerQq(f.userId); }}>
                     <option value="">选择好友…</option>
                     {friends.map((f) => <option key={f.userId} value={f.userId}>{f.remark ? `${f.remark}（${f.nickname}）` : f.nickname} · {f.userId}</option>)}
@@ -493,7 +485,7 @@ export function QqGroupPanel({ instance, onSaved, advanced = false }: { advanced
               <div className="inline-actions">
                 <Button variant="secondary" loading={busy === 'binding'} disabled={!!busy || !companionId} onClick={() => void saveCompanionBinding()}>保存伙伴绑定</Button>
                 <Button variant="secondary" loading={busy === 'identity'} disabled={!!busy || !ownerQq.trim()} onClick={() => void bindOwner()}>绑定主人 QQ</Button>
-                <Button variant="secondary" loading={busy === 'friends'} disabled={!!busy || !conn.credentialBound} onClick={() => void fetchFriends()}>从 OneBot 读取好友</Button>
+                <Button variant="secondary" loading={busy === 'friends'} disabled={!!busy || !conn.credentialBound} onClick={() => void fetchFriends()}>从好友中选</Button>
               </div>
               {(overview?.identities ?? []).filter((i) => i.plugin_instance_id === instanceId).map((i) => (
                 <div key={i.id} className="sub-card panel-head muted-xs">
@@ -501,14 +493,18 @@ export function QqGroupPanel({ instance, onSaved, advanced = false }: { advanced
                   <Button variant="secondary" loading={busy === `unbind-${i.id}`} onClick={() => void unbindIdentity(i.id)}>解除</Button>
                 </div>
               ))}
-            </section>
-          </div>
-        </details>
 
-        <section className="sub-card stack-sm" aria-label="授权 QQ 群">
+           </section>}
+           <div className="connection-line">
+             <div><strong>群聊</strong><div className="muted-sm">{groups.length?'已授权 '+groups.length+' 个群':'未开放'}</div></div>
+             {toggle('groups',groups.length?'管理群聊':'添加群')}
+           </div>
+           {editing==='groups'&&<div className="connection-edit stack-sm">
+            <p className="muted-xs">未授权群不接收、不落库、不下载媒体。</p>
+           <section className="sub-card stack-sm" aria-label="授权 QQ 群">
           <div className="panel-head">
-            <div className="subtitle">4. 授权新的 QQ 群（默认自然参与，可随时关闭）</div>
-            <Button variant="secondary" loading={busy === 'fetch-groups'} disabled={!!busy || !conn.credentialBound} onClick={() => void fetchAvailableGroups()}>从 OneBot 获取群列表</Button>
+            <div className="subtitle">允许加入的群聊</div>
+            <Button variant="secondary" loading={busy === 'fetch-groups'} disabled={!!busy || !conn.credentialBound} onClick={() => void fetchAvailableGroups()}>选择群聊</Button>
           </div>
           {groupsFetchError && <div role="alert" className="notice amber">{groupsFetchError}；可在下方手动填写群号与备注。</div>}
           {availableGroups !== null && (
@@ -536,14 +532,12 @@ export function QqGroupPanel({ instance, onSaved, advanced = false }: { advanced
           <div className="inline-actions check-group">
               <label className="check-row small"><input type="checkbox" checked={allowContinuation} onChange={(e) => setAllowContinuation(e.target.checked)} /> 允许自然接续</label>
               <label className="check-row small"><input type="checkbox" checked={allowProactive} onChange={(e) => setAllowProactive(e.target.checked)} /> 主动开新话题（默认关）</label>
-              <label className="check-row small muted-xs"><input type="checkbox" disabled checked={false} /> 群语音（暂未开放）</label>
+
           </div>
           <div className="inline-actions"><Button disabled={!!busy || !groupId.trim()} loading={busy === 'add-group'} onClick={() => void addNewGroup()}>授权并保存群设置</Button></div>
         </section>
 
-        {groups.length === 0 ? (
-          <div className="empty-inline">尚未授权任何群。未授权群默认全部关闭。</div>
-        ) : (
+        {groups.length > 0 && (
           <div className="stack-sm">
             {groups.map((g) => {
               const gid = String(g.groupId ?? '');
@@ -574,6 +568,9 @@ export function QqGroupPanel({ instance, onSaved, advanced = false }: { advanced
             })}
           </div>
         )}
+
+           </div>}
+        </div>}
       </div>
       <div className="settings-pane stack" hidden={!advanced}>
         <section className="sub-card stack-sm">
@@ -1013,7 +1010,7 @@ export function BilibiliPanel({ instance, onSaved, advanced = false, developerMo
           {access?.visionError === 'CONSENT_REQUIRED' &&
             <p className="muted-sm">遇到无字幕视频时无法分析画面。请核对当前视觉服务商的 <a href="/consents">云端视觉理解授权</a>。</p>}
           {quota && <p className="muted-xs">过去 24 小时已完成 {quota.completed} / {quota.limit} 次，失败 {quota.failed} 次。失败不占完成次数，达到 {quota.failureLimit} 次后暂停自动选片。</p>}
-          <p className="muted-xs">检查结果仅反映当前配置，实际读取范围以活动记录为准。</p>
+
         </section>}
         <div className="sub-card stack-sm">
           <div className="subtitle">活动模式与内容理解</div>
@@ -1025,9 +1022,9 @@ export function BilibiliPanel({ instance, onSaved, advanced = false, developerMo
                 <option value="paused">暂停</option>
               </Select>
             </Field>
-            <Field label="自主唤醒间隔（分钟，5–1440）">
+            {form.activityMode==='autonomous'&&<Field label="间隔（分钟，5–1440）">
               <Input aria-label="B站自主唤醒间隔分钟" type="number" min={5} max={1440} value={Number(form.wakeIntervalMinutes ?? 30)} onChange={(e) => applyFormPatch({ wakeIntervalMinutes: Number(e.target.value) })} />
-            </Field>
+            </Field>}
             <Field label="兴趣词（可选）">
               <Input aria-label="B站兴趣词" value={Array.isArray(form.interestTerms) ? (form.interestTerms as string[]).join(', ') : String(form.interestTerms ?? '')} onChange={(e) => applyFormPatch({ interestTerms: e.target.value })} placeholder="摄影, 胶片, 天文" />
             </Field>

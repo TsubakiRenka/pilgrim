@@ -9,6 +9,7 @@ import { isUuid } from '../lib/ids.js';
 import { LOG_REDACT_PATHS } from '../lib/log-redaction.js';
 import healthRoutes from './routes-health.js';
 import authRoutes from './routes-auth.js';
+import {inputRoutes} from '../mcp/http.js';
 import chatRoutes from './routes-chat.js';
 import cognitionRoutes from './routes-cognition.js';
 import governanceRoutes from './routes-governance.js';
@@ -220,6 +221,7 @@ export async function buildApp() {
     async (api) => {
       await api.register(authRoutes);
       await api.register(chatRoutes);
+      await api.register(inputRoutes);
       await api.register(cognitionRoutes);
       await api.register(governanceRoutes);
       await api.register(capabilityRoutes);

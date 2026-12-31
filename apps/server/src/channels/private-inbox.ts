@@ -9,11 +9,17 @@ import { enqueueJob } from '../jobs/queue.js';
 import { evaluatePluginPermission } from '../plugins/permission-service.js';
 import { deliverViaPluginInstance } from '../plugins/manager.js';
 import type { Owner } from '../plugins/private-ledger.js';
-import { chatGrant, qqPeers } from '../connections/workbench-chat-access.js';
-import { prepareDialogue, runDialogue } from '../connections/workbench-dialogue.js';
-import { mayBeWorkbench } from '../domain/workbench-language.js';
+import { modelTools, choices, planText, handleText } from '../mcp/router.js';
+import { qqPeers } from './owner-peers.js';
 import type { IngestResult } from './channel-service.js';
 
+const place = (id: string) => ({ kind: 'input' as const, id });
+async function grants(o: Owner, peerKey: string) {
+  const tools = await choices(o, place(peerKey));
+  return tools.length
+    ? hashArguments(tools.map((t) => [t.service.id, t.service.version, t.tool.name]))
+    : null;
+}
 type Envelope = {
   owner: Owner;
   peerKey: string;
@@ -22,15 +28,28 @@ type Envelope = {
   text: string;
   media: boolean;
 };
-const route = (key: string) => ({ conversationId: 'qq:' + key, qq: true as const });
-const aad = (tenantId: string, key: string) => JSON.stringify(['workbench-qq-v1', tenantId, key]);
+const aad = (tenantId: string, key: string) => JSON.stringify(['private-input-v1', tenantId, key]);
 const denied = () => new AppError('POLICY_DENIED', 'QQ 私聊绑定或授权已变化');
 const ttl = 5 * 60_000;
-async function review(data: Envelope) {
+export async function channelOffer(o: Owner, key: unknown, instance: string, conversation: string) {
+  if (typeof key !== 'string') return;
+  const peer = (await qqPeers(o)).find(
+    (p) => p.instance === instance && p.key === key && 'private:' + p.peer === conversation,
+  );
+  if (!peer) return;
+  const grant = await grants(o, key);
+  if (!grant) return;
+  try {
+    await review({ owner: o, peerKey: key, grant });
+  } catch {
+    return;
+  }
+  return modelTools(o, place(key));
+}
+async function review(data: Pick<Envelope, 'owner' | 'peerKey' | 'grant'>) {
   assertCurrentJobActive();
   const { owner: o, peerKey } = data;
-  const current = await chatGrant(o);
-  if (!peerKey || current.qqBinding !== peerKey || data.grant !== current.fingerprint) throw denied();
+  if (!peerKey || (await grants(o, peerKey)) !== data.grant) throw denied();
   const peer = (await qqPeers(o)).find((p) => p.key === peerKey);
   if (!peer) throw denied();
   for (const capabilityKey of ['qq.private.receive', 'qq.private.reply']) {
@@ -52,17 +71,18 @@ async function review(data: Envelope) {
     if (!result.allowed || result.requiresApproval) throw denied();
   }
   assertCurrentJobActive();
-  return { peer, current };
+  return { peer };
 }
 
 // Called only by the verified first-party owner-private receive path, before
 // canonical messages, observations, chat jobs, model routing or memory.
-export async function ingestQqWorkbench(
+export async function ingestPrivateTool(
   o: Owner,
   instance: string,
   env: ChannelInputEnvelope,
+  origin: { key?: string },
 ): Promise<IngestResult | undefined> {
-  if (env.conversationType !== 'private' || env.channel !== 'qq' || !mayBeWorkbench(env.text)) return;
+  if (env.conversationType !== 'private' || env.channel !== 'qq') return;
   // A bare price or "取消" may stop matching after the first answer consumes the question.
   // Consult the inbox before allowing a delayed redelivery through to the chat model.
   const key = hashArguments([
@@ -73,7 +93,7 @@ export async function ingestQqWorkbench(
     env.externalUserId,
     env.externalMessageId,
   ]);
-  const prior = await query('SELECT 1 FROM workbench_qq_inbox WHERE event_key=$1 AND tenant_id=$2', [
+  const prior = await query('SELECT 1 FROM private_channel_inbox WHERE event_key=$1 AND tenant_id=$2', [
     key,
     o.tenantId,
   ]);
@@ -84,11 +104,12 @@ export async function ingestQqWorkbench(
       enqueued: false,
       messageId: '',
       conversationId: '',
-      addressKind: 'owner_workbench',
+      addressKind: 'owner_private_tool',
     };
-  const g = await chatGrant(o);
-  const prepared = await prepareDialogue(o, route(g.qqBinding ?? ''), env.text, g);
-  if (!prepared) return;
+  const peers = await qqPeers(o);
+  const verified = peers.find((p) => p.instance === instance && p.peer === env.externalUserId);
+  const command = verified ? await planText(o, place(verified.key), env.text) : undefined;
+  const grant = command && verified ? await grants(o, verified.key) : null;
   const reject = (reasonCode: string): IngestResult => ({
     accepted: false,
     duplicate: false,
@@ -98,12 +119,8 @@ export async function ingestQqWorkbench(
     reasonCode,
   });
   const meta = env.rawMeta;
-  const bound =
-    g.qqBinding &&
-    (await qqPeers(o)).find(
-      (p) => p.key === g.qqBinding && p.instance === instance && p.peer === env.externalUserId,
-    );
-  if (!bound) return reject('WORKBENCH_QQ_NOT_GRANTED');
+  const bound = verified;
+  if (!bound) return;
   if (
     env.externalConversationId !== 'private:' + bound.peer ||
     (env.externalThreadId && env.externalThreadId !== env.externalConversationId) ||
@@ -117,9 +134,10 @@ export async function ingestQqWorkbench(
     meta.subType !== 'friend' ||
     env.externalEventId !== 'onebot:' + env.externalMessageId
   )
-    return reject('WORKBENCH_QQ_SCOPE_MISMATCH');
+    return command ? reject('PRIVATE_QQ_SCOPE_MISMATCH') : undefined;
   const age = Date.now() - Date.parse(env.receivedAt ?? '');
-  if (!Number.isFinite(age) || age > ttl || age < -60000) return reject('WORKBENCH_QQ_EXPIRED');
+  if (!Number.isFinite(age) || age > ttl || age < -60000)
+    return command ? reject('PRIVATE_QQ_EXPIRED') : undefined;
   const segments = meta.segments;
   const media =
     env.media.length > 0 ||
@@ -130,11 +148,14 @@ export async function ingestQqWorkbench(
       .join('')
       .trim() !== env.text.trim() ||
     /\[CQ:/i.test(env.text);
+  if (!media) origin.key = bound.key;
+  if (!command) return;
+  if (!grant) return reject('MCP_NOT_GRANTED');
   const data: Envelope = {
     owner: o,
     peerKey: bound.key,
-    grant: g.fingerprint,
-    expected: hashArguments(prepared.intent),
+    grant,
+    expected: hashArguments(command),
     text: env.text,
     media,
   };
@@ -143,21 +164,21 @@ export async function ingestQqWorkbench(
   const payload = encryptSecret(getConfig().APP_MASTER_KEY, JSON.stringify(data), aad(o.tenantId, key));
   const accepted = await withTransaction(async (db) => {
     await db.query(
-      'UPDATE workbench_qq_inbox SET payload=NULL WHERE expires_at<=now() AND payload IS NOT NULL',
+      'UPDATE private_channel_inbox SET payload=NULL WHERE expires_at<=now() AND payload IS NOT NULL',
     );
     const inserted = await db.query(
-      `INSERT INTO workbench_qq_inbox(event_key,tenant_id,payload,expires_at)
+      `INSERT INTO private_channel_inbox(event_key,tenant_id,payload,expires_at)
       VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
       [key, o.tenantId, payload, new Date(Date.now() + ttl - Math.max(0, age))],
     );
     if (!inserted.rowCount) return false;
     return enqueueJob(db, {
       tenantId: o.tenantId,
-      jobType: 'channel.workbench',
+      jobType: 'channel.private_tool',
       aggregateId: messageId,
-      partitionKey: 'wb-qq:' + bound.key,
+      partitionKey: 'private-input:' + bound.key,
       priority: 10,
-      idempotencyKey: 'wb-qq:' + key,
+      idempotencyKey: 'private-input:' + key,
       payload: { key },
       maxAttempts: 1,
     });
@@ -168,19 +189,19 @@ export async function ingestQqWorkbench(
     enqueued: accepted,
     messageId: accepted ? messageId : '',
     conversationId: '',
-    addressKind: 'owner_workbench',
+    addressKind: 'owner_private_tool',
   };
 }
 
-export async function handleQqWorkbench(tenantId: string, key: string) {
+export async function handlePrivateTool(tenantId: string, key: string) {
   const cipher = await withTransaction(async (db) => {
     const r = await db.query<{ payload: string; active: boolean }>(
-      `SELECT payload,expires_at>now() AS active FROM workbench_qq_inbox
+      `SELECT payload,expires_at>now() AS active FROM private_channel_inbox
      WHERE tenant_id=$1 AND event_key=$2 AND payload IS NOT NULL FOR UPDATE`,
       [tenantId, key],
     );
     if (!r.rows[0]) return;
-    await db.query('UPDATE workbench_qq_inbox SET payload=NULL WHERE tenant_id=$1 AND event_key=$2', [
+    await db.query('UPDATE private_channel_inbox SET payload=NULL WHERE tenant_id=$1 AND event_key=$2', [
       tenantId,
       key,
     ]);
@@ -189,34 +210,31 @@ export async function handleQqWorkbench(tenantId: string, key: string) {
   if (!cipher) return;
   const data: Envelope = JSON.parse(decryptSecret(getConfig().APP_MASTER_KEY, cipher, aad(tenantId, key)));
   if (data.owner.tenantId !== tenantId) throw denied();
-  const { current } = await review(data);
-  const r = route(data.peerKey);
-  const prepared = await prepareDialogue(data.owner, r, data.text, current);
+  await review(data);
   let text: string;
   try {
-    // A queued follow-up must never silently switch to a different target or date.
-    if (!prepared || hashArguments(prepared.intent) !== data.expected)
-      throw AppError.conflict(
-        'VERSION_CONFLICT',
-        '刚才的追问已过期或对象有变化，没记入。请重新说明编号和金额。',
-      );
-    const result = await runDialogue(data.owner, r, 'qq:' + key, prepared, data.media, async () => {
+    const p = place(data.peerKey);
+    const guard = async () => {
       await review(data);
-    });
-    text = result.reply.text;
+      const plan = await planText(data.owner, p, data.text);
+      if (!plan || hashArguments(plan) !== data.expected) throw denied();
+    };
+    await guard();
+    text =
+      (await handleText(data.owner, p, 'qq:' + key, data.text, data.media, guard)) ?? '权限有变化，未执行。';
   } catch (e) {
     if (e instanceof AppError && e.code === 'POLICY_DENIED') throw e;
     text =
       e instanceof AppError &&
       ['VALIDATION_ERROR', 'VERSION_CONFLICT', 'IDEMPOTENCY_CONFLICT'].includes(e.code)
         ? e.message
-        : '没能确认这次操作的结果，请先查账，避免重复记入。';
+        : '无法确认操作结果，请先核对。';
   }
   const { peer } = await review(data);
   // The existing per-friend caps count social_delivery_receipts. Do not store the receipt text.
   const conversation = 'private:' + peer.peer;
   const id = newId(),
-    idempotencyKey = 'wb-qq:' + key;
+    idempotencyKey = 'private-input:' + key;
   const claim = await query(
     `INSERT INTO social_delivery_receipts
     (id,tenant_id,plugin_instance_id,agent_id,idempotency_key,account_ref,external_conversation_id,status,attempts)
@@ -247,5 +265,5 @@ export async function handleQqWorkbench(tenantId: string, key: string) {
     'UPDATE social_delivery_receipts SET status=$2,external_message_id=$3,updated_at=now() WHERE id=$1',
     [id, status, external],
   );
-  if (status !== 'sent') throw new Error('QQ 回执未送达，请先在工作台查账');
+  if (status !== 'sent') throw new Error('QQ 回执未送达，请先核对操作结果');
 }

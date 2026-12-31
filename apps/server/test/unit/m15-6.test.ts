@@ -8,13 +8,10 @@ import { describe, expect, it } from 'vitest';
 import {
   characterPackManifestSchema,
   live2dAssets,
-  supportedWorkbenchModules,
-  workbenchGrants,
-  workbenchSchema,
 } from '@pilgrim/contracts';
 import { replyExpression, resolveExpressionAsset } from '../../../web/src/characters/renderer.js';
 import { spaceSuggestion } from '../../src/connections/qzone-watch.js';
-import { validateFields } from '../../src/connections/workbench.js';
+
 
 describe('M15.6 appearance', () => {
   const manifest = characterPackManifestSchema.parse({
@@ -163,59 +160,4 @@ describe('M15.6 permission boundaries', () => {
       expect(spaceSuggestion({ ...post, text }, 'comment')).toBeNull();
     expect(spaceSuggestion(post, 'comment')?.text).not.toContain(post.text);
   });
-  const field = { location: 'data', nullable: false, requiredOnCreate: false, label: '值' };
-  const schema = workbenchSchema.parse({
-    moduleId: 'memo',
-    name: '备忘录',
-    storage: 'item',
-    schemaVersion: 1,
-    filters: ['q'],
-    operations: ['query', 'get', 'propose_update', 'approve', 'quick_create', 'export'],
-    fields: [
-      { ...field, key: 'num', type: 'number', requiredOnCreate: true, min: 0, max: 100 },
-      { ...field, key: 'checked', type: 'boolean' },
-      { ...field, key: 'day', type: 'date', nullable: true },
-      { ...field, key: 'state', type: 'enum', enum: ['open', 'done'] },
-      { ...field, key: 'expected_version', type: 'number' },
-    ],
-  });
-  it('never offers direct entry, approval, special writes or unknown schemas', () => {
-    const modules = supportedWorkbenchModules([
-      schema,
-      { ...schema, schemaVersion: 2 },
-      { ...schema, moduleId: 'filmcam', schemaVersion: 2 },
-      { ...schema, moduleId: 'filmcam', schemaVersion: 3 },
-      { ...schema, moduleId: 'files', storage: 'special', operations: ['text', 'propose_delete'] },
-      { ...schema, moduleId: 'unknown', storage: 'special', operations: ['get'] },
-    ]);
-    expect(workbenchGrants(modules)).toEqual([
-      'memo:read',
-      'memo:update',
-      'filmcam:read',
-      'filmcam:update',
-      'files:read',
-    ]);
-  });
-  it('accepts zero, false and explicitly cleared optional values', () => {
-    expect(() =>
-      validateFields(schema, { num: 0, checked: false, day: null, state: 'open' }, true),
-    ).not.toThrow();
-  });
-  it.each([
-    { num: Infinity },
-    { num: 101 },
-    { num: -1 },
-    { num: null },
-    { num: '0' },
-    { checked: 0 },
-    { day: '2026-02-29' },
-    { state: 'other' },
-    { expected_version: 1 },
-    { url: 'http://example.invalid' },
-    {},
-  ])('rejects invalid field set %#', (values) => {
-    expect(() => validateFields(schema, values, false)).toThrow();
-  });
-  it('checks required fields on create', () =>
-    expect(() => validateFields(schema, { checked: true }, true)).toThrow());
 });

@@ -1,5 +1,6 @@
 import { SettingsTabs } from '../components/SettingsTabs';
-import { WorkbenchConnection } from '../components/WorkbenchConnection';
+import { useAuth } from '../auth/auth';
+import { McpPanel } from '../components/McpPanel';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
@@ -37,15 +38,18 @@ import { useDeveloperMode } from '../lib/developer-mode';
 // 普通用户卡片只展示目标与边界；协议、网关、适配器等实现细节放在可展开的“高级说明”，
 // 原始 manifest 描述同时保留在开发者信息中，避免丢失能力声明或把未验证能力写成已可用。
 const PLUGIN_PRESENTATIONS: Record<string, { summary: string; advanced: string }> = {
-  'pilgrim-workspace': {summary:'在主人私聊中试用模拟账单和日程。',advanced:'使用插件本地数据，未连接真实工作台。卸载前请确认是否保留实例数据。'},
+  'vision-analyze': {summary:'看懂你发来的图片。',advanced:''},
+  'audio-transcribe': {summary:'把收到的语音转成文字。',advanced:''},
+  'voice-output': {summary:'用语音读出伙伴的回复。',advanced:''},
+  'web-expression': {summary:'在聊天时展示伙伴的表情和动作。',advanced:''},
   'pilgrim-qzone': {summary:'模拟查看动态、评论和发布，不会发送给真实好友。',advanced:'请先批准安装，在实例绑定中选择默认受控桥接，再逐项授权。旧版草稿不能执行。'},
   'qq-onebot': {
-    summary: '连接 QQ 账号，让她在你授权的范围内接收并回复私聊、参与群聊。',
+    summary: '连接 QQ 账号，接收私聊和已授权的群消息。',
     advanced:
       '通过 OneBot v11 反向 WebSocket 接收私聊/群聊消息，由宿主统一完成群授权、去重、消息分类与社交隔离。QQ 空间需单独配置桥接并登录相同账号，默认禁用。真实 QQ 平台收发尚未在当前环境验证，默认关闭平台写入并受逐次审批约束。',
   },
   bilibili: {
-    summary: '连接 B 站账号，让她在你授权的范围内发现和观看感兴趣的内容，并按需互动。',
+    summary: '连接 B 站账号，让伙伴发现和观看视频。',
     advanced:
       '由宿主受控适配器处理扫码登录与凭据隔离、内容发现与规则粗排、字幕/媒体证据、分段观看恢复、评论读取、通知游标与逐稿审批写入。私信、动态发布、投币等未实现的平台能力保持禁用；真实平台读写默认关闭，尚未完成真实账号验收，不模拟成功。',
   },
@@ -896,9 +900,13 @@ export default function Plugins() {
   const [deleteDataOnRemove, setDeleteDataOnRemove] = useState<Record<string, boolean>>({});
 
   const [search, setSearch] = useState('');
-  const [scopeFilter, setScopeFilter] = useState<'all' | 'installed' | 'available'>('installed');
+  const {me}=useAuth();
+  const [installOpen,setInstallOpen]=useState(false);
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [searchParams, setSearchParams] = useSearchParams();
+  const section=searchParams.get('section');
+  const scopeFilter: 'mcp'|'installed'|'available'=section==='mcp'&&me?.user.role==='owner'?'mcp':section==='available'?'available':'installed';
+  const setScopeFilter=(value:string)=>setSearchParams(value==='installed'?{}:{section:value});
   const listScrollRef = useRef(0);
   const wasDetailOpenRef = useRef(false);
   const detail = useMemo(() => {
@@ -1183,25 +1191,7 @@ export default function Plugins() {
       <PageHeader
         eyebrow="设置"
         title="插件中心"
-        description="连接账号，选择伙伴能使用的功能。"
-        action={
-          <>
-            <label className="btn primary file-btn">
-              <Icon name="plus" className="h-4 w-4" />
-              {busy === 'upload' ? '上传中…' : '导入本地 ZIP'}
-              <input
-                type="file"
-                accept=".zip,application/zip"
-                className="input-hidden"
-                aria-label="上传第三方 ZIP 插件"
-                onChange={(e) => void uploadZip(e.target.files?.[0] ?? null)}
-              />
-            </label>
-            <Button variant="secondary" onClick={() => setWizardProduct(products.find((p) => p.installations.length > 0) ?? null)} disabled={!products.some((p) => p.installations.length > 0)}>
-              安装向导
-            </Button>
-          </>
-        }
+        action={scopeFilter!=='mcp'&&<Button variant="secondary" onClick={()=>setInstallOpen(true)}><Icon name="plus" className="glyph"/>安装插件</Button>}
       />
 
       {error && <ErrorText error={error} />}
@@ -1211,7 +1201,26 @@ export default function Plugins() {
         </div>
       )}
 
-      <WorkbenchConnection />
+      {installOpen&&<Modal open title="安装插件" onClose={()=>setInstallOpen(false)}>
+        <div className="stack">
+          <div className="inline-actions">
+            {me?.user.role==='owner'&&<Button variant="secondary" onClick={()=>{setScopeFilter('mcp');setInstallOpen(false)}}>连接 MCP 或私人渠道</Button>}
+            <Button variant="secondary" onClick={()=>{setScopeFilter('available');setInstallOpen(false)}}>浏览插件库</Button>
+            <label className="btn primary file-btn">
+              <Icon name="plus" className="h-4 w-4" />
+              {busy === 'upload' ? '上传中…' : '导入本地 ZIP'}
+              <input
+                type="file"
+                accept=".zip,application/zip"
+                className="input-hidden"
+                aria-label="上传第三方 ZIP 插件"
+                onChange={(e) => {if(e.target.files?.[0]){setInstallOpen(false);void uploadZip(e.target.files[0])}}}
+              />
+            </label>
+            <Button variant="secondary" onClick={() => {setInstallOpen(false);setWizardProduct(products.find((p) => p.installations.length > 0) ?? null)}} disabled={!products.some((p) => p.installations.length > 0)}>
+              安装向导
+            </Button>
+          </div>
       <details className="sub-card runtime-info">
         <summary className="details-summary subtitle">
           <span className="inline-actions strong">
@@ -1230,6 +1239,8 @@ export default function Plugins() {
           {data.sandbox.reason ? ` ${data.sandbox.reason}` : ''}
         </p>
       </details>
+        </div>
+      </Modal>}
       {zipPreview && (
         <Card className="stack-sm">
           <div className="sub-card" data-testid="plugin-zip-preview">
@@ -1271,6 +1282,17 @@ export default function Plugins() {
       {/* 插件产品目录 */}
       <section className="stack-sm" aria-label="插件目录">
         <div className="inline-actions plugin-filter">
+          <Tabs
+            ariaLabel="插件安装范围筛选"
+            value={scopeFilter}
+            onChange={(v) => setScopeFilter(v as typeof scopeFilter)}
+            tabs={[
+              { key: 'installed', label: '已安装' },
+              ...(me?.user.role==='owner'?[{key:'mcp',label:'MCP 工具'}]:[]),
+              { key: 'available', label: '插件库' },
+            ]}
+          />
+          {scopeFilter!=='mcp'&&(scopeFilter==='available'||products.filter(p=>p.installations.length).length>8||search||categoryFilter!=='all')&&<>
           <div className="search-field">
             <Icon name="search" className="search-icon" />
             <Input
@@ -1289,26 +1311,18 @@ export default function Plugins() {
             <option value="testing">开发与测试</option>
             <option value="other">其他</option>
           </Select>
-          <Tabs
-            ariaLabel="插件安装范围筛选"
-            value={scopeFilter}
-            onChange={(v) => setScopeFilter(v as typeof scopeFilter)}
-            tabs={[
-              { key: 'installed', label: '已安装' },
-              { key: 'available', label: '插件库' },
-            ]}
-          />
+          </>}
         </div>
 
-        {filteredProducts.length === 0 ? (
+        {scopeFilter==='mcp'?<McpPanel key={me?.agent?.id}/>:filteredProducts.length === 0 ? (
           <Card>
             <Empty text="没有匹配的插件；可切换分类或清空搜索。" />
           </Card>
         ) : (
-          <div className="card-grid">
+          <div className="plugin-catalog">
             {filteredProducts.map((p) => {
               const status = productStatus(p);
-              const cat = categoryOf(p);
+
               const primaryAction = () => {
                 if (p.installations.length === 0) {
                   return (
@@ -1320,7 +1334,7 @@ export default function Plugins() {
                 const approved = p.installations.some(isApprovedInstallation);
                 return (
                   <Button
-                    variant={approved ? 'primary' : 'secondary'}
+                    variant={approved ? 'secondary' : 'primary'}
                     onClick={() => setDetail({ pluginId: p.pluginId, tab: approved ? 'overview' : 'permissions' })}
                   >
                     {approved ? '打开' : '审阅并批准'}
@@ -1331,12 +1345,11 @@ export default function Plugins() {
                 <div key={p.pluginId} data-testid="plugin-store-card" className="feature-card item-card plugin-card stack-sm">
                   <div className="plugin-card-head">
                     <span className="plugin-emblem" data-provider={p.pluginId}>
-                      <Icon name={p.pluginId==='pilgrim-workspace'?'book':p.pluginId==='pilgrim-qzone'?'image':p.pluginId==='bilibili'?'video':p.pluginId==='qq-onebot'?'chat':'plugin'} className="glyph"/>
+                      <Icon name={p.pluginId==='pilgrim-qzone'?'image':p.pluginId==='bilibili'?'video':p.pluginId==='qq-onebot'?'chat':'plugin'} className="glyph"/>
                     </span>
                     <div className="row-main min-w-0">
                       <div className="badge-row">
-                        <h3 className="subtitle">{p.name}</h3>
-                        <span className="muted-xs">{CATEGORY_LABEL[cat] ?? '其他'} · v{p.version}</span>
+                        <h3 className="subtitle">{p.name.replace(/（第一方(?:参考)?）$/, '')}</h3>
                         {isTestingCategory(p) && <Badge tone="amber">测试/模拟</Badge>}
                       </div>
                       {developerMode && <div className="muted-xs mt-1 break-text">v{p.version} · {p.pluginId} · {sourceLabel(p)} · {p.author}</div>}
@@ -1921,7 +1934,7 @@ export default function Plugins() {
 
       </details>
       ) : (
-        <p className="muted-sm">需要维护或诊断？前往 <a className="inline-link underline" href="/audit">高级系统管理</a> 开启开发者模式。</p>
+        null
       )}
       {detail && detailProduct && (() => {
         const p = detailProduct;
@@ -1941,12 +1954,11 @@ export default function Plugins() {
         return (
           <Modal
             open
-            size="xl"
-            title={`${p.name} · 设置`}
+            size={p.pluginId==='qq-onebot'&&!advanced&&settings?'lg':'xl'}
+            title={p.name}
             onClose={() => setDetail(null)}
           >
-            <div className="panel-head">
-              <button type="button" onClick={() => setDetail(null)} className="link-inline">← 返回插件列表</button>
+            {(advanced||!special||!selectedInstance||!approvedIns)&&<div className="panel-head">
               <div className="badge-row muted-xs">
               {advanced && <span>v{p.version}</span>}
               {advanced && <Badge tone={CATEGORY_TONE[category] ?? 'gray'}>{CATEGORY_LABEL[category] ?? '其他'}</Badge>}
@@ -1954,7 +1966,7 @@ export default function Plugins() {
               {p.uiSchema.recommended === false && <Badge tone="amber">非默认推荐</Badge>}
               {isTestingCategory(p) && <Badge tone="amber">测试/模拟，不代表真实设备</Badge>}
               </div>
-            </div>
+            </div>}
             {error && <ErrorText error={error} />}
             {notice && <div role="status" className="notice green">{notice}</div>}
             <div className="panel-head">
@@ -2024,14 +2036,14 @@ export default function Plugins() {
                         )}
                         {selectedInstance ? (
                           <div className="stack-sm">
-                            <div className="sub-card panel-head">
-                              <div className="muted-xs">
-                                <span className="strong">{selectedInstance.displayName}</span>
+                            <div className="panel-head">
+                              <div className="muted-sm">
+                                <span className="strong">{p.instances.length>1?selectedInstance.displayName:'插件'}</span>
                                 {' · '}
                                 {selectedInstance.enabled
-                                  ? (statusError(selectedInstance) ? '已启用 · 运行异常待恢复' : selectedInstance.running ? '运行中' : '已启用 · 等待连接')
+                                  ? (statusError(selectedInstance) ? '需要检查' : selectedInstance.running ? '运行中' : '尚未启动')
                                   : '已停用'}
-                                {statusError(selectedInstance) ? `（${statusError(selectedInstance)}）` : ''}
+                                {advanced&&statusError(selectedInstance) ? `（${statusError(selectedInstance)}）` : ''}
                               </div>
                               <div className="inline-actions">
                                 {selectedInstance.enabled && (statusError(selectedInstance) || !selectedInstance.running) && (
@@ -2053,7 +2065,7 @@ export default function Plugins() {
                                       }
                                     }}
                                   >
-                                    立即重试恢复
+                                    重启
                                   </Button>
                                 )}
                                 <Button

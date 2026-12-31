@@ -472,7 +472,7 @@ async function run() {
   await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => undefined);
   check('UI 登录进入应用', !page.url().includes('/login') && !page.url().includes('/setup'), `当前 URL：${page.url()}`);
 
-  check('网页标题和导航显示 pilgrim', (await page.title()) === 'pilgrim' && await page.locator('aside').getByTestId('partner-switcher').isVisible() && (await page.locator('aside nav[aria-label="四区主导航"] a').count()) === 4, '网页名称不匹配');
+  check('网页标题和导航显示 pilgrim', (await page.title()) === 'pilgrim' && await page.locator('aside').getByTestId('partner-switcher').isVisible() && (await page.locator('aside nav[aria-label="主导航"] a').count()) === 3, '网页名称不匹配');
 
   // ---------- 2) PWA：manifest / icon / Service Worker / 缓存边界 ----------
   await page.evaluate(() =>
@@ -548,23 +548,23 @@ async function run() {
     JSON.stringify({ noApiCached, hasShell, hasManifest, hasAsset, cached: cached.slice(0, 30), cacheError: pwa.cacheError }),
   );
 
-  // ---------- 3) 四区导航 + 旧地址深链清单 + axe（桌面视口） ----------
+  // ---------- 3) 三区导航 + 旧地址深链清单 + axe（桌面视口） ----------
   const zoneNav = await page.evaluate(() =>
-    [...document.querySelectorAll('nav[aria-label="四区主导航"] a[href]')].map((a) => ({
+    [...document.querySelectorAll('nav[aria-label="主导航"] a[href]')].map((a) => ({
       label: (a.textContent || '').replace(/\s+/g, ''),
       path: new URL(a.href).pathname,
       zone: a.getAttribute('data-zone') || '',
     })),
   );
-  const expectedZones = ['陪伴', '她的世界', '共同回忆', '设置'];
+  const expectedZones = ['陪伴', '她的世界', '设置'];
   const zonePaths = zoneNav.map((z) => z.path);
   // 文案可带装饰图标：按包含的区名匹配顺序，同时校验路径与 zone key。
   const zoneNames = zoneNav.map((z, i) => (z.label.includes(expectedZones[i]) ? expectedZones[i] : z.label));
-  // 禁止靠隐藏的 18 个旧链接充数：只断言四个一级入口的名称、顺序与归属。
+  // 禁止靠隐藏的 18 个旧链接充数：只断言三个一级入口的名称、顺序与归属。
   check(
-    '四区主导航为 陪伴/她的世界/共同回忆/设置 且顺序正确',
+    '主导航为 陪伴/她的世界/设置 且顺序正确',
     JSON.stringify(zoneNames) === JSON.stringify(expectedZones) &&
-      JSON.stringify(zonePaths) === JSON.stringify(['/chat', '/growth', '/memories', '/system']),
+      JSON.stringify(zonePaths) === JSON.stringify(['/chat', '/growth/diary', '/preferences']),
     JSON.stringify(zoneNav),
   );
   // 独立旧地址深链清单：逐个直接打开，验证保留返回、前进后退与权限入口。
@@ -598,7 +598,7 @@ async function run() {
     });
     if (axe.length > 0) axeViolations.push({ route, violations: axe });
   }
-  check('全部四区与旧地址深链路由正常渲染且 pathname 保持预期', routeErrors.length === 0, routeErrors.join('；'));
+  check('全部三区与旧地址深链路由正常渲染且 pathname 保持预期', routeErrors.length === 0, routeErrors.join('；'));
   check(`axe 桌面扫描 ${allRoutes.length} 个路由 0 违规`, axeViolations.length === 0, axeViolations.map((x) => `${x.route}: ${x.violations.map((v) => `${v.id}[${v.impact}]x${v.nodes}(${v.targets.join(',')})`).join(', ')}`).join(' | '));
 
   // ---------- 4) 真实聊天发送 ----------
@@ -690,9 +690,9 @@ async function run() {
   await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => undefined);
   await composer.waitFor({ timeout: 15_000 });
   await page.waitForTimeout(300);
-  check('移动端显示伙伴切换与四区底栏', (await page.getByTestId('partner-switcher').first().isVisible()) && (await page.locator('nav[aria-label="移动端四区主导航"] a').count()) === 4, '移动端导航/伙伴入口不匹配');
+  check('移动端显示伙伴切换与三区底栏', (await page.getByTestId('partner-switcher').first().isVisible()) && (await page.locator('nav[aria-label="移动端主导航"] a').count()) === 3, '移动端导航/伙伴入口不匹配');
   const anchorLayout = await page.evaluate(() => {
-    const navLink = document.querySelector('nav[aria-label="移动端四区主导航"] a[href]');
+    const navLink = document.querySelector('nav[aria-label="移动端主导航"] a[href]');
     const navRect = navLink ? navLink.getBoundingClientRect() : null;
     const navStyle = navLink ? getComputedStyle(navLink) : null;
     const probe = document.createElement('ol');
@@ -2042,7 +2042,8 @@ async function run() {
       await page.getByTestId('developer-mode-card').getByRole('switch', { name: '开发者模式' }).check();
       await page.goto(`${webBase}/plugins`, { waitUntil: 'domcontentloaded' });
       await page.locator('summary').filter({ hasText: '开发者模式 · 诊断与维护' }).first().click();
-      const uploadInput = page.locator('input[type="file"][accept=".zip,application/zip"]').first();
+      const uploadInput = page.getByLabel('上传第三方 ZIP 插件');
+      await page.getByRole('button',{name:'安装插件',exact:true}).click();
       await uploadInput.setInputFiles({ name: 'a3-e2e.zip', mimeType: 'application/zip', buffer: zipBuf });
       const preview = page.locator('[data-testid="plugin-zip-preview"]');
       await preview.waitFor({ timeout: 15_000 });
@@ -2065,6 +2066,7 @@ async function run() {
       const pendingBefore = !Array.isArray(apBefore.capabilities) || apBefore.capabilities.length === 0;
       check('A3 浏览器：确认安装后创建上传记录且仍待审批（未自动批准/启用）', !!installId && installRow.source === 'upload' && installRow.trust_level === 'third_party' && pendingBefore, JSON.stringify(installRow));
       // 重新上传同一 ZIP：预览定位已有安装，不创建重复记录
+      await page.getByRole('button',{name:'安装插件',exact:true}).click();
       await uploadInput.setInputFiles({ name: 'a3-e2e.zip', mimeType: 'application/zip', buffer: zipBuf });
       await preview.waitFor({ timeout: 15_000 });
       await preview.getByText('重复版本', { exact: false }).waitFor({ timeout: 15_000 });
@@ -3248,7 +3250,8 @@ async function run() {
     await page.waitForURL((u) => !u.pathname.startsWith('/login') && !u.pathname.startsWith('/setup'), { timeout: 20_000 });
     await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
     await waitComposerReady(page);
-    const growthLink = page.locator('a[href="/growth"]:visible').first();
+    await page.locator('a[data-zone="world"]:visible').first().click();
+    const growthLink = page.locator('nav a[href="/growth"]:visible').first();
     await growthLink.click();
     await page.waitForURL((u) => u.pathname === '/growth', { timeout: 15_000 });
     const todayCard = page.getByTestId('growth-today');
@@ -3346,9 +3349,9 @@ async function run() {
       const ownerDraft = `R09 对话输入框跨页草稿 ${ts}`;
       await page.getByLabel('输入消息').fill(ownerDraft);
 
-      // 真实页面切换：点击四区导航“她的世界”让 Chat 卸载，再点“陪伴”返回 /chat。
+      // 真实页面切换：点击三区导航“她的世界”让 Chat 卸载，再点“陪伴”返回 /chat。
       await page.locator('aside a[data-zone="world"]').click();
-      await page.waitForURL((u) => u.pathname === '/growth', { timeout: 15_000 });
+      await page.waitForURL((u) => u.pathname === '/growth/diary', { timeout: 15_000 });
       await page.locator('aside a[data-zone="companion"]').click();
       await page.waitForURL((u) => u.pathname === '/chat', { timeout: 15_000 });
       await waitComposerReady(page);

@@ -278,7 +278,8 @@ async function main() {
     await qqCard.getByRole('button', { name: '打开', exact: true }).click();
     const qqModal = page.locator('[role="dialog"]');
     await qqModal.getByTestId('qq-group-panel').waitFor({ timeout: 12000 });
-    check('M15.4 UI：QQ 插件详情显示群授权面板与真实未验证边界', (await qqModal.getByTestId('qq-group-panel').innerText()).includes('真实文字/引用收发'), 'panel missing');
+    await qqModal.getByRole('button',{name:/^(添加群|管理群聊)$/}).click();
+    check('M15.4 UI：展开群管理后显示未授权边界', (await qqModal.getByTestId('qq-group-panel').innerText()).includes('未授权群不接收、不落库、不下载媒体'), 'panel missing');
 
     await qqModal.getByLabel('新授权 QQ 群号').fill(qqGroupId);
     await qqModal.getByLabel('QQ 群备注').fill('M154 摄影群');

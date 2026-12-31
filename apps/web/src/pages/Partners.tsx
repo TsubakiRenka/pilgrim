@@ -1122,8 +1122,7 @@ export default function Partners() {
   return (
     <div className="stack">
       <PageHeader
-        title="伙伴与人设卡"
-        description="管理多个伙伴、版本化人设卡与记忆卡。切换当前伙伴后，聊天、认知与治理数据均按伙伴隔离。"
+        title="伙伴与人格"
       />
       <ErrorText error={switchError} />
 

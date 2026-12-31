@@ -1,3 +1,4 @@
+import { Preferences } from './pages/Preferences';
 import { Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, RequireAuth, RequireOwner } from './auth/auth';
 import Layout from './components/Layout';
@@ -46,6 +47,7 @@ export default function App() {
     <AuthProvider>
       <Routes>
         <Route path="/setup" element={<Setup />} />
+        <Route path="/preferences" element={<Shell><Preferences/></Shell>} />
         <Route path="/login" element={<Login />} />
 
         <Route

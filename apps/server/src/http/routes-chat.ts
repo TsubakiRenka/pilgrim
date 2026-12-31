@@ -1,12 +1,7 @@
+import {registerMcp, privateChat} from '../mcp/http.js';
+import {modelTools} from '../mcp/router.js';
 import { z } from 'zod';
-import { cameraIntent } from '../domain/filmcam-intent.js';
-import { chatPreferences, changeChatPreferences } from '../connections/workbench-chat-access.js';
-import { prepareDialogue, runDialogue, confirmWebCamera } from '../connections/workbench-dialogue.js';
-import { cameraStatus, configureCamera } from '../connections/workbench-filmcam.js';
 import { listSpaceWatches, setSpaceWatch } from '../connections/qzone-watch.js';
-import { setWorkbench, workbenchCommand, workbenchStatus } from '../connections/workbench.js';
-import { connection, configure } from '../connections/workbench-expense.js';
-import { expenseIntent } from '../domain/expense-intent.js';
 import { invokePrivate,checkArgs } from '../plugins/private-tools.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { AssistantOutputNormalizer, createConversationSchema, normalizeAssistantOutput, sendMessageSchema } from '@pilgrim/contracts';
@@ -113,15 +108,15 @@ async function stopConversationGeneration(tenantId: string, id: string): Promise
   return { ok: true, stopped, cancelledTurns };
 }
 
-export default async function chatRoutes(app: FastifyInstance): Promise<void> {
-  app.addHook('preHandler', requireAuth);
-  app.addHook('preHandler', requireCsrf);
-
-  const agentOf = (req: { auth?: { agentId: string | null } }) => {
+const agentOf = (req: { auth?: { agentId: string | null } }) => {
     const id = req.auth?.agentId;
     if (!id) throw new AppError('PARTNER_REQUIRED', '请先创建并选择一个伙伴');
     return id;
   };
+
+export default async function chatRoutes(app: FastifyInstance): Promise<void> {
+  app.addHook('preHandler', requireAuth);
+  app.addHook('preHandler', requireCsrf);
 
   const privateOwner = (req: FastifyRequest) => {
     const auth = req.auth!;
@@ -130,30 +125,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
   };
   app.get('/qzone/watches/:id', async req => listSpaceWatches(privateOwner(req), (req.params as {id:string}).id));
   app.post('/qzone/watches', async req => setSpaceWatch(privateOwner(req), req.body));
-  app.get('/workbench/access', async req => workbenchStatus(privateOwner(req)));
-  app.post('/workbench/access', async req => setWorkbench(privateOwner(req), req.body));
-  app.post('/workbench/command', async req => workbenchCommand(privateOwner(req), req.body));
-  app.get('/workbench/chat', async (req, reply) => {
-    reply.header('Cache-Control', 'no-store');
-    return chatPreferences(privateOwner(req));
-  });
-  app.post('/workbench/chat', async req => changeChatPreferences(privateOwner(req), req.body));
-  app.get('/workbench/filmcam', async (req, reply) => {
-    reply.header('Cache-Control', 'no-store');
-    return cameraStatus(privateOwner(req));
-  });
-  app.post('/workbench/filmcam', async req => configureCamera(privateOwner(req), req.body));
-  app.post('/workbench/filmcam/confirm', async req => {
-    const owner = privateOwner(req);
-    const { conversationId, ticket } = parse(z.object({
-      conversationId: z.string().uuid(),
-      ticket: z.string().min(32).max(8192).regex(/^[A-Za-z0-9+/]+=*$/),
-    }).strict(), req.body);
-    await getConversation(owner.tenantId, owner.agentId, owner.userId, conversationId);
-    return confirmWebCamera(owner, conversationId, ticket);
-  });
-  app.get('/workbench/expense', async req => connection(privateOwner(req)));
-  app.post('/workbench/expense', async req => configure(privateOwner(req),req.body));
+  registerMcp(app,privateOwner);
 
   // M6-5：导航红点用——最近一条主动消息（当前租户/Agent/用户）。
   app.get('/proactive/latest', async (req) => {
@@ -372,33 +344,42 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     return job;
   });
 
+  app.post('/conversations/:id/messages', async (req, reply) => {
+    const { id: conversationId } = req.params as { id: string };
+    return handleSendMessage(req, reply, conversationId);
+  });
+
+  app.post('/agents/:agentId/conversation/messages', async (req, reply) => {
+    const auth = req.auth!;
+    const agentId = agentOf(req);
+    const conversation = await ensureCanonicalConversation(auth.tenantId, agentId, auth.userId);
+    return handleSendMessage(req, reply, String(conversation.id));
+  });
+}
+
   // SSE 流式消息（文档 11.3）；旧路径保留为过渡期别名。
-  const handleSendMessage = async (
+export const handleSendMessage = async (
     req: FastifyRequest,
     reply: FastifyReply,
     conversationId: string,
+    source?:{owner:import('../plugins/private-ledger.js').Owner;id:string}
   ) => {
-    const auth = req.auth!;
+    const auth = source ? {...source.owner,role:'private_input'} : req.auth!;
     const body = parse(sendMessageSchema, req.body);
-    const agentId = agentOf(req);
+    const agentId = source?.owner.agentId??agentOf(req);
 
     const owner=auth.role==='owner'?{tenantId:auth.tenantId,userId:auth.userId,agentId}:undefined;
-    if (!owner && (cameraIntent(body.content) || expenseIntent(body.content) !== undefined)) {
-      throw AppError.forbidden('仅限主人私聊');
-    }
-    const route = { conversationId };
-    const prepared = owner && await prepareDialogue(owner, route, body.content);
-    if (owner && prepared) {
-      if (!body.clientMessageId.trim()) throw AppError.forbidden('需要有效的消息编号');
-      await getConversation(owner.tenantId, agentId, auth.userId, conversationId);
-      const result = await runDialogue(owner, route, body.clientMessageId, prepared, !!body.mediaIds?.length);
+    const principal=source?.owner??owner;
+    const place=source?{kind:'input' as const,id:source.id}:{kind:'web' as const,id:conversationId};
+    const result = await privateChat(principal,conversationId,body,place);
+    if(result){
       reply.hijack();
       reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' });
       reply.raw.end('event: ' + result.event + '\ndata: ' + JSON.stringify(result.reply) + '\n\nevent: done\ndata: {"privateTool":true}\n\n');
       return;
     }
     // Private commands never enter the conversation, embeddings, diary, or model context.
-    const cmd=matchDeterministicSubjectToolIntent(body.content??'', 'web','private');
+    const cmd=source?undefined:matchDeterministicSubjectToolIntent(body.content??'', 'web','private');
     if(cmd && !['web.fetch_readonly','communication.voice','expression.play','device.status'].includes(cmd.toolName)) {
       if(!owner || !body.clientMessageId || cmd.matchedBy!=='explicit_command') throw AppError.validation('请用主人私聊发送完整工具命令和参数');
       const args={...cmd.args};
@@ -494,7 +475,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     }
 
     // 3) 归属校验 + 幂等写用户消息（事务；同 clientMessageId 重试/并发返回既有消息）。
-    const userMeta: Record<string, unknown> = {};
+    const userMeta: Record<string, unknown> = source?{inputId:source.id}:{};
     if (inputKind !== 'text') {
       userMeta.inputKind = inputKind;
       userMeta.mediaDerived = true;
@@ -526,7 +507,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
         clientMessageId: body.clientMessageId ?? null,
         mediaIds,
         meta: userMeta,
-        sourceChannel: 'web',
+        sourceChannel: source?'input':'web',
         role: syntheticSystem ? 'system' : 'user',
         inputProvenance: effectiveProvenance,
         skipObservation: skipObservationForUser,
@@ -550,7 +531,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       turn = await registerConversationTurn({
         tenantId: auth.tenantId,
         conversationId,
-        scopeKey: `web:${auth.userId}`,
+        scopeKey: source?`input:${source.id}`:`web:${auth.userId}`,
         messageId: String(userMessage.id),
       });
     }
@@ -679,7 +660,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     }
     // M15.5.2 FIX-011：确定性主体工具路由（零模型调用、真实执行插件/内置工具、结果回注 role=tool）。
     if (turn && !existingReply) {
-      const matched = matchDeterministicSubjectToolIntent(turnText, 'web', 'private');
+      const matched = source?undefined:matchDeterministicSubjectToolIntent(turnText, 'web', 'private');
       if (matched) {
         const inv = await invokeSubjectToolForConversation({
           tenantId: auth.tenantId, agentId, userId: auth.userId,
@@ -981,6 +962,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
 
     let full = '';
     let rawFull = '';
+    let proposedMcp=false;
     const outputNormalizer = new AssistantOutputNormalizer();
     let usage: Usage | null = null;
     let finishReason = 'stop';
@@ -1012,7 +994,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       }
       if (!controller.signal.aborted) {
         try {
-          const toolPrompt = await buildSubjectToolPrompt(auth.tenantId, 'web', 'private',owner);
+          const toolPrompt = source?undefined:await buildSubjectToolPrompt(auth.tenantId, 'web', 'private',owner);
           if (toolPrompt) {
             // 保持既有首个 system 提示（人格/认知整合指令）位置不变，避免改变上游模型对主提示的识别。
             const toolMsg = { role: 'system', content: toolPrompt } as (typeof finalMessages)[number];
@@ -1027,6 +1009,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
           deadlineExceeded = true;
           streamError = { code: 'TURN_DEADLINE', message: '本轮认知处理超过时间预算，已停止等待', retryable: true };
         } else {
+          const offered=principal?await modelTools(principal,place):undefined;
           const handle = await streamChatCapability(
             auth.tenantId,
             {
@@ -1034,7 +1017,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
               cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId, reasonCode: decision.reasonCode,
             },
             {
-              messages: finalMessages, taskType: 'conversation', signal: controller.signal,
+              messages: finalMessages, tools:offered?.tools, taskType: 'conversation', signal: controller.signal,
               timeoutMs: Math.min(plan!.policy.maxDurationMs, remainingMs),
               maxOutputTokens: plan!.policy.maxOutputTokens,
             },
@@ -1086,6 +1069,16 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
                 send('delta', { text: piece });
               }
             } else if (chunk.type === 'done') {
+              if(offered?.tools && chunk.toolCalls?.length){
+                await handle.assertConsent();
+                const text=await offered.propose(body.clientMessageId,chunk.toolCalls);
+                proposedMcp=true;
+                send('mcp_reply',{text});
+                skipMemoryExtractForTurn=true;
+                const stamp='已发来工具确认提示，尚未执行。';
+                rawFull+=stamp;
+                for(const piece of outputNormalizer.push(stamp)){full+=piece;send('delta',{text:piece});}
+              }
               usage = chunk.usage;
               finishReason = chunk.finishReason;
               model = chunk.model;
@@ -1250,7 +1243,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     // 并发重复落库（savedDuplicate）时跳过，避免重复生成行动提案。
     const proposalsOut: Record<string, unknown>[] = [];
     if (full.trim() && !savedDuplicate) {
-      const proposals = parseActionProposals(full);
+      const proposals = source||proposedMcp ? [] : parseActionProposals(full);
       for (const p of proposals) {
         try {
           // M15.5.2 FIX-011：模型提案中的插件动作走主体工具链；本地可逆动作须主人明确确认，模型不能直接触发。
@@ -1361,16 +1354,3 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     });
     raw.end();
   };
-
-  app.post('/conversations/:id/messages', async (req, reply) => {
-    const { id: conversationId } = req.params as { id: string };
-    return handleSendMessage(req, reply, conversationId);
-  });
-
-  app.post('/agents/:agentId/conversation/messages', async (req, reply) => {
-    const auth = req.auth!;
-    const agentId = agentOf(req);
-    const conversation = await ensureCanonicalConversation(auth.tenantId, agentId, auth.userId);
-    return handleSendMessage(req, reply, String(conversation.id));
-  });
-}

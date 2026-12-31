@@ -135,7 +135,7 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
   echo "==> B站字幕理解与模型用量回归（临时 PostgreSQL、本地模拟服务）"
   node scripts/m15.4.2-isolated-run.mjs --script scripts/test-bilibili-watch-usage.mjs
   if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
-    echo "==> Q-R2 审批与浏览器测试（临时 PostgreSQL 与本机模拟空间）"
+    echo "==> QQ 空间审批、浏览器与通用 MCP 渠道测试（隔离 PostgreSQL、本机模拟服务）"
     run_logged /tmp/qzone-isolated.out node scripts/m15.4.2-isolated-run.mjs --script scripts/qzone-isolated.mjs
   fi
   echo "==> M15.3 S2/S5/S6/H2/H3/H5 服务级真实 PG 流程验证（不替代 HTTP/浏览器/真实平台）"

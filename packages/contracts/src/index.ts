@@ -19,6 +19,3 @@ export * from './usage.js';
 export * from './character-pack.js';
 
 export * from './live2d-pack.js';
-export * from './workbench.js';
-export * from './filmcam.js';
-export * from './workbench-chat.js';

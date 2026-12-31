@@ -198,13 +198,13 @@ describe('M15.1 后端/前端实现契约（静态防回归）', () => {
     expect(src('domain/preference-service.ts')).toContain('temporaryOverride');
   });
 
-  it('四区导航、移动端无悬浮退出、媒体面板清理/计时/撤销待确认', () => {
+  it('三区导航、移动端无悬浮退出、媒体面板清理/计时/撤销待确认', () => {
     const nav = read('apps/web/src/navigation.ts');
-    for (const t of ['陪伴', '她的世界', '共同回忆', '设置', '/companion', '/proposals', '/capabilities', '/channels']) {
+    for (const t of ['陪伴', '她的世界', '设置', '/companion', '/proposals', '/capabilities', '/channels']) {
       expect(nav).toContain(t);
     }
     const layout = read('apps/web/src/components/Layout.tsx');
-    expect(layout).toContain('移动端四区主导航');
+    expect(layout).toContain('移动端主导航');
     expect(layout).toContain('account-logout');
     expect(layout).toContain('role="menu"');
     expect(read('apps/web/src/pages/SystemHub.tsx')).toContain('settings-logout');
@@ -219,7 +219,7 @@ describe('M15.1 后端/前端实现契约（静态防回归）', () => {
     expect(panel).not.toContain('表情状态同步');
     const e2e = read('scripts/e2e-browser.mjs');
     expect(e2e).not.toContain('navPaths.length >= 18');
-    expect(e2e).toContain('四区主导航');
+    expect(e2e).toContain('主导航');
     expect(e2e).toContain('timerAppearedAndAdvanced');
     expect(e2e).toContain('pausedTimerContinued');
     expect(e2e).toContain('timerStaysHiddenAfterEnd');
