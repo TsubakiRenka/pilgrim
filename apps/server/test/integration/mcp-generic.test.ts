@@ -92,6 +92,9 @@ test('HTTP MCP • independent owner channels, one-shot approvals, replay and re
       "INSERT INTO sessions(id,tenant_id,user_id,token_hash,csrf_token,expires_at) VALUES($1,$2,$3,$4,$5,now()+interval '15 minutes')",
       [randomUUID(), t, u, createHash('sha256').update(cookie).digest('hex'), csrf],
     );
+    expect((await get()).prior).toBe(false);
+    await query('INSERT INTO mcp_upgrade(tenant_id,user_id,agent_id) VALUES ($1,$2,$3)', [t, u, a]);
+    expect((await get()).prior).toBe(true);
     const first = (await post('inputs', { name: 'A' })).json(),
       second = (await post('inputs', { name: 'B', chat: true })).json();
     expect(first.token).toHaveLength(43);
@@ -99,7 +102,12 @@ test('HTTP MCP • independent owner channels, one-shot approvals, replay and re
     expect((await post('test', { ...base, local: false })).statusCode).toBeGreaterThanOrEqual(400);
     const testResult = await post('test', base);
     expect(testResult.statusCode, testResult.body).toBe(200);
-    const opt = { ...base, revision: testResult.json().revision, grants: { inputs: [first.id] } };
+    const opt = {
+      ...base,
+      revision: testResult.json().revision,
+      grants: { inputs: [first.id] },
+      migrate: true,
+    };
     title = '变更';
     expect((await post('save', opt)).statusCode).toBe(409);
     title = '回显';
@@ -107,6 +115,7 @@ test('HTTP MCP • independent owner channels, one-shot approvals, replay and re
     expect(saved.statusCode, saved.body).toBe(200);
     const id = saved.json().id;
     const inv = await get();
+    expect(inv.prior).toBe(false);
     for (const secret of [first.token, second.token, token])
       expect(JSON.stringify(inv)).not.toContain(secret);
     expect((await input('bad', message)).statusCode).toBe(401);
@@ -184,6 +193,14 @@ test('HTTP MCP • independent owner channels, one-shot approvals, replay and re
         await click('停用');
         await page.getByRole('button', { name: '重新连接' }).waitFor();
         expect((await get()).services[0].active).toBe(false);
+
+        // A member retains their own consent and privacy controls, without owner-only settings.
+        await query("UPDATE users SET role='member' WHERE id=$1", [u]);
+        await page.goto(origin + '/preferences');
+        await page.getByRole('link', { name: '权限与隐私', exact: true }).waitFor();
+        expect(await page.getByRole('link', { name: '插件中心', exact: true }).count()).toBe(0);
+        expect(await page.getByRole('link', { name: '伙伴与人格', exact: true }).count()).toBe(0);
+        expect((await post('test', base)).statusCode).toBe(403);
       } finally {
         await browser.close();
       }

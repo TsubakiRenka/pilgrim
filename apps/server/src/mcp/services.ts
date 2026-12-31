@@ -82,10 +82,10 @@ export async function inventory(o: Owner) {
   const [rows, sources, prior] = await Promise.all([
     services(o),
     privateSources(o),
-    query('SELECT previous_source,natural_enabled FROM mcp_upgrade WHERE ' + where, scope(o)),
+    query('SELECT 1 FROM mcp_upgrade WHERE ' + where, scope(o)),
   ]);
   return {
-    prior: prior.rows[0] ?? null,
+    prior: !!prior.rowCount,
     sources,
     inputs: sources.filter((i) => 'chat' in i),
     services: rows.map((s) => ({

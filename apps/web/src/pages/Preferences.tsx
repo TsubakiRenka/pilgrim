@@ -39,8 +39,8 @@ export function Preferences() {
     <div className="stack settings-index">
       <h1>设置</h1>
       <div className="settings-home">
-        {partner && (
-          <div className="stack">
+        <div className="stack">
+          {partner && (
             <Link to={partner.to} className="settings-partner">
               {me?.agent?.avatarUrl ? (
                 <img src={me.agent.avatarUrl} alt="" />
@@ -53,9 +53,9 @@ export function Preferences() {
               </div>
               {arrow}
             </Link>
-            {group(['/settings', '/plugins', '/consents'])}
-          </div>
-        )}
+          )}
+          {group(['/settings', '/plugins', '/consents'])}
+        </div>
         <div className="stack">
           {group(['/system', '/settings/media', '/settings/network', '/audit'])}
           <section className="preference-group">

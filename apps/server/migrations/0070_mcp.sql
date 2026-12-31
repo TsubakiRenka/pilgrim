@@ -23,22 +23,20 @@ CREATE TABLE mcp_inputs (
   FOREIGN KEY (tenant_id,agent_id) REFERENCES agents(tenant_id,id) ON DELETE CASCADE
 );
 CREATE TABLE mcp_upgrade (
-  previous_source text,natural_enabled boolean,
   tenant_id uuid NOT NULL, user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE, agent_id uuid NOT NULL,
   PRIMARY KEY (tenant_id,user_id,agent_id),
   FOREIGN KEY (tenant_id,agent_id) REFERENCES agents(tenant_id,id) ON DELETE CASCADE
 );
 -- Only remember that the owner had an earlier connection. Never forward an old token
 -- to a different protocol, endpoint or service.
-INSERT INTO mcp_upgrade(tenant_id,user_id,agent_id,previous_source,natural_enabled)
-SELECT c.tenant_id,c.user_id,c.agent_id,p.qq_binding,p.natural_enabled
+INSERT INTO mcp_upgrade(tenant_id,user_id,agent_id)
+SELECT c.tenant_id,c.user_id,c.agent_id
 FROM (
  SELECT tenant_id,user_id,agent_id FROM workbench_connections
  UNION SELECT tenant_id,user_id,agent_id FROM workbench_filmcam WHERE token_cipher IS NOT NULL
  UNION SELECT tenant_id,user_id,agent_id FROM workbench_access WHERE token_cipher IS NOT NULL
 ) c JOIN users u ON u.tenant_id=c.tenant_id AND u.id=c.user_id
-JOIN agents a ON a.tenant_id=c.tenant_id AND a.id=c.agent_id
-LEFT JOIN workbench_chat_preferences p ON (p.tenant_id,p.user_id,p.agent_id)=(c.tenant_id,c.user_id,c.agent_id);
+JOIN agents a ON a.tenant_id=c.tenant_id AND a.id=c.agent_id;
 CREATE TABLE private_channel_inbox (
  event_key text PRIMARY KEY, tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
  payload text,expires_at timestamptz NOT NULL

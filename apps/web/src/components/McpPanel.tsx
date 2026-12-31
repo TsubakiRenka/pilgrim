@@ -25,7 +25,7 @@ type Service = Preview & {
   unavailable: boolean;
   grants: Grants;
 };
-type Inventory = { prior: unknown; sources: Source[]; inputs: Source[]; services: Service[] };
+type Inventory = { prior: boolean; sources: Source[]; inputs: Source[]; services: Service[] };
 const toggle = (list: string[], key: string) =>
   list.includes(key) ? list.filter((x) => x !== key) : [...list, key];
 
