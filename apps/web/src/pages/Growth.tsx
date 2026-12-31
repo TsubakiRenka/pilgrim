@@ -468,7 +468,7 @@ interface RecentBilibiliActivity {
   elapsedMs?: number;
   subtitleError?: string | null;
   visionError?: string | null;
-  diagnostic?: { failureStage: string; recoveryAction?: string | null };
+  diagnostic?: { failureStage: string; summary?: string; recoveryAction?: string | null };
   state: string;
   pauseReason: string | null;
   resumeAfter: string | null;
@@ -480,6 +480,7 @@ interface RecentBilibiliActivity {
     subtitleCoverageMs: number;
     subtitleCoverageRatio: number;
     subtitleLines: number;
+    fetchedSubtitleLines?: number;
     frameCount: number;
     audioStatus: string;
     fullWatch: boolean;
@@ -747,7 +748,9 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
                         <div className="min-w-0 flex-1">
                           <div className="strong">{stripMessageProvenance(item.title || item.bvid || 'B站视频')}</div>
                           <div className="muted-xs">
-                            感知范围：字幕覆盖 {Math.round((item.perceptionSummary.subtitleCoverageRatio || 0) * 100)}%（{item.perceptionSummary.subtitleLines} 行）
+                            {!item.perceptionSummary.subtitleLines && !!item.perceptionSummary.fetchedSubtitleLines
+                              ? <>已取得 {item.perceptionSummary.fetchedSubtitleLines} 行字幕，尚未完成处理</>
+                              : <>字幕覆盖 {Math.round((item.perceptionSummary.subtitleCoverageRatio || 0) * 100)}%（{item.perceptionSummary.subtitleLines} 行）</>}
                             {item.perceptionSummary.frameCount > 0 ? ` · 抽看 ${item.perceptionSummary.frameCount} 帧` : ' · 未抽看画面'}
                             {' '}· 音频{item.perceptionSummary.audioStatus === 'disabled' ? '未启用' : item.perceptionSummary.audioStatus === 'unavailable' ? '无可用音轨' : '已读取'}
                             {' '}· 完整观看：否
@@ -759,16 +762,24 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
                           {(item.outcome?.experienceFormed || item.outcome?.reasonCode || item.diagnostic?.recoveryAction) && (
                             <div className="muted-xs">
                               {item.outcome?.experienceFormed ? '已形成学习与探索记录' : ''}
-                              {item.outcome?.reasonCode ? `${item.outcome?.experienceFormed ? ' · ' : ''}${watchMessage(item.outcome.reasonCode)}` : ''}
-                              {item.diagnostic?.recoveryAction ? ` · 建议：${item.diagnostic.recoveryAction}` : ''}
+                              {item.outcome?.reasonCode ? `${item.outcome?.experienceFormed ? ' · ' : ''}${item.diagnostic?.summary || watchMessage(item.outcome.reasonCode)}` : ''}
+                              {item.diagnostic?.recoveryAction && <>。{item.diagnostic.recoveryAction}</>}
+                            </div>
+                          )}
+                          {item.visionError === 'CONSENT_REQUIRED' && item.outcome?.reasonCode !== 'NO_VERIFIED_PERCEPTION' && (
+                            <div className="muted-xs">
+                              未授权画面分析，已跳过抽帧。字幕可独立处理。
+                              {isOwner && <Link to="/consents" className="link-inline">查看视觉授权</Link>}
                             </div>
                           )}
                           <details className="muted-xs mt-1">
                             <summary className="cursor-pointer">运行诊断与用量明细</summary>
                             <div className="sub-card mt-1">
-                              {!!item.elapsedMs && <div>本次处理用时 {Math.round(item.elapsedMs / 1000)} 秒</div>}
-                              <div className="break-text">{[item.outcome?.reasonCode,item.subtitleError,item.visionError].filter(Boolean).join(' · ')}</div>
-                              模型调用 {Number(item.usage?.modelCalls ?? 0)} 次 · {Number(item.usage?.totalTokens ?? 0)} tokens
+                              {!!item.elapsedMs && <div>本次处理用时 {item.elapsedMs < 1000 ? '不足 1' : Math.round(item.elapsedMs / 1000)} 秒</div>}
+                              {item.outcome?.reasonCode && <div className="break-text">活动 · {item.outcome.reasonCode}</div>}
+                              {item.subtitleError && <div className="break-text">字幕 · {item.subtitleError}</div>}
+                              {item.visionError && <div className="break-text">画面 · {item.visionError}</div>}
+                              已收到模型结果 {Number(item.usage?.modelCalls ?? 0)} 次 · {Number(item.usage?.totalTokens ?? 0)} tokens
                               {item.usage?.knownCostUsd !== undefined ? ` · 估算费用 $${Number(item.usage.knownCostUsd).toFixed(4)}` : ''}
                             </div>
                           </details>

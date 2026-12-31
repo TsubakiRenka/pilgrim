@@ -132,6 +132,8 @@ if [[ -n "${DATABASE_URL:-}" ]]; then
   fi
   echo "==> npm run test:integration（目标库：已设置 DATABASE_URL，请确保是隔离测试库）"
   npm run test:integration
+  echo "==> B站字幕理解与模型用量回归（临时 PostgreSQL、本地模拟服务）"
+  node scripts/m15.4.2-isolated-run.mjs --script scripts/test-bilibili-watch-usage.mjs
   if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
     echo "==> Q-R2 审批与浏览器测试（临时 PostgreSQL 与本机模拟空间）"
     run_logged /tmp/qzone-isolated.out node scripts/m15.4.2-isolated-run.mjs --script scripts/qzone-isolated.mjs
