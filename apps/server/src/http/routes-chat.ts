@@ -1,9 +1,11 @@
 import { z } from 'zod';
 import { cameraIntent } from '../domain/filmcam-intent.js';
-import { cameraChat, cameraStatus, configureCamera, confirmCamera } from '../connections/workbench-filmcam.js';
+import { chatPreferences, changeChatPreferences } from '../connections/workbench-chat-access.js';
+import { prepareDialogue, runDialogue, confirmWebCamera } from '../connections/workbench-dialogue.js';
+import { cameraStatus, configureCamera } from '../connections/workbench-filmcam.js';
 import { listSpaceWatches, setSpaceWatch } from '../connections/qzone-watch.js';
 import { setWorkbench, workbenchCommand, workbenchStatus } from '../connections/workbench.js';
-import { connection, configure, recordExpense } from '../connections/workbench-expense.js';
+import { connection, configure } from '../connections/workbench-expense.js';
 import { expenseIntent } from '../domain/expense-intent.js';
 import { invokePrivate,checkArgs } from '../plugins/private-tools.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -131,6 +133,11 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
   app.get('/workbench/access', async req => workbenchStatus(privateOwner(req)));
   app.post('/workbench/access', async req => setWorkbench(privateOwner(req), req.body));
   app.post('/workbench/command', async req => workbenchCommand(privateOwner(req), req.body));
+  app.get('/workbench/chat', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return chatPreferences(privateOwner(req));
+  });
+  app.post('/workbench/chat', async req => changeChatPreferences(privateOwner(req), req.body));
   app.get('/workbench/filmcam', async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
     return cameraStatus(privateOwner(req));
@@ -143,7 +150,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       ticket: z.string().min(32).max(8192).regex(/^[A-Za-z0-9+/]+=*$/),
     }).strict(), req.body);
     await getConversation(owner.tenantId, owner.agentId, owner.userId, conversationId);
-    return confirmCamera(owner, conversationId, ticket);
+    return confirmWebCamera(owner, conversationId, ticket);
   });
   app.get('/workbench/expense', async req => connection(privateOwner(req)));
   app.post('/workbench/expense', async req => configure(privateOwner(req),req.body));
@@ -376,28 +383,18 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     const agentId = agentOf(req);
 
     const owner=auth.role==='owner'?{tenantId:auth.tenantId,userId:auth.userId,agentId}:undefined;
-    const camera = cameraIntent(body.content ?? '');
-    if (camera) {
-      if (!owner || !body.clientMessageId?.trim()) throw AppError.forbidden('仅限主人 Web 私聊');
+    if (!owner && (cameraIntent(body.content) || expenseIntent(body.content) !== undefined)) {
+      throw AppError.forbidden('仅限主人私聊');
+    }
+    const route = { conversationId };
+    const prepared = owner && await prepareDialogue(owner, route, body.content);
+    if (owner && prepared) {
+      if (!body.clientMessageId.trim()) throw AppError.forbidden('需要有效的消息编号');
       await getConversation(owner.tenantId, agentId, auth.userId, conversationId);
-      const result = body.mediaIds?.length
-        ? { text: '没改台账。请单独发送文字指令，一次只处理一台。' }
-        : await cameraChat(owner, conversationId, camera, body.clientMessageId);
+      const result = await runDialogue(owner, route, body.clientMessageId, prepared, !!body.mediaIds?.length);
       reply.hijack();
       reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' });
-      reply.raw.end('event: filmcam_reply\ndata: ' + JSON.stringify(result) + '\n\nevent: done\ndata: {"privateTool":true}\n\n');
-      return;
-    }
-    const entry = expenseIntent(body.content ?? '');
-    if (entry !== undefined) {
-      if (!owner || !body.clientMessageId?.trim()) throw AppError.forbidden('仅限主人 Web 私聊');
-      await getConversation(auth.tenantId,agentId,auth.userId,conversationId);
-      const text = !entry || body.mediaIds?.length
-        ? '这笔还没记。请一次只说一笔今天的支出，比如「记账 买菜15元」，不要附带图片。'
-        : await recordExpense(owner,entry,body.clientMessageId);
-      reply.hijack();
-      reply.raw.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-store'});
-      reply.raw.end('event: expense_reply\ndata: '+JSON.stringify({text})+'\n\nevent: done\ndata: {"privateTool":true}\n\n');
+      reply.raw.end('event: ' + result.event + '\ndata: ' + JSON.stringify(result.reply) + '\n\nevent: done\ndata: {"privateTool":true}\n\n');
       return;
     }
     // Private commands never enter the conversation, embeddings, diary, or model context.

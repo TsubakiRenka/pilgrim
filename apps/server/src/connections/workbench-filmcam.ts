@@ -6,6 +6,7 @@ import {
   type CameraReply,
   type CameraStatus,
 } from '@pilgrim/contracts';
+import type { Focus } from '../domain/workbench-language.js';
 import { getConfig } from '../config.js';
 import { query, withTransaction } from '../db/pool.js';
 import { writeAudit } from '../lib/audit.js';
@@ -229,11 +230,14 @@ function describe(d: CameraSummary, q: Extract<CameraIntent, { op: 'query' }>) {
   return lines.join('\n');
 }
 
+type Result = CameraReply & {focus?: Focus};
+type Guard = () => Promise<void>;
 type Client = ReturnType<typeof cameraClient>;
 type Mutation = {
   op: CameraAction;
   body: Record<string, unknown>;
   previous?: CameraRecord['state'];
+  batchId?: string | null;
   title: string;
   detail: string;
 };
@@ -244,6 +248,7 @@ function mutation(intent: CameraWrite, r?: CameraRecord): Mutation {
       op,
       body,
       title: body.title,
+      batchId: body.batchId,
       detail:
         body.amount +
         (body.currency === 'JPY' ? ' 日元' : ' 元') +
@@ -273,11 +278,12 @@ function mutation(intent: CameraWrite, r?: CameraRecord): Mutation {
             : intent.feeRate != null
               ? '，费率 ' + intent.feeRate + '%'
               : '，按台账原费率');
-  return { op, body, title: r.title, detail, previous: r.state };
+  return { op, body, title: r.title, batchId: r.batchId, detail, previous: r.state };
 }
 const eligible = (op: CameraAction, r: CameraRecord) =>
   op === 'cost' || r.state === 'stock' || (op === 'sell' && r.state === 'listed');
-const succeeded = (m: Mutation, id: string): CameraReply => ({
+const succeeded = (m: Mutation, id: string): Result => ({
+  focus: {id, title:m.title, batchId:m.batchId},
   text:
     m.title +
     '（' +
@@ -290,7 +296,7 @@ const succeeded = (m: Mutation, id: string): CameraReply => ({
 });
 const requestKey = (o: Owner, cmid: string) => hashArguments(['filmcam-write-v1', ...scope(o), cmid]);
 type Receipt = { digest: string; state: string; item_id: string | null };
-function previousResult(row: Receipt, digest: string, m: Mutation): CameraReply {
+function previousResult(row: Receipt, digest: string, m: Mutation): Result {
   if (row.digest !== digest)
     throw AppError.conflict('IDEMPOTENCY_CONFLICT', '这条消息已有其他操作，请先查台账。');
   if (row.state === 'recorded' && row.item_id) return succeeded(m, row.item_id);
@@ -303,7 +309,8 @@ function operationDigest(link: Link, m: Mutation) {
   return hashArguments([link.credential_hash, m.op, values]);
 }
 // A short DB claim precedes HTTP. Concurrent requests and a lost reply never issue a second write.
-async function execute(o: Owner, link: Link, c: Client, m: Mutation, request: string): Promise<CameraReply> {
+async function execute(o: Owner, link: Link, c: Client, m: Mutation, request: string, guard?:Guard): Promise<Result> {
+  await guard?.();
   const digest = operationDigest(link, m);
   const prior = await withTransaction(async (db) => {
     const valid = await db.query(
@@ -328,7 +335,7 @@ async function execute(o: Owner, link: Link, c: Client, m: Mutation, request: st
   if (prior) return previousResult(prior, digest, m);
   let state = 'uncertain',
     itemId: string | null = null,
-    answer: CameraReply = { text: uncertain };
+    answer: Result = { text: uncertain };
   try {
     const result = await c.write(m.op, m.body, request);
     const expected = { stock: 'stock', list: 'listed', sell: 'sold', cost: m.previous }[m.op];
@@ -373,7 +380,8 @@ export async function cameraChat(
   conversationId: string,
   intent: CameraIntent,
   cmid: string,
-): Promise<CameraReply> {
+  guard?:Guard,
+): Promise<Result> {
   if (intent.op === 'help') return { text: cameraHelp };
   if (intent.op === 'invalid') return { text: intent.text };
   const l = await readLink(o);
@@ -391,11 +399,15 @@ export async function cameraChat(
         if (/^F-\d+$/i.test(intent.target)) params.id = intent.target.toUpperCase();
         else params.q = intent.target;
       }
-      return { text: describe(await c.summary(params), intent) };
+      const data=await c.summary(params);
+      const item=!intent.batches && data.count===1 ? data.items[0] : undefined;
+      const focus=item?{id:item.id,title:item.title,batchId:item.batchId}:
+        intent.batchId&&data.batches.some(b=>b.id===intent.batchId)?{batchId:intent.batchId}:undefined;
+      return {text:describe(data,intent), focus};
     }
     allowed(l, available, intent.op);
     const request = requestKey(o, cmid);
-    if (intent.op === 'stock') return await execute(o, l, c, mutation(intent), request);
+    if (intent.op === 'stock') return await execute(o, l, c, mutation(intent), request, guard);
     const id = /^F-\d+$/i.test(intent.target) ? intent.target.toUpperCase() : null;
     const result = await c.summary(id ? { id, limit: '2' } : { q: intent.target, limit: String(pageSize) });
     const items = result.items.filter((x) =>
@@ -414,7 +426,7 @@ export async function cameraChat(
       if (old) return previousResult(old, operationDigest(l, m), m);
       if (!eligible(intent.op, r))
         return { text: '这台机器当前是「' + labels[r.state] + '」，不能重复上架或售出。' };
-      return await execute(o, l, c, m, request);
+      return await execute(o, l, c, m, request, guard);
     }
     const candidates = items.filter((r) => eligible(intent.op, r));
     if (!candidates.length) return { text: '这些机器的当前状态不允许这项操作，未改动。' };
@@ -447,7 +459,7 @@ export async function cameraChat(
     return { text: e instanceof CameraRejected ? e.message : unavailable };
   }
 }
-export async function confirmCamera(o: Owner, conversationId: string, ticket: string): Promise<CameraReply> {
+export async function confirmCamera(o: Owner, conversationId: string, ticket: string, guard?: Guard): Promise<Result> {
   const l = await readLink(o);
   if (!l?.token_cipher || l.origin !== workbenchOrigin()) throw changed();
   let data: { m: Mutation; request: string; expires: number };
@@ -460,7 +472,7 @@ export async function confirmCamera(o: Owner, conversationId: string, ticket: st
   try {
     const c = client(o, l);
     allowed(l, await c.discover(), data.m.op);
-    return await execute(o, l, c, data.m, data.request);
+    return await execute(o, l, c, data.m, data.request, guard);
   } catch (e) {
     if (e instanceof AppError) throw e;
     return { text: e instanceof CameraRejected ? e.message : unavailable };
