@@ -48,6 +48,7 @@ await page.route('**/api/**',async route=>{
     {id:'01a29dc2-1234-4567-8910-abcdeffedcba',role:'assistant',content:'[来源：AI生成 | 消息:01a29dc2-1234-4567-8910-abcdeffedcba]\n\n当然。\n\n……上次你说过那座铁塔，我还记得。今天的风大吗？',createdAt:'2026-12-22T11:11:00Z'},
     {id:'user-2',role:'user',content:'有点大。下次一起去吧。',createdAt:'2026-12-22T11:12:00Z'},
     {id:'01a29dc3-1234-4567-8910-abcdeffedcba',role:'assistant',content:'嗯。那就约好了。',createdAt:'2026-12-22T11:13:00Z'}],hasMoreOlder:false};
+  else if(p==='/mcp') result={prior:false,inputs:[],services:[],sources:[]};
   else if(p==='/plugins') result={installations:[{id:insId,pluginId:'qq-onebot',version:'1.1.0',approved:true,state:'approved',manifest,source:'builtin',trustLevel:'first_party',approvedPermissions:{capabilities:[]}}],instances:[inst],bindings:[],sandbox:{thirdPartyRunnable:false,mode:'none',reason:null}};
   else if(p==='/channels/overview') result={instances:[{id,instance_key:inst.instanceKey,display_name:inst.displayName,enabled:inst.enabled,manifest,trust_level:'first_party',health:{},platform_binding:inst.platformBinding}],bindings,identities,references:[],receipts:[]};
   else if(p==='/connections' && method==='POST') {const c={...body,id:body.kind==='model_api'?'77777777-7777-4777-8777-777777777777':'66666666-6666-4666-8666-666666666666',version:1,hasSecret:!!body.secret,secretHint:'••••',authConfig:{}};delete c.secret;connections.push(c);result=c;}
@@ -83,17 +84,19 @@ await page.locator('[data-message-id="01a29dc2-1234-4567-8910-abcdeffedcba"]').g
 assert.ok(await page.getByText('消息 ID：01a29dc2-1234-4567-8910-abcdeffedcba').isVisible());
 await go('/plugins');
 await page.locator('.feature-card').filter({hasText:'QQ插件'}).first().getByRole('button',{name:'打开',exact:true}).click();
-await page.getByText('QQ插件 · 设置',{exact:true}).waitFor();
-await page.getByText('QQ 连接与群聊',{exact:true}).waitFor();
+await page.getByRole('dialog').getByText('QQ插件',{exact:true}).first().waitFor();
+await page.getByTestId('qq-connection-wizard').waitFor();
+await page.getByRole('button',{name:'连接账号',exact:true}).click();
 await screenshot('desktop-qq-connection');
 await page.getByLabel('OneBot HTTP 地址').fill('http://127.0.0.1:3000');
 await page.getByLabel('Access Token').fill('FAKE-MOCK-TOKEN');
-await page.getByRole('button',{name:'保存并测试连接'}).click();
+await page.getByRole('button',{name:'保存并测试'}).click();
 await page.getByText('连接已保存并验证到 OneBot 机器人账号',{exact:false}).waitFor();
 assert.ok(received.some(x=>x.p==='/connections'&&x.body.secret==='FAKE-MOCK-TOKEN'));
 assert.ok(received.some(x=>x.p===`/plugins/instances/${id}`&&x.body.platformBinding?.connectionId));
 assert.equal(JSON.stringify(inst.config).includes('FAKE-MOCK-TOKEN'),false);
 assert.equal(JSON.stringify(inst.platformBinding).includes('FAKE-MOCK-TOKEN'),false);
+await page.getByRole('button',{name:'去绑定',exact:true}).click();
 await page.getByRole('button',{name:'保存伙伴绑定'}).click();
 await page.getByText('伙伴绑定已保存。',{exact:true}).waitFor();
 assert.equal(bindings[0].channel_key,'qq:main');
@@ -129,6 +132,7 @@ for(const [p,n] of [['/chat','mobile-chat'],['/settings','mobile-models'],['/plu
   await go(p); await overflow(); await screenshot(n);
 }
 await page.locator('.feature-card').filter({hasText:'QQ插件'}).first().getByRole('button',{name:'打开',exact:true}).click();
+await page.getByRole('dialog').getByRole('button',{name:/^(连接账号|修改)$/}).first().click();
 await page.getByLabel('OneBot HTTP 地址').waitFor();await overflow();await screenshot('mobile-qq');
 assert.deepEqual(errors,[]);
 console.log('PASS: mock chat metadata/menu, QQ credential + binding + config persistence, model default and auto-ID, desktop/mobile overflow, no page errors');

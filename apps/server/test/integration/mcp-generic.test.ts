@@ -176,6 +176,10 @@ test('HTTP MCP • independent owner channels, one-shot approvals, replay and re
         await page.getByRole('checkbox', { name: /可信局域网/ }).check();
         await click('测试连接');
         await page.getByRole('checkbox', { name: '网页私聊' }).waitFor();
+        const usage = page.getByText('/mcp echo', { exact: true });
+        expect(await usage.isVisible()).toBe(false);
+        await page.getByText('每次执行前确认 · 查看用法').click();
+        await usage.waitFor();
         expect(await page.getByRole('dialog').innerText()).not.toContain(token);
         await click('保存并启用');
         await page.getByText('Local', { exact: true }).waitFor();

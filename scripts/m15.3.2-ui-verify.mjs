@@ -382,7 +382,7 @@ async function main() {
     await schemaCard.waitFor({ timeout: 12000 });
     await schemaCard.getByRole('button', { name: '打开', exact: true }).click();
     const schemaModal = page.locator('[role="dialog"]');
-    await schemaModal.getByText('M1532 Schema 插件 · 设置', { exact: true }).waitFor({ timeout: 10000 });
+    await schemaModal.getByText('M1532 Schema 插件', { exact: true }).waitFor({ timeout: 10000 });
     const configEditor = schemaModal.locator('[data-testid="plugin-instance-config"]');
     await configEditor.waitFor({ timeout: 10000 });
     const modeSelect = configEditor.getByLabel('运行模式');
@@ -452,7 +452,7 @@ async function main() {
     const complexCard = page.locator('section[aria-label="插件目录"] .feature-card').filter({ hasText: 'M1532 Complex 插件' }).first();
     await complexCard.getByRole('button', { name: '打开', exact: true }).click();
     const complexModal = page.locator('[role="dialog"]');
-    await complexModal.getByText('M1532 Complex 插件 · 设置', { exact: true }).waitFor({ timeout: 10000 });
+    await complexModal.getByText('M1532 Complex 插件', { exact: true }).waitFor({ timeout: 10000 });
     const complexEditor = complexModal.locator('[data-testid="plugin-instance-config"]');
     const complexAlert = complexEditor.getByRole('alert');
     await complexAlert.waitFor({ timeout: 8000 });
@@ -655,7 +655,7 @@ async function main() {
       if ((await btn.innerText()).trim() === '审阅并批准') {
         await btn.click();
         const d0 = page.locator('[role="dialog"]');
-        await d0.getByText('QQ插件 · 设置', { exact: true }).waitFor({ timeout: 10000 });
+        await d0.getByText('QQ插件', { exact: true }).waitFor({ timeout: 10000 });
         const apBtn = d0.getByRole('button', { name: '批准权限', exact: true });
         if ((await apBtn.count()) > 0) { await apBtn.first().click(); await d0.getByText('权限已批准', { exact: false }).waitFor({ timeout: 10000 }); await page.waitForTimeout(400); }
         await d0.getByTestId('modal-close').click();
@@ -664,7 +664,7 @@ async function main() {
       }
       await btn.click();
       const d = page.locator('[role="dialog"]');
-      await d.getByText('QQ插件 · 设置', { exact: true }).waitFor({ timeout: 10000 });
+      await d.getByText('QQ插件', { exact: true }).waitFor({ timeout: 10000 });
       await d.getByTestId('qq-group-panel').waitFor({ timeout: 12000 });
       return d;
     };
@@ -687,9 +687,10 @@ async function main() {
     );
 
     // 4.2 保存 OneBot 凭据并绑定连接（不可达节点真实测试失败但不阻断保存，凭据加密）
+    await qqModal.getByRole('button',{name:'连接账号',exact:true}).click();
     await qqModal.getByLabel('OneBot HTTP 地址').fill('http://127.0.0.1:3010');
     await qqModal.getByLabel('Access Token').fill('QQ-TEST-TOKEN-1');
-    await qqModal.getByRole('button', { name: '保存并测试连接' }).click();
+    await qqModal.getByRole('button', { name: '保存并测试' }).click();
     await qqModal.getByText('连接配置已保存', { exact: false }).waitFor({ timeout: 15000 });
     const bindingInst = (await db.query(`SELECT platform_binding, version FROM plugin_instances WHERE id=$1`, [qqInstanceId])).rows[0];
     const boundConnectionId = bindingInst?.platform_binding?.connectionId;
@@ -709,6 +710,7 @@ async function main() {
     check('M15.3.2 QQ：页面/API 响应不泄露明文令牌', !((await page.locator('body').innerText()).includes('QQ-TEST-TOKEN-1')));
 
     // 4.3 伙伴绑定与主人 QQ 绑定
+    await qqModal.getByRole('button',{name:'去绑定',exact:true}).click();
     const partnerSelect = qqModal.getByLabel('绑定伙伴', { exact: true });
     if ((await partnerSelect.inputValue()) !== agentId) await partnerSelect.selectOption(agentId);
     await qqModal.getByRole('button', { name: '保存伙伴绑定' }).click();
@@ -731,13 +733,14 @@ async function main() {
     await qqModal.getByTestId('modal-close').click();
     await page.reload({ waitUntil: 'domcontentloaded' });
     qqModal = await openQQDetail();
+    await qqModal.getByRole('button',{name:'修改',exact:true}).click();
     await qqModal.getByLabel('OneBot HTTP 地址').waitFor({ timeout: 10000 });
     const reopenedUrl = await qqModal.getByLabel('OneBot HTTP 地址').inputValue();
     const reopenedToken = await qqModal.getByLabel('Access Token').inputValue();
     const reopenedBody = await qqModal.innerText();
     check(
       'M15.3.2 QQ：重新打开后地址/绑定/账号持久化，令牌框为空且提示留空保持',
-      reopenedUrl === 'http://127.0.0.1:3010' && reopenedToken === '' && reopenedBody.includes('已保存，留空保持不变') &&
+      reopenedUrl === 'http://127.0.0.1:3010' && reopenedToken === '' && reopenedBody.includes('已保存，留空沿用') &&
         reopenedBody.includes(qqExternalUser) && !reopenedBody.includes('QQ-TEST-TOKEN-1'),
       JSON.stringify({ reopenedUrl, reopenedToken, snippet: reopenedBody.slice(0, 700) }),
     );
@@ -745,7 +748,7 @@ async function main() {
     // 4.5 非法地址协议拒绝
     await qqModal.getByLabel('OneBot HTTP 地址').fill('ftp://127.0.0.1:3011');
     await qqModal.getByLabel('Access Token').fill('QQ-INVALID-SCHEME');
-    await qqModal.getByRole('button', { name: '保存并测试连接' }).click();
+    await qqModal.getByRole('button', { name: '保存并测试' }).click();
     await qqModal.getByText('OneBot HTTP 地址须以 http:// 或 https:// 开头', { exact: false }).waitFor({ timeout: 5000 });
     const afterSchemeGuard = (await db.query(`SELECT base_url, version FROM connections WHERE id=$1`, [conn.id])).rows[0];
     check('M15.3.2 QQ：非法凭据地址协议被拒绝且不写库', afterSchemeGuard?.base_url === 'http://127.0.0.1:3010' && afterSchemeGuard?.version === connVersion, JSON.stringify(afterSchemeGuard));
@@ -758,7 +761,7 @@ async function main() {
     if (!externalUpdate.res.ok) throw new Error(`外部更新连接失败 ${externalUpdate.res.status}: ${externalUpdate.text.slice(0, 400)}`);
     await qqModal.getByLabel('OneBot HTTP 地址').fill('http://127.0.0.1:3013');
     await qqModal.getByLabel('Access Token').fill('QQ-UI-TOKEN-3');
-    await qqModal.getByRole('button', { name: '保存并测试连接' }).click();
+    await qqModal.getByRole('button', { name: '保存并测试' }).click();
     await qqModal.getByText('连接已被其他操作修改，请刷新后重试', { exact: false }).waitFor({ timeout: 8000 });
     const afterConflict = (await db.query(`SELECT base_url, version, secret_encrypted FROM connections WHERE id=$1`, [conn.id])).rows[0];
     check('M15.3.2 QQ：并发版本冲突被真实 API 409 拒绝，页面显示冲突且不覆盖他人修改',

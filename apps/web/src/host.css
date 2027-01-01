@@ -2005,9 +2005,13 @@
 .pui .connection-line > :first-child {min-width:0;overflow-wrap:anywhere}
 .pui .connection-list > .connection-line + .connection-line,.pui .mcp-choice {border-top:1px solid var(--line)}
 .pui .connection-edit {background:var(--bg);border-radius:12px;padding:16px}
-.pui .mcp-choice {padding:12px 0;font-size:14px}
-.pui .mcp-choice summary {cursor:pointer;color:var(--danger)}
-.pui .mcp-choice :is(code,details,.muted-xs) {font-size:13px;margin-top:4px}
+.pui .mcp-choice {padding:12px 0;font-size:14px;overflow-wrap:anywhere}
+.pui .mcp-choice .check-row {flex-wrap:nowrap;font-weight:600}
+.pui .mcp-choice .check-row span {min-width:0}
+.pui .mcp-choice details {margin:6px 0 0 24px;color:var(--muted);font-size:13px}
+.pui .mcp-choice summary {cursor:pointer;color:var(--accent);padding:3px 0}
+.pui .mcp-choice .direct-grant summary {color:var(--danger)}
+.pui .mcp-choice code {white-space:pre-wrap;overflow-wrap:anywhere}
 .pui .mcp-secret {white-space:pre-wrap;word-break:break-all;background:var(--bg);padding:12px;border-radius:10px;user-select:all}
 @media(max-width:767px){
  .pui .desk .plugin-hub .plugin-catalog .plugin-card {display:flex;align-items:stretch;padding:14px;gap:6px}

@@ -242,12 +242,12 @@ function Connection({
                         })
                       }
                     />
-                    {t.title}
+                    <span>{t.title}</span>
                   </label>
-                  <div className="muted-xs">{t.description}</div>
                   {t.text ? (
-                    <details>
-                      <summary>匹配后直接发送整句并执行，不再询问</summary>
+                    <details className="direct-grant">
+                      <summary>匹配后发送整句并直接执行 · 查看范围</summary>
+                      {t.description && <p>{t.description}</p>}
                       <p>
                         含有「{t.text.contains.join('、')}」
                         {t.text.starts.length ? '，或以「' + t.text.starts.join('、') + '」开头' : ''}
@@ -258,7 +258,11 @@ function Connection({
                       </p>
                     </details>
                   ) : (
-                    <code>/mcp {t.name}</code>
+                    <details>
+                      <summary>每次执行前确认 · 查看用法</summary>
+                      {t.description && <p>{t.description}</p>}
+                      <code>/mcp {t.name}</code>
+                    </details>
                   )}
                 </div>
               ))}
