@@ -309,13 +309,28 @@ async function main() {
     await biliCard.getByRole('button', { name: '打开', exact: true }).click();
     const biliModal = page.locator('[role="dialog"]');
     await biliModal.getByTestId('bilibili-panel').waitFor({ timeout: 12000 });
-    const biliText = await biliModal.getByTestId('bilibili-panel').innerText();
-    check('M15.4 UI：B站详情显示未登录/默认写关闭/真实平台未验证', biliText.includes('未登录（仅公开读取）') && biliText.includes('社交权限（默认全部关闭') && biliText.includes('实际读取范围以活动记录为准') && !biliText.includes('发现模式轮换'), biliText.slice(0, 800));
+    const panel = biliModal.getByTestId('bilibili-panel');
+    await panel.getByText('未登录（仅公开读取）', { exact: true }).waitFor();
+    const biliText = await panel.innerText();
+    const writes = panel.getByRole('checkbox', { name: /^允许(评论|分享到|点赞|收藏|关注)/ });
+    check('M15.4 UI：B站详情显示未登录、默认关闭五项社交权限和平台验证提示',
+      biliText.includes('未登录（仅公开读取）') && biliText.includes('社交权限（默认全部关闭') &&
+      biliText.includes('真实平台写入尚未完成账号验收') && !biliText.includes('发现模式轮换') &&
+      await writes.count() === 5 && await writes.evaluateAll(nodes => nodes.every(node => !node.checked)),
+      biliText.slice(0, 800));
 
-    await biliModal.getByLabel('B站活动模式').selectOption('paused');
+    const mode = biliModal.getByLabel('B站活动模式');
+    const interval = biliModal.getByLabel('B站自主唤醒间隔分钟');
+    await mode.selectOption('manual');
+    const hiddenInManual = !await interval.isVisible();
+    await mode.selectOption('autonomous');
+    await interval.fill('37');
+    await mode.selectOption('paused');
+    const hiddenInPause = !await interval.isVisible();
     await biliModal.getByLabel('B站兴趣词').fill('摄影, 胶片');
     await biliModal.getByRole('tab', { name: '高级设置' }).click();
-    const biliAdvanced = await biliModal.getByTestId('bilibili-panel').innerText();
+    await panel.getByText('高级诊断 · 观看条件与真实平台状态', { exact: true }).click();
+    const biliAdvanced = await panel.innerText();
     await biliModal.getByLabel('B站单次处理时限').fill('300');
     await biliModal.getByLabel('B站媒体下载上限').fill('32');
     await biliModal.getByRole('tab', { name: '常规设置' }).click();
@@ -330,7 +345,9 @@ async function main() {
       JSON.stringify(biliRow?.config));
     // M15.5.1 新增：唤醒间隔、发现模式与能力状态入口可见并可保存
     check('M15.5.1 UI：B站面板显示唤醒间隔/发现模式/感知能力边界并保存配置',
-      biliText.includes('自主唤醒间隔') && biliAdvanced.includes('发现模式轮换') && biliAdvanced.includes('真实平台状态') &&
+      hiddenInManual && hiddenInPause && biliRow.config.wakeIntervalMinutes === 37 &&
+      biliAdvanced.includes('发现模式轮换') && biliAdvanced.includes('真实平台状态') &&
+      biliAdvanced.includes('实际能否读取以每次活动结果为准') &&
       biliRow.config.watchTimeoutSeconds === 300 && biliRow.config.maxMediaBytes === 32 * 1024 * 1024 && biliText.includes('字幕读取') && biliText.includes('视觉'),
       biliText.slice(0, 900));
 
