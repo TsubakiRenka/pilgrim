@@ -24,6 +24,8 @@ const shotDir = process.env.M1552_STAGE31_SCREENSHOT_DIR || join(root, 'docs/scr
 mkdirSync(shotDir, { recursive: true });
 const reportPath = process.env.M1552_STAGE31_UI_REPORT || join(root, 'docs/progress/m15.5.2-stage3.1-ui-full.json');
 const ROUTES = [
+  ['/preferences','preferences'], ['/plugins?section=mcp','tools'],
+  ['/plugins?plugin=qq-onebot&tab=overview','qq'], ['/plugins?plugin=bilibili&tab=overview','bilibili'],
   ['/chat', 'chat'], ['/partners', 'partners'], ['/proposals', 'proposals'], ['/growth', 'growth'],
   ['/growth/moments', 'growth-moments'], ['/growth/diary', 'growth-diary'], ['/knowledge', 'knowledge'],
   ['/channels', 'channels'], ['/consents', 'consents'], ['/actions', 'actions'], ['/todos', 'todos'],
@@ -307,6 +309,7 @@ try {
       return {
         qq, bili,
         cardCount: cards.length,
+        visibleRows: cards.every(el=>{const b=el.getBoundingClientRect(), parent=el.parentElement.getBoundingClientRect();return b.height<=168&&b.top>=parent.top-1&&b.bottom<=parent.bottom+1}),
         maxHeightDelta: Math.round(maxHeightDelta),
         maxButtonDelta: Math.round(maxButtonDelta),
         wrappedBadgeCount,
@@ -367,7 +370,7 @@ try {
   check('UI31-STATE-PERMISSION', '成员访问 owner-only 页面显示无权限说明', states.permissionDenied?.denied === true && states.permissionDenied?.path === '/settings', JSON.stringify(states.permissionDenied));
   check('UI31-STATE-DISABLED', '插件页存在真实禁用控件并明确标注未实现/不支持', (states.disabled?.disabledCount ?? 0) > 0 && states.disabled?.unsupportedMention === true, JSON.stringify(states.disabled));
   check('UI31-PLUGIN-COPY', 'QQ/B站插件卡片使用简明普通用户描述，技术实现细节位于高级说明', states.pluginCopy?.qqSimple === true && states.pluginCopy?.biliSimple === true && states.disabled?.advancedNotePresent === true, JSON.stringify({ pluginCopy: states.pluginCopy, advancedNotePresent: states.disabled?.advancedNotePresent }));
-  check('UI31-PLUGIN-GEOMETRY', '插件商店卡片同行等高、按钮底对齐、状态徽章不折行（F001/F049）', (states.pluginCopy?.cardCount ?? 0) >= 2 && (states.pluginCopy?.maxHeightDelta ?? 999) <= 2 && (states.pluginCopy?.maxButtonDelta ?? 999) <= 2 && (states.pluginCopy?.wrappedBadgeCount ?? 1) === 0, JSON.stringify(states.pluginCopy));
+  check('UI31-PLUGIN-GEOMETRY', '插件列表逐行可见，操作按钮对齐，状态不折行', states.pluginCopy?.visibleRows===true && (states.pluginCopy?.cardCount ?? 0) >= 2 && (states.pluginCopy?.maxHeightDelta ?? 999) <= 2 && (states.pluginCopy?.maxButtonDelta ?? 999) <= 2 && (states.pluginCopy?.wrappedBadgeCount ?? 1) === 0, JSON.stringify(states.pluginCopy));
   check('UI31-STATE-ERROR', 'API 失败时页面显示错误状态而非白屏', /失败|错误|不可用|Error|读取/.test(states.error?.text || ''), JSON.stringify(states.error?.text));
   check('UI31-STATE-LOADING', 'API 延迟时页面显示加载状态', /加载|读取|正在|…|\.\.\./.test(states.loading?.text || ''), JSON.stringify(states.loading?.text));
   check('UI31-PAGEERRORS', '全流程无未捕获前端异常', pageErrors.length === 0, pageErrors.slice(0, 10).join(' | '));

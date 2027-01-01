@@ -1,5 +1,6 @@
+import { SettingsTheme } from '../pages/Preferences';
 import { useEffect, useMemo, useState } from 'react';
-import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AgentSummaryDTO } from '@pilgrim/contracts';
 import { useAuth } from '../auth/auth';
@@ -32,7 +33,7 @@ function initialTheme(): ThemeMode {
 }
 
 /**
- * Pilgrim v2 shell. The four-zone information architecture and every host
+ * Pilgrim v2 shell. The three-zone information architecture and every host
  * function (partner switch, account/logout, pending bell, collapse, theme,
  * secondary tabs) are unchanged; only the presentation now comes from the
  * delivered `design/` tokens and components.
@@ -67,7 +68,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   const currentZone = ZONES.find((z) => z.key === zone) ?? ZONES[0]!;
   const isOwner = me?.user?.role === 'owner';
   const secondaryItems = visibleNavItems(zone, isOwner);
-  const showSecondary = secondaryItems.length > 1;
+  const showSecondary = zone==='world';
   const isChat = location.pathname === '/chat' || location.pathname.startsWith('/chat/');
 
   useEffect(() => {
@@ -344,7 +345,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
             </button>
           </div>
 
-          <nav aria-label="四区主导航">
+          <nav aria-label="主导航">
             {ZONES.map((z) => (
               <Link
                 key={z.key}
@@ -423,16 +424,15 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                 {secondaryItems.map((item) => {
                   const isActive = activeFor(item.to);
                   return (
-                    <NavLink
+                    <Link
                       key={item.to}
                       to={item.to}
-                      end
-                      className={() => (isActive ? 'active' : undefined)}
+                      className={isActive ? 'active' : undefined}
                       aria-current={isActive ? 'page' : undefined}
                       title={item.desc}
                     >
                       {item.label}
-                    </NavLink>
+                    </Link>
                   );
                 })}
               </nav>
@@ -441,12 +441,6 @@ export default function Layout({ children }: { children: React.ReactNode }) {
 
           {showSecondary && (
             <div className="mobile-tabs">
-              {location.pathname !== currentZone.home && (
-                <Link to={currentZone.home} className="mobile-back">
-                  <Icon name="arrow-left" className="glyph" />
-                  返回{currentZone.label}首页
-                </Link>
-              )}
               <nav
                 aria-label="移动端二级导航"
                 className="subnav"
@@ -455,16 +449,15 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                 {secondaryItems.map((item) => {
                   const isActive = activeFor(item.to);
                   return (
-                    <NavLink
+                    <Link
                       key={item.to}
                       to={item.to}
-                      end
-                      className={() => (isActive ? 'active' : undefined)}
+                      className={isActive ? 'active' : undefined}
                       aria-current={isActive ? 'page' : undefined}
                       title={item.desc}
                     >
                       {item.label}
-                    </NavLink>
+                    </Link>
                   );
                 })}
               </nav>
@@ -472,12 +465,15 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           )}
 
           <div className={isChat ? 'chatframe' : 'scroll'}>
-            <div className={isChat ? 'full' : 'page stack'}>{children}</div>
+            <div className={isChat ? 'full' : 'page stack'}>
+              {zone==='settings'&&location.pathname!=='/preferences'&&<Link className="settings-back" to="/preferences"><Icon name="arrow-left" className="glyph"/>全部设置</Link>}
+              <SettingsTheme.Provider value={{dark:theme==='dark',toggle:()=>setTheme(t=>t==='dark'?'light':'dark')}}>{children}</SettingsTheme.Provider>
+            </div>
           </div>
         </main>
       </div>
 
-      <nav aria-label="移动端四区主导航" className="mobilenav">
+      <nav aria-label="移动端主导航" className="mobilenav">
         {ZONES.map((z) => (
           <Link
             key={z.key}

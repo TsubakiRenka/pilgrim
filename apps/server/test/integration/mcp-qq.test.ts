@@ -13,7 +13,7 @@ import { startInstance, stopInstance } from '../../src/plugins/manager.js';
 import { ingestChannelEnvelope } from '../../src/channels/channel-service.js';
 import '../../src/jobs/handlers.js';
 import { processOneJob } from '../../src/jobs/worker.js';
-import { handleQqWorkbench } from '../../src/channels/qq-workbench.js';
+import { handlePrivateTool } from '../../src/channels/private-inbox.js';
 
 test('绑定主人的 QQ 单聊与 Web 独立记账，经过 OneBot 插件、HTTP 和临时 SQLite', async () => {
   expect(process.env.H_PRIVATE_TEST).toBe('isolated');
@@ -21,7 +21,6 @@ test('绑定主人的 QQ 单聊与 Web 独立记账，经过 OneBot 插件、HTT
   const helper = createRequire(import.meta.url)(resolve(process.env.WORKBENCH_TEST_ROOT!, 'test/helpers.js'));
   const ctx = await helper.startServer(),
     login = await helper.login(ctx);
-  const origin = (process.env.PILGRIM_WORKBENCH_ORIGIN = ctx.base);
   const t = randomUUID(),
     u = randomUUID(),
     a = randomUUID(),
@@ -120,41 +119,36 @@ test('绑定主人的 QQ 单聊与 Web 独立记账，经过 OneBot 插件、HTT
       [randomUUID(), t, i, peer, u],
     );
     const headers = { cookie: 'companion_session=' + cookie, 'x-csrf-token': csrf, 'x-agent-id': a };
-    const path = '/api/workbench/chat';
+    const path = '/api/mcp';
     const post = (url: string, payload: object) => app.inject({ method: 'POST', url, headers, payload });
     const prefs = async () => (await app.inject({ method: 'GET', url: path, headers })).json();
     const web = async (content: string) =>
       (await post('/api/agents/' + a + '/conversation/messages', { clientMessageId: randomUUID(), content }))
         .body;
     const { token } = await helper.createServiceClient(ctx, login, {
+      kind: 'mcp',
       scopes: [
         'filmcam:read',
-        'batch:read',
+        'expense:quick_create',
         'filmcam:direct_stock',
         'filmcam:direct_cost',
         'filmcam:direct_list',
         'filmcam:direct_sell',
       ],
     });
-    const expense = await helper.createServiceClient(ctx, login, { scopes: ['expense:quick_create'] });
-    expect(
-      (
-        await post('/api/workbench/filmcam', {
-          op: 'connect',
-          origin,
-          token,
-          version: 0,
-          actions: ['stock', 'cost', 'sell', 'list'],
-        })
-      ).statusCode,
-    ).toBe(200);
-    expect(
-      (await post('/api/workbench/expense', { origin, token: expense.token, allowQuickExpense: true }))
-        .statusCode,
-    ).toBe(200);
     const current = await prefs();
-    expect(current).toMatchObject({ natural: false, qqBinding: null, version: 0 });
-    const options = { version: 0, natural: true, qqBinding: current.peers[0].key };
+    expect(current.services).toEqual([]);
+    const base = { url: ctx.base + '/api/agent/v1/mcp', token, local: true };
+    const tested = await post(path + '/test', base);
+    expect(tested.statusCode, tested.body).toBe(200);
+    const options = {
+      ...base,
+      revision: tested.json().revision,
+      grants: { inputs: [current.sources[0].id], allowText: ['ledger_message'] },
+    };
+    const response = await post(path + '/save', options);
+    expect(response.statusCode, response.body).toBe(200);
+    const serviceId = response.json().id;
     let idx = 0;
     const envelope = (text: string, over: object = {}) => {
       const id = String(++idx);
@@ -182,39 +176,8 @@ test('绑定主人的 QQ 单聊与 Web 独立记账，经过 OneBot 插件、HTT
     };
     const ingest = (e: object) => ingestChannelEnvelope(t, i, manifest, e);
     const count = (m = 'filmcam') => ctx.db.prepare('SELECT count(*) n FROM items WHERE module=?').get(m).n;
-    expect((await ingest(envelope('记账 买菜10元'))).accepted).toBe(false);
-    if (process.env.H_SCREEN_DIR) {
-      const { chromium } = await import('playwright');
-      const url = await app.listen({ host: '127.0.0.1', port: 0 });
-      browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
-      const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
-      page.setDefaultTimeout(11000);
-      await page.context().addCookies([{ url, name: 'companion_session', value: cookie }]);
-      await page.goto(url + '/plugins');
-      await page.locator('.wb-connection > summary').click();
-      await page.locator('.wb-chat-settings > summary').click();
-      await page.getByLabel('允许自然语言记账').check();
-      await page.getByLabel('允许操作的主人 QQ').selectOption({ value: options.qqBinding });
-      await page.getByText('保存私聊设置').click();
-      await page.getByText('已保存私聊设置。').waitFor();
-      for (const width of [1440, 1024, 768, 320, 390]) {
-        await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
-        await page.locator('.wb-chat-settings').scrollIntoViewIfNeeded();
-        await page.waitForTimeout(200);
-        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
-        await page.screenshot({ path: process.env.H_SCREEN_DIR + '/qq-workbench-' + width + '.png' });
-      }
-      await page.goto(url + '/chat');
-      await page.getByLabel('输入消息').fill('帮我查一下库存');
-      await page.getByTestId('send-message').click();
-      await page
-        .getByText(/暂无投入/)
-        .first()
-        .waitFor();
-      await browser.close();
-      browser = undefined;
-    } else expect((await post(path, options)).statusCode).toBe(200);
-    expect((await post(path, options)).statusCode).toBe(409);
+    expect((await post(path + '/save', options)).statusCode).toBe(409);
+
     expect(
       (await ingest(envelope('记账 买菜10元', { externalConversationId: 'private:99999' }))).accepted,
     ).toBe(false);
@@ -237,7 +200,8 @@ test('绑定主人的 QQ 单聊与 Web 独立记账，经过 OneBot 插件、HTT
       ingest(envelope('台账 库存', { externalUserId: '19997', externalConversationId: 'private:19997' })),
     ).rejects.toMatchObject({ code: 'CHANNEL_USER_UNBOUND' });
     expect(
-      (await query("SELECT id FROM jobs WHERE tenant_id=$1 AND job_type='channel.workbench'", [t])).rowCount,
+      (await query("SELECT id FROM jobs WHERE tenant_id=$1 AND job_type='channel.private_tool'", [t]))
+        .rowCount,
     ).toBe(0);
     for (const subType of ['group', 'other', null]) {
       const unverified = envelope('记账 买菜10元');
@@ -269,8 +233,8 @@ test('绑定主人的 QQ 单聊与 Web 独立记账，经过 OneBot 插件、HTT
     async function next() {
       for (let n = 0; n < 80; n++) {
         const result = await query(
-          `SELECT j.payload FROM jobs j JOIN workbench_qq_inbox w ON w.event_key=j.payload->>'key'
-          AND w.tenant_id=j.tenant_id WHERE j.tenant_id=$1 AND j.job_type='channel.workbench' AND w.payload IS NOT NULL ORDER BY j.created_at`,
+          `SELECT j.payload FROM jobs j JOIN private_channel_inbox w ON w.event_key=j.payload->>'key'
+          AND w.tenant_id=j.tenant_id WHERE j.tenant_id=$1 AND j.job_type='channel.private_tool' AND w.payload IS NOT NULL ORDER BY j.created_at`,
           [t],
         );
         if (result.rows[0]) {
@@ -289,7 +253,7 @@ test('绑定主人的 QQ 单聊与 Web 独立记账，经过 OneBot 插件、HTT
         if (!(await processOneJob('qq-workbench-test'))) break;
       }
       expect(replies.length).toBe(before + 1);
-      await handleQqWorkbench(t, key);
+      await handlePrivateTool(t, key);
       expect(replies.length).toBe(before + 1);
       return replies.at(-1)!;
     }
@@ -336,8 +300,8 @@ test('绑定主人的 QQ 单聊与 Web 独立记账，经过 OneBot 插件、HTT
     const msg = envelope('记账 咖啡12元');
     expect((await ingest(msg)).enqueued).toBe(true);
     const queued = await next();
-    expect((await post(path, { ...options, qqBinding: null, version: 1 })).statusCode).toBe(200);
-    await expect(handleQqWorkbench(t, queued)).rejects.toMatchObject({ code: 'POLICY_DENIED' });
+    expect((await post(path + '/disable', { id: serviceId, version: 1 })).statusCode).toBe(200);
+    await expect(handlePrivateTool(t, queued)).rejects.toMatchObject({ code: 'POLICY_DENIED' });
     expect(count('expense')).toBe(2);
     expect((await query('SELECT id FROM messages WHERE tenant_id=$1', [t])).rowCount).toBe(0);
     expect((await query('SELECT id FROM observations WHERE tenant_id=$1', [t])).rowCount).toBe(0);
@@ -347,7 +311,6 @@ test('绑定主人的 QQ 单聊与 Web 独立记账，经过 OneBot 插件、HTT
     await stopInstance(i);
     await app.close();
     gateway.close();
-    delete process.env.PILGRIM_WORKBENCH_ORIGIN;
     await helper.stopServer();
     await closePool();
   }

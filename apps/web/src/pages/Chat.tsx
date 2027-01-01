@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { AssistantOutputNormalizer, type CameraReply } from '@pilgrim/contracts';
+import { AssistantOutputNormalizer } from '@pilgrim/contracts';
 import { api, postSse, uploadFormData, ApiError } from '../api/client';
 import { useAuth } from '../auth/auth';
 import { Horizon } from '../components/Horizon';
@@ -140,7 +140,7 @@ export default function Chat() {
     (targetAgent: string, value: string) => {
       if (!userId || !targetAgent) return;
       const key = `${userId}:${targetAgent}`;
-      writeChatDraft(userId, targetAgent, /^(?:(?:\/tool|调用工具|执行工具|用工具)\s|(?:请)?(?:帮我|给我|帮忙)?(?:记账|记一笔))/i.test(value.trim())?'':value);
+      writeChatDraft(userId, targetAgent, /^(?:(?:\/tool|调用工具|执行工具|用工具)\s|(?:\/mcp|确认执行|取消执行))/i.test(value.trim())?'':value);
       setDrafts((cur) => ({ ...cur, [key]: value }));
     },
     [userId],
@@ -151,7 +151,7 @@ export default function Chat() {
       if (!userId || !targetAgent || !value) return;
       const key = `${userId}:${targetAgent}`;
       if ((draftsRef.current[key] ?? '').trim().length > 0) return;
-      writeChatDraft(userId, targetAgent, /^(?:(?:\/tool|调用工具|执行工具|用工具)\s|(?:请)?(?:帮我|给我|帮忙)?(?:记账|记一笔))/i.test(value.trim())?'':value);
+      writeChatDraft(userId, targetAgent, /^(?:(?:\/tool|调用工具|执行工具|用工具)\s|(?:\/mcp|确认执行|取消执行))/i.test(value.trim())?'':value);
       setDrafts((cur) => {
         const current = cur[key] ?? '';
         if (current.trim().length > 0) return cur;
@@ -191,7 +191,7 @@ export default function Chat() {
   const [stopping, setStopping] = useState(false);
   const messageBox=useRef<HTMLTextAreaElement>(null);
   const [toolsOpen,setToolsOpen]=useState(false);
-  const [receipt, setReceipt] = useState<({ scope: string; question: string; saving?: boolean } & CameraReply) | null>(null);
+  const [receipt, setReceipt] = useState<{ scope:string; question:string; text:string } | null>(null);
   const [privateReply,setPrivateReply]=useState<{scope:string;item:Record<string,unknown>}|null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
   const [proposals, setProposals] = useState<ActionProposalNotice[]>([]);
@@ -339,22 +339,6 @@ export default function Chat() {
   });
   const conversationId = convQuery.data?.conversation?.id ?? null;
   convRef.current = conversationId;
-  async function confirmMachine(ticket: string) {
-    if (!receipt?.choices || receipt.saving || busy || !conversationId || !agentId ||
-      receipt.scope !== draftKey + ':' + conversationId) return;
-    const inFlight = { ...receipt, saving: true };
-    setReceipt(inFlight);
-    let result: CameraReply;
-    try {
-      result = await api.post<CameraReply>('/workbench/filmcam/confirm', { conversationId, ticket });
-    } catch (err) {
-      result = { text: err instanceof ApiError && err.status < 500 ? err.message :
-        '暂时没拿到回执，请先查台账，避免重复记入。' };
-    }
-    setReceipt(current => current === inFlight ?
-      { scope: inFlight.scope, question: inFlight.question, text: result.text } : current);
-  }
-
   // 新伙伴激活后，在身份/对话/缓存一致前锁定发送。
   const switching = !!agentId && !!userId && (!convQuery.isSuccess || (convQuery.isFetching && !convQuery.data));
 
@@ -762,7 +746,7 @@ export default function Chat() {
       setSendError('请先点击“确认上传”或“取消”处理待上传附件。');
       return;
     }
-    if ((!content && targetAttached.length === 0) || !targetConv || !targetAgent || busy || receipt?.saving || uploading || switching) return;
+    if ((!content && targetAttached.length === 0) || !targetConv || !targetAgent || busy || uploading || switching) return;
     if (agentRef.current !== targetAgent || convRef.current !== targetConv) return;
     // 被中止/切换伙伴时恢复 A 的草稿，但不覆盖 A 槽位中用户已经新输入的内容。
     const restoreDraft = () => {
@@ -807,10 +791,10 @@ export default function Chat() {
           signal: controller.signal,
           onEvent: (event, data) => {
             if (!stillSame()) return;
-            if ((event === 'expense_reply' || event === 'filmcam_reply') && typeof data?.text === 'string') {
+            if (event === 'mcp_reply' && typeof data?.text === 'string') {
+              void qc.invalidateQueries({queryKey:['pending-center']});
               setReceipt({
                 scope: scopeKey, question: content, text: data.text,
-                choices: event === 'filmcam_reply' ? data.choices : undefined,
               });
             }
             if(event==='private_tool'&&data){
@@ -1088,10 +1072,10 @@ export default function Chat() {
   }
 
   const showAlertImage = showCapture || showMediaSession;
-  const canSend = !receipt?.saving && (!!draft.trim() || attached.length > 0) && pendingUploads.length === 0;
+  const canSend = (!!draft.trim() || attached.length > 0) && pendingUploads.length === 0;
 
   return (
-    <div data-testid="chat-page" className="talk chat-layout">
+    <div data-testid="chat-page" className={'talk chat-layout'+(showStage && me?.agent?.id?' with-stage':'')}>
       <div className="chatbar line">
         <button
           type="button"
@@ -1196,7 +1180,7 @@ export default function Chat() {
               <p>{me?.agent?.tagline || '当前伙伴。可在个人资料查看完整人设、身份与版本记录。'}</p>
             </div>
             <a href="/companion" className="pop-item">个人资料</a>
-            <a href="/memories" className="pop-item">共同回忆</a>
+            <a href="/memories" className="pop-item">记忆</a>
             {isOwner && (
               <a href="/partners" className="pop-item">切换 / 管理伙伴</a>
             )}
@@ -1432,21 +1416,10 @@ export default function Chat() {
                 );
               })}
             {!pendingUser && receipt && receipt.scope === draftKey + ':' + conversationId && (
-              <section role="status" className="expense-turn">
+              <section role="status" className="private-turn">
                 <MessageBubble role="user" content={receipt.question} />
                 <MessageBubble role="assistant" content={receipt.text} />
-                {!!receipt.choices?.length && (
-                  <div className="stack-sm camera-choices">
-                    {receipt.choices.map(({ label, ticket }) => (
-                      <Button key={ticket} variant="secondary" disabled={busy || receipt.saving}
-                        onClick={() => void confirmMachine(ticket)}>{label}</Button>
-                    ))}
-                    <Button variant="ghost" disabled={receipt.saving}
-                      onClick={() => setReceipt({ ...receipt, choices: undefined, text: '已取消，台账没有改动。' })}>
-                      {receipt.saving ? '正在核对回执…' : '取消'}
-                    </Button>
-                  </div>
-                )}
+                {receipt.text.startsWith('待确认')&&<a className="tool-jump" href="/proposals">去确认这次操作 →</a>}
                 <small>私密回执 · 仅本次显示</small>
               </section>
             )}

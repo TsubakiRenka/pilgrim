@@ -207,8 +207,11 @@ try {
 
   // 4) 成长 → 日记原文与可见范围
   await page.goto(`${WEB}/growth/diary`, { waitUntil: 'domcontentloaded' });
-  await page.getByText('她的日记本', { exact: false }).first().waitFor({ timeout: 20000 });
+  await page.getByRole('heading', { name: '她的日记', exact: true }).first().waitFor({ timeout: 20000 });
   await page.getByText('今天完成了 M15.5.2 第三阶段正式集成', { exact: false }).first().waitFor({ timeout: 15000 });
+  await page.getByText('管理这篇日记', { exact: true }).first().click();
+  await page.getByRole('button', { name: /历史版本（当前 v/ }).first().waitFor();
+  await page.getByRole('button', { name: '设为仅自己可见' }).first().waitFor();
   const growthText = await page.locator('body').innerText();
   check('UI-S3-05', '正式 Growth 页展示真实日记及服务端原子版本可见范围控制', /今天完成了 M15.5.2 第三阶段正式集成/.test(growthText) && /版本/.test(growthText), growthText.slice(0, 1000));
   await shot(page, '05-growth-diary-desktop.png');

@@ -36,7 +36,7 @@ const PASSWORD = process.env.E2E_PASSWORD || 'IntegrationTest123!';
 const MASTER_KEY = process.env.APP_MASTER_KEY || 'dGVzdC1tYXN0ZXIta2V5LTMyLWJ5dGVzLXN1cmUhISE=';
 process.env.APP_MASTER_KEY = MASTER_KEY;
 const dataDir = process.env.E2E_DATA_DIR || join(tmpdir(), `pilgrim-ui-verify-${Date.now()}`);
-const shotsDir = join(root, 'docs/progress/m15.3.1-ui-screenshots');
+const shotsDir = process.env.UI_VERIFY_SCREENSHOT_DIR || join(root, 'docs/progress/m15.3.1-ui-screenshots');
 mkdirSync(shotsDir, { recursive: true });
 
 const results = [];
@@ -238,8 +238,10 @@ async function main() {
   await go(page, '/memories', 'body');
   await shot(page, 'desktop-memories.png');
 
-  await go(page, '/system', 'body');
-  check('UI01 /system 设置首页与四区主导航可见', await page.locator('nav[aria-label="四区主导航"]').isVisible());
+  await go(page, '/preferences', 'body');
+  const mainNav = page.getByRole('navigation', { name: '主导航', exact: true });
+  const mainLinks = await mainNav.getByRole('link').allInnerTexts();
+  check('UI01 设置首页与三区主导航可见', await mainNav.isVisible() && mainLinks.map(t=>t.trim()).join('/') === '陪伴/她的世界/设置' && await page.getByRole('link',{name:'插件中心',exact:true}).isVisible(), JSON.stringify(mainLinks));
   await shot(page, 'desktop-settings-hub.png');
 
   await go(page, '/settings', 'body');
@@ -315,7 +317,7 @@ async function main() {
     }
     await btn.click();
     const dialog = pageObj.locator('[role="dialog"]');
-    await dialog.getByText(`${name} · 设置`, { exact: true }).waitFor({ timeout: 10000 });
+    await dialog.getByRole('heading', {name, exact:true}).waitFor({ timeout: 10000 });
     return { card, dialog, label };
   };
   const pluginsBeforeQQDetail = await page.evaluate(() => fetch('/api/plugins').then((r) => r.json()));
@@ -347,8 +349,8 @@ async function main() {
   await page.waitForTimeout(250);
   const qqDetailText = await modal.innerText();
   if (qqAlreadyInstalled) {
-    // 已安装时：可能已有实例显示 QQ 连接与群聊，也可能尚未批准显示明确提示，不得暴露旧 Wizard/维护
-    const hasConnectionOrPrompt = qqDetailText.includes('QQ 连接与群聊') || qqDetailText.includes('该插件尚未批准所需权限');
+    // 已批准的实例提供四个连接入口，未批准的实例先提示授权。
+    const hasConnectionOrPrompt = await modal.getByTestId('qq-connection-wizard').isVisible() || qqDetailText.includes('该插件尚未批准所需权限');
     check(
       'UI06 已安装 QQ 插件普通详情：常规与高级双页签、无高级维护泄漏，连接向导/权限提示真实可达',
       normalDetailOk && hasConnectionOrPrompt,
@@ -357,7 +359,7 @@ async function main() {
   } else {
     check(
       'UI06 未安装 QQ 插件详情：普通模式不暴露高级维护与 manifest，保留常规/权限分组',
-      normalDetailOk && (qqDetailText.includes('连接与身份绑定') || qqDetailText.includes('QQ 连接与群聊') || qqDetailText.includes('该插件尚未批准所需权限') || qqDetailText.includes('请先安装插件并创建实例')),
+      normalDetailOk && (qqDetailText.includes('连接与身份绑定') || await modal.getByTestId('qq-connection-wizard').isVisible() || qqDetailText.includes('该插件尚未批准所需权限') || qqDetailText.includes('请先安装插件并创建实例')),
       JSON.stringify({ normalDetailOk, visibleTabs, snippet: qqDetailText.slice(0, 700) }),
     );
   }
@@ -395,14 +397,16 @@ async function main() {
   let ensureBtn = qq2.dialog.getByRole('button', { name: '自动准备默认配置', exact: true });
   if ((await ensureBtn.count()) > 0) {
     await ensureBtn.click();
-    await qq2.dialog.getByText('QQ 连接与群聊', { exact: false }).waitFor({ timeout: 12000 });
+    await qq2.dialog.getByTestId('qq-connection-wizard').waitFor({ timeout: 12000 });
     await page.waitForTimeout(400);
   }
+  await qq2.dialog.getByTestId('qq-connection-wizard').waitFor({ timeout: 12000 });
   const afterDetailText = await qq2.dialog.innerText();
   check(
     'UI04 v1.3 普通插件流程：未批准可权限审阅，批准后自动准备默认实例并显示真实连接面板',
-    afterDetailText.includes('QQ 连接与群聊') &&
-      (afterDetailText.includes('等待 OneBot 连接') || afterDetailText.includes('已连接 OneBot') || afterDetailText.includes('插件未启用') || afterDetailText.includes('该插件尚未批准所需权限')),
+    ['机器人','接收消息','私人聊天','群聊'].every(label => afterDetailText.includes(label)) &&
+      await qq2.dialog.getByRole('button',{name:'查看地址',exact:true}).isVisible() &&
+      /等待 OneBot 连接|已连接|插件已停用|请先连接账号/.test(afterDetailText),
     afterDetailText.slice(0, 700),
   );
   await qq2.dialog.getByTestId('modal-close').click();
@@ -451,34 +455,33 @@ async function main() {
   await mp.getByTestId('toggle-character-stage').click();
   check('UI11 移动端对话模式切换不新建会话不丢草稿', (await mComposer.inputValue()).includes('移动端草稿不丢') && mp.url() === mUrl);
   const mComposerBox = await mComposer.boundingBox();
-  const mBottomNavBox = await mp.locator('nav[aria-label="移动端四区主导航"]').boundingBox();
+  const mBottomNavBox = await mp.locator('nav[aria-label="移动端主导航"]').boundingBox();
   const noOverlap = !!mComposerBox && !!mBottomNavBox && mComposerBox.y + mComposerBox.height <= mBottomNavBox.y + 1;
-  check('UI02 移动端输入区与底部四区栏不重叠', noOverlap, JSON.stringify({ mComposerBox, mBottomNavBox }));
+  check('UI02 移动端输入区与底部三区栏不重叠', noOverlap, JSON.stringify({ mComposerBox, mBottomNavBox }));
   await shot(mp, 'mobile-chat.png');
 
   await go(mp, '/growth', '[data-testid="growth-today"]');
   const mobileSecondary = mp.locator('nav[aria-label="移动端二级导航"]');
   const mobileSecVisible = await mobileSecondary.isVisible();
   const mobileSecCount = await mobileSecondary.locator('a').count();
-  const mobileBack = await mp.getByText(/返回她的世界首页/).count();
+  const tabs = await mobileSecondary.getByRole('link').allInnerTexts();
   await shot(mp, 'mobile-growth.png');
   await go(mp, '/interests', 'body');
-  const backLink = mp.getByRole('link', { name: /返回她的世界首页/ });
-  const backVisible = (await backLink.count()) > 0 && (await backLink.isVisible());
-  if (backVisible) {
-    await backLink.click();
-    await mp.waitForTimeout(400);
-  }
+  const active = await mobileSecondary.locator('a[aria-current="page"]').innerText();
+  await mobileSecondary.getByRole('link', { name: '日记', exact: true }).click();
+  await mp.getByRole('heading', { name: '她的日记', exact: true }).waitFor();
   check(
-    'UI02 移动端二级导航与返回区域首页路径可用',
-    mobileSecVisible && mobileSecCount >= 2 && backVisible && new URL(mp.url()).pathname === '/growth',
-    JSON.stringify({ mobileSecVisible, mobileSecCount, mobileBack, backVisible, url: mp.url() }),
+    'UI02 移动端兴趣页归属动态，可从二级导航返回日记首页',
+    mobileSecVisible && mobileSecCount === 3 && tabs.join('/') === '日记/动态/记忆' &&
+      active === '动态' && new URL(mp.url()).pathname === '/growth/diary',
+    JSON.stringify({ mobileSecVisible, tabs, active, url: mp.url() }),
   );
-  await shot(mp, 'mobile-growth.png');
 
   await go(mp, '/memories', 'body');
   await shot(mp, 'mobile-memories.png');
   await go(mp, '/system', 'body');
+  await mp.getByRole('link', { name: '全部设置' }).click();
+  await mp.getByRole('link', { name: '插件中心', exact: true }).waitFor();
   await shot(mp, 'mobile-settings-hub.png');
   await go(mp, '/settings', 'body');
   await shot(mp, 'mobile-model-center.png');

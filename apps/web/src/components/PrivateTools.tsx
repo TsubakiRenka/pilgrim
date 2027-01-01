@@ -1,4 +1,3 @@
-import { WorkbenchDesk } from './WorkbenchDesk';
 import { Link } from 'react-router-dom';
 import { useState, useEffect } from 'react';
 import { PluginSchemaForm, validateConfigAgainstSchema } from './PluginSchemaForm';
@@ -273,8 +272,7 @@ export function PrivatePicker({
   return (
     <Modal open title="私聊工具" onClose={onClose}>
       <div className="stack-sm">
-        <p>查询结果仅本次显示。空间互动在待确认中心核对，工作台申请由你在工作台确认。</p>
-        <WorkbenchDesk />
+        <div className="inline-actions"><Button variant="secondary" onClick={()=>run('/mcp')}>查看 MCP 命令</Button><Link to="/plugins?section=mcp">管理工具</Link></div>
         {isLoading ? (
           '正在读取授权…'
         ) : isError ? (

@@ -621,8 +621,8 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
     <div className="stack">
       <PageHeader
         eyebrow="她的世界"
-        title="今天"
-        description="看看她的近况，翻翻这一天的日记。"
+        title="她的动态"
+        action={<div className="world-links"><Link to="/interests">兴趣</Link><Link to="/goals">目标</Link><Link to="/knowledge">探索</Link></div>}
       />
       <section data-testid="growth-today" className="space-y-4">
         <div className="panel panel-tight daybar">
@@ -859,30 +859,14 @@ function TodayView({ isOwner }: { isOwner: boolean }) {
                 )}
               </div>
               {diaryError && <div role="alert" className="error-inline">{diaryError}</div>}
-              {q.data.diary?.content ? (
-                <div className="stack-sm">
-                  <div className="chat-body">
-                    {q.data.diary.content.split(/\n{2,}/).filter(Boolean).map((para, i) => <p key={i}>{para}</p>)}
-                  </div>
-                  {Array.isArray(q.data.diary.facts) && q.data.diary.facts.length > 0 && (
-                    <details className="muted-xs">
-                      <summary className="cursor-pointer">查看今天的事实依据</summary>
-                      <ul className="mt-1 list-disc space-y-0.5 pl-5">
-                        {q.data.diary.facts.slice(0, 20).map((f, i) => (
-                          <li key={i}>{typeof f === 'string' ? f : String((f as { text?: string })?.text ?? '')}</li>
-                        ))}
-                      </ul>
-                    </details>
-                  )}
-                </div>
-              ) : (
-                <p className="muted-sm">
-                  {q.data.today.length === 0 ? '今天还没有可写的经历，暂时留白。' : '还没有写这一天的日记。'}
-                </p>
+              {Array.isArray(q.data.diary?.facts) && q.data.diary.facts.length > 0 && (
+                <details className="muted-xs"><summary className="cursor-pointer">查看日记依据</summary>
+                  <ul>{q.data.diary.facts.slice(0,20).map((f,i)=><li key={i}>{typeof f==='string'?f:String((f as {text?:string})?.text??'')}</li>)}</ul>
+                </details>
               )}
               <div className="text-xs">
                 <Link to="/growth/diary" className="link-inline">
-                  查看日记与成长记录
+                  打开日记
                 </Link>
               </div>
             </Card>
@@ -1048,10 +1032,6 @@ function DiaryJournalPanel() {
   return (
     <Card className="stack-sm" data-testid="diary-journal-panel">
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <div className="subtitle">她的日记本</div>
-          <div className="muted-xs">按日期阅读她真实写下的记录；没有经历的日子会安静留白。</div>
-        </div>
         <div className="flex flex-wrap items-center gap-2">
           <input
             type="date"
@@ -1071,7 +1051,7 @@ function DiaryJournalPanel() {
       {q.isLoading ? <Spinner text="正在翻开日记本…" /> : q.isError ? (
         <div role="alert" className="error-inline">读取日记失败：{q.error instanceof Error ? q.error.message : '请稍后再试'}</div>
       ) : filteredItems.length === 0 ? (
-        <Empty text={selectedDate ? `${selectedDate} 这一天还没有写下日记，安静留白。` : '还没有写下的日记；空白是正常的，不做占位或自动补写。'} />
+        <Empty text={selectedDate ? `${selectedDate} 这一天还没有写下日记，安静留白。` : '还没有写下日记。'} />
       ) : filteredItems.map((j) => (
         <article key={`${j.id}-${j.version}`} className="item-card stack-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1104,7 +1084,7 @@ function DiaryJournalPanel() {
             </div>
           )}
           <details className="muted-xs pt-1">
-            <summary className="cursor-pointer">更多操作 · 编辑、历史版本、可见范围与发布</summary>
+            <summary className="cursor-pointer">管理这篇日记</summary>
             <div className="stack-xs mt-2">
               <div className="inline-actions">
                 <Button
@@ -1182,14 +1162,14 @@ function DiaryGrowth({ isOwner }: { isOwner: boolean }) {
     <div className="stack">
       <PageHeader
         eyebrow="她的世界"
-        title="日记与成长"
-        description="按时间回看她写下的日记、学到的东西、相处偏好与重要变化。"
+        title="她的日记"
+        action={<div className="world-links"><Link to="/growth/moments">成长瞬间</Link><Link to="/growth">查看今天</Link></div>}
       />
       {isOwner ? (
         <>
           <DiaryJournalPanel />
-          <TimelinePanel />
-          <PreferencesPanel />
+          <details className="panel world-details"><summary>成长记录</summary><TimelinePanel /></details>
+          <details className="panel world-details"><summary>相处偏好</summary><PreferencesPanel /></details>
         </>
       ) : (
         <Card>

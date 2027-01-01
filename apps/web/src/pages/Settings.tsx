@@ -21,7 +21,7 @@ import { Icon } from '../components/icons';
 export default function Settings() {
   return (
     <div className="stack">
-      <PageHeader title="模型与能力" description="添加模型服务商，选择她在不同场合使用的能力。" />
+      <PageHeader title="模型与能力" />
       <ModelCapabilitiesPanel />
       <div className="links-row">
         <span className="muted-xs">相关设置：</span>
@@ -71,7 +71,6 @@ export function AccountSecurityCard() {
       <SectionHeader
         icon="lock"
         title="账户与安全"
-        description="定期更新密码，保护你的账户安全。"
       />
       {typeof pwMsg === 'string' ? (
         <div role="status" className="notice green">
@@ -123,7 +122,7 @@ export function SettingsMedia() {
       <PageHeader
         eyebrow="设置"
         title="媒体与设备"
-        description="管理你们保存的照片、语音和视频记录；删除前会先告诉你会影响哪些内容。"
+
       />
       <MediaManager />
     </div>

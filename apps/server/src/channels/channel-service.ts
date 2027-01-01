@@ -41,7 +41,7 @@ import {
 import { assertCurrentJobActive, currentJobContext } from '../jobs/job-execution-context.js';
 import { deliverViaPluginInstance } from '../plugins/manager.js';
 import { preflightQqGroupSend, ingestQqGroupEnvelope } from '../domain/qq-group-service.js';
-import { ingestQqWorkbench } from './qq-workbench.js';
+import { ingestPrivateTool,channelOffer } from './private-inbox.js';
 import { ingestQqThirdPartyPrivateEvent } from '../domain/qq-friend-service.js';
 import { evaluatePluginPermission } from '../plugins/permission-service.js';
 
@@ -236,12 +236,7 @@ export async function ingestChannelEnvelope(
         details: { reasonCode: ownerReceiveGate.reasonCode, capabilityKey: 'qq.private.receive' },
       });
     }
-    if (manifest.id === 'qq-onebot') {
-      const handled = await ingestQqWorkbench(
-        { tenantId, userId: peer.user_id, agentId: binding.agentId }, pluginInstanceId, env,
-      );
-      if (handled) return handled;
-    }
+
   }
 
   const mediaCheck = await Promise.all(
@@ -280,6 +275,11 @@ export async function ingestChannelEnvelope(
     throw new AppError('CHANNEL_USER_UNBOUND', '外部渠道用户尚未绑定本地用户，消息已拒绝');
   }
   const userId = identity.rows[0].user_id;
+  const origin:{key?:string}={};
+  if(!isGroup){
+    const handled=await ingestPrivateTool({tenantId,userId,agentId:binding.agentId},pluginInstanceId,env,origin);
+    if(handled)return handled;
+  }
 
   const result = await withTransaction(async (client) => {
     await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
@@ -452,6 +452,7 @@ export async function ingestChannelEnvelope(
         conversationType: env.conversationType,
         visibilityScope,
         correlationId: null,
+        privateSource:origin.key,
       },
       aggregateId: messageId,
     });
@@ -894,6 +895,8 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
               }
             } catch { /* 工具目录读取失败不阻断普通渠道回复 */ }
           }
+          const offered=!isGroupChannel&&conversationType==='private'&&visibilityScope==='private'
+            ?await channelOffer({tenantId,agentId,userId},payload.privateSource,pluginInstanceId,externalConversationId):undefined;
           const result = await completeChat(
             tenantId,
             {
@@ -903,7 +906,7 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
               cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId, reasonCode: decision.reasonCode,
             },
             {
-              messages: finalMessages, taskType: 'conversation',
+              messages: finalMessages, tools:offered?.tools, taskType: 'conversation',
               timeoutMs: Math.min(plan.policy.maxDurationMs, remainingMs),
               maxOutputTokens: plan.policy.maxOutputTokens,
             },
@@ -914,10 +917,11 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
             await recordMemoryRecall(tenantId, context.selectedMemoryRefs, { userId, agentId }).catch(() => undefined);
           }
           // M15.5.2 FIX-011：QQ 私聊模型提案走主体工具链（仅白名单内只读工具可执行；其余明确拒绝并记 tool 消息）。
-          let deliveredText = result.text;
+          const mcpProposal=offered?.tools&&result.toolCalls?.length?await offered.propose(triggerMessageId,result.toolCalls):undefined;
+          let deliveredText = mcpProposal??result.text;
           const toolNotes: string[] = [];
           if (!isGroupChannel && visibility?.scope !== 'group') {
-            const qqProposals = parseActionProposals(result.text);
+            const qqProposals = mcpProposal?[]:parseActionProposals(result.text);
             if (qqProposals.length > 0) {
               deliveredText = result.text
                 .replace(/```action-proposal[\s\S]*?```/gi, '')
@@ -951,7 +955,8 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
             tenantId, agentId, userId, conversationId,
             replyToMessageId: triggerMessageId,
             content: [normalized.content, ...toolNotes].filter(Boolean).join('\n\n'),
-            rawContent: result.text,
+            rawContent: mcpProposal?'已请求确认':result.text,
+            skipMemoryExtract:!!mcpProposal,
             contextPackageId: context.contextPackageId,
             provider: result.meta.connectionKey,
             connectionId: result.meta.connectionId,
@@ -964,6 +969,7 @@ export async function handleChannelReplyJob(payload: Record<string, unknown>): P
               ...(turn ? { turnId: turn.turnId, turnGeneration: turn.generation, mergedInputIds: turn.inputMessageIds } : {}),
               cognitiveTier: decision.tier, taskPurpose: decision.purpose, traceId: decision.traceId, taskId: decision.taskId,
               reasonCode: decision.reasonCode, cognitiveMode: plan.mode,
+              ...(mcpProposal?{skipDiary:true,technicalOnly:true}:{}),
               ...(plan.degraded ? { degradedReason: plan.degradedReason ?? null } : {}),
             },
           });

@@ -7,7 +7,7 @@ import { propagateDeletion } from '../privacy/deletion-service.js';
 import { runExport, cleanupExpiredExports } from '../privacy/export-service.js';
 import { applyActionFeedback } from '../domain/feedback-service.js';
 import { applyMessageFeedback } from '../domain/message-feedback-service.js';
-import { handleQqWorkbench } from '../channels/qq-workbench.js';
+import { handlePrivateTool } from '../channels/private-inbox.js';
 import { handleChannelReplyJob, handleChannelDeliverJob } from '../channels/channel-service.js';
 import { handleSocialBatchJob, handleSocialReplyJob } from '../domain/qq-group-service.js';
 import { handleSocialPrivateReplyJob } from '../domain/qq-friend-service.js';
@@ -572,10 +572,10 @@ registerEventConsumer('goal-lifecycle-observer', (type) => type.startsWith('goal
 
 // ---------------- Phase 5：渠道 / 注意力 / 世界模型 / 消息反馈 ----------------
 
-registerJobHandler('channel.workbench', async (job) => {
+registerJobHandler('channel.private_tool', async (job) => {
   const key = (job.payload as Record<string,unknown>)?.key;
-  if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key)) throw new NonRetryableError('工作台任务缺少消息编号');
-  await handleQqWorkbench(job.tenant_id, key);
+  if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key)) throw new NonRetryableError('私聊任务缺少消息编号');
+  await handlePrivateTool(job.tenant_id, key);
 });
 
 registerJobHandler('channel.reply', async (job) => {

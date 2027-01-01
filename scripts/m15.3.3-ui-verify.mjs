@@ -242,7 +242,7 @@ async function main() {
 
   // ============================================================
 
-  const shotsDir = join(root, 'docs/progress/m15.3.3-ui-screenshots');
+  const shotsDir = process.env.M1533_SHOTS_DIR || join(root, 'docs/progress/m15.3.3-ui-screenshots');
   mkdirSync(shotsDir, { recursive: true });
   const shot = async (pg, name) => { await pg.screenshot({ path: join(shotsDir, name), fullPage: false }); };
   const boxOf = (b) => (b ? { x: b.x, y: b.y, width: b.width, height: b.height } : null);
@@ -286,26 +286,26 @@ async function main() {
       JSON.stringify({ lang, fontInfo }),
     );
 
-    const zoneLinks = await page.locator('aside nav[aria-label="四区主导航"] a').evaluateAll((els) =>
+    const zoneLinks = await page.locator('aside nav[aria-label="主导航"] a').evaluateAll((els) =>
       els.map((a) => ({ zone: a.getAttribute('data-zone'), href: a.getAttribute('href'), label: a.getAttribute('aria-label'), text: a.textContent?.trim() })),
     );
-    const navStyle = await page.locator('aside nav[aria-label="四区主导航"]').evaluate((el) => {
+    const navStyle = await page.locator('aside nav[aria-label="主导航"]').evaluate((el) => {
       const s = getComputedStyle(el);
       return { direction: s.flexDirection, display: s.display };
     });
-    const asideSecondaryCount = await page.locator('aside a[href="/interests"], aside a[href="/goals"], aside a[href="/knowledge"], aside a[href="/growth/diary"], aside a[href="/memories/experiences"]').count();
+    const asideSecondaryCount = await page.locator('aside a[href="/interests"], aside a[href="/goals"], aside a[href="/knowledge"], aside a[href="/memories/experiences"]').count();
     check(
-      'M15.3.3 全局导航：桌面侧栏仅四项纵向一级导航，二级入口不重复出现在侧栏',
-      zoneLinks.length === 4 && zoneLinks.map((x) => x.href).join(',') === '/chat,/growth,/memories,/system' &&
+      'M15.3.3 全局导航：桌面侧栏仅三项纵向一级导航，二级入口不重复出现在侧栏',
+      zoneLinks.length === 3 && zoneLinks.map((x) => x.href).join(',') === '/chat,/growth/diary,/preferences' &&
         navStyle.direction === 'column' && asideSecondaryCount === 0 &&
-        ['陪伴', '她的世界', '共同回忆', '设置'].every((l, i) => zoneLinks[i]?.label === l),
+        ['陪伴', '她的世界', '设置'].every((l, i) => zoneLinks[i]?.label === l),
       JSON.stringify({ zoneLinks, navStyle, asideSecondaryCount }),
     );
 
     const deskTabs = await page.locator('nav[aria-label="内容区二级导航"] a').evaluateAll((els) => els.map((a) => a.textContent?.trim()));
     check(
-      'M15.3.3 她的世界：内容区顶部二级 tabs 为今天/兴趣/目标/探索/日记与成长（含 M15.5.2 成长瞬间）',
-      deskTabs.join(',') === '今天,兴趣,目标,探索,日记与成长' || deskTabs.join(',') === '今天,兴趣,目标,探索,日记与成长,成长瞬间',
+      '她的世界只显示日记、动态与记忆',
+      deskTabs.join(',') === '日记,动态,记忆',
       JSON.stringify(deskTabs),
     );
 
@@ -317,25 +317,25 @@ async function main() {
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.getByText('兴趣', { exact: true }).first().waitFor({ timeout: 10000 });
     const activeAfterReload = await page.locator('nav[aria-label="内容区二级导航"] a[aria-current="page"]').innerText();
-    check('M15.3.3 URL 深链与刷新恢复：/interests 刷新后对应 tab 保持当前态', activeAfterReload.trim() === '兴趣', activeAfterReload);
+    check('M15.3.3 URL 深链与刷新恢复：/interests 刷新后对应 tab 保持当前态', activeAfterReload.trim() === '动态', activeAfterReload);
 
     const activeTab = page.locator('nav[aria-label="内容区二级导航"] a[aria-current="page"]');
     await activeTab.focus();
     await page.keyboard.press('ArrowRight');
     const focusedAfterArrow = await page.evaluate(() => (document.activeElement?.textContent || '').trim());
     await page.keyboard.press('Enter');
-    await page.waitForURL((u) => u.pathname === '/goals', { timeout: 10000 });
-    check('M15.3.3 二级 tabs 键盘可达：左右方向键移动焦点，回车进入目标页', focusedAfterArrow === '目标', focusedAfterArrow);
+    await page.waitForURL((u) => u.pathname === '/memories', { timeout: 10000 });
+    check('M15.3.3 二级 tabs 键盘可达：左右方向键移动焦点，回车进入记忆页', focusedAfterArrow === '记忆', focusedAfterArrow);
 
     const widthBefore = (await page.locator('aside').boundingBox())?.width ?? 0;
     await page.getByRole('button', { name: '折叠侧栏' }).click();
     await page.waitForTimeout(250);
     const widthCollapsed = (await page.locator('aside').boundingBox())?.width ?? 0;
-    const zoneCountCollapsed = await page.locator('aside nav[aria-label="四区主导航"] a').count();
+    const zoneCountCollapsed = await page.locator('aside nav[aria-label="主导航"] a').count();
     await page.getByRole('button', { name: '展开侧栏' }).click();
     await page.waitForTimeout(250);
     const widthExpanded = (await page.locator('aside').boundingBox())?.width ?? 0;
-    check('M15.3.3 侧栏折叠：折叠后导航仍可用，展开恢复', widthBefore >= 200 && widthCollapsed <= 90 && zoneCountCollapsed === 4 && widthExpanded >= 200, JSON.stringify({ widthBefore, widthCollapsed, widthExpanded, zoneCountCollapsed }));
+    check('M15.3.3 侧栏折叠：折叠后导航仍可用，展开恢复', widthBefore >= 200 && widthCollapsed <= 90 && zoneCountCollapsed === 3 && widthExpanded >= 200, JSON.stringify({ widthBefore, widthCollapsed, widthExpanded, zoneCountCollapsed }));
 
     await page.goto(`${webBase}/chat`, { waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(400);
@@ -466,8 +466,9 @@ async function main() {
     check('M15.3.3 日期切换可回到今天', restoredDate === initialDate, JSON.stringify({ restoredDate, initialDate }));
     await shot(page, 'desktop-growth-today.png');
 
-    await page.getByRole('link', { name: '查看日记与成长记录', exact: true }).click();
+    await page.getByRole('link', { name: '打开日记', exact: true }).click();
     await page.waitForURL((u) => u.pathname === '/growth/diary', { timeout: 10000 });
+    await page.locator('summary').filter({hasText:'成长记录'}).click();
     await page.getByText('成长时间线', { exact: true }).waitFor({ timeout: 10000 });
     check('M15.3.3 日记与成长深链可用', true);
 
@@ -576,7 +577,7 @@ async function main() {
     await shot(page, 'desktop-memories.png');
 
     // 共同经历 / 相册 / 关系与约定
-    await page.locator('nav[aria-label="内容区二级导航"] a').filter({ hasText: '共同经历' }).click();
+    await page.getByRole('link',{name:'共同经历',exact:true}).click();
     await page.waitForURL((u) => u.pathname === '/memories/experiences', { timeout: 10000 });
     await page.getByText('共同经历', { exact: true }).first().waitFor({ timeout: 10000 });
     await page.waitForFunction(() => {
@@ -599,7 +600,8 @@ async function main() {
     const albumText = await page.locator('main').innerText();
     check('M15.3.3 相册：读取真实媒体库，空状态不伪造照片', albumText.includes('相册里还没有照片') || (await page.locator('main img').count()) > 0, albumText.slice(0, 250));
 
-    await page.locator('nav[aria-label="内容区二级导航"] a').filter({ hasText: '关系与约定' }).click();
+    await page.goto(webBase+'/memories');
+    await page.getByRole('link',{name:'关系与约定',exact:true}).click();
     await page.waitForURL((u) => u.pathname === '/relationship', { timeout: 10000 });
     await page.getByText('关系与约定', { exact: true }).first().waitFor({ timeout: 10000 });
     const relText = await page.locator('main').innerText();
@@ -663,11 +665,14 @@ async function main() {
     }
     await page.locator('section[aria-label="插件目录"] .feature-card').first().waitFor({ timeout: 15000 });
     const pluginText = await page.locator('main').innerText();
+    await page.getByRole('button',{name:'安装插件',exact:true}).click();
+    const runtimeText=await page.getByRole('dialog').innerText();
+    await page.getByTestId('modal-close').click();
     const pluginCardStyle = await page.locator('section[aria-label="插件目录"] .feature-card').first().evaluate((el) => {
       const p = el.querySelector('p');
       return { pMinHeight: p ? getComputedStyle(p).minHeight : null, pHeight: p?.getBoundingClientRect().height, cardWidth: el.getBoundingClientRect().width };
     });
-    check('M15.3.3 插件中心：运行环境如实标注未配置，卡片说明自然换行不固定高度', pluginText.includes('第三方插件运行环境未配置') && pluginText.includes('QQ插件') && pluginText.includes('B站插件') && ['0px', 'auto'].includes(pluginCardStyle.pMinHeight), JSON.stringify(pluginCardStyle));
+    check('M15.3.3 插件中心：运行环境如实标注未配置，卡片说明自然换行不固定高度', runtimeText.includes('第三方插件运行环境未配置') && pluginText.includes('QQ插件') && pluginText.includes('B站插件') && ['0px', 'auto'].includes(pluginCardStyle.pMinHeight), JSON.stringify(pluginCardStyle));
 
     await page.goto(`${webBase}/proposals`, { waitUntil: 'domcontentloaded' });
     await page.getByText('待确认中心', { exact: true }).first().waitFor({ timeout: 10000 });
@@ -696,8 +701,8 @@ async function main() {
           if (w === 1440 && (r === '/growth' || r === '/memories' || r === '/knowledge')) await shot(vp.page, `desktop-${r.slice(1).replace(/\//g, '-')}.png`);
         }
         if (w === 390) {
-          const bottomCount = await vp.page.locator('nav[aria-label="移动端四区主导航"] a:visible').count();
-          if (bottomCount !== 4) overflows.push({ w, r: 'bottom-nav', info: { bottomCount } });
+          const bottomCount = await vp.page.locator('nav[aria-label="移动端主导航"] a:visible').count();
+          if (bottomCount !== 3) overflows.push({ w, r: 'bottom-nav', info: { bottomCount } });
           await vp.page.goto(`${webBase}/growth`, { waitUntil: 'domcontentloaded' });
           await vp.page.waitForTimeout(300);
           const mobileTabRows = await vp.page.locator('nav[aria-label="内容区二级导航"]:visible, nav[aria-label="移动端二级导航"]:visible').count();
@@ -707,7 +712,7 @@ async function main() {
         await vp.ctx.close().catch(() => undefined);
       }
     }
-    check('M15.3.3 五视口（1440/1024/768/390/320）核心路由无横向溢出且移动端四区底栏可见', overflows.length === 0, JSON.stringify(overflows.slice(0, 5)));
+    check('M15.3.3 五视口（1440/1024/768/390/320）核心路由无横向溢出且移动端三区底栏可见', overflows.length === 0, JSON.stringify(overflows.slice(0, 5)));
 
     // 200% 缩放等效：1440 宽桌面等效 720 CSS px 视口，检查重排与 tabs 可横向滚动
     const zoom = await newPage(720, 900);
@@ -721,7 +726,7 @@ async function main() {
       const tabs = zoom.page.locator('nav[aria-label="内容区二级导航"]:visible, nav[aria-label="移动端二级导航"]:visible').first();
       const tabsBox = await tabs.count() ? await tabs.boundingBox() : null;
       const tabsCount = await tabs.locator('a:visible').count();
-      check('M15.3.3 200% 缩放等效（720px 视口）：核心页面可重排且顶部二级 tabs 可用', overflows.filter((x) => x.w === 720).length === 0 && !!tabsBox && tabsCount >= 4, JSON.stringify({ tabsBox, tabsCount, overflow: overflows.filter((x) => x.w === 720) }));
+      check('M15.3.3 200% 缩放等效（720px 视口）：核心页面可重排且顶部二级 tabs 可用', overflows.filter((x) => x.w === 720).length === 0 && !!tabsBox && tabsCount === 3, JSON.stringify({ tabsBox, tabsCount, overflow: overflows.filter((x) => x.w === 720) }));
       await shot(zoom.page, 'desktop-200pct-growth.png');
     } finally {
       await zoom.ctx.close().catch(() => undefined);

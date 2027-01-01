@@ -13,7 +13,7 @@ const dir = mkdtempSync(join(tmpdir(), 'q-r2-'));
 try {
   const r = spawnSync(
     process.execPath,
-    ['node_modules/vitest/vitest.mjs', 'run', '--config', 'vitest.private.config.ts', 'qzone-live'],
+    ['node_modules/vitest/vitest.mjs', 'run', '--config', 'vitest.private.config.ts', '--no-file-parallelism', 'qzone-live', 'mcp-generic'],
     {
       stdio: 'inherit',
       env: {
@@ -22,6 +22,7 @@ try {
         NODE_ENV: 'test',
         H_PRIVATE_TEST: 'isolated',
         QZONE_BROWSER: '1',
+        MCP_BROWSER: '1',
         CHROMIUM_PATH: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || '',
       },
     },

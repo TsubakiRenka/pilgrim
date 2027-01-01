@@ -1,3 +1,4 @@
+import { Link as SettingsLink } from 'react-router-dom';
 import { SettingsTabs } from '../components/SettingsTabs';
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -141,7 +142,7 @@ export function Consents() {
     <div className="stack">
       <PageHeader
         title="授权同意"
-        description="云端处理、联网抓取和数据导出需要你明确授权，可随时撤销。"
+        action={<div className="world-links"><SettingsLink to="/actions">操作记录</SettingsLink><SettingsLink to="/privacy">隐私与数据</SettingsLink></div>}
       />
 
       {isOwner ? (

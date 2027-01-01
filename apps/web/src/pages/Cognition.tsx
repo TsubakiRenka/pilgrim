@@ -322,12 +322,12 @@ export function Memories() {
   return (
     <div className="stack">
       <PageHeader
-        eyebrow="共同回忆"
+        eyebrow="她的世界"
         title="她的记忆"
-        description="按时间、类型或关键词，找回一起经历的事。"
         action={<Button onClick={() => setCreateOpen(true)}>添加记忆</Button>}
       />
 
+      <div className="world-links"><Link to="/memories/experiences">共同经历</Link><Link to="/relationship">关系与约定</Link></div>
       <ErrorText error={error} />
       {deleteReceipt && (
         <div role="status" data-testid="delete-receipt" className="notice blue">
@@ -1327,7 +1327,7 @@ export function Relationship() {
   return (
     <div className="stack-lg">
       <PageHeader
-        eyebrow="共同回忆"
+        eyebrow="她的世界"
         title="关系与约定"
         description="查看你们现在的关系和相处约定。暂停、结束或归档前会先说明影响，并由你确认。"
       />

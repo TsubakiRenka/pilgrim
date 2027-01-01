@@ -59,17 +59,6 @@ export function tabs(zone: ZoneKey, owner: boolean) {
       ...a,
       label: a.to === '/growth/diary' ? '日记' : a.to === '/settings/media' ? '媒体库' : a.label,
     }));
-  // The sample has its own favourites collection. The host hides the album
-  // shortcut until it can provide the same favourite-only query.
-  if (zone === 'memories' && !items.some(i=>i.to==='/memories/album'))
-    items.push({to:'/memories/album',label:'相册'});
-  if (zone === 'world') {
-    const goals = items.findIndex((i) => i.to === '/goals');
-    if (goals !== -1) items.splice(goals + 1, 0, ...items.splice(goals, 1));
-    if (!items.some(i=>i.to==='/growth/moments')) items.push({ to: '/growth/moments', label: '成长' });
-  }
-  if (zone === 'settings' && owner && !items.some(i=>i.to==='/settings/network'))
-    items.splice(3, 0, { to: '/settings/network', label: '网络与代理', ownerOnly: true });
   return items;
 }
 export type ScreenState = 'loading' | 'empty' | 'error' | 'unauthorized' | 'disabled';
@@ -119,12 +108,10 @@ export function Pilgrim({
   const zone = zoneForPath(pathname),
     all = tabs(zone, d.owner),
     pending = pathname === '/todos';
-  const path = pending
-    ? pathname
-    : (tabs(zone, true).find((i) => i.to === pathname)?.to ??
-      activeItemForPath(pathname, zone) ??
-      pathname);
-  const allowed = pending || all.some((i) => i.to === path),
+  const worldDetail=zone==='world'&&(Object.hasOwn(topics,pathname)||pathname==='/memories/album');
+  const path = pending||worldDetail ? pathname :
+    (tabs(zone,true).find(i=>i.to===pathname)?.to??activeItemForPath(pathname,zone)??pathname);
+  const allowed = pending || all.some((i) => i.to === path) || (worldDetail && all.some(i=>i.to===activeItemForPath(pathname,zone))),
     chat = path === '/chat' && !extension;
   useEffect(() => {
     show(false);

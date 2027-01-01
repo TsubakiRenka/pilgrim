@@ -1,4 +1,4 @@
-import { WorkbenchDesk } from '../components/WorkbenchDesk';
+import { McpApprovals } from '../components/McpPanel';
 import { PrivateApprovals } from '../components/PrivateTools';
 import { getActiveAgentId } from '../api/client';
 import { useMemo, useState } from 'react';
@@ -460,13 +460,13 @@ export default function Proposals() {
 
       <div className="review-counts">
         <strong>待确认 {center.data?.partial?'部分可见':center.data?.total??'—'}</strong>
-        <span>私聊工具 {center.data?.privateTools.length??'—'}</span>
+        <span>私聊工具 {center.data?center.data.privateTools.length+center.data.mcpTools.length:'—'}</span>
         <span>成长提案 {center.data?.proposals.length??'—'}</span>
         <span>操作请求 {center.data?.actions.length??'—'}</span>
         <span>日记 {center.data?.journalApprovals.length??'—'}</span>
         <span>需关注的草稿 {center.data?pendingDraftCount:'—'}</span>
       </div>
-      <WorkbenchDesk key={'wb' + getActiveAgentId()} pendingOnly />
+      <McpApprovals key={'mcp-'+getActiveAgentId()} items={center.data?.mcpTools??[]} />
       <PrivateApprovals key={getActiveAgentId()} items={center.data?.privateTools??[]} />
       <Card className="stack-sm">
         <SectionHeader
@@ -569,7 +569,7 @@ export default function Proposals() {
         </section>
       ) : center.isLoading ? (
         <Spinner text="加载待确认事项…" />
-      ) : center.isError || (!filtered.length && center.data?.privateTools?.length) ? null : filtered.length === 0 ? (
+      ) : center.isError || (!filtered.length && (center.data?.privateTools?.length||center.data?.mcpTools?.length)) ? null : filtered.length === 0 ? (
         <Card>
           <Empty text="当前筛选下没有待确认事项；可尝试切换筛选条件或刷新。" />
         </Card>

@@ -2,7 +2,7 @@
 export const FOREGROUND_JOB_TYPES = new Set([
   'channel.reply',
   'channel.deliver',
-  'channel.workbench',
+  'channel.private_tool',
   'feedback.apply',
   'deletion.propagate',
   'data.export',

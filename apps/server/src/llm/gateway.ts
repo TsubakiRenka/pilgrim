@@ -205,7 +205,7 @@ class FakeLlm implements LlmPort {
       ].join('\n');
     }
     // 确定性回复：不调用网络，便于 Golden/离线演示与测试。
-    return `（演示模型）我收到了：「${input.slice(0, 120)}」。当前为内置 Fake Provider，配置真实 OpenAI 兼容接口后可获得完整对话能力。`;
+    return '（演示模型）我收到了你的消息。连接对话模型后，我们就能正式聊天了。';
   }
 
   /** 极简确定性“记忆候选”提取，仅用于 M3 闭环演示；真实提取由模型 + zod 校验。 */
